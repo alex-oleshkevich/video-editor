@@ -1,0 +1,17 @@
+[package]
+name = "editor-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal.workspace = true
+editor-core.workspace = true
+editor-media.workspace = true
+editor-render.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,455 @@
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use anyhow::{Result, ensure};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc as commands, oneshot};
+
+use crate::ledger::{Confirmation, Ledger, LedgerError};
+use crate::models::{Model, Work, dollars};
+use crate::openrouter::{ApiError, Client, Reply, ToolUse, image_part};
+use crate::requests::{ChatRequest, PaidRequest};
+use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
+use crate::{AgentEvent, AgentFailure, Message, ToolCall, ToolReply, TurnEnd};
+
+const MAX_STEPS: u32 = 40;
+const MAX_OUTPUT_TOKENS: u64 = 4096;
+const MAX_HISTORY_BYTES: usize = 400_000;
+
+pub struct BuiltinSettings {
+    pub client: Client,
+    pub ledger: Ledger,
+    /// A model for `Work::Chat` from the catalog.
+    pub model: Model,
+    /// Offered when a task stops on a limit.
+    pub cheaper: Option<Model>,
+    pub project_id: String,
+}
+
+/// Why the built-in agent stopped a turn.
+#[derive(Debug)]
+pub enum Halt {
+    /// A limit of the app, or a price that the person must confirm. The second value is what
+    /// the same call costs with the cheaper model, when that fits under the limit.
+    Budget(LedgerError, Option<i64>),
+    Api(ApiError),
+    TooManySteps,
+}
+
+enum Command {
+    Prompt(Message),
+    Resume(Option<Confirmation>),
+    ResumeCheaper,
+    Cancel,
+}
+
+/// One message of the person and all the model did for it. `turn` holds complete exchanges.
+struct Task {
+    task_id: String,
+    model: Model,
+    turn: Vec<Value>,
+}
+
+/// The same commands and events as `Agent`; the model is called from the app itself.
+pub struct BuiltinAgent {
+    commands: commands::UnboundedSender<Command>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl BuiltinAgent {
+    pub fn start(settings: BuiltinSettings) -> Result<(Self, Receiver<AgentEvent>)> {
+        ensure!(
+            settings.model.does(Work::Chat),
+            "the model cannot use tools"
+        );
+        let (events, received) = mpsc::channel();
+        let (commands, queue) = commands::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let session = Session {
+            settings,
+            events,
+            history: VecDeque::new(),
+            halted: None,
+            spent_micro_dollars: 0,
+        };
+        let thread = thread::Builder::new()
+            .name("agent".to_owned())
+            .spawn(move || {
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = session.run(queue) => {}
+                        _ = stopped => {}
+                    }
+                });
+                runtime.shutdown_background();
+            })?;
+
+        let agent = Self {
+            commands,
+            stop: Some(stop),
+            thread: Some(thread),
+        };
+        Ok((agent, received))
+    }
+
+    pub fn send(&self, message: Message) {
+        let _ = self.commands.send(Command::Prompt(message));
+    }
+
+    /// Goes on with the task that stopped on the budget, from the model call that did not happen:
+    /// with the person's yes, or after the person raised a limit.
+    pub fn resume(&self, confirmation: Option<Confirmation>) {
+        let _ = self.commands.send(Command::Resume(confirmation));
+    }
+
+    /// The same as `resume`, with the cheaper model for the rest of the task.
+    pub fn resume_cheaper(&self) {
+        let _ = self.commands.send(Command::ResumeCheaper);
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.commands.send(Command::Cancel);
+    }
+}
+
+impl Drop for BuiltinAgent {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Session {
+    settings: BuiltinSettings,
+    events: Sender<AgentEvent>,
+    /// One list of messages for each turn, so a tool call never loses its result.
+    history: VecDeque<Vec<Value>>,
+    halted: Option<Task>,
+    spent_micro_dollars: i64,
+}
+
+impl Session {
+    async fn run(mut self, mut queue: commands::UnboundedReceiver<Command>) {
+        let mut waiting = VecDeque::new();
+        loop {
+            let command = match waiting.pop_front() {
+                Some(command) => command,
+                None => match queue.recv().await {
+                    Some(command) => command,
+                    None => return,
+                },
+            };
+            let (mut task, mut confirmation) = match command {
+                Command::Prompt(message) => {
+                    if let Some(halted) = self.halted.take() {
+                        self.remember(halted.turn);
+                    }
+                    (self.new_task(message), None)
+                }
+                Command::Resume(confirmation) => match self.halted.take() {
+                    Some(task) => (task, confirmation),
+                    None => continue,
+                },
+                Command::ResumeCheaper => match (self.halted.take(), &self.settings.cheaper) {
+                    (Some(mut task), Some(cheaper)) => {
+                        task.model = cheaper.clone();
+                        if !takes_images(&task.model) {
+                            drop_pictures(&mut task.turn);
+                        }
+                        (task, None)
+                    }
+                    (halted, _) => {
+                        self.halted = halted;
+                        continue;
+                    }
+                },
+                // A stopped task that the person cancels can no longer be resumed or paid for.
+                Command::Cancel => {
+                    if let Some(halted) = self.halted.take() {
+                        self.remember(halted.turn);
+                    }
+                    continue;
+                }
+            };
+
+            let end = {
+                let answer = self.answer(&mut task, confirmation.as_mut());
+                tokio::pin!(answer);
+                loop {
+                    tokio::select! {
+                        end = &mut answer => break end,
+                        Some(command) = queue.recv() => match command {
+                            Command::Cancel => {
+                                waiting.clear();
+                                break Ok(TurnEnd::Cancelled);
+                            }
+                            command => waiting.push_back(command),
+                        },
+                    }
+                }
+            };
+
+            if matches!(end, Ok(TurnEnd::Cancelled)) {
+                self.report_spent(&task.task_id);
+            }
+            let end = match end {
+                Ok(end) => {
+                    self.remember(task.turn);
+                    end
+                }
+                Err(halt) => {
+                    self.halted = Some(task);
+                    let _ = self.events.send(AgentEvent::Halted(halt));
+                    TurnEnd::Failed
+                }
+            };
+            let _ = self.events.send(AgentEvent::TurnEnded(end));
+        }
+    }
+
+    // Old pictures are not sent again, and old turns go when the history grows.
+    fn remember(&mut self, mut turn: Vec<Value>) {
+        drop_pictures(&mut turn);
+        self.history.push_back(turn);
+
+        let size = |turn: &Vec<Value>| -> usize { turn.iter().map(|m| m.to_string().len()).sum() };
+        let mut total: usize = self.history.iter().map(size).sum();
+        while total > MAX_HISTORY_BYTES && self.history.len() > 1 {
+            total -= self.history.pop_front().as_ref().map_or(0, size);
+        }
+    }
+
+    fn new_task(&self, message: Message) -> Task {
+        let mut content = vec![
+            json!({ "type": "text", "text": message.view }),
+            json!({ "type": "text", "text": message.text }),
+        ];
+        let settings = &self.settings;
+        if let Some(png) = message.frame_png.filter(|_| takes_images(&settings.model)) {
+            content.push(image_part(&png));
+        }
+
+        Task {
+            task_id: message.task_id,
+            model: settings.model.clone(),
+            turn: vec![json!({ "role": "user", "content": content })],
+        }
+    }
+
+    fn report_spent(&self, task_id: &str) {
+        if let Ok(micro_dollars) = self.settings.ledger.spent_on_task(task_id) {
+            let _ = self.events.send(AgentEvent::TaskSpent { micro_dollars });
+        }
+    }
+
+    /// An `Err` is a call the budget did not allow or too many steps; the task can go on from it.
+    async fn answer(
+        &mut self,
+        task: &mut Task,
+        mut confirmation: Option<&mut Confirmation>,
+    ) -> Result<TurnEnd, Halt> {
+        let tools = tool_definitions();
+        for _ in 0..MAX_STEPS {
+            let step = self.step(task, confirmation.as_deref_mut(), &tools);
+            let reply = match step.await {
+                Ok(reply) => reply,
+                Err(halt @ Halt::Budget(..)) => return Err(halt),
+                Err(Halt::Api(ApiError::KeyRefused)) => {
+                    let failure = AgentFailure::SignInNeeded;
+                    let _ = self.events.send(AgentEvent::Stopped(failure));
+                    return Ok(TurnEnd::Failed);
+                }
+                Err(halt) => {
+                    let _ = self.events.send(AgentEvent::Halted(halt));
+                    return Ok(TurnEnd::Failed);
+                }
+            };
+            if reply.tool_uses.is_empty() {
+                let text = json!({ "role": "assistant", "content": reply.text });
+                task.turn.push(text);
+                return Ok(TurnEnd::Done);
+            }
+            self.use_tools(reply, takes_images(&task.model), &mut task.turn)
+                .await;
+        }
+
+        Err(Halt::TooManySteps)
+    }
+
+    async fn step(
+        &mut self,
+        task: &Task,
+        confirmation: Option<&mut Confirmation>,
+        tools: &[Value],
+    ) -> Result<Reply, Halt> {
+        // The budget line is read before every call, so the model sees what earlier steps left.
+        let mut system = INSTRUCTIONS.to_owned();
+        let left = self
+            .settings
+            .ledger
+            .left(&task.task_id, &self.settings.project_id);
+        if let Ok(left) = left {
+            let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
+            system.push_str(&format!("\nBudget left for this task: {left}."));
+        }
+        let mut messages = vec![json!({ "role": "system", "content": system })];
+        messages.extend(self.history.iter().flatten().cloned());
+        messages.extend_from_slice(&task.turn);
+
+        let model = &task.model;
+        let request = |model: &Model| ChatRequest {
+            messages: &messages,
+            tools,
+            is_watching: false,
+            max_output_tokens: match model.max_output_tokens {
+                0 => MAX_OUTPUT_TOKENS,
+                of_model => of_model.min(MAX_OUTPUT_TOKENS),
+            },
+        };
+        let reserved = self
+            .settings
+            .ledger
+            .reserve_for(
+                &task.task_id,
+                &self.settings.project_id,
+                model,
+                request(model),
+                confirmation,
+            )
+            .map_err(|refusal| {
+                let cheaper = match &refusal {
+                    LedgerError::OverLimit {
+                        left_micro_dollars,
+                        estimate_micro_dollars,
+                        ..
+                    } => self
+                        .settings
+                        .cheaper
+                        .as_ref()
+                        .and_then(|cheaper| cheaper.estimate(request(cheaper).usage()))
+                        .filter(|cheaper| {
+                            cheaper < estimate_micro_dollars && cheaper <= left_micro_dollars
+                        }),
+                    _ => None,
+                };
+                Halt::Budget(refusal, cheaper)
+            })?;
+        let estimate = reserved.estimate_micro_dollars();
+
+        let events = &self.events;
+        let reply = self
+            .settings
+            .client
+            .chat(reserved, |text| {
+                let _ = events.send(AgentEvent::Text(text.to_owned()));
+            })
+            .await;
+        self.report_spent(&task.task_id);
+        let reply = reply.map_err(Halt::Api)?;
+
+        let cost = reply.cost_micro_dollars.unwrap_or(estimate);
+        self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);
+        let _ = self.events.send(AgentEvent::Cost {
+            micro_dollars: self.spent_micro_dollars,
+        });
+        Ok(reply)
+    }
+
+    async fn use_tools(&self, reply: Reply, takes_images: bool, turn: &mut Vec<Value>) {
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        let mut frames = Vec::new();
+        for tool_use in reply.tool_uses {
+            let (text, frames_png) = self.use_tool(&tool_use).await;
+            calls.push(json!({
+                "id": tool_use.tool_call_id,
+                "type": "function",
+                "function": { "name": tool_use.name, "arguments": tool_use.arguments },
+            }));
+            results.push(json!({
+                "role": "tool",
+                "tool_call_id": tool_use.tool_call_id,
+                "content": text,
+            }));
+            frames.extend(frames_png);
+        }
+
+        turn.push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
+        turn.append(&mut results);
+        // A tool result takes text only, so the frames follow as a message.
+        if takes_images && !frames.is_empty() {
+            let mut content = vec![json!({ "type": "text", "text": "Frames from the tools." })];
+            content.extend(frames.iter().map(|png| image_part(png)));
+            turn.push(json!({ "role": "user", "content": content }));
+        }
+    }
+
+    // A failed call says so in words, or the model may report it as done.
+    async fn use_tool(&self, tool_use: &ToolUse) -> (String, Vec<Vec<u8>>) {
+        match self.run_tool(tool_use).await {
+            Ok(done) => done,
+            Err(reason) => (format!("Refused: {reason}"), Vec::new()),
+        }
+    }
+
+    async fn run_tool(&self, tool_use: &ToolUse) -> Result<(String, Vec<Vec<u8>>), String> {
+        let arguments = match tool_use.arguments.as_str() {
+            "" => Ok(Map::new()),
+            text => serde_json::from_str(text),
+        };
+        let action = arguments
+            .map_err(anyhow::Error::from)
+            .and_then(|arguments| action(&tool_use.name, arguments))
+            .map_err(|error| error.to_string())?
+            .ok_or("unknown tool")?;
+
+        let (reply, answer) = mpsc::channel();
+        let timeout = reply_timeout(&action);
+        let call = ToolCall { action, reply };
+        self.events
+            .send(AgentEvent::Tool(Box::new(call)))
+            .map_err(|_| "the editor is closed")?;
+        match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
+            Ok(Ok(ToolReply::Done { text, frames_png })) => Ok((text, frames_png)),
+            Ok(Ok(ToolReply::Refused(reason))) => Err(reason),
+            _ => Err("the editor did not answer".to_owned()),
+        }
+    }
+}
+
+fn takes_images(model: &Model) -> bool {
+    model.inputs.iter().any(|input| input == "image")
+}
+
+fn drop_pictures(turn: &mut [Value]) {
+    for message in turn {
+        if let Some(parts) = message["content"].as_array_mut() {
+            parts.retain(|part| part["type"] == "text");
+        }
+    }
+}
+
+// The tools of the MCP server, in the shape of a chat request.
+fn tool_definitions() -> Vec<Value> {
+    tools()
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": *tool.input_schema,
+                },
+            })
+        })
+        .collect()
+}

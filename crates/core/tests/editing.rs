@@ -1,0 +1,1097 @@
+#![allow(clippy::unwrap_used)]
+
+use editor_core::{
+    Author, Caption, CaptionId, CaptionWord, Clip, ClipBackground, Edge, Editor, FrameRate,
+    GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
+    Operation, OperationError, Overlay, OverlayId, Placement, Project, Property, SoundItem, Target,
+    TimeBase, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
+    can_replace, swap_clip, value_at,
+};
+
+const SOURCE_TICKS: i64 = 10_000_000;
+
+fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
+    let mut project = Project::new("Кофе");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "coffee.mp4".into(),
+        file: "sources/coffee.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: SOURCE_TICKS,
+        width: 1080,
+        height: 1920,
+        has_audio: true,
+        is_hdr: false,
+    });
+    project.videos[0].clips = durations
+        .iter()
+        .map(|duration| Clip::new(media_id, 1_000_000, *duration))
+        .collect();
+    let video_id = project.videos[0].video_id;
+
+    (Editor::new(project), video_id)
+}
+
+fn durations(editor: &Editor) -> Vec<i64> {
+    let clips = &editor.project().videos[0].clips;
+    clips.iter().map(|clip| clip.duration).collect()
+}
+
+fn add_caption(editor: &mut Editor, video_id: VideoId, start: i64) {
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start,
+        duration: 10,
+        text: "Мелем прямо перед варкой".into(),
+        look: None,
+        words: Vec::new(),
+    };
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+}
+
+#[test]
+fn split_keeps_the_picture_continuous() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        })
+        .unwrap();
+
+    let clips = &editor.project().videos[0].clips;
+    assert_eq!(durations(&editor), [30, 60]);
+    assert_eq!(clips[1].source_start, 2_000_000);
+}
+
+#[test]
+fn trim_stops_at_the_end_of_the_source() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let trim = |by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+
+    assert_eq!(
+        editor.apply(trim(181)),
+        Err(OperationError::OutOfRange("trim"))
+    );
+    editor.apply(trim(180)).unwrap();
+
+    assert_eq!(durations(&editor), [270]);
+}
+
+#[test]
+fn trim_of_the_start_moves_the_source_position() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::Start,
+            by: 15,
+        })
+        .unwrap();
+
+    assert_eq!(durations(&editor), [75]);
+    assert_eq!(editor.project().videos[0].clips[0].source_start, 1_500_000);
+}
+
+#[test]
+fn captions_follow_their_clip_and_go_away_with_it() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    add_caption(&mut editor, video_id, 5);
+    add_caption(&mut editor, video_id, 40);
+    add_caption(&mut editor, video_id, 100);
+    let clip_id = editor.project().videos[0].clips[1].clip_id;
+
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+
+    let captions = &editor.project().videos[0].captions;
+    let starts: Vec<i64> = captions.iter().map(|caption| caption.start).collect();
+    assert_eq!(starts, [5, 40]);
+}
+
+// A caption that gets a new time takes its new place in the list.
+// GIVEN captions at frames 5 and 40
+// WHEN the first one is moved to frame 60
+// THEN the list starts with frame 40 and then has frame 60
+#[test]
+fn a_moved_caption_keeps_the_list_in_order() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    add_caption(&mut editor, video_id, 5);
+    add_caption(&mut editor, video_id, 40);
+    let mut caption = editor.project().videos[0].captions[0].clone();
+    caption.start = 60;
+
+    editor
+        .apply(Operation::UpdateCaption { video_id, caption })
+        .unwrap();
+
+    let captions = &editor.project().videos[0].captions;
+    let starts: Vec<i64> = captions.iter().map(|caption| caption.start).collect();
+    assert_eq!(starts, [40, 60]);
+}
+
+#[test]
+fn double_speed_halves_the_clip() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 200,
+        })
+        .unwrap();
+
+    assert_eq!(durations(&editor), [45]);
+}
+
+#[test]
+fn a_drag_is_one_undo_step() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let trim = |by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+
+    editor.apply(trim(-1)).unwrap();
+    editor.replace_last(trim(-20)).unwrap();
+    editor.replace_last(trim(-40)).unwrap();
+    assert_eq!(durations(&editor), [50]);
+
+    editor.undo(video_id);
+    assert_eq!(durations(&editor), [90]);
+    assert!(!editor.can_undo(video_id));
+
+    editor.redo(video_id);
+    assert_eq!(durations(&editor), [50]);
+}
+
+#[test]
+fn a_project_survives_saving_and_loading() {
+    let (editor, _) = project_with_clips(&[30, 60]);
+
+    let json = serde_json::to_string(editor.project().as_ref()).unwrap();
+    let loaded: Project = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(&loaded, editor.project().as_ref());
+}
+
+#[test]
+fn a_drag_that_starts_without_a_change_keeps_the_step_before_it() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let volume = |volume_percent| Operation::SetClipVolume {
+        video_id,
+        clip_id,
+        volume_percent,
+    };
+    let split = Operation::SplitClip {
+        video_id,
+        clip_id,
+        at: 30,
+    };
+    editor.apply(split).unwrap();
+
+    editor.apply(volume(100)).unwrap();
+    editor.replace_last(volume(50)).unwrap();
+    editor.replace_last(volume(60)).unwrap();
+    editor.undo(video_id);
+
+    assert_eq!(editor.project().videos[0].clips.len(), 2);
+    assert_eq!(editor.project().videos[0].clips[0].volume_percent, 100);
+}
+
+fn dissolve(duration: i64) -> Option<Transition> {
+    Some(Transition {
+        kind: TransitionKind::Dissolve,
+        duration,
+        sound: Some(TransitionSound::Silent),
+    })
+}
+
+// A transition lies over the cut and never changes the length of the video.
+// GIVEN clips of 90, 20 and 60 frames
+// WHEN the first two get transitions of 12 and 40 frames
+// THEN they lie half on each side of their cuts, the second one no longer than the shorter clip
+#[test]
+fn transitions_lie_over_the_cuts() {
+    let (mut editor, video_id) = project_with_clips(&[90, 20, 60]);
+    let clips = editor.project().videos[0].clips.clone();
+
+    for (clip, duration) in clips.iter().zip([12, 40]) {
+        editor
+            .apply(Operation::SetClipTransition {
+                video_id,
+                clip_id: clip.clip_id,
+                transition: dissolve(duration),
+            })
+            .unwrap();
+    }
+
+    let video = &editor.project().videos[0];
+    let spans: Vec<(i64, i64)> = video
+        .placed_transitions()
+        .map(|placed| (placed.start, placed.duration))
+        .collect();
+    assert_eq!(spans, [(84, 12), (100, 20)]);
+    assert_eq!(video.duration(), 170);
+}
+
+#[test]
+fn a_split_leaves_the_transition_at_the_old_cut() {
+    let (mut editor, video_id) = project_with_clips(&[90, 60]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let transition = dissolve(12);
+
+    editor
+        .apply(Operation::SetClipTransition {
+            video_id,
+            clip_id,
+            transition,
+        })
+        .unwrap();
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        })
+        .unwrap();
+
+    let clips = &editor.project().videos[0].clips;
+    assert_eq!(clips[0].transition, None);
+    assert_eq!(clips[1].transition, transition);
+}
+
+// Every video has its own history.
+// GIVEN two videos of one project, each with one edit
+// WHEN the edit of the first video is undone
+// THEN the second video keeps its edit, and can still undo it
+#[test]
+fn undo_changes_only_its_own_video() {
+    let (mut editor, first_id) = project_with_clips(&[90]);
+    let mut second = editor.project().videos[0].clone();
+    second.video_id = VideoId::new();
+    let second_id = second.video_id;
+    editor.apply(Operation::AddVideo { video: second }).unwrap();
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    for video_id in [first_id, second_id] {
+        editor
+            .apply(Operation::DeleteClip { video_id, clip_id })
+            .unwrap();
+    }
+    editor.undo(first_id);
+
+    let clips = |editor: &Editor, video_id| editor.project().video(video_id).unwrap().clips.len();
+    assert_eq!(clips(&editor, first_id), 1);
+    assert_eq!(clips(&editor, second_id), 0);
+    assert!(!editor.can_undo(first_id));
+    assert!(editor.can_undo(second_id));
+}
+
+// One message of the agent is one step of the history.
+// GIVEN a video of two clips
+// WHEN the agent makes two edits for one message, the person makes one, and the agent one more
+// THEN there are three steps, and undoing the first one takes back both edits of the agent
+#[test]
+fn the_edits_of_one_agent_message_are_undone_together() {
+    let (mut editor, video_id) = project_with_clips(&[90, 60]);
+    let clip_ids: Vec<_> = editor.project().videos[0]
+        .clips
+        .iter()
+        .map(|clip| clip.clip_id)
+        .collect();
+    let agent = Author::Agent(MessageId::new());
+    let trim = |clip_id, by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+
+    editor.apply_as(agent, trim(clip_ids[0], -30)).unwrap();
+    editor.apply_as(agent, trim(clip_ids[1], -30)).unwrap();
+    editor.apply(trim(clip_ids[0], -10)).unwrap();
+    editor.apply_as(agent, trim(clip_ids[1], -10)).unwrap();
+    assert_eq!(durations(&editor), [50, 20]);
+    assert_eq!(editor.entries(video_id).len(), 3);
+
+    editor.go_to(video_id, 1);
+    assert_eq!(durations(&editor), [60, 30]);
+    editor.undo(video_id);
+    assert_eq!(durations(&editor), [90, 60]);
+}
+
+// An overlay stays on the picture it was put on.
+// GIVEN clips of 90 and 60 frames, and an overlay of 30 frames at frame 100, on the second clip
+// WHEN the second clip is moved to the front
+// THEN the overlay starts at frame 10
+// AND when that clip loses its first 20 frames, the overlay starts at 0 with 20 frames left
+// AND its source moves on by the 10 frames it lost
+#[test]
+fn an_overlay_follows_its_clip() {
+    let (mut editor, video_id) = project_with_clips(&[90, 60]);
+    let media_id = editor.project().media[0].media_id;
+    let clip_id = editor.project().videos[0].clips[1].clip_id;
+    let overlay = Overlay {
+        overlay_id: OverlayId::new(),
+        media_id,
+        start: 100,
+        duration: 30,
+        source_start: 0,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 60,
+        volume_percent: 100,
+        green_screen: Some(GreenScreen::new(50)),
+        placement: None,
+        keyframes: Vec::new(),
+        fade_in: 0,
+        fade_out: 0,
+    };
+    editor
+        .apply(Operation::AddOverlay { video_id, overlay })
+        .unwrap();
+
+    editor
+        .apply(Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 0,
+        })
+        .unwrap();
+    assert_eq!(editor.project().videos[0].overlays[0].start, 10);
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::Start,
+            by: 20,
+        })
+        .unwrap();
+    let overlay = &editor.project().videos[0].overlays[0];
+    assert_eq!((overlay.start, overlay.duration), (0, 20));
+    assert_eq!(overlay.source_start, 333_333);
+}
+
+// An overlay keeps its center and size in its own fields.
+// GIVEN an overlay at the middle, 60 percent
+// WHEN its placement is set with a center, a rotation and no size
+// THEN the overlay moves, keeps its size, and its placement holds only the rotation
+// AND a size over the limit is refused and changes nothing
+// AND a clip keeps every value in its placement, and the default takes the placement away
+#[test]
+fn a_placement_is_set_on_a_clip_and_an_overlay() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let media_id = editor.project().media[0].media_id;
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let overlay_id = OverlayId::new();
+    let overlay = Overlay {
+        overlay_id,
+        media_id,
+        start: 0,
+        duration: 30,
+        source_start: 0,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 60,
+        volume_percent: 100,
+        green_screen: None,
+        placement: None,
+        keyframes: Vec::new(),
+        fade_in: 0,
+        fade_out: 0,
+    };
+    editor
+        .apply(Operation::AddOverlay { video_id, overlay })
+        .unwrap();
+    let set = |target, placement| Operation::SetPlacement {
+        video_id,
+        target,
+        placement,
+    };
+    let moved = Placement {
+        center_x: Some(200),
+        rotation_degrees: 90,
+        ..Placement::default()
+    };
+
+    editor
+        .apply(set(Target::OverlayId(overlay_id), moved))
+        .unwrap();
+    let overlay = editor.project().videos[0].overlays[0].clone();
+    assert_eq!(
+        (overlay.center_x, overlay.center_y, overlay.scale_percent),
+        (200, 500, 60)
+    );
+    let rest = Placement {
+        center_x: None,
+        ..moved
+    };
+    assert_eq!(overlay.placement, Some(rest));
+
+    let too_big = Placement {
+        scale_percent: Some(401),
+        ..Placement::default()
+    };
+    for target in [Target::OverlayId(overlay_id), Target::ClipId(clip_id)] {
+        assert_eq!(
+            editor.apply(set(target, too_big)),
+            Err(OperationError::OutOfRange("size"))
+        );
+    }
+    assert_eq!(editor.project().videos[0].overlays[0], overlay);
+
+    editor.apply(set(Target::ClipId(clip_id), moved)).unwrap();
+    assert_eq!(editor.project().videos[0].clips[0].placement, Some(moved));
+    editor
+        .apply(set(Target::ClipId(clip_id), Placement::default()))
+        .unwrap();
+    assert_eq!(editor.project().videos[0].clips[0].placement, None);
+}
+
+// Only a photo can lie behind a clip, and the screen removal is capped.
+#[test]
+fn a_background_and_a_green_screen_are_checked() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let media_id = editor.project().media[0].media_id;
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    assert_eq!(
+        editor.apply(Operation::SetClipBackground {
+            video_id,
+            clip_id,
+            background: Some(ClipBackground::Image { media_id }),
+        }),
+        Err(OperationError::WrongMediaKind)
+    );
+    let green_screen = Some(GreenScreen {
+        shrink: Some(101),
+        ..GreenScreen::new(50)
+    });
+    assert_eq!(
+        editor.apply(Operation::SetGreenScreen {
+            video_id,
+            target: Target::ClipId(clip_id),
+            green_screen,
+        }),
+        Err(OperationError::OutOfRange("green screen edge"))
+    );
+}
+
+// A drag whose first step is refused must not replace the step before it.
+// GIVEN a history with one split
+// WHEN a drag begins with a refused move and goes on with a good one
+// THEN the split is still there, and the drag is a step of its own
+#[test]
+fn a_refused_first_drag_step_keeps_the_step_before() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        })
+        .unwrap();
+    let trim = |by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+
+    assert!(editor.apply(trim(-30)).is_err());
+    editor.replace_last(trim(-10)).unwrap();
+    editor.replace_last(trim(-12)).unwrap();
+
+    assert_eq!(editor.entries(video_id).len(), 2);
+    assert_eq!(durations(&editor), [18, 60]);
+}
+
+// A new version of a clip keeps what was written over the old one.
+// GIVEN a caption on the second of three clips
+// WHEN that clip is swapped for another of the same length
+// THEN the caption is where it was, and one undo brings the old clip back
+#[test]
+fn a_swapped_clip_keeps_its_caption() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    add_caption(&mut editor, video_id, 40);
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new.clone()).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].clips[1], new);
+    assert_eq!(
+        editor.project().videos[0].captions,
+        before.videos[0].captions
+    );
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// Keyframes keep their place on the picture through split, trim and speed.
+// GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
+// WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast
+// THEN each step shows at each picture the size it had before
+#[test]
+fn keyframes_follow_split_trim_and_speed() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let size = |at, value| Keyframe {
+        at,
+        property: Property::ScalePercent,
+        value,
+    };
+    editor
+        .apply(Operation::SetKeyframes {
+            video_id,
+            target: Target::ClipId(clip_id),
+            keyframes: vec![size(0, 50), size(60, 150)],
+        })
+        .unwrap();
+    let shown = |editor: &Editor, at| {
+        let clip = editor.project().videos[0].clips.last().unwrap();
+        value_at(&clip.keyframes, Property::ScalePercent, at, 100.0)
+    };
+    let before = shown(&editor, 46);
+
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        })
+        .unwrap();
+    let second = editor.project().videos[0].clips[1].clip_id;
+    assert_eq!(shown(&editor, 16), before);
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id: second,
+            edge: Edge::Start,
+            by: 10,
+        })
+        .unwrap();
+    assert_eq!(shown(&editor, 6), before);
+
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id: second,
+            speed_percent: 200,
+        })
+        .unwrap();
+    assert_eq!(shown(&editor, 3), before);
+}
+
+// Keyframes and fades are capped.
+#[test]
+fn keyframes_and_fades_are_checked() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    let too_big = Keyframe {
+        at: 0,
+        property: Property::OpacityPercent,
+        value: 101,
+    };
+    assert_eq!(
+        editor.apply(Operation::SetKeyframes {
+            video_id,
+            target: Target::ClipId(clip_id),
+            keyframes: vec![too_big],
+        }),
+        Err(OperationError::OutOfRange("keyframe value"))
+    );
+    assert_eq!(
+        editor.apply(Operation::SetFade {
+            video_id,
+            item: SoundItem::ClipId(clip_id),
+            fade_in: 31,
+            fade_out: 0,
+        }),
+        Err(OperationError::OutOfRange("fade length"))
+    );
+}
+
+// New music goes to the lowest track with room, and onto a new one when there is none.
+// GIVEN a video of 300 frames with music at frames 0 to 90 on the first track
+// WHEN a free track is asked for frames 90 to 190 and for frames 30 to 130
+// THEN the first is track 0 and the second is track 1
+// AND deleting track 0 takes its music and moves the music above down
+#[test]
+fn new_music_takes_the_first_free_track() {
+    let (mut editor, video_id) = project_with_clips(&[300]);
+    let media_id = editor.project().media[0].media_id;
+    let piece = |start, track| MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start,
+        duration: 90,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 0,
+        fade_out: 0,
+        track,
+    };
+    let add = |editor: &mut Editor, music| {
+        editor
+            .apply(Operation::AddMusic { video_id, music })
+            .unwrap();
+    };
+    add(&mut editor, piece(0, 0));
+    let video = &editor.project().videos[0];
+    assert_eq!(video.free_track(TrackKind::Music, 0, (90, 100), &[]), 0);
+    assert_eq!(video.free_track(TrackKind::Music, 0, (30, 100), &[]), 1);
+
+    add(&mut editor, piece(30, 1));
+    editor
+        .apply(Operation::DeleteTrack {
+            video_id,
+            kind: TrackKind::Music,
+            index: 0,
+        })
+        .unwrap();
+
+    let music = &editor.project().videos[0].music;
+    assert_eq!(music.len(), 1);
+    assert_eq!((music[0].start, music[0].track), (30, 0));
+}
+
+// A locked track is named for the edits of what is on it, and only for those.
+// GIVEN a video of one clip whose main track is locked
+// WHEN its clip is split, and when a caption is added
+// THEN the split is stopped by the main track AND the caption is not stopped
+// AND one undo takes the lock off again
+#[test]
+fn a_locked_track_stops_the_edits_of_what_is_on_it() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let lock = Track {
+        is_locked: true,
+        ..Track::default()
+    };
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Main,
+            index: 0,
+            track: lock,
+        })
+        .unwrap();
+
+    let split = Operation::SplitClip {
+        video_id,
+        clip_id,
+        at: 45,
+    };
+    let caption = Operation::DeleteCaption {
+        video_id,
+        caption_id: CaptionId::new(),
+    };
+    let video = &editor.project().videos[0];
+    assert_eq!(split.locked_track(video), Some((TrackKind::Main, 0)));
+    assert_eq!(caption.locked_track(video), None);
+
+    editor.undo(video_id);
+    assert_eq!(split.locked_track(&editor.project().videos[0]), None);
+}
+
+// A clip shows the source frame of its exact time.
+// GIVEN the usual frame rates, source time bases and speeds
+// WHEN the source position of a timeline frame is asked for
+// THEN it is within half a tick of the exact fraction
+#[test]
+fn a_source_position_is_the_nearest_tick() {
+    let rates = [
+        (24000, 1001),
+        (24, 1),
+        (25, 1),
+        (30000, 1001),
+        (30, 1),
+        (60, 1),
+    ];
+    for (numerator, denominator) in rates {
+        let rate = FrameRate {
+            numerator,
+            denominator,
+        };
+        for tick in [90_000, 30_000, 15_360, 1_000] {
+            let time_base = TimeBase {
+                numerator: 1,
+                denominator: tick,
+            };
+            for speed_percent in [50, 100, 150, 200] {
+                let mut clip = Clip::new(MediaId::new(), 0, 1);
+                clip.speed_percent = speed_percent;
+                for frame in (0..2_000).chain([1_000_000]) {
+                    let found = clip.source_ticks_at(frame, rate, time_base);
+
+                    let parts = i128::from(numerator) * 100;
+                    let exact = i128::from(frame)
+                        * i128::from(denominator)
+                        * i128::from(speed_percent)
+                        * i128::from(tick);
+                    let off = (i128::from(found) * parts - exact).abs();
+                    assert!(
+                        2 * off <= parts,
+                        "{numerator}/{denominator} 1/{tick} {speed_percent}% {frame}: {found}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Deleting several things at once is one step, and one undo brings all of them back.
+// GIVEN a video of three clips with a caption over the second
+// WHEN the second clip and the caption are removed as one group, then undone
+// THEN two clips stay and no caption AND after one undo the video is as before
+#[test]
+fn a_group_is_removed_as_one_step() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30, 30]);
+    add_caption(&mut editor, video_id, 40);
+    let before = editor.project().videos[0].clone();
+    let items = [
+        Item::Clip(before.clips[1].clip_id),
+        Item::Caption(before.captions[0].caption_id),
+    ];
+
+    editor.apply(before.remove(&items)).unwrap();
+
+    assert_eq!(durations(&editor), [30, 30]);
+    assert!(editor.project().videos[0].captions.is_empty());
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0], before);
+}
+
+// A paste with clips puts everything from the nearest cut, with new ids.
+// GIVEN a video of two 30 frame clips with a caption at frame 5
+// WHEN the first clip and the caption are copied and pasted at frame 58
+// THEN a third clip comes after the second AND a second caption starts at frame 65
+// AND none of them has the id of its original
+#[test]
+fn a_paste_goes_to_the_playhead() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    add_caption(&mut editor, video_id, 5);
+    let video = editor.project().videos[0].clone();
+    let copied = video.copy(&[
+        Item::Clip(video.clips[0].clip_id),
+        Item::Caption(video.captions[0].caption_id),
+    ]);
+
+    let (operation, added) = video.paste(&copied, 58);
+    editor.apply(operation).unwrap();
+
+    let after = &editor.project().videos[0];
+    assert_eq!(after.captions[1].start, 65);
+    assert_eq!(added.len(), 2);
+    assert_ne!(after.clips[2].clip_id, video.clips[0].clip_id);
+    assert_ne!(after.captions[1].caption_id, video.captions[0].caption_id);
+    assert_eq!(durations(&editor), [30, 30, 30]);
+}
+
+// Clips moved together keep their order.
+// GIVEN clips of 10, 20, 30 and 40 frames
+// WHEN the first and the third are moved to the end of the others
+// THEN the order is 20, 40, 10, 30
+#[test]
+fn moved_clips_keep_their_order() {
+    let (mut editor, _) = project_with_clips(&[10, 20, 30, 40]);
+    let video = editor.project().videos[0].clone();
+    let moved = [video.clips[0].clip_id, video.clips[2].clip_id];
+
+    editor.apply(video.move_clips(&moved, 2)).unwrap();
+
+    assert_eq!(durations(&editor), [20, 40, 10, 30]);
+}
+
+// Esc in a text that is typed on the picture takes back the typing and nothing else.
+// GIVEN a trimmed clip and then a second edit that is still open, as typing is
+// WHEN the open step is cancelled
+// THEN the second edit is gone AND it cannot be redone AND the first can still be undone
+#[test]
+fn a_cancelled_step_is_gone_for_good() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let trim = |by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+
+    editor.apply(trim(-10)).unwrap();
+    editor.apply(trim(-1)).unwrap();
+    editor.replace_last(trim(-20)).unwrap();
+    editor.cancel_open_step(video_id);
+
+    assert_eq!(durations(&editor), [80]);
+    assert!(!editor.can_redo(video_id));
+    assert!(editor.can_undo(video_id));
+}
+
+// A split does not make a later frame show the picture before it.
+// GIVEN a 1/1000 source and a clip cut at any frame
+// WHEN a frame of the second half is asked for
+// THEN its position with the slack reaches that of the uncut clip and at most two ticks past it
+#[test]
+fn a_split_keeps_every_picture() {
+    let time_base = TimeBase {
+        numerator: 1,
+        denominator: 1_000,
+    };
+    for (numerator, denominator) in [(24000, 1001), (30000, 1001), (30, 1), (60, 1)] {
+        let rate = FrameRate {
+            numerator,
+            denominator,
+        };
+        let whole = Clip::new(MediaId::new(), 0, 1);
+        for at in 1..120 {
+            let mut second = whole.clone();
+            second.source_start = whole.source_ticks_at(at, rate, time_base);
+            for frame in 0..120 {
+                let cut = second.source_ticks_at(frame, rate, time_base) + time_base.slack();
+                let uncut = whole.source_ticks_at(at + frame, rate, time_base);
+                assert!((0..=2).contains(&(cut - uncut)), "{rate:?} {at} {frame}");
+            }
+        }
+    }
+}
+
+// A new video takes its frame from its first video.
+// GIVEN an empty project and a 7680x10240 video source
+// WHEN the video goes on the timeline
+// THEN the frame is 6144x8192
+// AND undo gives 1080x1920 back
+#[test]
+fn the_first_video_sets_the_frame() {
+    let mut editor = Editor::new(Project::new("lt-frame"));
+    let video_id = editor.project().videos[0].video_id;
+    let media_id = MediaId::new();
+    let media = Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "wide.mp4".into(),
+        file: "sources/wide.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: SOURCE_TICKS,
+        width: 7680,
+        height: 10240,
+        has_audio: true,
+        is_hdr: false,
+    };
+    editor.apply(Operation::AddMedia { media }).unwrap();
+
+    editor
+        .apply(Operation::InsertClip {
+            video_id,
+            index: 0,
+            clip: Clip::new(media_id, 0, 30),
+        })
+        .unwrap();
+
+    let frame = |editor: &Editor| {
+        (
+            editor.project().videos[0].width,
+            editor.project().videos[0].height,
+        )
+    };
+    assert_eq!(frame(&editor), (6144, 8192));
+
+    editor.undo(video_id);
+    assert_eq!(frame(&editor), (1080, 1920));
+}
+
+// A cut takes picture and words out, and what was put on the picture stays on it.
+// GIVEN two clips of 90 frames, a caption "one two three" over the first, a title on text track 1
+//       and a sound of 60 frames on sound track 1 in the second
+// WHEN frames 30 to 60 are cut
+// THEN the first clip is two clips of 30 frames with the source going on past the cut
+// AND the caption reads "one three", and the title and the sound move 30 frames earlier
+// AND one undo brings the project back
+#[test]
+fn a_cut_keeps_words_and_items_on_their_picture() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let media_id = editor.project().media[0].media_id;
+    let words = [("one", 0), ("two", 35), ("three", 65)].map(|(text, start)| CaptionWord {
+        start,
+        duration: 20,
+        text: text.into(),
+        is_key: false,
+    });
+    for operation in [
+        Operation::AddCaption {
+            video_id,
+            caption: Caption {
+                caption_id: CaptionId::new(),
+                start: 0,
+                duration: 90,
+                text: "one two three".into(),
+                look: None,
+                words: words.to_vec(),
+            },
+        },
+        Operation::AddTrack {
+            video_id,
+            kind: TrackKind::Music,
+        },
+        Operation::AddMusic {
+            video_id,
+            music: MusicClip {
+                music_id: MusicId::new(),
+                media_id,
+                start: 100,
+                duration: 60,
+                source_start: 0,
+                volume_percent: 100,
+                fade_in: 0,
+                fade_out: 0,
+                track: 1,
+            },
+        },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(30, 60)],
+        })
+        .unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!(durations(&editor), [30, 30, 90]);
+    assert_eq!(video.clips[1].source_start, 3_000_000);
+    assert_eq!(video.captions[0].text, "one three");
+    assert_eq!(video.captions[0].duration, 60);
+    assert_eq!(video.captions[0].words[1].start, 35);
+    assert_eq!((video.music[0].start, video.music[0].duration), (70, 60));
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
+}
+
+// A locked track refuses the agent and the person alike.
+// GIVEN a video of one clip with a caption on a locked captions track
+// WHEN the agent cuts frames 0 to 30, or the person deletes the caption
+// THEN both are refused and the project does not change
+// AND a paid file still joins the media
+#[test]
+fn a_locked_track_refuses_both_authors() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    add_caption(&mut editor, video_id, 40);
+    let caption_id = editor.project().videos[0].captions[0].caption_id;
+    let lock = Track {
+        is_locked: true,
+        ..Track::default()
+    };
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Captions,
+            index: 0,
+            track: lock,
+        })
+        .unwrap();
+    let before = editor.project().clone();
+
+    let cut = Operation::CutRanges {
+        video_id,
+        ranges: vec![(0, 30)],
+    };
+    let refused = Err(OperationError::LockedTrack(TrackKind::Captions, 0));
+    assert_eq!(
+        editor.apply_as(Author::Agent(MessageId::new()), cut),
+        refused
+    );
+    let delete = Operation::DeleteCaption {
+        video_id,
+        caption_id,
+    };
+    assert_eq!(editor.apply(delete), refused);
+    assert_eq!(editor.project(), &before);
+
+    let media = before.media[0].clone();
+    assert_eq!(editor.apply(Operation::AddMedia { media }), Ok(()));
+}
+
+// The agent may take back only its own step.
+// GIVEN a step of the person after a step of the agent
+// WHEN the last applied step is asked about
+// THEN it is the person's, and the agent's again once the person undoes theirs
+#[test]
+fn only_an_agent_step_is_the_agents_to_undo() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let split = |at| Operation::SplitClip {
+        video_id,
+        clip_id,
+        at,
+    };
+    assert!(!editor.last_step_is_agents(video_id));
+
+    editor
+        .apply_as(Author::Agent(MessageId::new()), split(60))
+        .unwrap();
+    assert!(editor.last_step_is_agents(video_id));
+
+    editor.apply(split(30)).unwrap();
+    assert!(!editor.last_step_is_agents(video_id));
+
+    editor.undo(video_id);
+    assert!(editor.last_step_is_agents(video_id));
+}
+
+// A result that arrives late does not undo what the person did meanwhile.
+// GIVEN a clip as it was when its new version was asked for
+// WHEN the person trims it, deletes it or locks its track
+// THEN the new version may not take its place; an edit of another clip leaves it free
+#[test]
+fn a_late_result_replaces_only_an_untouched_clip() {
+    let (editor, video_id) = project_with_clips(&[30, 60]);
+    let sent = editor.project().videos[0].clips[1].clone();
+    let after = |change: fn(&mut Video)| {
+        let mut project = Project::clone(editor.project());
+        change(&mut project.videos[0]);
+        can_replace(&project, video_id, &sent)
+    };
+
+    assert!(can_replace(editor.project(), video_id, &sent));
+    assert!(after(|video| video.clips[0].duration = 10));
+    assert!(!after(|video| video.clips[1].duration = 50));
+    assert!(!after(|video| drop(video.clips.pop())));
+    assert!(!after(|video| video.tracks.main.is_locked = true));
+}

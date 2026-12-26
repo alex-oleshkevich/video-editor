@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/media", "crates/render", "crates/engine", "crates/agent", "crates/library", "apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+editor-agent = { path = "crates/agent" }
+editor-core = { path = "crates/core" }
+editor-engine = { path = "crates/engine" }
+editor-library = { path = "crates/library" }
+editor-media = { path = "crates/media" }
+editor-render = { path = "crates/render" }
+
+agent-client-protocol = { version = "5.10.0", features = ["process"] }
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+cosmic-text = "0.19.0"
+cpal = "0.18.2"
+ebur128 = "0.1.11"
+ffmpeg-next = "9.1.0"
+gpui = "0.3.0"
+image = { version = "0.25.10", default-features = false }
+gpui-component = "1.1.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+pollster = "1.0.3"
+keyring = "4.2.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "system-proxy"] }
+realfft = "3.5.1"
+rfd = "0.18.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["server"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+ulid = { version = "3.0.0", features = ["serde"] }
+wgpu = "31.0.1"
+whisper-rs = "0.16.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+
+# For live tests: a release build links the whole app at once and takes many minutes.
+[profile.live]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 256

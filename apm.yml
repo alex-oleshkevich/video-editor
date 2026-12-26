@@ -1,0 +1,39 @@
+name: video-editor
+version: 0.1.0
+targets:
+  - claude
+  - agent-skills
+# Agent skills. `just install-skills` installs them into .claude/skills and .agents/skills
+# at the commits pinned in apm.lock.yaml. This project's own skills live in .apm/skills/.
+# The set comes from Denrei, without its Laravel, React and Clerk skills.
+dependencies:
+  apm:
+    # Workflow
+    - microsoft/apm/packages/apm-guide/.apm/skills/apm-usage
+    - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines
+    - alex-oleshkevich/skills/planning
+    - alex-oleshkevich/skills/spec-precision
+    - alex-oleshkevich/skills/states-first
+    - alex-oleshkevich/skills/accept-work
+    - alex-oleshkevich/skills/adversarial-review
+    - alex-oleshkevich/skills/guided-code-steps
+
+    # Writing
+    - git: blader/humanizer
+      skills: ["*"]
+    - sammcj/agentic-coding/Skills_disabled/diataxis-documentation
+
+    # Rust
+    - apollographql/skills/skills/rust-best-practices
+    - trailofbits/skills/plugins/rust-review/skills/rust-review
+    - trailofbits/skills/plugins/sharp-edges/skills/sharp-edges
+    - trailofbits/skills/plugins/property-based-testing/skills/property-based-testing
+    - trailofbits/skills/plugins/mutation-testing/skills/mutation-testing
+    - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
+    - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-troubleshooting
+    - mohitmishra786/low-level-dev-skills/skills/rust/cargo-workflows
+    - mohitmishra786/low-level-dev-skills/skills/rust/rust-debugging
+    - mohitmishra786/low-level-dev-skills/skills/rust/rust-security
+    - mohitmishra786/low-level-dev-skills/skills/rust/rust-profiling
+    - mohitmishra786/low-level-dev-skills/skills/rust/rust-build-times
+    - mohitmishra786/low-level-dev-skills/skills/profilers/flamegraphs

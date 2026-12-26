@@ -1,0 +1,18 @@
+# Secrets and local env
+.env
+.env.*
+!.env.example
+
+# Rust
+/target/
+
+# Android
+/android/.gradle/
+/android/**/build/
+/android/local.properties
+
+# Agent skills, generated from .apm/skills and apm.yml by `just install-skills`
+/.agents/skills/
+/.claude/skills/
+/.claude/settings.local.json
+apm_modules/

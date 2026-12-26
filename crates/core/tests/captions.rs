@@ -1,0 +1,259 @@
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+
+use editor_core::{
+    Caption, Clip, Editor, Media, MediaId, MediaKind, Operation, Project, SpokenWord, TimeBase,
+    captions_from_speech,
+};
+
+fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
+    let mut project = Project::new("Кофе");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "coffee.mp4".into(),
+        file: "sources/coffee.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: 60_000_000,
+        width: 1080,
+        height: 1920,
+        has_audio: true,
+        is_hdr: false,
+    });
+    project.videos[0].clips = clips
+        .iter()
+        .map(|&(source_start, duration, speed_percent)| Clip {
+            speed_percent,
+            ..Clip::new(media_id, source_start, duration)
+        })
+        .collect();
+
+    (project, media_id)
+}
+
+fn captions(project: &Project, media_id: MediaId, words: &[(i64, i64, &str)]) -> Vec<Caption> {
+    let words = words
+        .iter()
+        .map(|&(start_ms, end_ms, text)| SpokenWord {
+            start: start_ms * 1000,
+            end: end_ms * 1000,
+            text: text.into(),
+        })
+        .collect();
+    let speech = HashMap::from([(media_id, words)]);
+
+    captions_from_speech(project, &project.videos[0], &speech)
+}
+
+/// `(start frame on the timeline, text)` of every word.
+fn timed_words(captions: &[Caption]) -> Vec<(i64, &str)> {
+    captions
+        .iter()
+        .flat_map(|caption| {
+            caption
+                .words
+                .iter()
+                .map(|word| (caption.start + word.start, word.text.as_str()))
+        })
+        .collect()
+}
+
+// Speech becomes captions that break at sentences and pauses.
+// GIVEN a 5 s clip and speech with a full stop at 0.9 s and a 1.2 s pause before the last word
+// WHEN captions are made from the speech
+// THEN there are three, each starting with its first word
+// AND every word keeps its own time inside the caption
+#[test]
+fn captions_break_at_sentence_ends_and_pauses() {
+    let (project, media_id) = project_with_clips(&[(0, 150, 100)]);
+
+    let made = captions(
+        &project,
+        media_id,
+        &[
+            (0, 400, "Привет"),
+            (400, 900, "мир."),
+            (1000, 1300, "Это"),
+            (2500, 3000, "кофе"),
+        ],
+    );
+
+    let texts: Vec<(i64, &str)> = made
+        .iter()
+        .map(|caption| (caption.start, caption.text.as_str()))
+        .collect();
+    assert_eq!(texts, [(0, "Привет мир."), (30, "Это"), (75, "кофе")]);
+    assert_eq!(
+        timed_words(&made),
+        [(0, "Привет"), (12, "мир."), (30, "Это"), (75, "кофе")]
+    );
+}
+
+// Word times follow the clips: trim, speed, a source used twice, a word cut at an edge.
+// GIVEN one source on the timeline twice: seconds 1 to 2 as they are, then 0 to 2 at double speed
+// WHEN captions are made from the speech of the source
+// THEN each use has the words its range holds, at the times they are heard
+// AND no caption joins the two uses
+// AND a word cut by an edge stays where most of it is
+#[test]
+fn words_are_heard_where_the_clips_play_them() {
+    let (project, media_id) = project_with_clips(&[(1_000_000, 30, 100), (0, 30, 200)]);
+
+    let made = captions(
+        &project,
+        media_id,
+        &[
+            (200, 600, "раз"),
+            (800, 1400, "два"),
+            (1400, 1800, "три"),
+            (1900, 2300, "мимо"),
+        ],
+    );
+
+    assert_eq!(
+        timed_words(&made),
+        [
+            (0, "два"),
+            (12, "три"),
+            (33, "раз"),
+            (42, "два"),
+            (51, "три")
+        ]
+    );
+    let texts: Vec<&str> = made.iter().map(|caption| caption.text.as_str()).collect();
+    assert_eq!(texts, ["два три", "раз два три"]);
+}
+
+// A sentence too long for one caption is cut in the middle.
+// GIVEN a sentence of 48 characters spoken without a pause
+// WHEN captions are made
+// THEN there are two of about the same length, not one full and one word
+#[test]
+fn a_long_sentence_is_split_evenly() {
+    let (project, media_id) = project_with_clips(&[(0, 150, 100)]);
+    let words: Vec<(i64, i64, &str)> = "Today we are brewing coffee with a paper filter."
+        .split(' ')
+        .zip(0..)
+        .map(|(word, index)| (index * 200, (index + 1) * 200, word))
+        .collect();
+
+    let made = captions(&project, media_id, &words);
+
+    let texts: Vec<&str> = made.iter().map(|caption| caption.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["Today we are brewing", "coffee with a paper filter."]
+    );
+}
+
+// A caption never holds more than two lines.
+// GIVEN words_per_line of 2 and six words in a row
+// WHEN captions are made
+// THEN the first holds four words and the second two
+#[test]
+fn words_per_line_limits_a_caption_to_two_lines() {
+    let (mut project, media_id) = project_with_clips(&[(0, 150, 100)]);
+    project.videos[0].words_per_line = Some(2);
+
+    let made = captions(
+        &project,
+        media_id,
+        &[
+            (0, 200, "а"),
+            (200, 400, "б"),
+            (400, 600, "в"),
+            (600, 800, "г"),
+            (800, 1000, "д"),
+            (1000, 1200, "е"),
+        ],
+    );
+
+    let texts: Vec<&str> = made.iter().map(|caption| caption.text.as_str()).collect();
+    assert_eq!(texts, ["а б в г", "д е"]);
+}
+
+// Correcting a caption's words does not move the others.
+// GIVEN a caption "Мелем прямо перед варкой" with a time for every word
+// WHEN its text is changed to "Мы мелем свежие зёрна перед варкой"
+// THEN "перед" and "варкой" keep their times
+// AND the new words share the time of "Мелем прямо"
+// AND one undo brings the old words back
+#[test]
+fn an_edited_text_keeps_the_times_of_unchanged_words() {
+    let (project, media_id) = project_with_clips(&[(0, 150, 100)]);
+    let video_id = project.videos[0].video_id;
+    let caption = captions(
+        &project,
+        media_id,
+        &[
+            (0, 500, "Мелем"),
+            (500, 1000, "прямо"),
+            (1000, 1400, "перед"),
+            (1400, 2000, "варкой"),
+        ],
+    )
+    .remove(0);
+    let mut editor = Editor::new(project);
+    editor
+        .apply(Operation::AddCaption {
+            video_id,
+            caption: caption.clone(),
+        })
+        .unwrap();
+
+    let edited = Caption {
+        text: "Мы мелем свежие зёрна перед варкой".into(),
+        ..caption.clone()
+    };
+    editor
+        .apply(Operation::UpdateCaption {
+            video_id,
+            caption: edited,
+        })
+        .unwrap();
+
+    let words = &editor.project().videos[0].captions[0].words;
+    assert_eq!(words.len(), 6);
+    assert_eq!(&words[4..], &caption.words[2..]);
+    assert_eq!(words[0].start, 0);
+    assert_eq!(words[3].start + words[3].duration, 30);
+
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].captions[0], caption);
+}
+
+// Word times stay on the sound when the clip under them changes.
+// GIVEN a caption with words at frames 0 and 30 of a clip
+// WHEN the clip is played at double speed
+// THEN the words are at frames 0 and 15
+#[test]
+fn word_times_follow_the_speed_of_their_clip() {
+    let (project, media_id) = project_with_clips(&[(0, 150, 100)]);
+    let video_id = project.videos[0].video_id;
+    let clip_id = project.videos[0].clips[0].clip_id;
+    let caption = captions(
+        &project,
+        media_id,
+        &[(0, 500, "Мелем"), (1000, 1500, "кофе")],
+    );
+    assert_eq!(timed_words(&caption), [(0, "Мелем"), (30, "кофе")]);
+    let mut editor = Editor::new(project);
+    for caption in caption {
+        editor
+            .apply(Operation::AddCaption { video_id, caption })
+            .unwrap();
+    }
+
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 200,
+        })
+        .unwrap();
+
+    let made = &editor.project().videos[0].captions;
+    assert_eq!(timed_words(made), [(0, "Мелем"), (15, "кофе")]);
+}

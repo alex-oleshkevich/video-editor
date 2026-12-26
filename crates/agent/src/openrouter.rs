@@ -1,0 +1,1042 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{CONTENT_TYPE, LOCATION, RETRY_AFTER};
+use reqwest::redirect::Policy;
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep};
+use ulid::Ulid;
+
+use crate::key::ApiKey;
+use crate::ledger::{Reservation, UnfinishedVideo};
+use crate::models::micro_dollars;
+use crate::requests::{
+    ChatRequest, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
+};
+use crate::tools::base64;
+
+const API_BASE: &str = "https://openrouter.ai/api/v1/";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_JOB_WAIT: Duration = Duration::from_secs(1800);
+const FIRST_POLL_DELAY: Duration = Duration::from_secs(1);
+const MAX_POLL_DELAY: Duration = Duration::from_secs(30);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(20);
+const MAX_ATTEMPTS: u32 = 3;
+const MAX_REDIRECTS: u32 = 3;
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+const MAX_CHAT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_TOOL_CALLS: usize = 32;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("OpenRouter refused the key")]
+    KeyRefused,
+    #[error("there is no money on the OpenRouter key")]
+    NoMoney,
+    #[error("OpenRouter asks to wait")]
+    RateLimit,
+    #[error("the model refused the request ({0})")]
+    ModelRefused(u16),
+    #[error("the model did not make the video")]
+    JobFailed,
+    #[error("the network failed")]
+    Network,
+    #[error("the answer took too long")]
+    Timeout,
+    #[error("the answer is larger than the app takes")]
+    TooLarge,
+    #[error("the address of a file is not a public https address")]
+    UnsafeAddress,
+    #[error("OpenRouter answered with an error ({0})")]
+    Server(u16),
+    #[error("OpenRouter answered with something the app cannot read")]
+    Unreadable,
+    #[error("the file could not be written: {0}")]
+    File(#[from] std::io::Error),
+}
+
+impl From<reqwest::Error> for ApiError {
+    // The text of the library error holds the URL, which can be a signed one.
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Network
+        }
+    }
+}
+
+fn status_error(code: u16, is_key_limit: bool) -> ApiError {
+    match code {
+        401 => ApiError::KeyRefused,
+        402 => ApiError::NoMoney,
+        403 if is_key_limit => ApiError::NoMoney,
+        429 => ApiError::RateLimit,
+        408 => ApiError::Timeout,
+        400 | 403 | 404 | 413 | 422 => ApiError::ModelRefused(code),
+        _ => ApiError::Server(code),
+    }
+}
+
+pub(crate) fn block_on<T>(
+    future: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(future)
+}
+
+// The calls of an app with another kind of executor run here.
+static RUNTIME: LazyLock<std::io::Result<Handle>> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+    std::thread::Builder::new()
+        .name("paid-calls".to_owned())
+        .spawn(move || runtime.block_on(std::future::pending::<()>()))?;
+
+    Ok(handle)
+});
+
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `future` for any executor. Dropping the answer stops the work; `None` when it died.
+pub fn in_background<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+) -> impl Future<Output = Option<T>> {
+    let running = RUNTIME
+        .as_ref()
+        .ok()
+        .map(|handle| AbortOnDrop(handle.spawn(future)));
+
+    async move {
+        let mut running = running?;
+        (&mut running.0).await.ok()
+    }
+}
+
+#[derive(Debug)]
+pub struct ToolUse {
+    pub tool_call_id: String,
+    pub name: String,
+    /// JSON text, as the model wrote it.
+    pub arguments: String,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub text: String,
+    pub tool_uses: Vec<ToolUse>,
+    /// `None` when the answer named no price; the ledger then keeps the estimate.
+    pub cost_micro_dollars: Option<i64>,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: Url,
+    key: Option<ApiKey>,
+    is_local: bool,
+    request_timeout: Duration,
+}
+
+impl Client {
+    /// Without a key only the public lists work.
+    pub fn new(key: Option<ApiKey>) -> Result<Self, ApiError> {
+        Self::build(key, API_BASE, false, REQUEST_TIMEOUT)
+    }
+
+    /// For tests: a server on this computer, in plain HTTP.
+    pub fn with_local_server(
+        key: Option<ApiKey>,
+        base: &str,
+        request_timeout: Duration,
+    ) -> Result<Self, ApiError> {
+        let host = Url::parse(base)
+            .ok()
+            .and_then(|url| url.host_str()?.parse().ok());
+        if !host.is_some_and(|host: IpAddr| host.is_loopback()) {
+            return Err(ApiError::UnsafeAddress);
+        }
+        Self::build(key, base, true, request_timeout)
+    }
+
+    fn build(
+        key: Option<ApiKey>,
+        base: &str,
+        is_local: bool,
+        request_timeout: Duration,
+    ) -> Result<Self, ApiError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(IDLE_TIMEOUT)
+            .redirect(Policy::none())
+            // A proxy from the environment would see the key and skip the address check.
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicOnly))
+            .build()?;
+        let base = Url::parse(base).map_err(|_| ApiError::UnsafeAddress)?;
+
+        Ok(Self {
+            http,
+            base,
+            key,
+            is_local,
+            request_timeout,
+        })
+    }
+
+    // The key goes to the API's own origin and nowhere else.
+    fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        let is_api = url.origin() == self.base.origin();
+        let request = self.http.request(method, url);
+        match &self.key {
+            Some(key) if is_api => request.bearer_auth(key.secret()),
+            _ => request,
+        }
+    }
+
+    fn url(&self, path: &str) -> Result<Url, ApiError> {
+        self.base.join(path).map_err(|_| ApiError::UnsafeAddress)
+    }
+
+    /// An address that came in an answer.
+    fn checked(&self, address: &str) -> Result<Url, ApiError> {
+        let url = self
+            .base
+            .join(address)
+            .map_err(|_| ApiError::UnsafeAddress)?;
+        if url.origin() == self.base.origin() {
+            return Ok(url);
+        }
+
+        let host = url.host_str().ok_or(ApiError::UnsafeAddress)?;
+        let literal: Option<IpAddr> = host.trim_matches(['[', ']']).parse().ok();
+        let is_this_computer = self.is_local && literal.is_some_and(|ip| ip.is_loopback());
+        let is_public = url.scheme() == "https" && literal.is_none_or(is_public);
+        if is_this_computer || is_public {
+            Ok(url)
+        } else {
+            Err(ApiError::UnsafeAddress)
+        }
+    }
+
+    /// A GET changes nothing and costs nothing, so it is tried again.
+    async fn get(&self, url: Url) -> Result<Response, ApiError> {
+        let mut attempt = 1;
+        loop {
+            let sent = self
+                .request(Method::GET, url.clone())
+                .timeout(self.request_timeout)
+                .send()
+                .await;
+            let (error, wait) = match sent {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status();
+                    let wait = retry_after(&response);
+                    let error = refusal(response).await;
+                    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+                        return Err(error);
+                    }
+                    (error, wait)
+                }
+                Err(error) => (error.into(), RETRY_DELAY),
+            };
+            if attempt == MAX_ATTEMPTS {
+                return Err(error);
+            }
+            tracing::debug!(attempt, "read retried");
+            sleep(wait).await;
+            attempt += 1;
+        }
+    }
+
+    /// Asks OpenRouter whether the key works. It blocks: call it off the UI thread.
+    pub fn check_key(&self) -> Result<(), ApiError> {
+        block_on(self.public::<Value>("key"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn public<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        json_body(self.get(self.url(path)?).await?, MAX_JSON_BYTES).await
+    }
+
+    /// Sends a paid request once. It goes again only after an answer that surely cost nothing,
+    /// and the money is given back only then.
+    async fn submit(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+        reservation: Reservation,
+    ) -> Result<(Response, Reservation), ApiError> {
+        let url = match self.url(path) {
+            Ok(url) if self.key.is_some() => url,
+            url => {
+                reservation.release();
+                return Err(url.err().unwrap_or(ApiError::KeyRefused));
+            }
+        };
+        let body = body.to_string();
+
+        let mut attempt = 1;
+        loop {
+            let sent = self
+                .request(Method::POST, url.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.clone())
+                .timeout(timeout)
+                .send()
+                .await;
+            let (error, is_free, wait) = match sent {
+                Ok(response) if response.status().is_success() => {
+                    return Ok((response, reservation));
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let wait = retry_after(&response);
+                    // 408 and 409 do not tell whether the work started; neither does a 5xx.
+                    let is_free = status.is_client_error() && !matches!(status.as_u16(), 408 | 409);
+                    (refusal(response).await, is_free, wait)
+                }
+                Err(error) => {
+                    let is_free = error.is_connect();
+                    (error.into(), is_free, RETRY_DELAY)
+                }
+            };
+            let may_retry = is_free && matches!(error, ApiError::RateLimit | ApiError::Network);
+            if !may_retry || attempt == MAX_ATTEMPTS {
+                if is_free {
+                    reservation.release();
+                }
+                return Err(error);
+            }
+            tracing::debug!(attempt, "paid call not accepted, sent again");
+            sleep(wait).await;
+            attempt += 1;
+        }
+    }
+
+    /// `on_text` gets the reply piece by piece.
+    pub async fn chat(
+        &self,
+        reserved: Reserved<ChatRequest<'_>>,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<Reply, ApiError> {
+        let Reserved {
+            reservation,
+            request,
+        } = reserved;
+        let mut body = json!({
+            "model": reservation.model(),
+            "messages": request.messages,
+            "max_tokens": request.max_output_tokens,
+            "stream": true,
+        });
+        if !request.tools.is_empty() {
+            body["tools"] = json!(request.tools);
+        }
+        let (response, reservation) = self
+            .submit("chat/completions", &body, STREAM_TIMEOUT, reservation)
+            .await?;
+        let reply = read_stream(response, MAX_CHAT_BYTES, &reservation, &mut on_text).await?;
+
+        Ok(Reply {
+            text: reply.text,
+            tool_uses: reply.tool_uses.into_values().filter(is_call).collect(),
+            cost_micro_dollars: reply.cost,
+        })
+    }
+
+    /// A song or a fragment of music, saved to `destination`.
+    pub async fn music(
+        &self,
+        reserved: Reserved<MusicRequest<'_>>,
+        destination: &Path,
+    ) -> Result<(), ApiError> {
+        let body = json!({
+            "model": reserved.reservation.model(),
+            "messages": [{ "role": "user", "content": reserved.request.prompt }],
+            "modalities": ["text", "audio"],
+            "stream": true,
+        });
+        let (response, reservation) = self
+            .submit(
+                "chat/completions",
+                &body,
+                STREAM_TIMEOUT,
+                reserved.reservation,
+            )
+            .await?;
+        let reply = read_stream(response, MAX_MEDIA_BYTES, &reservation, &mut |_| {}).await?;
+        if reply.audio.is_empty() {
+            return Err(ApiError::Unreadable);
+        }
+
+        save(destination, &reply.audio).await
+    }
+
+    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
+    pub async fn sound(
+        &self,
+        reserved: Reserved<SoundRequest<'_>>,
+        destination: &Path,
+    ) -> Result<(), ApiError> {
+        let body = json!({
+            "model": reserved.reservation.model(),
+            "input": reserved.request.prompt,
+            "response_format": "mp3",
+        });
+        let (response, reservation) = self
+            .submit(
+                "audio/speech",
+                &body,
+                self.request_timeout,
+                reserved.reservation,
+            )
+            .await?;
+        let generation_id = response
+            .headers()
+            .get("x-generation-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let audio = bytes(response, MAX_MEDIA_BYTES).await;
+        if let Some(cost) = self.generation_cost(generation_id.as_deref()).await {
+            reservation.settle(cost, None);
+        }
+
+        save(destination, &audio?).await
+    }
+
+    /// A picture, saved to `destination`.
+    pub async fn image(
+        &self,
+        reserved: Reserved<ImageRequest<'_>>,
+        destination: &Path,
+    ) -> Result<(), ApiError> {
+        let Reserved {
+            reservation,
+            request,
+        } = reserved;
+        let mut body = json!({ "model": reservation.model(), "prompt": request.prompt });
+        if !request.references_png.is_empty() {
+            let references: Vec<Value> = request
+                .references_png
+                .iter()
+                .map(|png| image_part(png))
+                .collect();
+            body["input_references"] = json!(references);
+        }
+        if let Some(aspect_ratio) = request.aspect_ratio {
+            body["aspect_ratio"] = json!(aspect_ratio);
+        }
+        let (response, reservation) = self
+            .submit("images", &body, self.request_timeout, reservation)
+            .await?;
+
+        let answer: ImageAnswer = json_body(response, MAX_MEDIA_BYTES).await?;
+        if let Some(cost) = answer.usage.as_ref().and_then(UsageBlock::cost) {
+            reservation.settle(cost, Some(1));
+        }
+        let picture = answer
+            .data
+            .first()
+            .and_then(|picture| unbase64(picture.b64_json.as_deref()?))
+            .ok_or(ApiError::Unreadable)?;
+
+        save(destination, &picture).await
+    }
+
+    /// Submits the job, waits for it and downloads the file. Dropping the future stops the wait;
+    /// the money stays reserved and `resume_video` picks the job up again.
+    pub async fn video(
+        &self,
+        reserved: Reserved<VideoRequest<'_>>,
+        destination: &Path,
+    ) -> Result<(), ApiError> {
+        let body = video_body(reserved.reservation.model(), &reserved.request);
+        let (response, mut reservation) = self
+            .submit("videos", &body, self.request_timeout, reserved.reservation)
+            .await?;
+        let job: Job = json_body(response, MAX_JSON_BYTES).await?;
+        let polling_url = self.polling_url(&job.address().ok_or(ApiError::Unreadable)?)?;
+        reservation.claim();
+        reservation.save_job(Some(polling_url.as_str()));
+
+        let seconds = i64::from(reserved.request.seconds);
+        self.finish_video(reservation, polling_url, Some(seconds), destination)
+            .await
+    }
+
+    /// For a job that an earlier run of the app left: nothing is submitted or paid again.
+    pub async fn resume_video(
+        &self,
+        video: UnfinishedVideo,
+        destination: &Path,
+    ) -> Result<(), ApiError> {
+        let polling_url = self.polling_url(&video.job)?;
+        self.finish_video(video.reservation, polling_url, None, destination)
+            .await
+    }
+
+    fn polling_url(&self, address: &str) -> Result<Url, ApiError> {
+        let url = self.checked(address)?;
+        let jobs = self.url("videos/")?;
+        let is_a_job = url
+            .path()
+            .strip_prefix(jobs.path())
+            .is_some_and(|job| !job.is_empty());
+        if url.origin() != self.base.origin() || !is_a_job {
+            return Err(ApiError::UnsafeAddress);
+        }
+        Ok(url)
+    }
+
+    async fn finish_video(
+        &self,
+        reservation: Reservation,
+        polling_url: Url,
+        seconds: Option<i64>,
+        destination: &Path,
+    ) -> Result<(), ApiError> {
+        let started = Instant::now();
+        let mut delay = FIRST_POLL_DELAY;
+        let job = loop {
+            sleep(delay).await;
+            delay = (delay * 2).min(MAX_POLL_DELAY);
+            let polled: Result<Job, ApiError> = match self.get(polling_url.clone()).await {
+                Ok(response) => json_body(response, MAX_JSON_BYTES).await,
+                Err(error) => Err(error),
+            };
+            match polled {
+                Ok(job) if !matches!(job.status.as_str(), "pending" | "in_progress") => break job,
+                // The job runs on whatever happens to the line.
+                Ok(_)
+                | Err(
+                    ApiError::Network
+                    | ApiError::Timeout
+                    | ApiError::Server(_)
+                    | ApiError::RateLimit,
+                ) => {}
+                // The job is kept: a bad key or a lost route today says nothing about it.
+                Err(error) => return Err(error),
+            }
+            if started.elapsed() > MAX_JOB_WAIT {
+                return Err(ApiError::Timeout);
+            }
+        };
+
+        // A failed job can be billed too.
+        let cost = match job.usage.as_ref().and_then(UsageBlock::cost) {
+            Some(cost) => Some(cost),
+            None => self.generation_cost(job.generation_id.as_deref()).await,
+        };
+        if let Some(cost) = cost {
+            reservation.record(cost, seconds);
+        }
+        if job.status != "completed" {
+            if matches!(job.status.as_str(), "failed" | "cancelled") {
+                reservation.save_job(None);
+            }
+            return Err(ApiError::JobFailed);
+        }
+        let address = job.unsigned_urls.unwrap_or_default();
+        let address = address.first().ok_or(ApiError::Unreadable)?;
+
+        let mut attempt = 1;
+        loop {
+            match self.download(address, destination).await {
+                Ok(()) => break,
+                Err(ApiError::Network | ApiError::Timeout | ApiError::Server(_))
+                    if attempt < MAX_ATTEMPTS =>
+                {
+                    sleep(RETRY_DELAY).await;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if cost.is_none() {
+            reservation.mark_unconfirmed();
+        }
+        reservation.save_job(None);
+
+        Ok(())
+    }
+
+    async fn generation_cost(&self, generation_id: Option<&str>) -> Option<i64> {
+        let mut url = self.url("generation").ok()?;
+        url.query_pairs_mut().append_pair("id", generation_id?);
+        let answer: Generation = json_body(self.get(url).await.ok()?, MAX_JSON_BYTES)
+            .await
+            .ok()?;
+        micro_dollars(&answer.data.total_cost)
+    }
+
+    async fn download(&self, address: &str, destination: &Path) -> Result<(), ApiError> {
+        let mut url = self.checked(address)?;
+        for _ in 0..=MAX_REDIRECTS {
+            let response = self
+                .request(Method::GET, url.clone())
+                .timeout(DOWNLOAD_TIMEOUT)
+                .send()
+                .await?;
+            if response.status().is_redirection() {
+                let next = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or(ApiError::Unreadable)?;
+                url = self.checked(
+                    url.join(next)
+                        .map_err(|_| ApiError::UnsafeAddress)?
+                        .as_str(),
+                )?;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(refusal(response).await);
+            }
+            return write_stream(response, destination).await;
+        }
+
+        Err(ApiError::Network)
+    }
+}
+
+#[derive(Default)]
+struct Streamed {
+    text: String,
+    tool_uses: BTreeMap<usize, ToolUse>,
+    audio: Vec<u8>,
+    cost: Option<i64>,
+}
+
+// An index the model skipped, or a call that never got a name.
+fn is_call(tool_use: &ToolUse) -> bool {
+    !tool_use.name.is_empty()
+}
+
+#[derive(Deserialize)]
+struct Chunk {
+    #[serde(default)]
+    choices: Vec<Choice>,
+    usage: Option<UsageBlock>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    #[serde(default)]
+    delta: Delta,
+}
+
+#[derive(Default, Deserialize)]
+struct Delta {
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolDelta>>,
+    audio: Option<AudioDelta>,
+}
+
+#[derive(Deserialize)]
+struct ToolDelta {
+    index: usize,
+    id: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AudioDelta {
+    data: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UsageBlock {
+    cost: Option<Box<RawValue>>,
+    total_tokens: Option<i64>,
+}
+
+impl UsageBlock {
+    fn cost(&self) -> Option<i64> {
+        micro_dollars(self.cost.as_deref()?)
+    }
+}
+
+impl Streamed {
+    fn take(
+        &mut self,
+        chunk: Chunk,
+        reservation: &Reservation,
+        on_text: &mut impl FnMut(&str),
+    ) -> Result<(), ApiError> {
+        // Written at once: whatever happens to the stream later, the price is known.
+        if let Some(usage) = chunk.usage
+            && let Some(cost) = usage.cost()
+        {
+            self.cost = Some(cost);
+            reservation.record(cost, usage.total_tokens);
+        }
+        if let Some(error) = chunk.error {
+            let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
+            return Err(status_error(code.try_into().unwrap_or(0), false));
+        }
+        for Choice { delta } in chunk.choices {
+            if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
+                on_text(&text);
+                self.text.push_str(&text);
+            }
+            // Each piece of audio is base64 of its own.
+            if let Some(data) = delta.audio.and_then(|audio| audio.data) {
+                self.audio
+                    .extend(unbase64(&data).ok_or(ApiError::Unreadable)?);
+            }
+            for call in delta.tool_calls.into_iter().flatten() {
+                if call.index >= MAX_TOOL_CALLS {
+                    return Err(ApiError::TooLarge);
+                }
+                let tool_use = self.tool_uses.entry(call.index).or_insert_with(|| ToolUse {
+                    tool_call_id: String::new(),
+                    name: String::new(),
+                    arguments: String::new(),
+                });
+                tool_use.tool_call_id.push_str(&call.id.unwrap_or_default());
+                if let Some(function) = call.function {
+                    tool_use.name.push_str(&function.name.unwrap_or_default());
+                    tool_use
+                        .arguments
+                        .push_str(&function.arguments.unwrap_or_default());
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Server-sent events up to `[DONE]`. A stream that ends before it broke off.
+async fn read_stream(
+    mut response: Response,
+    max_bytes: usize,
+    reservation: &Reservation,
+    on_text: &mut impl FnMut(&str),
+) -> Result<Streamed, ApiError> {
+    let mut streamed = Streamed::default();
+    let mut waiting = Vec::new();
+    let mut size = 0;
+    while let Some(piece) = response.chunk().await? {
+        size += piece.len();
+        if size > max_bytes {
+            return Err(ApiError::TooLarge);
+        }
+        // Only the new piece can end a line.
+        let mut searched = waiting.len();
+        waiting.extend_from_slice(&piece);
+        while let Some(end) = waiting[searched..].iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = waiting.drain(..=searched + end).collect();
+            searched = 0;
+            // Other lines are comments that keep the connection open.
+            let Some(data) = line.trim_ascii().strip_prefix(b"data:") else {
+                continue;
+            };
+            let data = data.trim_ascii();
+            if data == b"[DONE]" {
+                return Ok(streamed);
+            }
+            let chunk = serde_json::from_slice(data).map_err(|_| ApiError::Unreadable)?;
+            streamed.take(chunk, reservation, on_text)?;
+        }
+    }
+
+    Err(ApiError::Network)
+}
+
+#[derive(Deserialize)]
+struct Job {
+    #[serde(default)]
+    status: String,
+    id: Option<String>,
+    polling_url: Option<String>,
+    generation_id: Option<String>,
+    unsigned_urls: Option<Vec<String>>,
+    usage: Option<UsageBlock>,
+}
+
+impl Job {
+    /// Where the job is asked about. An id goes into a path only as a plain word.
+    fn address(&self) -> Option<String> {
+        let is_word = |id: &&String| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        };
+        self.polling_url
+            .clone()
+            .filter(|address| !address.is_empty())
+            .or_else(|| {
+                self.id
+                    .as_ref()
+                    .filter(is_word)
+                    .map(|id| format!("videos/{id}"))
+            })
+    }
+}
+
+#[derive(Deserialize)]
+struct Generation {
+    data: GenerationData,
+}
+
+#[derive(Deserialize)]
+struct GenerationData {
+    total_cost: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ImageAnswer {
+    #[serde(default)]
+    data: Vec<Picture>,
+    usage: Option<UsageBlock>,
+}
+
+#[derive(Deserialize)]
+struct Picture {
+    b64_json: Option<String>,
+}
+
+pub(crate) fn image_part(png: &[u8]) -> Value {
+    let url = format!("data:image/png;base64,{}", base64(png));
+    json!({ "type": "image_url", "image_url": { "url": url } })
+}
+
+fn video_body(model: &str, request: &VideoRequest) -> Value {
+    let mut body = json!({
+        "model": model,
+        "prompt": request.prompt,
+        "duration": request.seconds,
+        "resolution": request.resolution,
+    });
+    let texts = [
+        ("aspect_ratio", request.aspect_ratio),
+        ("task", request.task),
+    ];
+    for (name, text) in texts {
+        if let Some(text) = text {
+            body[name] = json!(text);
+        }
+    }
+    let frames: Vec<Value> = [
+        ("first_frame", request.first_frame_png),
+        ("last_frame", request.last_frame_png),
+    ]
+    .into_iter()
+    .filter_map(|(frame_type, png)| {
+        let mut part = image_part(png?);
+        part["frame_type"] = json!(frame_type);
+        Some(part)
+    })
+    .collect();
+    if !frames.is_empty() {
+        body["frame_images"] = json!(frames);
+    }
+    if let Some(source) = &request.source {
+        let url = format!("data:video/mp4;base64,{}", base64(source.mp4));
+        body["input_references"] = json!([{ "type": "video_url", "video_url": { "url": url } }]);
+    }
+
+    body
+}
+
+fn retry_after(response: &Response) -> Duration {
+    response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .map_or(RETRY_DELAY, Duration::from_secs)
+        .min(MAX_RETRY_DELAY)
+}
+
+async fn refusal(response: Response) -> ApiError {
+    let code = response.status().as_u16();
+    let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let is_key_limit = body["error"]["metadata"]["limit_source"] == "openrouter_key_limit";
+    status_error(code, is_key_limit)
+}
+
+async fn bytes(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let mut body = Vec::new();
+    while let Some(piece) = response.chunk().await? {
+        if body.len() + piece.len() > max_bytes {
+            return Err(ApiError::TooLarge);
+        }
+        body.extend_from_slice(&piece);
+    }
+    Ok(body)
+}
+
+async fn json_body<T: DeserializeOwned>(
+    response: Response,
+    max_bytes: usize,
+) -> Result<T, ApiError> {
+    serde_json::from_slice(&bytes(response, max_bytes).await?).map_err(|_| ApiError::Unreadable)
+}
+
+/// The temporary file of a result. Removed unless it got its final name.
+struct Part(PathBuf);
+
+impl Part {
+    // A name of its own: two writers of one destination cannot spoil each other's file.
+    fn of(destination: &Path) -> Self {
+        let mut name = destination.as_os_str().to_owned();
+        name.push(format!(".{}.part", Ulid::generate()));
+        Self(name.into())
+    }
+
+    // `create_new` never writes through a link that a foreign folder holds.
+    async fn create(&self) -> std::io::Result<tokio::fs::File> {
+        tokio::fs::File::create_new(&self.0).await
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn save(destination: &Path, content: &[u8]) -> Result<(), ApiError> {
+    let part = Part::of(destination);
+    let mut file = part.create().await?;
+    file.write_all(content).await?;
+    file.sync_all().await?;
+    tokio::fs::rename(&part.0, destination).await?;
+    Ok(())
+}
+
+async fn write_stream(mut response: Response, destination: &Path) -> Result<(), ApiError> {
+    let part = Part::of(destination);
+    let mut file = part.create().await?;
+    let length = response.content_length();
+    let mut size = 0;
+    while let Some(piece) = response.chunk().await? {
+        size += piece.len() as u64;
+        if size > MAX_VIDEO_BYTES {
+            return Err(ApiError::TooLarge);
+        }
+        file.write_all(&piece).await?;
+    }
+    if length.is_some_and(|length| length != size) {
+        return Err(ApiError::Network);
+    }
+    file.sync_all().await?;
+    tokio::fs::rename(&part.0, destination).await?;
+    Ok(())
+}
+
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count) = (0_u32, 0);
+    for symbol in text.trim_end_matches('=').bytes() {
+        let value = match symbol {
+            b'A'..=b'Z' => symbol - b'A',
+            b'a'..=b'z' => symbol - b'a' + 26,
+            b'0'..=b'9' => symbol - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    Some(bytes)
+}
+
+// Checked when the name is resolved, so a name cannot change its address after a check.
+struct PublicOnly;
+
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|address| is_public(address.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err("no public address".into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_v4(address),
+        IpAddr::V6(address) => match address.to_ipv4_mapped() {
+            Some(mapped) => is_public_v4(mapped),
+            None => is_public_v6(address),
+        },
+    }
+}
+
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    let [first, second, third, _] = address.octets();
+    let is_special = address.is_private()
+        || address.is_loopback()
+        || address.is_link_local()
+        || address.is_multicast()
+        || address.is_documentation()
+        || first == 0
+        || first >= 240
+        // Carrier NAT, protocol assignments and benchmarks.
+        || (first == 100 && (64..128).contains(&second))
+        || (first == 192 && second == 0 && third == 0)
+        || (first == 198 && (18..20).contains(&second));
+    !is_special
+}
+
+// Global unicast only, without 6to4 and Teredo, which carry an IPv4 address inside.
+fn is_public_v6(address: Ipv6Addr) -> bool {
+    let [first, second, ..] = address.segments();
+    (first & 0xe000) == 0x2000 && first != 0x2002 && !(first == 0x2001 && second == 0)
+}

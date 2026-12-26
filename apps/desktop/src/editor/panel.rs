@@ -1,0 +1,157 @@
+use std::sync::Arc;
+
+use editor_core::Operation;
+use gpui::{
+    Context, Div, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px,
+};
+
+use crate::language::tr;
+use crate::parts::{SlidePhase, Slider, icon_button, plain_button};
+use crate::session::Session;
+use crate::theme;
+
+/// The title and the close button of a left panel.
+pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
+    let session = session.clone();
+    let close = icon_button(
+        "close-panel",
+        "close",
+        tr("Close the panel", "Закрыть панель"),
+        theme::muted(),
+    )
+    .on_click(move |_, _, cx| {
+        session.update(cx, |session, cx| {
+            session.panel = None;
+            cx.notify();
+        });
+    });
+
+    div()
+        .mt(px(28.0))
+        .pl(px(20.0))
+        .pr(px(8.0))
+        .h(px(32.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(close)
+}
+
+/// The header and the scrolled content that most left panels have.
+pub fn panel_shell(
+    title: &'static str,
+    session: &Entity<Session>,
+    content: impl IntoElement,
+) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(panel_header(title, session))
+        .child(
+            div()
+                .id(title)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(div().px(px(20.0)).pt(px(16.0)).pb(px(20.0)).child(content)),
+        )
+}
+
+/// A choice shown as a picture with its name under it.
+pub fn sample_tile(
+    name: &'static str,
+    sample: Option<Arc<RenderImage>>,
+    is_current: bool,
+    width: f32,
+    height: f32,
+) -> Stateful<Div> {
+    let picture = div()
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(8.0))
+        .bg(theme::raised())
+        .children(sample.map(|sample| {
+            // An animated picture keeps its place only under an id.
+            img(sample)
+                .id("sample")
+                .size_full()
+                .rounded(px(8.0))
+                .object_fit(ObjectFit::Cover)
+        }))
+        .when(is_current, |picture| {
+            picture.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.0))
+                    .border_2()
+                    .border_color(theme::white()),
+            )
+        });
+    let color = if is_current {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+
+    plain_button(name, name)
+        .aria_selected(is_current)
+        .w(px(width))
+        .flex_col()
+        .items_start()
+        .gap(px(4.0))
+        .text_size(px(12.0))
+        .hover(|style| style.opacity(0.9))
+        .child(picture)
+        .child(
+            div()
+                .line_height(px(16.0))
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(name),
+        )
+}
+
+/// The name and the value over a slider.
+pub fn labelled_slider(label: &'static str, value: String, slider: Slider) -> Div {
+    div()
+        .child(
+            div()
+                .h(px(16.0))
+                .line_height(px(16.0))
+                .flex()
+                .justify_between()
+                .child(label)
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::muted())
+                        .child(value),
+                ),
+        )
+        .child(slider)
+}
+
+/// The first move of a drag is a step of the history, the rest of it are not.
+pub fn slide(
+    session: &mut Session,
+    operation: Operation,
+    phase: SlidePhase,
+    window: &mut Window,
+    cx: &mut Context<Session>,
+) {
+    match phase {
+        SlidePhase::Start => session.apply(operation, window, cx),
+        SlidePhase::Move => session.apply_drag(operation, window, cx),
+    }
+}

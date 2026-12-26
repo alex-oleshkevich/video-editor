@@ -1,0 +1,106 @@
+use std::borrow::Cow;
+
+use anyhow::Result;
+use editor_engine::FONT_FILES;
+use gpui::{App, AssetSource, SharedString};
+
+pub struct Assets;
+
+macro_rules! icons {
+    ($($name:literal),+ $(,)?) => {
+        const ICONS: &[(&str, &[u8])] = &[$((
+            concat!("icons/", $name, ".svg"),
+            include_bytes!(concat!("../../../assets/icons/", $name, ".svg")),
+        )),+];
+    };
+}
+
+icons!(
+    "align-center",
+    "align-left",
+    "align-right",
+    "back",
+    "bookmark",
+    "captions",
+    "check",
+    "chevron-down",
+    "chevron-right",
+    "close",
+    "color",
+    "copy",
+    "crop",
+    "download",
+    "effects",
+    "eye",
+    "eye-off",
+    "film",
+    "fit",
+    "folder",
+    "history",
+    "library",
+    "lock",
+    "lock-open",
+    "magnet",
+    "media",
+    "mic",
+    "minus",
+    "mirror",
+    "pause",
+    "play",
+    "plus",
+    "rainbow",
+    "redo",
+    "rotate",
+    "search",
+    "settings",
+    "send",
+    "sound",
+    "speed",
+    "spinner",
+    "spinner-track",
+    "split",
+    "text",
+    "transition",
+    "trash",
+    "undo",
+    "volume",
+    "volume-off",
+    "warning",
+    "window-close",
+    "window-maximize",
+    "window-minimize",
+    "window-restore",
+);
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let icon = ICONS.iter().find(|(name, _)| *name == path);
+        Ok(icon.map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let names = ICONS.iter().map(|(name, _)| *name);
+        Ok(names
+            .filter(|name| name.starts_with(path))
+            .map(SharedString::from)
+            .collect())
+    }
+}
+
+/// GPUI draws a variable font at its default weight, which is thin for these three: each has a bold
+/// copy with only the letters of its name, for the list of fonts.
+const NAME_FILES: [&[u8]; 3] = [
+    include_bytes!("../../../assets/fonts/names/MontserratName.ttf"),
+    include_bytes!("../../../assets/fonts/names/RubikName.ttf"),
+    include_bytes!("../../../assets/fonts/names/NunitoName.ttf"),
+];
+
+pub fn load_fonts(cx: &App) -> Result<()> {
+    cx.text_system().add_fonts(
+        FONT_FILES
+            .into_iter()
+            .chain(NAME_FILES)
+            .map(Cow::Borrowed)
+            .collect(),
+    )
+}

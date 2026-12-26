@@ -1,0 +1,235 @@
+use std::collections::HashMap;
+
+use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video};
+
+const MAX_PAUSE_MICROS: i64 = 600_000;
+const HOLD_MICROS: i64 = 300_000;
+/// Two lines of the usual caption size.
+const MAX_CAPTION_CHARS: usize = 40;
+const MAX_LINES: usize = 2;
+
+/// A word heard in a source, with times in microseconds of that source.
+#[derive(Clone, Debug)]
+pub struct SpokenWord {
+    pub start: i64,
+    pub end: i64,
+    pub text: String,
+}
+
+struct Heard<'a> {
+    media_id: MediaId,
+    /// Where the word starts in its source, in microseconds.
+    source_start: i64,
+    start: i64,
+    end: i64,
+    text: &'a str,
+}
+
+/// Captions for what the clips of the video play, in the order of the timeline.
+pub fn captions_from_speech(
+    project: &Project,
+    video: &Video,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> Vec<Caption> {
+    let rate = video.frame_rate;
+    let mut words = Vec::new();
+    for placed in video.placed_clips() {
+        let clip = placed.clip;
+        let media = project.media(clip.media_id);
+        let (Some(spoken), Some(media)) = (speech.get(&clip.media_id), media) else {
+            continue;
+        };
+        if clip.volume_percent == 0 {
+            continue;
+        }
+
+        let speed = i64::from(clip.speed_percent);
+        let from = media.time_base.ticks_to_micros(clip.source_start);
+        let to = from + rate.frames_to_micros(clip.duration) * speed / 100;
+        let frame = |micros: i64| {
+            let played = (micros.clamp(from, to) - from) * 100 / speed;
+            placed.start + rate.nearest_frame(played).min(clip.duration)
+        };
+        for word in spoken {
+            // A word the clip cuts in half stays with the side that has most of it.
+            if !(from..to).contains(&((word.start + word.end) / 2)) {
+                continue;
+            }
+            let start = frame(word.start).min(placed.end() - 1);
+            words.extend(word.text.split_whitespace().map(|text| Heard {
+                media_id: clip.media_id,
+                source_start: word.start,
+                start,
+                end: frame(word.end).max(start + 1),
+                text,
+            }));
+        }
+    }
+    words.sort_by_key(|word| word.start);
+
+    grouped(video, &words)
+}
+
+fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
+    let max_pause = video.frame_rate.micros_to_frames(MAX_PAUSE_MICROS);
+    let hold = video.frame_rate.micros_to_frames(HOLD_MICROS);
+    let max_words = video
+        .words_per_line
+        .map_or(usize::MAX, |count| count as usize * MAX_LINES);
+
+    let is_same_phrase = |last: &Heard, word: &Heard| {
+        // A cut that skips ahead keeps the sentence; going back or to another file does not.
+        let is_other_take = word.media_id != last.media_id || word.source_start < last.source_start;
+        let is_sentence_over = last.text.ends_with(['.', '!', '?', '…']);
+
+        !is_sentence_over && !is_other_take && word.start - last.end <= max_pause
+    };
+    let mut groups = Vec::new();
+    for phrase in words.chunk_by(is_same_phrase) {
+        for part in phrase.chunks(max_words) {
+            split_evenly(part, &mut groups);
+        }
+    }
+
+    let mut captions = Vec::with_capacity(groups.len());
+    for (index, group) in groups.iter().enumerate() {
+        let start = group[0].start;
+        let next = groups
+            .get(index + 1)
+            .map_or(video.duration(), |next| next[0].start);
+        let end = group.iter().map(|word| word.end).max().unwrap_or(start);
+        let duration = ((end + hold).min(next) - start).max(1);
+        captions.push(Caption {
+            caption_id: CaptionId::new(),
+            start,
+            duration,
+            text: group
+                .iter()
+                .map(|word| word.text)
+                .collect::<Vec<_>>()
+                .join(" "),
+            look: None,
+            words: group
+                .iter()
+                .map(|word| CaptionWord {
+                    start: word.start - start,
+                    duration: (word.end - word.start).min(duration),
+                    text: word.text.to_owned(),
+                    is_key: false,
+                })
+                .collect(),
+        });
+    }
+
+    captions
+}
+
+/// Halves a phrase that is too long at the space nearest its middle, so no word is left alone.
+fn split_evenly<'a>(words: &'a [Heard<'a>], groups: &mut Vec<&'a [Heard<'a>]>) {
+    let ends: Vec<usize> = words
+        .iter()
+        .scan(0, |end, word| {
+            *end += word.text.chars().count() + 1;
+            Some(*end)
+        })
+        .collect();
+    let total = ends.last().copied().unwrap_or(0);
+    if words.len() < 2 || total <= MAX_CAPTION_CHARS + 1 {
+        groups.push(words);
+        return;
+    }
+
+    let middle = (1..words.len())
+        .min_by_key(|&index| ends[index - 1].abs_diff(total / 2))
+        .unwrap_or(1);
+    split_evenly(&words[..middle], groups);
+    split_evenly(&words[middle..], groups);
+}
+
+/// The times of an edited text: words that stayed keep theirs, new ones share the time of the
+/// words they replace.
+pub(crate) fn retimed_words(old: &[CaptionWord], text: &str) -> Vec<CaptionWord> {
+    let new: Vec<&str> = text.split_whitespace().collect();
+    if old.is_empty() || new.is_empty() {
+        return Vec::new();
+    }
+
+    // The longest run of words both texts have, in order.
+    let mut common = vec![vec![0_u16; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i][j] = if old[i].text == new[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let mut kept = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        if old[i].text == new[j] {
+            kept.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if common[i + 1][j] >= common[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    kept.push((old.len(), new.len()));
+
+    let mut words: Vec<CaptionWord> = Vec::with_capacity(new.len());
+    let (mut next_old, mut next_new) = (0, 0);
+    for (old_end, new_end) in kept {
+        let replaced = &old[next_old..old_end];
+        let is_added_only = replaced.is_empty() && new_end > next_new;
+
+        // Added words have no time of their own: a neighbour gives up a part of its one.
+        if !is_added_only {
+            shared(replaced, &new[next_new..new_end], &mut words);
+            words.extend(old.get(old_end).cloned());
+        } else if let Some(previous) = words.pop() {
+            shared(&[previous], &new[next_new - 1..new_end], &mut words);
+            words.extend(old.get(old_end).cloned());
+        } else {
+            shared(&old[..1], &new[..=new_end], &mut words);
+        }
+        (next_old, next_new) = (old_end + 1, new_end + 1);
+    }
+
+    words
+}
+
+/// Gives `new` the time from the start of `old` to its end, each word by its length.
+fn shared(old: &[CaptionWord], new: &[&str], words: &mut Vec<CaptionWord>) {
+    let (Some(first), Some(last)) = (old.first(), old.last()) else {
+        return;
+    };
+    let span = last.start + last.duration - first.start;
+    let total: i64 = new.iter().map(|word| word.chars().count() as i64).sum();
+
+    let mut before = 0;
+    for (index, text) in new.iter().enumerate() {
+        let length = text.chars().count() as i64;
+        let start = first.start + span * before / total.max(1);
+        before += length;
+        let end = first.start + span * before / total.max(1);
+        words.push(CaptionWord {
+            start,
+            duration: end - start,
+            text: (*text).to_owned(),
+            is_key: old.len() == new.len() && old[index].is_key,
+        });
+    }
+}
+
+/// Word times are counted from the start of the caption: when the start is cut by `cut` frames or
+/// the caption is stretched by `numerator / denominator`, they follow the sound.
+pub(crate) fn move_words(words: &mut [CaptionWord], numerator: i64, denominator: i64, cut: i64) {
+    for word in words {
+        let end = (word.start + word.duration) * numerator / denominator - cut;
+        word.start = (word.start * numerator / denominator - cut).max(0);
+        word.duration = (end - word.start).max(0);
+    }
+}

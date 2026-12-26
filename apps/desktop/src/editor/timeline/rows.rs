@@ -1,0 +1,181 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use editor_core::{Item, Track, TrackKind, Video};
+use gpui::{Bounds, Pixels, Point, Size, point, px, size};
+use gpui_component::scroll::ScrollbarHandle;
+
+const TEXT_HEIGHT: f32 = 28.0;
+const OVERLAY_HEIGHT: f32 = 32.0;
+pub const FILM_HEIGHT: f32 = 64.0;
+const SOUND_HEIGHT: f32 = 36.0;
+pub const ROW_GAP: f32 = 4.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Row {
+    pub kind: TrackKind,
+    pub track: u32,
+    /// From the top of the first row.
+    pub top: f32,
+    pub height: f32,
+}
+
+/// How far the rows are scrolled, shared with the scrollbar.
+#[derive(Clone, Default)]
+pub struct RowsScroll {
+    pub offset: Rc<Cell<f32>>,
+    pub content: Rc<Cell<f32>>,
+    pub view: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl ScrollbarHandle for RowsScroll {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.view.get()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        point(px(0.0), px(-self.offset.get()))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let most = (self.content.get() - f32::from(self.view.get().size.height)).max(0.0);
+        self.offset.set((-f32::from(offset.y)).clamp(0.0, most));
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        size(self.view.get().size.width, px(self.content.get()))
+    }
+}
+
+/// Where the keyboard takes the selection.
+#[derive(Clone, Copy)]
+pub enum Toward {
+    Previous,
+    Next,
+    Above,
+    Below,
+}
+
+/// The rows of the tracks, from the top one down. The one place that knows where a track is.
+#[derive(Clone, Default)]
+pub struct Rows {
+    pub list: Vec<Row>,
+    pub height: f32,
+}
+
+impl Rows {
+    pub fn of(video: &Video) -> Self {
+        let tracks = &video.tracks;
+        let has_text = !video.titles.is_empty() || !tracks.text.is_empty();
+        let has_captions = !video.captions.is_empty() || tracks.captions != Track::default();
+        let has_overlays = !video.overlays.is_empty() || tracks.overlays != Track::default();
+        let has_music = !video.music.is_empty() || !tracks.music.is_empty();
+        let mut rows = Self::default();
+
+        if has_text {
+            for track in (0..video.track_count(TrackKind::Text)).rev() {
+                rows.push(TrackKind::Text, track, TEXT_HEIGHT);
+            }
+        }
+        if has_captions {
+            rows.push(TrackKind::Captions, 0, TEXT_HEIGHT);
+        }
+        if has_overlays {
+            rows.push(TrackKind::Overlays, 0, OVERLAY_HEIGHT);
+        }
+        rows.push(TrackKind::Main, 0, FILM_HEIGHT);
+        if has_music {
+            for track in 0..video.track_count(TrackKind::Music) {
+                rows.push(TrackKind::Music, track, SOUND_HEIGHT);
+            }
+        }
+
+        rows
+    }
+
+    fn push(&mut self, kind: TrackKind, track: u32, height: f32) {
+        self.list.push(Row {
+            kind,
+            track,
+            top: self.height,
+            height,
+        });
+        self.height += height + ROW_GAP;
+    }
+
+    pub fn at(&self, y: f32) -> Option<Row> {
+        self.list
+            .iter()
+            .find(|row| (row.top..row.top + row.height).contains(&y))
+            .copied()
+    }
+
+    pub fn get(&self, kind: TrackKind, track: u32) -> Option<Row> {
+        self.list
+            .iter()
+            .find(|row| row.kind == kind && row.track == track)
+            .copied()
+    }
+
+    /// The top of the video's own row: what is dropped above it goes over the video.
+    pub fn main_top(&self) -> f32 {
+        self.get(TrackKind::Main, 0).map_or(0.0, |row| row.top)
+    }
+
+    /// The item next to `from` in its track, or the one nearest to it in the next track that has
+    /// any.
+    pub fn neighbor(&self, video: &Video, from: Item, toward: Toward) -> Option<Item> {
+        let mut placed: Vec<(f32, i64, i64, Item)> = video
+            .items()
+            .into_iter()
+            .filter_map(|item| {
+                let (start, end) = video.span(item)?;
+                Some((self.of_item(video, item)?.top, start, end, item))
+            })
+            .collect();
+        placed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let at = placed.iter().position(|(.., item)| *item == from)?;
+        let (top, frame, ..) = placed[at];
+        let next_top = match toward {
+            Toward::Previous => {
+                let previous = placed.get(at.checked_sub(1)?)?;
+                return (previous.0 == top).then_some(previous.3);
+            }
+            Toward::Next => {
+                let next = placed.get(at + 1)?;
+                return (next.0 == top).then_some(next.3);
+            }
+            Toward::Above => placed[..at].iter().rev().find(|other| other.0 < top)?.0,
+            Toward::Below => placed[at..].iter().find(|other| other.0 > top)?.0,
+        };
+
+        placed
+            .iter()
+            .filter(|other| other.0 == next_top)
+            .min_by_key(|(_, start, end, _)| (start - frame).max(frame - (end - 1)).max(0))
+            .map(|(.., item)| *item)
+    }
+
+    pub fn of_item(&self, video: &Video, item: Item) -> Option<Row> {
+        match item {
+            Item::Clip(_) => self.get(TrackKind::Main, 0),
+            Item::Overlay(_) => self.get(TrackKind::Overlays, 0),
+            Item::Caption(_) => self.get(TrackKind::Captions, 0),
+            Item::Title(title_id) => {
+                let title = video
+                    .titles
+                    .iter()
+                    .find(|title| title.title_id == title_id)?;
+                self.get(TrackKind::Text, title.track)
+            }
+            Item::Music(music_id) => {
+                let music = video
+                    .music
+                    .iter()
+                    .find(|music| music.music_id == music_id)?;
+                self.get(TrackKind::Music, music.track)
+            }
+        }
+    }
+}

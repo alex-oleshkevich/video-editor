@@ -1,0 +1,119 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod account;
+mod app;
+mod assets;
+mod assistant;
+mod color_match;
+mod creation;
+mod cut;
+mod editor;
+mod files;
+mod grid;
+mod insert;
+mod language;
+mod library;
+mod media_library;
+mod parts;
+mod playback;
+mod previews;
+mod projects;
+mod see;
+mod session;
+mod settings;
+mod theme;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
+use gpui_component::{Root, TitleBar};
+use tracing_subscriber::EnvFilter;
+
+use crate::app::Workspace;
+use crate::assets::Assets;
+use crate::language::tr;
+use crate::settings::Settings;
+
+const WINDOW_WIDTH: f32 = 1440.0;
+const WINDOW_HEIGHT: f32 = 900.0;
+const MIN_WINDOW_WIDTH: f32 = 1100.0;
+const MIN_WINDOW_HEIGHT: f32 = 640.0;
+
+fn main() -> Result<()> {
+    // The bridge owns the standard output, so nothing may print before it.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == editor_agent::TOOLS_ARGUMENT)
+    {
+        return editor_agent::run_tools_bridge();
+    }
+
+    // These libraries log whole messages, and a message can hold what the person wrote.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("warn"))
+        .add_directive("agent_client_protocol=off".parse()?)
+        .add_directive("rmcp=off".parse()?);
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let project = std::env::args_os().nth(1).map(PathBuf::from);
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(move |cx| {
+            if let Err(error) = start(project, cx) {
+                tracing::error!(error = format!("{error:#}"), "cannot start");
+                cx.quit();
+            }
+        });
+
+    Ok(())
+}
+
+fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
+    let settings = Settings::load();
+    settings.language.use_everywhere();
+    cx.set_global(settings);
+    assets::load_fonts(cx)?;
+    gpui_component::init(cx);
+    theme::init(cx);
+    editor::bind_keys(cx);
+    creation::init(cx);
+    media_library::init(cx);
+    cx.on_app_quit(|cx| {
+        cx.background_spawn(async {
+            account::flush_ledger();
+            session::write_waiting();
+        })
+    })
+    .detach();
+
+    let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+        app_id: Some("video-editor".into()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..TitleBar::window_options()
+    };
+    let opening = cx.open_window(options, |window, cx| {
+        window.set_window_title(tr("Video Editor", "Видеоредактор"));
+        let workspace = cx.new(|cx| Workspace::new(project, window, cx));
+        cx.new(|cx| Root::new(workspace, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            tracing::error!(error = format!("{error:#}"), "cannot open the window");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+    cx.activate(true);
+
+    Ok(())
+}

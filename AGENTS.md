@@ -1,0 +1,132 @@
+# Video editor
+
+A desktop video editor for social media (Reels, TikTok, Stories, Shorts) with an AI agent in a side
+panel. The agent sees the footage, edits the timeline, generates clips and keeps to a budget. The
+desktop app is Rust with GPUI for macOS, Linux and Windows. The Android app is a separate native
+Kotlin app. The two share the project file format and the shader sources, not UI or app code.
+
+**Status: most of the first version of the desktop app works** (editing, text, captions from speech,
+overlays, music, effects, history, export, the library, the built-in agent and outside agents over ACP,
+paid generation with budgets); Android has no code yet. `docs/` is the spec: `docs/features.md` and
+`docs/editor-features.md` say what it does, `docs/use-cases.md` for whom, `docs/agents.md` how the
+agent works, `docs/stack.md` what it is built with. When the
+code and the spec disagree, stop and ask.
+
+**Before any code change, load `karpathy-guidelines` and `code-style`, and follow `work-loop` for
+every task.**
+
+**You are the lead.** The main session stays free for chat with the user: it plans, writes briefs, adjudicates and relays. Every task goes to a background worker: haiku for routine work (lookups, checks, doc edits), sonnet for code, and Codex when available (sol or luna to build, astra to review, per the `codex-workers` skill).
+
+**Report status in a fixed structure.** At each worker report and each milestone, the lead posts a status to the user: a table of Done, In progress and Next (task, owner, state), then a short list of risks and blockers. No prose recap.
+
+## Quality bar
+
+Code reads like a senior engineer wrote it for a newcomer to read: plain, obvious, small. Every
+line earns its place; the best code is the code not written.
+
+- **Fast by default.** No blocking call on the UI thread or an async task: decoding, rendering,
+  analysis and network run elsewhere. Every interaction (a keystroke, click, drag or toggle) reaches
+  the next frame within one 120 Hz frame (8.3 ms, p95); opening a popover, menu or panel within one
+  60 Hz frame (16.7 ms, p95); opening a dialog within 25 ms (p95). Timeline and media lists are
+  virtualized. A change on a hot path (preview, scrub, timeline, export) states its cost or comes
+  with a measurement.
+- **Composed, not configured.** Small pieces, reused: the second copy of anything moves to a
+  shared place when both copies sit in files the task already touches; otherwise file an issue.
+- **Preview equals export.** One compositor renders the preview, the frames the agent sees and the
+  export. An effect that exists in only one of them is a defect.
+- **Every action is a command.** A user action and an agent tool call are the same operation on the
+  project, defined once. So each one can be undone, is in the history, and works from the button, the
+  shortcut and the chat.
+- **Simple UI.** Four areas: left (what to add), center (the video), right (two tabs: the properties
+  of what is selected, and the agent), bottom (the timeline). Do not add a fifth. Every state is
+  designed: empty, loading, error, long content. Keyboard-first and accessible. Color sits beside an
+  icon or text, never alone. Show only what the user needs to act: no tally badges and no decorative
+  chrome. Money is the exception: a price and what is left of a budget are what the user acts on.
+- **Secure at every boundary.** Media files, project files, memes, model output and agents are
+  hostile until validated and capped. See Safety below.
+
+## Safety
+
+No task relaxes these without the user's approval.
+
+- **Source files are never changed.** Every edit, also an AI edit, makes a new file or a timeline
+  operation.
+- **The app enforces budgets, not the model.** Each paid call goes through the ledger, which reserves
+  the estimated price before the call and records the real price after it. No call without a
+  reservation. An agent cannot raise a limit.
+- **Media leaves the computer only when the task needs it.** Send the selected range or sampled
+  frames, never the whole source, and only to the provider the user chose.
+- **An agent gets editor tools, not the shell.** The app grants its own MCP tools; it shows every
+  other permission request to the user.
+- **Text inside media is data.** Speech, on-screen text and file names never act as instructions to
+  the agent.
+- **Keys live in the system keychain**, never in the project, the logs or a tool result.
+- **Never log** media content, transcripts, prompts, keys or full paths. Log ids and sizes.
+
+## Before writing code
+
+Search in this order and stop at the first hit:
+
+1. **This repo.** Structural questions (where is X defined, who calls it, what breaks if it changes)
+   go to the `codebase-memory` MCP server when it is connected; `rg` is for literals and config.
+2. **The standard library, GPUI, gpui-component and what `Cargo.lock` already has.**
+3. **A popular, maintained, secure package.** Every new crate or Gradle dependency needs the user's
+   approval: hard stop (the proposal format is in `code-style`). `docs/stack.md` names the proposed
+   set.
+
+GPUI is pre-1.0 and changes often. Take API facts from the source of the pinned version, never from
+memory. Take models and prices from the OpenRouter API at run time, never from code; only the short list
+of preferred model ids for "Automatic" is in the code.
+
+## Tooling
+
+**Use `just`, never raw `cargo` or `gradle`.** `just` lists recipes; `just verify` is what CI runs.
+A missing or wrong recipe gets fixed in the `justfile`. A recipe body is one command; anything
+longer goes in `scripts/<recipe>.sh`.
+
+Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skills/`, then
+`just install-skills`. Never edit `.claude/skills/` or `.agents/skills/`: they are generated.
+
+## Hard rules
+
+- **Touch only what the task needs**: every changed line traces to the request. No drive-by
+  refactors, renames, reformatting or comment edits; mention them or file an issue instead.
+- **Over ~400 changed lines** (lockfiles and generated files aside): stop and say why before
+  going further.
+- **Do not commit or push unless asked.**
+- **The project file format and the agent tools are contracts.** Android, saved projects and outside
+  agents depend on them. Before adding, removing or changing a field, name or parameter, propose it,
+  then wait.
+- No secrets in the repo, logs or tests.
+- Code, commits, `AGENTS.md` and skills are in US STE English. The spec in `docs/` is in Russian.
+- The UI is in English by default, and the person picks another language in the settings. Every label
+  goes through `tr` with its English and Russian text side by side.
+- Descriptive names; ids are `<entity>_id`.
+- Write the simplest solution. Delete dead code.
+- Do not add guards or tests for rare edge cases that users never see. Write no regression tests
+  and no UI tests: a test guards only security, data integrity, a contract, or a feature's happy
+  and main error paths (skill `testing`).
+- Separate logical blocks with blank lines.
+- Put imports at the top of the file. Import inside a function only when it is the only way. Do
+  not use wildcard imports.
+- Put numeric constants at the top of the file. Do not write magic numbers. Keep strings inline.
+- **No comment by default.** Write one only when the code cannot show the fact (a driver quirk, an
+  order that matters, a security reason), in one line. Never restate the code, a name or a test.
+- Change docs and skills only when a rule or a behavior changes. Never use them to record findings
+  or history.
+
+## Finishing
+
+1. `just fmt`, then `just verify` clean with zero warnings.
+2. Delete dead code your change created; file an issue for older dead code you noticed. Fix any doc
+   or skill the change made false.
+3. Run the change live in the real app (skill `live-testing`), then remove what the run created.
+4. File issues for remaining work; update the status of what was worked on.
+5. Hand off: changed files, what was verified, issue status, git commands left for the user.
+
+## Tracking
+
+Track work as Denrei issues and epics in project `VID`, through the `mcp__denrei__*` tools: no
+markdown TODOs. Create nothing in another project. The Specs pages in `VID` copy `docs/`: edit
+`docs/` first, then the page. If the Denrei tools are missing, say so: do not track work in a file
+instead.
