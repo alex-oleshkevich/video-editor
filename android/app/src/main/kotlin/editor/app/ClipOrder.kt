@@ -81,7 +81,13 @@ class ClipOrder {
 
 /** The timeline, and the order of the clips once one of them is held for a while. */
 @Composable
-fun TimelineOrOrder(player: Player, order: ClipOrder, thumbnails: Thumbnails, modifier: Modifier = Modifier) {
+fun TimelineOrOrder(
+    player: Player,
+    order: ClipOrder,
+    thumbnails: Thumbnails,
+    waves: Waves,
+    modifier: Modifier = Modifier,
+) {
     val haptics = LocalHapticFeedback.current
     var width by remember { mutableFloatStateOf(0f) }
 
@@ -123,7 +129,7 @@ fun TimelineOrOrder(player: Player, order: ClipOrder, thumbnails: Thumbnails, mo
             )
         },
     ) {
-        if (order.isOpen) Cards(player, order, thumbnails, width) else Timeline(player, thumbnails)
+        if (order.isOpen) Cards(player, order, thumbnails, width) else Timeline(player, thumbnails, waves)
     }
 }
 

@@ -47,6 +47,10 @@ object Icons {
     )
     val undo = outline("M7 4 3.5 7.5 7 11M3.5 7.5H12a4.25 4.25 0 0 1 0 8.5H8")
 
+    val volume = outline(
+        "M3 7.75h2.75L10 4.25v11.5l-4.25-3.5H3zM13 7.5a3.5 3.5 0 0 1 0 5M15.25 5.25a6.75 6.75 0 0 1 0 9.5",
+    )
+
     private fun outline(path: String) = icon {
         addPath(
             addPathNodes(path),

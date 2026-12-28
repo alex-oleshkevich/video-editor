@@ -1,6 +1,6 @@
 use editor_core::TransitionKind;
 
-use crate::audio::SAMPLE_RATE;
+use crate::SAMPLE_RATE;
 
 const RESONANCE: f32 = 0.7;
 const STEREO_SPREAD: i64 = 7919;

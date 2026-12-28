@@ -13,6 +13,7 @@ use editor_render::{
     ScreenColor, clip_ticks, frame_scene, needs_surround, overlay_ticks, screen_color, shown_clip,
     shown_overlays, sticker_frame,
 };
+use editor_sound::{AudioMixer, SoundFile};
 use serde::{Deserialize, Serialize};
 
 use crate::create::{Source, insert_sources};
@@ -64,6 +65,13 @@ pub struct ShownClip {
     pub from_micros: i64,
     pub to_micros: i64,
     pub speed_percent: u32,
+    pub has_sound: bool,
+    pub volume_percent: u32,
+    /// In frames.
+    pub fade_in: i64,
+    pub fade_out: i64,
+    pub is_denoised: bool,
+    pub is_muted: bool,
 }
 
 /// An open project that draws its frames from pictures it is given, and that can be edited.
@@ -91,6 +99,16 @@ impl Session {
         })
     }
 
+    /// The sound of the video as it is now, from a frame on.
+    pub fn sound<F: SoundFile>(&self, from_frame: i64) -> Result<AudioMixer<F>> {
+        let project = self.editor.project();
+        let video_id = first_video(project)?.video_id;
+        let mut mixer = AudioMixer::new(&self.folder, project.clone(), video_id)?;
+        mixer.seek(from_frame)?;
+
+        Ok(mixer)
+    }
+
     pub fn info(&self) -> Result<ProjectInfo> {
         let project = self.editor.project();
         let video = first_video(project)?;
@@ -111,6 +129,12 @@ impl Session {
                 from_micros: micros(0),
                 to_micros: micros(clip.duration),
                 speed_percent: clip.speed_percent,
+                has_sound: media.has_audio,
+                volume_percent: clip.volume_percent,
+                fade_in: clip.fade_in,
+                fade_out: clip.fade_out,
+                is_denoised: clip.is_denoised,
+                is_muted: clip.is_muted,
             })
         });
 

@@ -12,11 +12,8 @@ import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 
 private const val HELD_IMAGES = 3
-private const val CODEC_WAIT_MICROS = 10_000L
 private const val LONGEST_WAIT_SECONDS = 10L
 private const val FAR_AHEAD_MICROS = 2_000_000L
 private const val LARGEST_BT601_HEIGHT = 576
@@ -28,19 +25,16 @@ private const val MIXED_PRIMARIES = 7
 
 /** Gives any picture of a video file with the decoder of the phone. For one thread. */
 class VideoDecoder(path: String) : Closeable {
-    private class Output(val index: Int, val micros: Long)
-
     private val releases = mutableListOf<() -> Unit>()
     private val extractor = MediaExtractor()
     private val codec: MediaCodec
+    private val track: TrackDecoder
     private val reader: ImageReader
     private val imagesReady = Semaphore(0)
     private val firstMicros: Long
-    private var isInputDone = false
-    private var isOutputDone = false
 
     /** Decoded, but later than the last wanted moment. */
-    private var next: Output? = null
+    private var next: TrackDecoder.Output? = null
     private var shown: Image? = null
     private var shownMicros: Long
 
@@ -63,12 +57,10 @@ class VideoDecoder(path: String) : Closeable {
         try {
             releases += extractor::release
             extractor.setDataSource(path)
-            val track = (0 until extractor.trackCount).firstOrNull {
-                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
-            } ?: throw IOException("no video track")
-            extractor.selectTrack(track)
+            val index = extractor.tracks("video/").firstOrNull() ?: throw IOException("no video track")
+            extractor.selectTrack(index)
 
-            val format = extractor.getTrackFormat(track)
+            val format = extractor.getTrackFormat(index)
             rotationDegrees = format.optional(MediaFormat.KEY_ROTATION) ?: 0
             val width = format.optional(MediaFormat.KEY_WIDTH) ?: 0
             val height = format.optional(MediaFormat.KEY_HEIGHT) ?: 0
@@ -85,8 +77,9 @@ class VideoDecoder(path: String) : Closeable {
             releases += codec::release
             codec.configure(format, reader.surface, null, 0)
             codec.start()
+            track = TrackDecoder(extractor, codec)
 
-            val first = decode() ?: throw IOException("the video has no picture")
+            val first = track.next() ?: throw IOException("the video has no picture")
             next = first
             firstMicros = first.micros
             shownMicros = first.micros
@@ -105,9 +98,9 @@ class VideoDecoder(path: String) : Closeable {
         if (target !in shownMicros..shownMicros + FAR_AHEAD_MICROS) seek(target)
 
         // Only the picture after it tells that a picture is the wanted one.
-        var wanted: Output? = null
+        var wanted: TrackDecoder.Output? = null
         while (true) {
-            val following = next ?: decode() ?: break
+            val following = next ?: track.next() ?: break
             next = following
             if (following.micros > target && (wanted != null || shown != null)) break
             wanted?.let { codec.releaseOutputBuffer(it.index, false) }
@@ -119,7 +112,7 @@ class VideoDecoder(path: String) : Closeable {
         return shown ?: throw IOException("the video has no picture")
     }
 
-    private fun draw(output: Output) {
+    private fun draw(output: TrackDecoder.Output) {
         shown?.close()
         shown = null
         codec.releaseOutputBuffer(output.index, true)
@@ -131,44 +124,10 @@ class VideoDecoder(path: String) : Closeable {
     }
 
     private fun seek(target: Long) {
-        extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        codec.flush()
+        track.seek(target)
         next = null
         shown?.close()
         shown = null
-        isInputDone = false
-        isOutputDone = false
-    }
-
-    /** The next decoded picture in the order of time, or `null` after the last one. */
-    private fun decode(): Output? {
-        val info = MediaCodec.BufferInfo()
-        val started = TimeSource.Monotonic.markNow()
-        while (!isOutputDone) {
-            if (started.elapsedNow() > LONGEST_WAIT_SECONDS.seconds) throw IOException("the decoder is stuck")
-            feed()
-            val index = codec.dequeueOutputBuffer(info, CODEC_WAIT_MICROS)
-            if (index < 0) continue
-            isOutputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-            if (info.size > 0) return Output(index, info.presentationTimeUs)
-            codec.releaseOutputBuffer(index, false)
-        }
-        return null
-    }
-
-    private fun feed() {
-        while (!isInputDone) {
-            val index = codec.dequeueInputBuffer(0)
-            if (index < 0) return
-            val size = extractor.readSampleData(checkNotNull(codec.getInputBuffer(index)), 0)
-            if (size < 0) {
-                isInputDone = true
-                codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            } else {
-                codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
-                extractor.advance()
-            }
-        }
     }
 
     override fun close() {

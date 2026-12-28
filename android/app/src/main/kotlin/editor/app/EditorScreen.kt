@@ -46,28 +46,33 @@ private const val SECONDS_PER_MINUTE = 60
 /** The places in the row at the bottom. */
 private const val TOOLS = 5
 
+private enum class ClipPanel { Speed, Volume }
+
 @Composable
 fun EditorScreen(player: Player, addedPercent: Int?, onBack: () -> Unit, onAddMedia: () -> Unit) {
     val order = remember(player) { ClipOrder() }
-    var isSpeedOpen by remember(player) { mutableStateOf(false) }
+    var openPanel by remember(player) { mutableStateOf<ClipPanel?>(null) }
     val filmHeight = with(LocalDensity.current) { FILM_HEIGHT.roundToPx() }
     val thumbnails = remember(player, filmHeight) { Thumbnails(filmHeight) }
-    val speedClip = player.selected.takeIf { isSpeedOpen }
+    val waves = remember(player) { Waves() }
+    val clip = player.selected
+    val panel = openPanel.takeIf { clip != null }
     BackHandler(player.selected != null) { player.select(null) }
     BackHandler(order.isOpen) { order.isOpen = false }
-    BackHandler(speedClip != null) { isSpeedOpen = false }
+    BackHandler(panel != null) { openPanel = null }
 
     // A panel is drawn down to the edge of the screen, so each bottom part keeps off that edge itself.
     val edges = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
     Column(Modifier.fillMaxSize().windowInsetsPadding(edges)) {
-        if (speedClip == null) TopBar(player, onBack) else Spacer(Modifier.height(8.dp))
+        if (panel == null) TopBar(player, onBack) else Spacer(Modifier.height(8.dp))
         Preview(player, Modifier.weight(1f).fillMaxWidth().padding(horizontal = GUTTER))
-        if (speedClip == null) Transport(player, order) else Spacer(Modifier.height(8.dp))
-        TimelineOrOrder(player, order, thumbnails, Modifier.fillMaxWidth())
+        if (panel == null) Transport(player, order) else Spacer(Modifier.height(8.dp))
+        TimelineOrOrder(player, order, thumbnails, waves, Modifier.fillMaxWidth())
         when {
-            speedClip != null -> SpeedPanel(player, speedClip) { isSpeedOpen = false }
+            clip != null && panel == ClipPanel.Speed -> SpeedPanel(player, clip) { openPanel = null }
+            clip != null && panel == ClipPanel.Volume -> VolumePanel(player, clip) { openPanel = null }
             order.isOpen -> OrderDone { order.isOpen = false }
-            else -> Tools(player, addedPercent, onAddMedia, { isSpeedOpen = true }, { order.isOpen = true })
+            else -> Tools(player, addedPercent, onAddMedia, { openPanel = it }, { order.isOpen = true })
         }
     }
 
@@ -108,7 +113,7 @@ private fun Tools(
     player: Player,
     addedPercent: Int?,
     onAddMedia: () -> Unit,
-    onSpeed: () -> Unit,
+    onPanel: (ClipPanel) -> Unit,
     onOrder: () -> Unit,
 ) {
     val clip = player.selected
@@ -122,10 +127,10 @@ private fun Tools(
             val canSplit = player.frame > clip.start && player.frame < clip.end
             val hasOrder = player.info.let { it != null && it.clips.size > 1 }
             ToolButton(Icons.split, stringResource(R.string.split), { player.split(clip) }, slot, canSplit)
-            ToolButton(Icons.speed, stringResource(R.string.speed), onSpeed, slot, !clip.isImage)
+            ToolButton(Icons.speed, stringResource(R.string.speed), { onPanel(ClipPanel.Speed) }, slot, !clip.isImage)
+            ToolButton(Icons.volume, stringResource(R.string.volume), { onPanel(ClipPanel.Volume) }, slot, clip.hasSound)
             ToolButton(Icons.swap, stringResource(R.string.order), onOrder, slot, hasOrder)
             ToolButton(Icons.trash, stringResource(R.string.delete), { player.delete(clip) }, slot)
-            Spacer(Modifier.weight(TOOLS - 4f))
         }
     }
 }

@@ -89,7 +89,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun open(projectId: String) {
         // Two quick taps would open two players.
         if (screen != Screen.Projects) return
-        screen = Screen.Editor(projectId, Player(store.folder(projectId), store.cover(projectId)))
+        screen = Screen.Editor(projectId, Player(getApplication(), store.folder(projectId), store.cover(projectId)))
     }
 
     fun back() {

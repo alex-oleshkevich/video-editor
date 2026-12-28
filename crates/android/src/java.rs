@@ -19,7 +19,7 @@ const MAX_SIDE: u32 = 8192;
 
 /// Becomes a Java exception with this text.
 #[derive(Debug, Error)]
-enum Failure {
+pub(crate) enum Failure {
     #[error("{0:#}")]
     App(#[from] anyhow::Error),
     #[error(transparent)]
@@ -379,7 +379,7 @@ fn copy_as_rgba(env: &Env, bgra: &[u8], pixels: &JByteBuffer) -> Result<()> {
     Ok(())
 }
 
-fn session<'a>(handle: jlong) -> MutexGuard<'a, Session> {
+pub(crate) fn session<'a>(handle: jlong) -> MutexGuard<'a, Session> {
     // SAFETY: the handle comes from `open`, and Kotlin does not use it after `close`.
     let session = unsafe { &*(handle as *const Mutex<Session>) };
     session.lock().unwrap_or_else(PoisonError::into_inner)

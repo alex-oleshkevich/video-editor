@@ -29,6 +29,16 @@ internal object NativeSession {
 
     external fun redo(handle: Long)
 
+    /** `WAVE_RATE` loudness values for each second of a file. Decodes all of it. */
+    external fun waveform(path: String): ByteArray
+
+    /** The mixed sound from a frame on, as the video is now. */
+    external fun openSound(handle: Long, fromFrame: Long): Long
+
+    external fun readSound(sound: Long, samples: ByteBuffer)
+
+    external fun closeSound(sound: Long)
+
     /** Writes the edits of all projects that still wait for it. */
     external fun save()
 

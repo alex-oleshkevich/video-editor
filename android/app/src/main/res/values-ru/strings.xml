@@ -38,6 +38,7 @@
     <string name="done">Готово</string>
     <string name="not_done">Не получилось</string>
     <string name="edit_refused">Такая правка сюда не подходит, поэтому ничего не изменилось.</string>
+    <string name="no_sound">Телефон не может проиграть звук одного из файлов. Видео показано без звука.</string>
     <string name="not_saved">Последние правки ещё не сохранены. Проверьте, есть ли на телефоне место: следующая правка сохранит всё.</string>
     <string name="not_added">Файлы не добавились. Проверьте, есть ли на телефоне свободное место, и попробуйте ещё раз.</string>
     <string name="speed">Скорость</string>
@@ -45,4 +46,11 @@
     <string name="speed_normal">Клип длится %s с</string>
     <string name="speed_shorter">Клип станет короче: %1$s вместо %2$s с. Голос не изменится</string>
     <string name="speed_longer">Клип станет длиннее: %1$s вместо %2$s с. Голос не изменится</string>
+    <string name="volume">Громкость</string>
+    <string name="fade_in">Плавное начало</string>
+    <string name="fade_out">Плавный конец</string>
+    <string name="denoise">Убрать шум</string>
+    <string name="muted">Без звука</string>
+    <string name="seconds">%s с</string>
+    <string name="percent">%d %%</string>
 </resources>

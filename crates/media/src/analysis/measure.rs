@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context as _, Result};
 use ebur128::{EbuR128, Mode};
 use editor_core::{PixelLayout, TimeBase, Transfer, VideoFrame, apple_log_to_srgb};
+use editor_sound::SoundFile;
 use serde::{Deserialize, Serialize};
 
 use super::beats::{Beats, Onsets};

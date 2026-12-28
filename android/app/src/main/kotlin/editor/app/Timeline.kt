@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -48,6 +49,11 @@ import kotlinx.coroutines.flow.collectLatest
 
 val FILM_HEIGHT = 56.dp
 val FILM_MARGIN = 8.dp
+private val WAVE_HEIGHT = 24.dp
+private val WAVE_GAP = 4.dp
+private val BAR_WIDTH = 1.dp
+private val BAR_STEP = 3.dp
+private const val FULL_VOLUME = 100f
 private val TILE_WIDTH = 32.dp
 private val SECOND_WIDTH = 45.dp
 private val CLIP_GAP = 3.dp
@@ -95,11 +101,29 @@ class TimelineScale(private val player: Player, private val density: Density, pr
             .map { x -> x to (clip.fromMicros + ((x - left) * microsPerPixel).roundToLong()).coerceAtLeast(0) }
             .toList()
     }
+
+    /** The bars of the wave of a clip in the visible part, each with the part of the source it stands for. */
+    fun bars(clip: Clip): List<Pair<Float, LongRange>> {
+        val step = with(density) { BAR_STEP.toPx() }
+        val left = left(clip)
+        val microsPerPixel = (clip.toMicros - clip.fromMicros) / (clip.duration * frameWidth)
+        val hidden = if (microsPerPixel > 0) (clip.fromMicros / microsPerPixel) % step else 0f
+        val skipped = floor((hidden - left) / step).coerceAtLeast(0f)
+
+        return generateSequence(left - hidden + skipped * step) { it + step }
+            .takeWhile { it < minOf(right(clip), width) }
+            .filter { it >= left }
+            .map { x ->
+                val micros = clip.fromMicros + ((x - left) * microsPerPixel).roundToLong()
+                x to micros..micros + (step * microsPerPixel).roundToLong()
+            }
+            .toList()
+    }
 }
 
 /** The clips as strips of pictures. A finger moves them under the playhead, a tap selects one. */
 @Composable
-fun Timeline(player: Player, thumbnails: Thumbnails, modifier: Modifier = Modifier) {
+fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Modifier = Modifier) {
     var width by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val scale = remember(player, player.info?.frameRate, density, width) { TimelineScale(player, density, width.toFloat()) }
@@ -110,6 +134,9 @@ fun Timeline(player: Player, thumbnails: Thumbnails, modifier: Modifier = Modifi
             .collectLatest { thumbnails.load(it) }
     }
 
+    val sources = player.info?.clips.orEmpty().filter { it.hasSound }.map { it.path }.distinct()
+    LaunchedEffect(waves, sources) { waves.load(player.info?.clips.orEmpty()) }
+
     val scroll = rememberScrollableState { delta ->
         val before = player.position
         player.seek(before - current.framesIn(delta))
@@ -119,7 +146,7 @@ fun Timeline(player: Player, thumbnails: Thumbnails, modifier: Modifier = Modifi
     val selectLabel = stringResource(R.string.select_clip)
 
     Canvas(
-        modifier.fillMaxWidth().height(FILM_HEIGHT + FILM_MARGIN * 2).onSizeChanged { width = it.width }
+        modifier.fillMaxWidth().height(FILM_MARGIN + FILM_HEIGHT + WAVE_GAP + WAVE_HEIGHT).onSizeChanged { width = it.width }
             .semantics {
                 contentDescription = label
                 onClick(selectLabel) {
@@ -136,7 +163,10 @@ fun Timeline(player: Player, thumbnails: Thumbnails, modifier: Modifier = Modifi
             }
             .pointerInput(player) { trimWithHandles(player) { current } },
     ) {
-        for (clip in scale.visible()) film(clip, scale, thumbnails)
+        for (clip in scale.visible()) {
+            film(clip, scale, thumbnails)
+            if (clip.hasSound) wave(clip, scale, waves)
+        }
         player.selected?.let { selection(scale.left(it), scale.right(it)) }
 
         val playhead = BORDER.toPx()
@@ -188,6 +218,16 @@ private fun DrawScope.film(clip: Clip, scale: TimelineScale, thumbnails: Thumbna
     }
 }
 
+private fun DrawScope.wave(clip: Clip, scale: TimelineScale, waves: Waves) {
+    val bar = BAR_WIDTH.toPx()
+    val middle = (FILM_MARGIN + FILM_HEIGHT + WAVE_GAP + WAVE_HEIGHT / 2).toPx()
+    val volume = if (clip.isMuted) 0f else clip.volumePercent / FULL_VOLUME
+    for ((x, micros) in scale.bars(clip)) {
+        val half = (waves.level(clip.path, micros) * volume).coerceAtMost(1f) * WAVE_HEIGHT.toPx() / 2
+        drawLine(Palette.handle, Offset(x, middle - half), Offset(x, middle + half), bar, StrokeCap.Round)
+    }
+}
+
 /** Cuts off what does not fit. */
 fun DrawScope.fill(image: ImageBitmap, at: Offset, size: Size) {
     val zoom = maxOf(size.width / image.width, size.height / image.height)
@@ -203,7 +243,7 @@ fun DrawScope.fill(image: ImageBitmap, at: Offset, size: Size) {
 
 private fun DrawScope.selection(left: Float, right: Float) {
     val (border, handle, corner) = Triple(BORDER.toPx(), HANDLE_WIDTH.toPx(), CornerRadius(6.dp.toPx()))
-    val (top, bottom) = FILM_MARGIN.toPx() - border to size.height - FILM_MARGIN.toPx() + border
+    val (top, bottom) = FILM_MARGIN.toPx() - border to (FILM_MARGIN + FILM_HEIGHT).toPx() + border
     for (y in listOf(top, bottom - border)) drawRect(Palette.accent, Offset(left, y), Size(right - left, border))
 
     val start = RoundRect(Rect(left - handle, top, left, bottom), topLeft = corner, bottomLeft = corner)

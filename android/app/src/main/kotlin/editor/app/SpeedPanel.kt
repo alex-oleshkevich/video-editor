@@ -56,6 +56,3 @@ fun SpeedPanel(player: Player, clip: Clip, onClose: () -> Unit) {
 
 private fun times(percent: Int, locale: Locale) =
     NumberFormat.getInstance(locale).format(percent / NORMAL_SPEED.toDouble()) + "×"
-
-private fun decimal(number: Double, locale: Locale): String =
-    NumberFormat.getInstance(locale).apply { maximumFractionDigits = 1 }.format(number)

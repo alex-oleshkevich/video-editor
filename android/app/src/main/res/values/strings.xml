@@ -38,6 +38,7 @@
     <string name="done">Done</string>
     <string name="not_done">That did not work</string>
     <string name="edit_refused">This edit does not fit the video, so nothing has changed.</string>
+    <string name="no_sound">The phone cannot play the sound of one of the files. The picture is shown without sound.</string>
     <string name="not_saved">The last edits are not saved yet. Check that the phone has free space: the next edit saves them all.</string>
     <string name="not_added">The files were not added. Check that the phone has free space and try again.</string>
     <string name="speed">Speed</string>
@@ -45,4 +46,11 @@
     <string name="speed_normal">The clip lasts %s s</string>
     <string name="speed_shorter">The clip gets shorter: %1$s instead of %2$s s. The voice keeps its pitch</string>
     <string name="speed_longer">The clip gets longer: %1$s instead of %2$s s. The voice keeps its pitch</string>
+    <string name="volume">Volume</string>
+    <string name="fade_in">Fade in</string>
+    <string name="fade_out">Fade out</string>
+    <string name="denoise">Reduce background noise</string>
+    <string name="muted">Mute this clip</string>
+    <string name="seconds">%s s</string>
+    <string name="percent">%d%%</string>
 </resources>

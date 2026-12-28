@@ -1,5 +1,6 @@
 package editor.app
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.annotation.StringRes
@@ -15,7 +16,6 @@ import kotlin.math.roundToLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 import kotlin.time.measureTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,11 +33,15 @@ private const val PICTURES = 3
 private const val MEASURED_FRAMES = 90
 private const val P95 = 0.95
 
+/** Between two looks at the clock of the sound. */
+private val CLOCK_STEP = 1.milliseconds
+private val LONGEST_CLOCK_WAIT = 10.milliseconds
+
 /** Edits that follow each other quickly are written once. */
 private val SAVE_DELAY = 500.milliseconds
 
-/** Shows and edits the video of a project, without sound so far. Everything slow runs on its own thread. */
-class Player(folder: File, private val cover: File) {
+/** Shows, plays and edits the video of a project. Everything slow runs on its own thread. */
+class Player(context: Context, folder: File, private val cover: File) {
     class Picture(val frame: Long, val image: ImageBitmap)
 
     /** A finger holds an edge of this clip. The clip is as the finger found it. */
@@ -48,6 +52,7 @@ class Player(folder: File, private val cover: File) {
     private var session: ProjectSession? = null
     private var pictures = emptyList<Bitmap>()
     private var drawn = 0
+    private val focus = SoundFocus(context, onInterrupted = ::pause)
     private var playing: Job? = null
     private var resizing: Job? = null
     private var showing: Job? = null
@@ -120,17 +125,22 @@ class Player(folder: File, private val cover: File) {
         val first = if (frame >= lastFrame) 0 else frame
         showing?.cancel()
         isPlaying = true
+        focus.take()
         playing = scope.launch {
             hasFailed = false
-            val started = TimeSource.Monotonic.markNow()
-            var next = first
-            while (next < info.frameCount && !hasFailed) {
-                show(next)
-                // A pause that came during a slow frame must not end the next play.
-                ensureActive()
-                // A slow phone leaves frames out and keeps the time.
-                next = maxOf(next + 1, first + info.framesIn(started.elapsedNow()))
-                delay(info.timeOf(next - first) - started.elapsedNow())
+            val session = session ?: return@launch
+            session.playSound(first, onFailed = { problem = R.string.no_sound }).use { sound ->
+                var next = first
+                while (next < info.frameCount && !hasFailed) {
+                    show(next)
+                    // A pause that came during a slow frame must not end the next play.
+                    ensureActive()
+                    // A slow phone leaves frames out and keeps the time.
+                    next = maxOf(next + 1, first + info.framesIn(sound.elapsed))
+                    val due = info.timeOf(next - first)
+                    // The sound can start late, so its clock is looked at again.
+                    while (sound.elapsed < due) delay((due - sound.elapsed).coerceIn(CLOCK_STEP, LONGEST_CLOCK_WAIT))
+                }
             }
             withContext(Dispatchers.Main) { pause() }
         }
@@ -141,6 +151,7 @@ class Player(folder: File, private val cover: File) {
         playing?.cancel()
         pausedAt = position
         isPlaying = false
+        focus.leave()
     }
 
     fun seek(to: Float) {
@@ -182,7 +193,11 @@ class Player(folder: File, private val cover: File) {
 
     fun redo() = edit { redo() }
 
-    /** What `setSpeed` and `trimBy` do until the next `startDrag` is one step of the history. */
+    fun setMuted(clip: Clip, isMuted: Boolean) = edit { setMuted(clip, isMuted) }
+
+    fun setDenoised(clip: Clip, isDenoised: Boolean) = edit { setDenoised(clip, isDenoised) }
+
+    /** What the sliders and `trimBy` do until the next `startDrag` is one step of the history. */
     fun startDrag() {
         pause()
         scope.launch { isDragOpen = false }
@@ -193,6 +208,11 @@ class Player(folder: File, private val cover: File) {
         withContext(Dispatchers.Main) { selected?.let { pausedAt = position.coerceIn(it) } }
         frame
     }
+
+    fun setVolume(clip: Clip, percent: Int) = drag({ isSameDrag -> setVolume(clip, percent, isSameDrag) }) { frame }
+
+    fun setFades(clip: Clip, fadeIn: Long, fadeOut: Long) =
+        drag({ isSameDrag -> setFades(clip, fadeIn, fadeOut, isSameDrag) }) { frame }
 
     /** A finger takes an edge of the selected clip. */
     fun startTrim(isStart: Boolean) {
@@ -226,6 +246,7 @@ class Player(folder: File, private val cover: File) {
 
     /** `onClosed` runs on the thread of the player when all is on the disk. */
     fun close(onClosed: () -> Unit) {
+        pause()
         scope.cancel()
         thread.execute {
             // The writer keeps what it could not write, so the next save tries again.

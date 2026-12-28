@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,6 +48,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.text.NumberFormat
+import java.util.Locale
 
 const val DISABLED_ALPHA = 0.4f
 private val SHEET_SHAPE = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
@@ -177,6 +180,23 @@ fun LabeledSlider(name: String, value: String, position: Float, onSlide: (Float,
     }
 }
 
+@Composable
+fun Toggle(name: String, isOn: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(isOn, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(name, Modifier.weight(1f), style = Type.body)
+        val place = if (isOn) Alignment.CenterEnd else Alignment.CenterStart
+        Box(
+            Modifier.size(44.dp, 26.dp).background(if (isOn) Color.White else Palette.track, CircleShape).padding(3.dp),
+            contentAlignment = place,
+        ) {
+            Box(Modifier.size(20.dp).background(if (isOn) Palette.background else Palette.muted, CircleShape))
+        }
+    }
+}
+
 /** One of a few values. None is marked when the current one is not among them. */
 @Composable
 fun <T> Choice(values: List<T>, current: T, name: (T) -> String, onChoose: (T) -> Unit) {
@@ -194,3 +214,7 @@ fun <T> Choice(values: List<T>, current: T, name: (T) -> String, onChoose: (T) -
         }
     }
 }
+
+/** With one digit after the point, as the language writes it. */
+fun decimal(number: Double, locale: Locale): String =
+    NumberFormat.getInstance(locale).apply { maximumFractionDigits = 1 }.format(number)

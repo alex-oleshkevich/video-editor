@@ -1,18 +1,21 @@
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use anyhow::Context;
 use editor_android::{
-    Chroma, Luma, Session, Source, create_project, pack_nv12, rgba_as_nv12, save, ticks_per_second,
+    Block, BlockDecoder, BlockSound, Chroma, Luma, Session, Source, create_project, pack_nv12,
+    rgba_as_nv12, save, ticks_per_second,
 };
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipBackground, Edge, GreenScreen, Media, MediaId,
-    MediaKind, Operation, Overlay, Placement, Project, Transition, TransitionKind, load_project,
-    save_project,
+    MediaKind, MusicClip, MusicId, Operation, Overlay, Placement, Project, Transition,
+    TransitionKind, load_project, save_project,
 };
 use editor_engine::video_pictures;
-use editor_media::{Decoder, probe};
+use editor_media::{AudioMixer, Decoder, SAMPLE_RATE, probe};
 use editor_render::{Output, RenderedFrame};
 
 const WIDTH: u32 = 180;
@@ -20,6 +23,10 @@ const HEIGHT: u32 = 320;
 const CLIP_FRAMES: i64 = 24;
 const SOURCE_FRAMES: i64 = 30;
 const TRANSITION_FRAMES: i64 = 8;
+const SOUND_RATE: u32 = 44_100;
+const BLOCK_SAMPLES: usize = 1024;
+/// About -60 dB.
+const HEARD: f32 = 0.001;
 
 struct TempDir(PathBuf);
 
@@ -324,6 +331,176 @@ fn edits_are_undone_and_saved() {
     assert_eq!(lengths(&session), [10, 14, 24, 24]);
     session.redo().expect("redo");
     assert_eq!(lengths(&session), [6, 14, 24, 24]);
+}
+
+/// Blocks of mono sound, as a phone decoder gives them.
+struct Blocks {
+    samples: Vec<f32>,
+    at: usize,
+}
+
+impl BlockDecoder for Blocks {
+    fn open(path: &Path) -> anyhow::Result<Option<Self>> {
+        let output = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-f", "f32le", "-"])
+            .output()?;
+        let samples = output.stdout.as_chunks::<4>().0;
+
+        Ok(Some(Self {
+            samples: samples
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
+                .collect(),
+            at: 0,
+        }))
+    }
+
+    fn seek(&mut self, micros: i64) -> anyhow::Result<()> {
+        let sample = micros * i64::from(SOUND_RATE) / 1_000_000;
+        self.at = usize::try_from(sample)? / BLOCK_SAMPLES * BLOCK_SAMPLES;
+        Ok(())
+    }
+
+    fn next(&mut self, samples: &mut Vec<f32>) -> anyhow::Result<Option<Block>> {
+        let rest = self.samples.get(self.at..).context("a seek past the end")?;
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let block = Block {
+            micros: self.at as i64 * 1_000_000 / i64::from(SOUND_RATE),
+            rate: SOUND_RATE,
+            channels: 1,
+        };
+        samples.extend(&rest[..rest.len().min(BLOCK_SAMPLES)]);
+        self.at += samples.len();
+
+        Ok(Some(block))
+    }
+}
+
+// The phone sounds as the desktop does.
+// GIVEN a clip at its own speed, a faster one and music that fades, all with sound of 44.1 kHz
+// WHEN the video is mixed from its start and from its middle
+// THEN nobody hears a difference from the mix of the desktop
+#[test]
+fn the_sound_is_the_one_of_the_desktop() {
+    let dir = TempDir::new("sound");
+    let mut project = Project::new("sound");
+    let mut add = |file, tone: &str| {
+        let source = format!("testsrc2=s=180x320:r=30[out0];aevalsrc={tone}:s={SOUND_RATE}[out1]");
+        let options = ["-t", "1", "-c:a", "pcm_f32le"];
+        let media_id = add_media(
+            &mut project,
+            &dir.0,
+            (file, MediaKind::Video),
+            &source,
+            &options,
+        );
+        project.media.last_mut().expect("the media").has_audio = true;
+        media_id
+    };
+    let voice = add("voice.mov", "0.4*sin(2*PI*(200+800*t)*t)");
+    let tone = add("tone.mov", "0.2*sin(2*PI*3000*t)");
+    let video = &mut project.videos[0];
+    video.clips = vec![
+        Clip::new(voice, 0, CLIP_FRAMES),
+        Clip {
+            speed_percent: 150,
+            ..Clip::new(voice, 0, CLIP_FRAMES / 2)
+        },
+    ];
+    video.music = vec![MusicClip {
+        music_id: MusicId::new(),
+        media_id: tone,
+        start: 0,
+        duration: SOURCE_FRAMES,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 5,
+        fade_out: 5,
+        track: 0,
+        is_ducked: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+        is_voice: false,
+        is_denoised: false,
+    }];
+    save_project(&dir.0, &project).expect("save");
+    let session = Session::open(&dir.0).expect("open");
+    let video_id = project.videos[0].video_id;
+    let project = Arc::new(project);
+
+    for (from, frames) in [(0, 36), (17, 19)] {
+        let mut samples = vec![[0.0; 2]; frames * SAMPLE_RATE as usize / 30].concat();
+        let mut expected = samples.clone();
+        let mut desktop = AudioMixer::new(&dir.0, project.clone(), video_id).expect("mixer");
+        desktop.seek(from).expect("seek");
+        desktop.fill(&mut expected).expect("mix");
+        let mut phone = session.sound::<BlockSound<Blocks>>(from).expect("sound");
+        phone.fill(&mut samples).expect("mix");
+
+        let loudest = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, it| peak.max(it.abs()));
+        let difference: Vec<f32> = samples.iter().zip(&expected).map(|(a, b)| a - b).collect();
+        assert!(loudest(&expected) > 0.1);
+        assert!(
+            loudest(&difference) < HEARD,
+            "from {from}: {}",
+            loudest(&difference)
+        );
+    }
+}
+
+// The phone removes as much noise as the desktop does, with a filter of its own.
+// GIVEN a clip whose noise goes on where its tone stops
+// WHEN its noise is taken out
+// THEN the tone is as loud as on the desktop, and the rest as quiet, within 1.5 dB
+#[test]
+fn noise_goes_away_as_on_the_desktop() {
+    let dir = TempDir::new("noise");
+    let mut project = Project::new("noise");
+    let source = format!(
+        "testsrc2=s=180x320:r=30[out0];aevalsrc=0.3*sin(2*PI*220*t)*lt(t\\,0.5)+0.02*(random(0)-0.5):s={SOUND_RATE}[out1]"
+    );
+    let options = ["-t", "1", "-c:a", "pcm_f32le"];
+    let noisy = add_media(
+        &mut project,
+        &dir.0,
+        ("noisy.mov", MediaKind::Video),
+        &source,
+        &options,
+    );
+    project.media[0].has_audio = true;
+    project.videos[0].clips = vec![Clip {
+        is_denoised: true,
+        ..Clip::new(noisy, 0, SOURCE_FRAMES)
+    }];
+    save_project(&dir.0, &project).expect("save");
+
+    let mut samples = vec![0.0; SAMPLE_RATE as usize * 2];
+    let mut expected = samples.clone();
+    let session = Session::open(&dir.0).expect("open");
+    let mut phone = session.sound::<BlockSound<Blocks>>(0).expect("sound");
+    phone.fill(&mut samples).expect("mix");
+    let video_id = project.videos[0].video_id;
+    let mut desktop = AudioMixer::new(&dir.0, Arc::new(project), video_id).expect("mixer");
+    desktop.fill(&mut expected).expect("mix");
+
+    let level = |samples: &[f32], part: Range<usize>| {
+        let samples = &samples[part];
+        let power = samples.iter().map(|it| it * it).sum::<f32>() / samples.len() as f32;
+        10.0 * power.log10()
+    };
+    let (tone, noise) = (20_000..40_000, 60_000..90_000);
+    for part in [tone, noise.clone()] {
+        let (phone, desktop) = (level(&samples, part.clone()), level(&expected, part));
+        assert!(
+            (phone - desktop).abs() < 1.5,
+            "{phone} against {desktop} dB"
+        );
+    }
+    assert!(level(&samples, noise) < -60.0);
 }
 
 // A video from outside is hostile, and one from a camera can have more behind it.

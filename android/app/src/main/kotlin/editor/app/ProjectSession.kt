@@ -13,6 +13,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 private const val BYTES_PER_PIXEL = 4
 private const val COVER_SIDE = 960
@@ -41,6 +42,12 @@ data class Clip(
     @SerialName("from_micros") val fromMicros: Long,
     @SerialName("to_micros") val toMicros: Long,
     @SerialName("speed_percent") val speedPercent: Int,
+    @SerialName("has_sound") val hasSound: Boolean,
+    @SerialName("volume_percent") val volumePercent: Int,
+    @SerialName("fade_in") val fadeIn: Long,
+    @SerialName("fade_out") val fadeOut: Long,
+    @SerialName("is_denoised") val isDenoised: Boolean,
+    @SerialName("is_muted") val isMuted: Boolean,
 ) {
     val end get() = start + duration
 }
@@ -93,14 +100,30 @@ class ProjectSession(folder: File) : Closeable {
     var info = readInfo()
         private set
 
-    fun split(clip: Clip, at: Long) = apply("split_clip", clip) { put("at", at) }
+    fun split(clip: Clip, at: Long) = change("split_clip", clip) { put("at", at) }
 
-    fun move(clip: Clip, toIndex: Int) = apply("move_clip", clip) { put("to_index", toIndex) }
+    fun move(clip: Clip, toIndex: Int) = change("move_clip", clip) { put("to_index", toIndex) }
 
-    fun delete(clip: Clip) = apply("delete_clip", clip)
+    fun delete(clip: Clip) = change("delete_clip", clip)
 
     fun setSpeed(clip: Clip, percent: Int, isSameDrag: Boolean) =
-        apply("set_clip_speed", clip, isSameDrag) { put("speed_percent", percent) }
+        change("set_clip_speed", clip, isSameDrag) { put("speed_percent", percent) }
+
+    fun setVolume(clip: Clip, percent: Int, isSameDrag: Boolean) =
+        change("set_clip_volume", clip, isSameDrag) { put("volume_percent", percent) }
+
+    fun setMuted(clip: Clip, isMuted: Boolean) = change("set_clip_muted", clip) { put("is_muted", isMuted) }
+
+    fun setFades(clip: Clip, fadeIn: Long, fadeOut: Long, isSameDrag: Boolean) = apply("set_fade", isSameDrag) {
+        putJsonObject("item") { put("clip_id", clip.clipId) }
+        put("fade_in", fadeIn)
+        put("fade_out", fadeOut)
+    }
+
+    fun setDenoised(clip: Clip, isDenoised: Boolean) = apply("set_denoised") {
+        putJsonObject("item") { put("clip_id", clip.clipId) }
+        put("is_denoised", isDenoised)
+    }
 
     fun trim(clipId: String, isStart: Boolean, by: Long, isSameDrag: Boolean) =
         edit { NativeSession.trim(handle, clipId, isStart, by, isSameDrag) }
@@ -112,17 +135,21 @@ class ProjectSession(folder: File) : Closeable {
 
     fun redo() = edit { NativeSession.redo(handle) }
 
-    /** The names are those of `Operation` in `crates/core`. */
-    private fun apply(
+    private fun change(
         operation: String,
         clip: Clip,
         isSameDrag: Boolean = false,
         details: JsonObjectBuilder.() -> Unit = {},
-    ) = edit {
+    ) = apply(operation, isSameDrag) {
+        put("clip_id", clip.clipId)
+        details()
+    }
+
+    /** The names are those of `Operation` in `crates/core`. */
+    private fun apply(operation: String, isSameDrag: Boolean = false, details: JsonObjectBuilder.() -> Unit) = edit {
         val json = buildJsonObject {
             put("operation", operation)
             put("video_id", info.videoId)
-            put("clip_id", clip.clipId)
             details()
         }
         NativeSession.apply(handle, json.toString(), isSameDrag)
@@ -134,6 +161,9 @@ class ProjectSession(folder: File) : Closeable {
     }
 
     private fun readInfo() = Json.decodeFromString<ProjectInfo>(NativeSession.info(handle))
+
+    fun playSound(fromFrame: Long, onFailed: () -> Unit) =
+        SoundRun(NativeSession.openSound(handle, fromFrame), onFailed)
 
     /** Draws a frame over the whole of `bitmap`. */
     @Synchronized
