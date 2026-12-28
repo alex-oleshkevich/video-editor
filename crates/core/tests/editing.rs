@@ -114,6 +114,75 @@ fn effect_strength_changes_across_a_cut_and_the_effect_track_can_be_locked() {
     ));
 }
 
+// A cut keeps every effect on its pictures, and a locked effects track refuses it.
+// GIVEN two clips of 9 seconds and effects at 10-12 s, 4-6 s and 3-4 s
+// WHEN 2-5 s is cut out
+// THEN the first effect moves to 7-9 s
+// AND the second covers 2-3 s with its keyframes on the same pictures, and the third is gone
+// AND one undo restores the project
+// AND with the effects track locked the cut is refused and changes nothing
+#[test]
+fn a_cut_keeps_effects_on_their_pictures() {
+    let (mut editor, video_id) = project_with_clips(&[270, 270]);
+    let key = |at, value| Keyframe {
+        at,
+        property: Property::EffectStrengthPercent,
+        value,
+    };
+    let layer = |start, duration, keyframes| EffectLayer {
+        effect_id: EffectId::new(),
+        start,
+        duration,
+        kind: EffectKind::Grain,
+        strength_percent: 100,
+        keyframes,
+    };
+    for layer in [
+        layer(300, 60, Vec::new()),
+        layer(120, 60, vec![key(0, 0), key(45, 100)]),
+        layer(90, 30, Vec::new()),
+    ] {
+        editor
+            .apply(Operation::AddEffectLayer { video_id, layer })
+            .unwrap();
+    }
+    let before = editor.project().clone();
+    let cut = Operation::CutRanges {
+        video_id,
+        ranges: vec![(60, 150)],
+    };
+
+    editor.apply(cut.clone()).unwrap();
+
+    let effects = &editor.project().videos[0].effects;
+    let spans: Vec<(i64, i64)> = effects
+        .iter()
+        .map(|layer| (layer.start, layer.duration))
+        .collect();
+    assert_eq!(spans, [(60, 30), (210, 60)]);
+    assert_eq!(effects[0].keyframes, [key(0, 0), key(15, 100)]);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
+
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Effects,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    let locked = editor.project().clone();
+    assert!(matches!(
+        editor.apply(cut),
+        Err(OperationError::LockedTrack(TrackKind::Effects, 0))
+    ));
+    assert_eq!(editor.project(), &locked);
+}
+
 fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
     let mut project = Project::new("Кофе");
     let media_id = MediaId::new();

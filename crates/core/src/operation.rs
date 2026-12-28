@@ -545,11 +545,15 @@ impl Operation {
                         | Self::DeleteClip { .. }
                         | Self::TrimClip { .. }
                         | Self::SetClipSpeed { .. }
-                ) && [&video.tracks.captions, &video.tracks.overlays]
-                    .into_iter()
-                    .chain(&video.tracks.text)
-                    .chain(&video.tracks.music)
-                    .any(|track| track.is_locked)
+                ) && [
+                    &video.tracks.captions,
+                    &video.tracks.overlays,
+                    &video.tracks.effects,
+                ]
+                .into_iter()
+                .chain(&video.tracks.text)
+                .chain(&video.tracks.music)
+                .any(|track| track.is_locked)
             })
             .cloned();
 
@@ -617,8 +621,7 @@ impl Operation {
                         if track.is_locked
                             && (track != video.tracks.get(kind, index)
                                 || current.frame_rate != video.frame_rate
-                                || kind == TrackKind::Main && current.clips != video.clips
-                                || kind == TrackKind::Effects && current.effects != video.effects)
+                                || kind == TrackKind::Main && current.clips != video.clips)
                         {
                             return Err(OperationError::LockedTrack(kind, index));
                         }
@@ -1170,6 +1173,9 @@ fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32
     }
     if before.tracks.overlays.is_locked && before.overlays != after.overlays {
         return Some((TrackKind::Overlays, 0));
+    }
+    if before.tracks.effects.is_locked && before.effects != after.effects {
+        return Some((TrackKind::Effects, 0));
     }
     for index in 0..MAX_TRACKS {
         let title_at = |title: &&Title| title.track == index;

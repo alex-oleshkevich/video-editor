@@ -123,7 +123,8 @@ fn cut_own_sounds(project: &Project, video: &mut Video, cuts: &Cuts) {
 }
 
 /// Takes the ranges out of the video. Clips are trimmed or split, captions lose the words that are
-/// gone, and everything else stays on the picture it starts on with its own length.
+/// gone, effect layers stay on the same pictures, and everything else stays on the picture it starts
+/// on with its own length.
 pub(crate) fn cut_ranges(
     project: &Project,
     video: &mut Video,
@@ -150,6 +151,9 @@ pub(crate) fn cut_ranges(
     video
         .music
         .retain(|music| !cuts.removes(music.start, music.duration));
+    video
+        .effects
+        .retain(|layer| !cuts.removes(layer.start, layer.duration));
 
     for overlay in &mut video.overlays {
         overlay.start = cuts.map(overlay.start);
@@ -160,6 +164,14 @@ pub(crate) fn cut_ranges(
     }
     for music in &mut video.music {
         music.start = cuts.map(music.start);
+    }
+    for layer in &mut video.effects {
+        let start = cuts.map(layer.start);
+        for point in &mut layer.keyframes {
+            point.at = cuts.map(layer.start + point.at) - start;
+        }
+        layer.duration = cuts.map(layer.end()) - start;
+        layer.start = start;
     }
     // Two items of one track must not lie on each other after they move closer.
     let titles: Vec<(u32, i64)> = video.titles.iter().map(|t| (t.track, t.start)).collect();
