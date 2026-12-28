@@ -1,13 +1,14 @@
 use editor_agent::{ApiError, ApiKey, KeyError, delete_key, read_key, save_key};
 use gpui::{
-    AppContext, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render,
+    AppContext, Context, Div, Entity, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::account;
 use crate::language::tr;
-use crate::parts::{field, icon, quiet_button};
+use crate::parts::{field_ring, icon, primary_button};
+use crate::settings::agents::{gray_button, inset};
 use crate::theme;
 
 // Stands for a saved key: the key itself is never read back into the window.
@@ -118,6 +119,24 @@ impl KeyField {
         .detach();
     }
 
+    /// What the row of the built-in agent says about its key.
+    pub fn summary(&self) -> &'static str {
+        match self.state {
+            KeyState::Reading => tr("Looking for the key…", "Ищу ключ…"),
+            KeyState::Missing | KeyState::NotAKey => {
+                tr("Needs an OpenRouter key", "Нужен ключ OpenRouter")
+            }
+            KeyState::Saved => tr(
+                "Paid from your OpenRouter account",
+                "Оплата с вашего счёта OpenRouter",
+            ),
+            KeyState::Refused => tr("OpenRouter refused the key", "OpenRouter не принял ключ"),
+            KeyState::NoKeychain | KeyState::Failed => {
+                tr("The keychain does not work", "Связка ключей не работает")
+            }
+        }
+    }
+
     fn note(&self) -> Div {
         let (is_problem, text) = match self.state {
             KeyState::Reading => (false, tr("Looking for the key…", "Ищу ключ…")),
@@ -138,8 +157,8 @@ impl KeyField {
             KeyState::NoKeychain => (
                 true,
                 tr(
-                    "No keychain is available on this computer, so the key cannot be saved",
-                    "На этом компьютере нет связки ключей, поэтому ключ сохранить нельзя",
+                    "No keychain is available to save the key. Choose another agent above",
+                    "Нет связки ключей для сохранения ключа. Выберите другого агента выше",
                 ),
             ),
             KeyState::Failed => (
@@ -159,8 +178,7 @@ impl KeyField {
         };
 
         div()
-            .flex_1()
-            .min_w_0()
+            .mt(px(8.0))
             .flex()
             .gap(px(8.0))
             .text_size(px(12.0))
@@ -174,47 +192,39 @@ impl KeyField {
 impl Render for KeyField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_typed = !self.input.read(cx).value().is_empty();
-        let save = has_typed.then(|| {
-            quiet_button("save-key", tr("Save", "Сохранить"))
+        let has_key = matches!(self.state, KeyState::Saved | KeyState::Refused);
+        let save = (has_typed || !has_key).then(|| {
+            primary_button("save-key", tr("Save", "Сохранить"))
                 .on_click(cx.listener(|view, _, window, cx| view.save(window, cx)))
         });
-        let has_key = matches!(self.state, KeyState::Saved | KeyState::Refused);
         let remove = (has_key && !has_typed).then(|| {
-            quiet_button("remove-key", tr("Remove the key", "Удалить ключ"))
+            gray_button("remove-key", tr("Remove the key", "Удалить ключ"))
                 .on_click(cx.listener(|view, _, window, cx| view.apply(Change::Remove, window, cx)))
         });
         let title = tr("OpenRouter key", "Ключ OpenRouter");
 
         div()
-            .mt(px(32.0))
+            .child(div().mb(px(8.0)).line_height(px(18.0)).child(title))
             .child(
                 div()
-                    .mb(px(8.0))
-                    .h(px(32.0))
                     .flex()
                     .items_center()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                field().child(
-                    Input::new(&self.input)
-                        .appearance(false)
-                        .px_0()
-                        .disabled(self.state == KeyState::NoKeychain)
-                        .aria_label(title),
-                ),
-            )
-            .child(
-                div()
-                    .min_h(px(32.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(16.0))
-                    .child(self.note())
+                    .gap(px(12.0))
+                    .child(
+                        inset()
+                            .child(
+                                Input::new(&self.input)
+                                    .appearance(false)
+                                    .px_0()
+                                    .disabled(self.state == KeyState::NoKeychain)
+                                    .aria_label(title),
+                            )
+                            .relative()
+                            .child(field_ring(&self.input, 8.0)),
+                    )
                     .children(save)
                     .children(remove),
             )
+            .child(self.note())
     }
 }

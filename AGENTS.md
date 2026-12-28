@@ -3,11 +3,12 @@
 A desktop video editor for social media (Reels, TikTok, Stories, Shorts) with an AI agent in a side
 panel. The agent sees the footage, edits the timeline, generates clips and keeps to a budget. The
 desktop app is Rust with GPUI for macOS, Linux and Windows. The Android app is a separate native
-Kotlin app. The two share the project file format and the shader sources, not UI or app code.
+app on Kotlin Multiplatform. The two share the project file format, the shader sources and the Rust code for picture, text, sound and speech (Android calls it through JNI), not UI or app code.
 
 **Status: most of the first version of the desktop app works** (editing, text, captions from speech,
 overlays, music, effects, history, export, the library, the built-in agent and outside agents over ACP,
-paid generation with budgets); Android has no code yet. `docs/` is the spec: `docs/features.md` and
+paid generation with budgets); Android opens a desktop project
+and plays it without sound, without editing yet. `docs/` is the spec: `docs/features.md` and
 `docs/editor-features.md` say what it does, `docs/use-cases.md` for whom, `docs/agents.md` how the
 agent works, `docs/stack.md` what it is built with. When the
 code and the spec disagree, stop and ask.

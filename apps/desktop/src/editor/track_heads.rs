@@ -10,7 +10,7 @@ use gpui_component::tooltip::Tooltip;
 
 use super::timeline::{Row, TimelineView};
 use crate::language::tr;
-use crate::parts::{SlidePhase, Slider, button, icon};
+use crate::parts::{SlidePhase, Slider, button, field_ring, icon};
 use crate::session::Session;
 use crate::theme;
 
@@ -29,17 +29,27 @@ pub fn track_name(video: &Video, kind: TrackKind, track: u32) -> SharedString {
     if !name.is_empty() {
         return name.into();
     }
+    // A detached sound or a recorded voice is no music.
+    let mut sounds = video
+        .music
+        .iter()
+        .filter(|music| music.track == track)
+        .peekable();
+    let is_voice = sounds.peek().is_some() && sounds.all(|music| music.is_voice);
     match kind {
         TrackKind::Main => tr("Video", "Видео").into(),
         TrackKind::Overlays => tr("Overlay", "Наложение").into(),
         TrackKind::Captions => tr("Captions", "Субтитры").into(),
+        TrackKind::Effects => tr("Effects", "Эффекты").into(),
         TrackKind::Text => format!("{} {}", tr("Text", "Текст"), track + 1).into(),
+        TrackKind::Music if is_voice && track == 0 => tr("Voice", "Голос").into(),
+        TrackKind::Music if is_voice => format!("{} {}", tr("Voice", "Голос"), track + 1).into(),
         TrackKind::Music if track == 0 => tr("Music", "Музыка").into(),
         TrackKind::Music => format!("{} {}", tr("Sound", "Звук"), track + 1).into(),
     }
 }
 
-fn set_track(
+pub(super) fn set_track(
     session: &Entity<Session>,
     (kind, index): (TrackKind, u32),
     change: impl FnOnce(&mut Track),
@@ -63,7 +73,12 @@ fn set_track(
     });
 }
 
-fn add_track(session: &Entity<Session>, kind: TrackKind, window: &mut Window, cx: &mut App) {
+pub(super) fn add_track(
+    session: &Entity<Session>,
+    kind: TrackKind,
+    window: &mut Window,
+    cx: &mut App,
+) {
     session.update(cx, |session, cx| {
         let operation = Operation::AddTrack {
             video_id: session.video_id(),
@@ -167,7 +182,13 @@ pub fn head(
             title.child(icon("lock", px(12.0), theme::text()))
         });
     let title = match renaming {
-        Some(input) => title.child(Input::new(input).appearance(false)),
+        Some(input) => title.child(
+            div()
+                .relative()
+                .flex_1()
+                .child(Input::new(input).appearance(false))
+                .child(field_ring(input, 4.0)),
+        ),
         None => title.child(div().min_w_0().truncate().child(name)),
     };
     let volume = (kind == TrackKind::Music).then(|| {

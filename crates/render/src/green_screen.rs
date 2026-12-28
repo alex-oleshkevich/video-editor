@@ -8,6 +8,10 @@ const SAMPLES_PER_SIDE: u32 = 256;
 /// How far green or blue must be above the other two channels to count as a screen.
 const SCREEN_LEAD: f32 = 0.15;
 const SCREEN_SHARE: f32 = 0.5;
+/// Flat footage and a screen in poor light lead by far less. Such a color is used as the key
+/// when too little of the border leads strongly.
+const WEAK_LEAD: f32 = 0.02;
+const ENOUGH_STRONG_SHARE: f32 = 0.1;
 const PURE_GREEN: [f32; 3] = [0.0, 0.69, 0.25];
 
 /// The color of a green or blue screen, measured on a picture.
@@ -20,8 +24,9 @@ pub struct ScreenColor {
 
 /// Looks at the border for the dominant green or blue tone. Without one it is pure green.
 pub fn screen_color(frame: &VideoFrame) -> ScreenColor {
-    // Sum of the colors and their number, for green and for blue.
-    let mut found = [([0.0; 3], 0_u32); 2];
+    // Sum of the colors and their number, for green and for blue, first strong then weak.
+    let mut strong = [([0.0; 3], 0_u32); 2];
+    let mut weak = strong;
     let mut samples = 0;
     let band = |side: u32| (side / BORDER_PART).max(1);
     let (band_x, band_y) = (band(frame.width), band(frame.height));
@@ -40,30 +45,36 @@ pub fn screen_color(frame: &VideoFrame) -> ScreenColor {
             samples += 1;
 
             let [red, green, blue] = color;
-            let class = if green - red.max(blue) > SCREEN_LEAD {
-                0
-            } else if blue - red.max(green) > SCREEN_LEAD {
-                1
-            } else {
-                continue;
-            };
-            let (sum, count) = &mut found[class];
-            for (total, value) in sum.iter_mut().zip(color) {
-                *total += value;
+            let leads = [green - red.max(blue), blue - red.max(green)];
+            for (found, least) in [(&mut strong, SCREEN_LEAD), (&mut weak, WEAK_LEAD)] {
+                if let Some(class) = leads.iter().position(|&lead| lead > least) {
+                    let (sum, count) = &mut found[class];
+                    for (total, value) in sum.iter_mut().zip(color) {
+                        *total += value;
+                    }
+                    *count += 1;
+                }
             }
-            *count += 1;
         }
     }
 
-    let (sum, count) = if found[0].1 >= found[1].1 {
-        found[0]
-    } else {
-        found[1]
+    let larger = |found: [([f32; 3], u32); 2]| {
+        if found[0].1 >= found[1].1 {
+            found[0]
+        } else {
+            found[1]
+        }
     };
-    let key = if count == 0 {
+    let (sum, count) = larger(strong);
+    let (used_sum, used_count) = if count as f32 > samples as f32 * ENOUGH_STRONG_SHARE {
+        (sum, count)
+    } else {
+        larger(weak)
+    };
+    let key = if used_count == 0 {
         PURE_GREEN
     } else {
-        sum.map(|total| total / count as f32)
+        used_sum.map(|total| total / used_count as f32)
     };
 
     ScreenColor {

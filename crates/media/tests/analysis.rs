@@ -2,7 +2,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use editor_core::{MediaId, TimeBase};
 use editor_media::{
@@ -236,6 +236,9 @@ fn a_model_is_checked_before_it_is_kept() {
 fn speech_gives_words_with_times() {
     let variable = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
     let speech = SpeechOptions {
+        cache_folder: None,
+        on_piece: None,
+        is_background: false,
         model: variable("EDITOR_SPEECH_MODEL"),
         language: None,
     };
@@ -279,6 +282,67 @@ fn speech_gives_words_with_times() {
             .windows(2)
             .all(|pair| pair[0].start <= pair[1].start)
     );
+}
+
+// GIVEN a recording with speech and an installed Whisper model
+// WHEN recognition is interrupted after a piece and resumed, then a cache file is damaged
+// THEN both retries produce the same transcript as one uninterrupted run
+#[test]
+#[ignore = "needs EDITOR_SPEECH_MODEL and EDITOR_SPEECH_SAMPLE"]
+fn speech_cache_resumes_and_replaces_damaged_pieces() {
+    let variable = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let dir = TempDir::new("speech-cache");
+    let path = variable("EDITOR_SPEECH_SAMPLE");
+    let cancel = AtomicBool::new(false);
+    let stop_after_piece = |_, words: Vec<Word>| {
+        if !words.is_empty() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let mut speech = SpeechOptions {
+        model: variable("EDITOR_SPEECH_MODEL"),
+        language: None,
+        cache_folder: None,
+        on_piece: None,
+        is_background: false,
+    };
+    let run = |options: &SpeechOptions<'_>, cancel: &AtomicBool| {
+        analyze(&path, Some(options), cancel, &mut |_| {})
+    };
+    let expected = run(&speech, &cancel).expect("analysis").transcript;
+
+    speech.cache_folder = Some(dir.0.clone());
+    speech.on_piece = Some(&stop_after_piece);
+    speech.is_background = true;
+    assert!(run(&speech, &cancel).is_err());
+    let piece = fs::read_dir(&dir.0)
+        .expect("cache")
+        .next()
+        .expect("saved piece")
+        .expect("entry")
+        .path();
+    let saved = fs::read(&piece).expect("read piece");
+    let marked = [b" ", saved.as_slice()].concat();
+    fs::write(&piece, &marked).expect("mark saved piece");
+
+    speech.on_piece = None;
+    speech.is_background = false;
+    cancel.store(false, Ordering::Relaxed);
+    let resumed = run(&speech, &cancel).expect("resumed analysis").transcript;
+    let expected = serde_json::to_value(expected).expect("serialize transcript");
+    assert!(
+        serde_json::to_value(resumed).expect("serialize transcript") == expected,
+        "resumed transcript differs"
+    );
+    assert!(fs::read(&piece).expect("reused piece") == marked);
+
+    fs::write(&piece, b"broken").expect("damage piece");
+    let repaired = run(&speech, &cancel).expect("repaired analysis").transcript;
+    assert!(
+        serde_json::to_value(repaired).expect("serialize transcript") == expected,
+        "repaired transcript differs"
+    );
+    assert!(fs::read(&piece).expect("replaced piece") == saved);
 }
 
 // An analysis file from a foreign project is checked like the project file.

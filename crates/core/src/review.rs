@@ -1,0 +1,274 @@
+use std::collections::HashSet;
+
+use crate::platform::{Platform, PlatformRules, PlatformTable};
+use crate::project::{CaptionId, TitleId, TrackKind, Video};
+
+const SLOW_START_MICROS: i64 = 1_500_000;
+const STILL_START_MICROS: i64 = 5_000_000;
+const MAX_CHARS_PER_SECOND: i64 = 20;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+// Platforms play near -14 LUFS: they turn a louder video down but do not lift a quiet one.
+const QUIET_LUFS: f64 = -19.0;
+const LOUD_LUFS: f64 = -9.0;
+const MAX_FAST_CAPTIONS: usize = 10;
+
+/// What only the app can measure: it takes the fonts, the sound and the stored speech.
+#[derive(Clone, Debug, Default)]
+pub struct Measured {
+    /// The frame of the video where the first word is said.
+    pub first_word: Option<i64>,
+    /// The first frame of an audible clip with no transcript.
+    pub unknown_speech_at: Option<i64>,
+    pub texts: Vec<ShownText>,
+    /// Integrated loudness of the mix in LUFS; `None` for silence or a video without sound.
+    pub loudness: Option<f64>,
+}
+
+/// The box of a text in pixels of the video.
+#[derive(Clone, Copy, Debug)]
+pub struct ShownText {
+    pub id: ReviewText,
+    /// The first frame it is shown.
+    pub at: i64,
+    pub left: i64,
+    pub top: i64,
+    pub right: i64,
+    pub bottom: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReviewText {
+    Title(TitleId),
+    Caption(CaptionId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    /// The frame of the video the problem is seen at.
+    pub at: i64,
+    pub problem: Problem,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    GeneratedMedia,
+    /// Nothing is said or written before `until`.
+    SlowStart {
+        until: i64,
+        speech_unknown: bool,
+    },
+    /// Nothing is said or written at all, and the first shot lasts until `until`.
+    StillStart {
+        until: i64,
+        speech_unknown: bool,
+    },
+    TitleCovered {
+        title_id: TitleId,
+        platforms: Vec<(Platform, PlatformRules)>,
+    },
+    CaptionsCovered {
+        caption_id: CaptionId,
+        platforms: Vec<(Platform, PlatformRules)>,
+    },
+    /// A text stands where the platform's viewers get a poll or a link.
+    StickerPlaceTaken {
+        text: ReviewText,
+        platforms: Vec<(Platform, PlatformRules)>,
+    },
+    FastCaption {
+        caption_id: CaptionId,
+        chars_per_second: i64,
+    },
+    Quiet {
+        lufs: f64,
+    },
+    Loud {
+        lufs: f64,
+    },
+    TooLong {
+        platforms: Vec<(Platform, PlatformRules)>,
+    },
+}
+
+/// The platforms a video is checked for: its own one, else every one; none for a wide frame.
+fn review_platforms(video: &Video, table: &PlatformTable) -> Vec<(Platform, PlatformRules)> {
+    if video.is_wide() {
+        return Vec::new();
+    }
+    let all = video
+        .platform
+        .map_or(Platform::ALL.to_vec(), |own| vec![own]);
+
+    all.into_iter()
+        .map(|platform| (platform, table.rules(platform)))
+        .collect()
+}
+
+/// What would make the person redo the video, in the order of the timeline. Changes nothing.
+pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<Finding> {
+    let rate = video.frame_rate;
+    let platforms = review_platforms(video, table);
+    let mut findings = Vec::new();
+
+    let titles = video
+        .titles
+        .iter()
+        .filter(|title| !video.tracks.get(TrackKind::Text, title.track).is_hidden);
+    let first_sign = titles
+        .map(|title| title.start)
+        .chain(
+            video
+                .overlays
+                .iter()
+                .filter(|_| !video.tracks.overlays.is_hidden)
+                .map(|overlay| overlay.start),
+        )
+        .chain(
+            video
+                .captions
+                .first()
+                .filter(|_| !video.tracks.captions.is_hidden)
+                .map(|caption| caption.start),
+        )
+        .chain(measured.first_word)
+        .min();
+    match first_sign {
+        Some(until) if until > rate.micros_to_frames(SLOW_START_MICROS) => findings.push(Finding {
+            at: 0,
+            problem: Problem::SlowStart {
+                until,
+                speech_unknown: measured.unknown_speech_at.is_some_and(|at| at < until),
+            },
+        }),
+        None => {
+            let first_shot = video.clips.first().map_or(0, |clip| clip.duration);
+            if first_shot > rate.micros_to_frames(STILL_START_MICROS) {
+                findings.push(Finding {
+                    at: 0,
+                    problem: Problem::StillStart {
+                        until: first_shot,
+                        speech_unknown: measured
+                            .unknown_speech_at
+                            .is_some_and(|at| at < first_shot),
+                    },
+                });
+            }
+        }
+        Some(_) => {}
+    }
+
+    let mut in_place = HashSet::new();
+    for text in &measured.texts {
+        let taken: Vec<_> = platforms
+            .iter()
+            .filter(|_| video.height > video.width)
+            .filter(|(_, rules)| is_in_sticker_place(text, rules, video))
+            .copied()
+            .collect();
+        if !taken.is_empty() && in_place.insert(text.id) {
+            findings.push(Finding {
+                at: text.at,
+                problem: Problem::StickerPlaceTaken {
+                    text: text.id,
+                    platforms: taken,
+                },
+            });
+        }
+    }
+
+    let mut reported = HashSet::new();
+    for text in &measured.texts {
+        let covering: Vec<_> = platforms
+            .iter()
+            .filter(|_| video.has_platform_buttons())
+            .filter(|(_, rules)| is_covered(text, rules, video))
+            .copied()
+            .collect();
+        if covering.is_empty() || !reported.insert(text.id) {
+            continue;
+        }
+        let problem = match text.id {
+            ReviewText::Title(title_id) => Problem::TitleCovered {
+                title_id,
+                platforms: covering,
+            },
+            ReviewText::Caption(caption_id) => Problem::CaptionsCovered {
+                caption_id,
+                platforms: covering,
+            },
+        };
+        findings.push(Finding {
+            at: text.at,
+            problem,
+        });
+    }
+
+    let fast = video.captions.iter().filter_map(|caption| {
+        let characters = caption.text.chars().count() as i64;
+        let micros = rate.frames_to_micros(caption.duration).max(1);
+        let chars_per_second = characters * MICROS_PER_SECOND / micros;
+
+        (chars_per_second > MAX_CHARS_PER_SECOND).then_some(Finding {
+            at: caption.start,
+            problem: Problem::FastCaption {
+                caption_id: caption.caption_id,
+                chars_per_second,
+            },
+        })
+    });
+    if !video.tracks.captions.is_hidden {
+        findings.extend(fast.take(MAX_FAST_CAPTIONS));
+    }
+
+    if let Some(lufs) = measured.loudness {
+        let problem = if lufs < QUIET_LUFS {
+            Some(Problem::Quiet { lufs })
+        } else if lufs > LOUD_LUFS {
+            Some(Problem::Loud { lufs })
+        } else {
+            None
+        };
+        findings.extend(problem.map(|problem| Finding { at: 0, problem }));
+    }
+
+    let longest = |rules: &PlatformRules| {
+        rate.micros_to_frames(i64::from(rules.max_seconds) * MICROS_PER_SECOND)
+    };
+    let too_long: Vec<_> = platforms
+        .iter()
+        .filter(|(_, rules)| video.duration() > longest(rules))
+        .copied()
+        .collect();
+    if let Some(at) = too_long.iter().map(|(_, rules)| longest(rules)).min() {
+        findings.push(Finding {
+            at,
+            problem: Problem::TooLong {
+                platforms: too_long,
+            },
+        });
+    }
+
+    findings.sort_by_key(|finding| finding.at);
+    findings
+}
+
+fn is_covered(text: &ShownText, rules: &PlatformRules, video: &Video) -> bool {
+    let (width, height) = (i64::from(video.width), i64::from(video.height));
+    let share = |side: i64, percent: u32| side * i64::from(percent) / 100;
+    // The column of buttons on the right takes the lower half only.
+    let is_by_buttons =
+        text.bottom > height / 2 && text.right > width - share(width, rules.right_percent);
+
+    text.top < share(height, rules.top_percent)
+        || text.bottom > height - share(height, rules.bottom_percent)
+        || text.left < share(width, rules.left_percent)
+        || is_by_buttons
+}
+
+fn is_in_sticker_place(text: &ShownText, rules: &PlatformRules, video: &Video) -> bool {
+    let height = i64::from(video.height);
+
+    rules.sticker_place.is_some_and(|(from, to)| {
+        text.top < height * i64::from(to) / 100 && text.bottom > height * i64::from(from) / 100
+    })
+}

@@ -33,6 +33,7 @@ const SAMPLE_SOUND_SECONDS: u32 = 10;
 
 /// US dollars as millionths of a millionth: a token costs less than a micro-dollar.
 type Pico = u64;
+const MAX_PRICE_AGE: u64 = 24 * 60 * 60;
 
 /// Reads a non-negative decimal as `value * 10^digits`, rounded up. No float is involved.
 pub(crate) fn scaled(text: &str, digits: u32) -> Option<u64> {
@@ -145,6 +146,8 @@ pub enum Price {
     Tokens {
         input: Pico,
         output: Pico,
+        #[serde(default)]
+        request: Pico,
         /// From this many input tokens on, the two prices are these.
         long: Vec<(u64, Pico, Pico)>,
     },
@@ -152,7 +155,8 @@ pub enum Price {
     AudioSecond(Pico),
     Image {
         each: Pico,
-        input_each: Pico,
+        #[serde(default, rename = "reference_each")]
+        input_each: Option<Pico>,
         prompt: Pico,
     },
     Video(Vec<(String, Pico)>),
@@ -194,9 +198,18 @@ pub struct Model {
     pub resolutions: Vec<String>,
     pub tasks: Vec<String>,
     pub required_inputs: Vec<String>,
+    /// Which frames of a new video it can be given: `first_frame`, `last_frame`.
+    #[serde(default)]
+    pub frame_images: Vec<String>,
 }
 
 impl Model {
+    pub fn accepts_frames(&self, has_first: bool, has_last: bool) -> bool {
+        let takes = |frame: &str| self.frame_images.iter().any(|taken| taken == frame);
+
+        (!has_first || takes("first_frame")) && (!has_last || takes("last_frame"))
+    }
+
     pub fn does(&self, work: Work) -> bool {
         let takes = |name: &str| self.inputs.iter().any(|input| input == name);
         let gives = |name: &str| self.outputs.iter().any(|output| output == name);
@@ -235,13 +248,14 @@ impl Model {
     }
 
     // Also for a length the model does not list: the picker compares all models on one.
-    fn price_of(&self, usage: Usage) -> Option<i64> {
+    pub fn price_of(&self, usage: Usage) -> Option<i64> {
         let times = |count: u64, price: Pico| u128::from(count) * u128::from(price);
         let pico = match (&self.price, usage) {
             (
                 Price::Tokens {
                     input,
                     output,
+                    request,
                     long,
                 },
                 Usage::Tokens {
@@ -255,7 +269,7 @@ impl Model {
                     .fold((*input, *output), |(input, output), (_, more, most)| {
                         (input.max(*more), output.max(*most))
                     });
-                times(input_tokens, input) + times(output_tokens, output)
+                times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),
             (Price::AudioSecond(second), Usage::Sound { seconds }) => {
@@ -268,7 +282,14 @@ impl Model {
                     prompt,
                 },
                 Usage::Images { inputs },
-            ) => u128::from(*each) + times(inputs.into(), *input_each) + u128::from(*prompt),
+            ) => {
+                let input = if inputs == 0 {
+                    0
+                } else {
+                    times(inputs.into(), (*input_each)?)
+                };
+                u128::from(*each) + input + u128::from(*prompt)
+            }
             (
                 Price::Video(skus),
                 Usage::Video {
@@ -323,14 +344,20 @@ fn video_pico(
             .or_else(|| of_kind().map(|(_, price)| u128::from(*price)).max())
     };
     let is_tokens = |name: &str| name.contains("tokens");
-    let is_image = |name: &str| name.contains("image");
+    let is_image = |name: &str| {
+        name.starts_with("input_image")
+            || matches!(
+                name,
+                "cents_per_image_input" | "reference_input_images" | "reference_images"
+            )
+    };
     let is_input_video =
         |name: &str| name.contains("input_video") || name.contains("video_input_seconds");
     let is_minimum = |name: &str| name.starts_with("minimum");
     let is_second = |name: &str| {
         name.contains("second")
             && !name.contains("megapixel")
-            && !is_image(name)
+            && !name.contains("image")
             && !is_input_video(name)
             && !is_tokens(name)
     };
@@ -349,9 +376,17 @@ fn video_pico(
             dearest(&is_tokens)? * tokens
         }
     };
-    let total = output
-        + dearest(&is_input_video).unwrap_or(0) * u128::from(input_video_seconds)
-        + dearest(&is_image).unwrap_or(0) * u128::from(input_images);
+    let input_video = if input_video_seconds > 0 {
+        dearest(&is_input_video)? * u128::from(input_video_seconds)
+    } else {
+        0
+    };
+    let input_image = if input_images == 0 {
+        0
+    } else {
+        dearest(&is_image)? * u128::from(input_images)
+    };
+    let total = output + input_video + input_image;
 
     Some(total.max(dearest(&is_minimum).unwrap_or(0)))
 }
@@ -364,6 +399,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub fn prices_are_fresh(fetched_at: u64) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        now.checked_sub(fetched_at)
+            .is_some_and(|age| age < MAX_PRICE_AGE)
+    }
+
     /// The models for one kind of work, for the picker of the settings.
     pub fn for_work(&self, work: Work) -> impl Iterator<Item = &Model> {
         self.models
@@ -512,6 +555,7 @@ struct ListedVideo {
     supported_resolutions: Option<Vec<String>>,
     supported_tasks: Option<Vec<String>>,
     required_input_modalities: Option<Vec<String>>,
+    supported_frame_images: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -538,7 +582,7 @@ struct Billable {
 
 fn image_price(listed: &Endpoints) -> Price {
     let mut each = None;
-    let mut input_each = 0;
+    let mut input_each = None;
     let mut prompt = 0;
     for price in listed.endpoints.iter().flat_map(|e| &e.pricing) {
         let Some(cost) = scaled(price.cost_usd.get(), PICO_DIGITS) else {
@@ -554,7 +598,8 @@ fn image_price(listed: &Endpoints) -> Price {
         match price.billable.as_str() {
             "output_image" => each = each.max(Some(whole)),
             "input_text" => prompt = prompt.max(cost.saturating_mul(MAX_IMAGE_PROMPT_TOKENS)),
-            _ => input_each = input_each.max(whole),
+            "input_image" => input_each = input_each.max(Some(whole)),
+            _ => {}
         }
     }
 
@@ -586,13 +631,12 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
         None => 0,
     };
 
-    // Only a song is priced by the request; a fee on top of tokens is not counted here.
-    if request > 0 {
-        return gives("audio").then_some(Price::Song(request));
+    if gives("audio") && request > 0 {
+        return (input == 0 && output == 0).then_some(Price::Song(request));
     }
     // A sound model bills the seconds it makes; a voice model bills the text.
     if gives("speech") && input == 0 && output > 0 {
-        return Some(Price::AudioSecond(output));
+        return (request == 0).then_some(Price::AudioSecond(output));
     }
     if !gives("text") {
         return None;
@@ -620,6 +664,7 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
     Some(Price::Tokens {
         input,
         output,
+        request,
         long,
     })
 }
@@ -657,6 +702,7 @@ fn model(
         resolutions: of_video(|video| &video.supported_resolutions),
         tasks: of_video(|video| &video.supported_tasks),
         required_inputs: of_video(|video| &video.required_input_modalities),
+        frame_images: of_video(|video| &video.supported_frame_images),
         durations: video
             .and_then(|video| video.supported_durations.as_ref())
             .into_iter()

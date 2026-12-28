@@ -7,11 +7,13 @@ use gpui::{
 
 use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
-use crate::creation::{Change, Job, Jobs, State, version_clip};
+use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::tr;
 use crate::parts::{button, icon, quiet_button};
 use crate::session::Session;
 use crate::theme;
+
+const MICRO_DOLLARS_PER_DOLLAR: i64 = 1_000_000;
 
 /// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
 pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
@@ -25,10 +27,18 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
     let (text, actions) = match &job.state {
         State::Ask {
             estimate_micro_dollars,
+            new_model,
         } => {
             let price = price_up(*estimate_micro_dollars);
+            let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
+            if let Some(model) = new_model {
+                text = format!(
+                    "{} {model}\n{text}",
+                    tr("Another model now:", "Теперь другая модель:")
+                );
+            }
             (
-                format!("{} {price}", tr("This costs up to", "Это стоит до")),
+                text,
                 vec![
                     act(
                         "job-allow",
@@ -43,6 +53,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             scope,
             left_micro_dollars,
             estimate_micro_dollars,
+            ..
         } => {
             let budget = match scope {
                 Scope::Task => tr("the task budget", "в бюджете задачи"),
@@ -75,6 +86,17 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             }
             (text, actions)
         }
+        State::CostIncreased { cost, .. } => (
+            cost_increased(*cost),
+            vec![
+                act(
+                    "accept-cost",
+                    tr("Continue", "Продолжить").into(),
+                    Jobs::raise_limit,
+                ),
+                act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
+            ],
+        ),
         _ => return None,
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
@@ -82,9 +104,20 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
     Some(card(
         "warning",
         job.order.prompt.clone(),
-        format!("{text}. {waits}"),
+        format!("{}. {waits}", text.trim_end_matches('.')),
         actions,
     ))
+}
+
+pub fn cost_increased(cost: i64) -> String {
+    format!(
+        "{} {}.",
+        tr(
+            "A charge exceeded the estimate and came to",
+            "Списание превысило оценку и составило"
+        ),
+        dollars(cost)
+    )
 }
 
 pub fn card(mark: &'static str, title: String, text: String, actions: Vec<Stateful<Div>>) -> Div {
@@ -111,12 +144,53 @@ pub fn card(mark: &'static str, title: String, text: String, actions: Vec<Statef
         .child(div().flex().flex_wrap().gap(px(8.0)).children(actions))
 }
 
-pub fn act_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    let label: SharedString = label.into();
+pub fn unanswered_payment(cx: &App) -> Option<Div> {
+    let jobs = crate::creation::jobs(cx);
+    let state = jobs.read(cx);
+    let (call_id, estimate) = state.unanswered.clone()?;
+    let title = crate::language::tr("OpenRouter cost unknown", "Цена OpenRouter неизвестна");
+    let text = if state.payment_claimed {
+        tr(
+            "The provider is being asked for the cost. Try again shortly.",
+            "Запрашиваем стоимость у поставщика. Попробуйте чуть позже.",
+        )
+    } else if state.unanswered_failed {
+        crate::language::tr(
+            "The budget could not be updated. Try again.",
+            "Не удалось обновить бюджет. Попробуйте ещё раз.",
+        )
+    } else {
+        crate::language::tr(
+            "Spending is paused. Count the full estimate in the budget to continue.",
+            "Расходы приостановлены. Учтите полную оценку в бюджете, чтобы продолжить.",
+        )
+    };
+    let amount = format!(
+        "${}.{:06}",
+        estimate / MICRO_DOLLARS_PER_DOLLAR,
+        estimate % MICRO_DOLLARS_PER_DOLLAR,
+    );
+    let label = format!("{} {amount}", crate::language::tr("Count", "Учесть"));
+    Some(card(
+        "warning",
+        title.into(),
+        text.into(),
+        vec![
+            act_button("count-unanswered-payment", label).on_click(move |_, _, cx| {
+                jobs.update(cx, |jobs, cx| jobs.count_payment(call_id.clone(), cx));
+            }),
+        ],
+    ))
+}
 
-    quiet_button(id, label.clone())
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(label)
+pub fn act_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    quiet_button(id, label)
+        .mx_0()
+        .px(px(8.0))
+        .bg(theme::track())
+        .border_1()
+        .border_color(theme::line())
+        .whitespace_nowrap()
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
@@ -127,12 +201,18 @@ pub fn muted(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-pub fn aside_note(prompt: &str) -> Div {
-    let text = tr(
-        "The clip changed while this was made, so it was not replaced. The result is kept with \
-         the media",
-        "Пока создавалось, клип изменили, поэтому он не заменён. Результат добавлен в медиа",
-    );
+pub fn aside_note(prompt: &str, aside: Aside) -> Div {
+    let text = match aside {
+        Aside::ClipChanged => tr(
+            "The clip changed while this was made, so it was not replaced. The result is kept with \
+             the media",
+            "Пока создавалось, клип изменили, поэтому он не заменён. Результат добавлен в медиа",
+        ),
+        Aside::AdviceOnly => tr(
+            "“Advice only” is on, so the video was not changed. The result is kept with the media",
+            "Включено «Только советует», поэтому ролик не изменён. Результат добавлен в медиа",
+        ),
+    };
     card("warning", prompt.to_owned(), text.into(), Vec::new())
 }
 

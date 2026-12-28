@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 
 use ulid::Ulid;
@@ -19,6 +19,7 @@ impl PartFile {
         part.push(format!(".{}.part", Ulid::generate()));
         let part = PathBuf::from(part);
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&part)?;
@@ -55,15 +56,24 @@ impl PartFile {
     }
 
     /// Gives the file its final name. It never replaces what is there.
-    pub fn publish(self) -> io::Result<()> {
+    pub fn publish(mut self) -> io::Result<()> {
         match fs::hard_link(&self.part, &self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-            // Some drives have no hard links.
-            Err(_) if fs::symlink_metadata(&self.path).is_err() => {
-                fs::rename(&self.part, &self.path)
+            // shortcut: drives without hard links show the file while copying, use atomic no-replace when supported.
+            Err(_) => {
+                self.file.rewind()?;
+                let mut target = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.path)?;
+                let copied = io::copy(&mut self.file, &mut target);
+                drop(target);
+                if copied.is_err() {
+                    let _ = fs::remove_file(&self.path);
+                }
+                copied.map(|_| ())
             }
-            Err(error) => Err(error),
         }
     }
 }

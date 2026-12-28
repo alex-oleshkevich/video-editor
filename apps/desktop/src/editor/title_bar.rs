@@ -1,24 +1,32 @@
 use std::f32::consts::TAU;
 
 use gpui::{
-    Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, canvas,
-    div, point, prelude::*, px,
+    Anchor, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    canvas, div, point, prelude::*, px,
 };
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::popover::Popover;
 
 use super::EditorView;
+use super::history_tab::HistoryTab;
 use crate::language::tr;
 use crate::parts::{
-    BUTTON_SIZE, button, icon, icon_button, is_news, primary_button, window_bar, window_bar_group,
+    BUTTON_SIZE, button, icon, icon_button, is_news, popover_surface, primary_button, window_bar,
+    window_bar_group,
 };
 use crate::session::{ExportSummary, Session};
 use crate::theme;
 
+const NAME_CLEARANCE: f32 = 880.0;
+const MIN_NAME_WIDTH: f32 = 120.0;
+const MAX_NAME_WIDTH: f32 = 420.0;
 const RING_RADIUS: f32 = 6.0;
 const RING_STEPS: u32 = 48;
 
 pub struct TitleBarView {
     session: Entity<Session>,
+    history: Entity<HistoryTab>,
     editor: WeakEntity<EditorView>,
     _session_changed: Subscription,
 }
@@ -32,6 +40,7 @@ impl TitleBarView {
         let mut shown = None;
 
         Self {
+            history: cx.new(|cx| HistoryTab::new(session.clone(), cx)),
             _session_changed: cx.observe(&session, move |_, session, cx| {
                 let session = session.read(cx);
                 let editor = session.editor();
@@ -63,6 +72,10 @@ impl TitleBarView {
                 .into_any_element(),
                 format!("{percent}\u{a0}%"),
             ),
+            ExportSummary::Done => (
+                icon("check", px(16.0), theme::text()).into_any_element(),
+                tr("Ready", "Готово").to_owned(),
+            ),
             ExportSummary::Failed => (
                 icon("warning", px(16.0), theme::text()).into_any_element(),
                 tr("Failed", "Не получилось").to_owned(),
@@ -77,10 +90,10 @@ impl TitleBarView {
         .h(px(32.0))
         .px(px(8.0))
         .gap(px(8.0))
-        .on_click(cx.listener(|bar, _, _, cx| {
+        .on_click(cx.listener(|bar, _, window, cx| {
             let _ = bar
                 .editor
-                .update(cx, |editor, cx| editor.toggle_export_queue(cx));
+                .update(cx, |editor, cx| editor.toggle_export_queue(window, cx));
         }))
         .child(picture)
         .child(text)
@@ -88,10 +101,13 @@ impl TitleBarView {
 }
 
 impl Render for TitleBarView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let name = SharedString::from(session.video().name.clone());
         let export_summary = session.export_summary();
+        // The frame controls sit in the middle of the bar, and a long name must end before them.
+        let name_width = f32::from(window.viewport_size().width) - NAME_CLEARANCE;
+        let name_width = (name_width / 2.0).clamp(MIN_NAME_WIDTH, MAX_NAME_WIDTH);
         let is_empty = session.video().clips.is_empty();
         let can_undo = session.editor().can_undo(session.video_id());
         let can_redo = session.editor().can_redo(session.video_id());
@@ -104,6 +120,25 @@ impl Render for TitleBarView {
         };
         let status =
             export_summary.map(|summary| self.export_status(summary, cx).into_any_element());
+        let history_view = self.history.clone();
+        let history_label = tr("History", "История");
+        let history = Popover::new("history-popover")
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .trigger(
+                Button::new("open-history")
+                    .ghost()
+                    .size(BUTTON_SIZE)
+                    .accessibility_label(history_label)
+                    .tooltip(history_label)
+                    .child(icon("history", px(20.0), theme::text())),
+            )
+            .content(move |_, _, _| {
+                popover_surface()
+                    .w(px(320.0))
+                    .p(px(8.0))
+                    .child(history_view.clone())
+            });
         let videos = button("videos", format!("{}: {name}", tr("Videos", "Видео")))
             .h(BUTTON_SIZE)
             .ml(px(-3.0))
@@ -116,7 +151,7 @@ impl Render for TitleBarView {
             }))
             .child(
                 div()
-                    .max_w(px(420.0))
+                    .max_w(px(name_width))
                     .truncate()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -171,6 +206,11 @@ impl Render for TitleBarView {
                                 .update(cx, |session, cx| session.redo(window, cx));
                         })),
                     )
+                    .child(history)
+                    .when(is_empty, |group| {
+                        let hint = tr("Add a clip", "Добавьте клип");
+                        group.child(div().ml(px(8.0)).text_color(theme::muted()).child(hint))
+                    })
                     .child(
                         primary_button("export", tr("Export", "Экспорт"))
                             .ml(px(12.0))

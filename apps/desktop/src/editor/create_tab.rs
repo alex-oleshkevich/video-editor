@@ -5,21 +5,23 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use editor_agent::Thoroughness;
-use editor_core::{MediaId, MediaKind};
+use editor_core::{MediaId, MediaKind, Operation, swap_clip};
 use editor_engine::clean_video_pictures;
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FocusHandle, Image, ImageFormat,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window,
-    canvas, div, img, prelude::*, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Image,
+    ImageFormat, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    WeakEntity, Window, canvas, div, img, prelude::*, px,
 };
+use gpui_component::WindowExt as _;
+use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 
 use super::EditorView;
 use super::chat::price_up;
 use super::created::{
-    act_button, aside_note, card, muted, question, show_clip, show_version, use_variant,
-    variant_picture,
+    act_button, aside_note, card, cost_increased, muted, question, show_clip, show_version,
+    use_variant, variant_picture,
 };
 use super::sound_panel::wave;
 use crate::account::KEY_CHANGES;
@@ -30,7 +32,8 @@ use crate::creation::{
 };
 use crate::language::tr;
 use crate::parts::{
-    Segmented, button, clock_text, icon, plain_button, primary_button, switch, wide_button,
+    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, switch,
+    wide_button,
 };
 use crate::playback::Listening;
 use crate::session::Session;
@@ -81,6 +84,9 @@ pub struct CreateTab {
     is_extension: bool,
     seconds: u32,
     fits_video: bool,
+    /// Off again after each order: the consent is for one change.
+    may_change_face: bool,
+    has_voice: bool,
     first_frame: Option<Frame>,
     last_frame: Option<Frame>,
     selected: Option<MediaId>,
@@ -94,6 +100,8 @@ pub struct CreateTab {
     focused: Option<MediaId>,
     /// The variant to scroll to in the next frame.
     reveal: Option<MediaId>,
+    reveal_job: Option<u64>,
+    newest_action: Option<u64>,
     newest: Option<MediaId>,
     /// When the person last typed here or scrolled.
     touched_at: Option<Instant>,
@@ -116,6 +124,11 @@ impl CreateTab {
         let jobs = creation::jobs(cx);
         let subscriptions = [
             cx.observe(&jobs, |tab, _, cx| {
+                let newest_action = tab.newest_action(cx);
+                if newest_action != tab.newest_action {
+                    tab.newest_action = newest_action;
+                    tab.reveal_job = newest_action;
+                }
                 let newest = tab.newest(cx);
                 if newest != tab.newest {
                     tab.newest = newest;
@@ -145,6 +158,8 @@ impl CreateTab {
             is_extension: false,
             seconds: WANTED_SECONDS[1],
             fits_video: true,
+            may_change_face: false,
+            has_voice: false,
             first_frame: None,
             last_frame: None,
             selected: None,
@@ -155,6 +170,8 @@ impl CreateTab {
             tile_focus: HashMap::new(),
             focused: None,
             reveal: None,
+            reveal_job: None,
+            newest_action: None,
             newest: None,
             touched_at: None,
             _subscriptions: subscriptions,
@@ -168,7 +185,10 @@ impl CreateTab {
     /// The key or the model list may have changed since the tab was last on screen.
     pub fn shown(&mut self, cx: &mut Context<Self>) {
         self.key_changes = KEY_CHANGES.load(Ordering::Relaxed);
-        self.jobs.update(cx, |jobs, cx| jobs.refresh(cx));
+        self.jobs.update(cx, |jobs, cx| {
+            jobs.refresh(cx);
+            jobs.refresh_payment(cx);
+        });
     }
 
     fn kind(&self) -> Kind {
@@ -255,8 +275,16 @@ impl CreateTab {
             .take(MAX_PROMPT_CHARS)
             .collect();
         let video_seconds = video.frame_rate.frames_to_micros(video.duration()) / MICROS_PER_SECOND;
-        if kind == Kind::Music && self.fits_video && video_seconds > 0 && !prompt.is_empty() {
-            prompt = format!("{prompt}. About {video_seconds} seconds long.");
+        if kind == Kind::Music && !prompt.is_empty() {
+            let voice = if self.has_voice {
+                "With vocals"
+            } else {
+                "Instrumental, no vocals"
+            };
+            prompt = format!("{}. {voice}.", prompt.trim_end_matches('.'));
+            if self.fits_video && video_seconds > 0 {
+                prompt = format!("{prompt} About {video_seconds} seconds long.");
+            }
         }
         let png = |frame: &Option<Frame>| frame.as_ref().map(|frame| frame.png.clone());
         let is_video = kind == Kind::Video;
@@ -279,7 +307,12 @@ impl CreateTab {
         }
     }
 
-    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn create(
+        &mut self,
+        quote: crate::creation::Quote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let order = self.order(cx);
         if self.is_change() && order.change.is_none() {
             return;
@@ -290,9 +323,56 @@ impl CreateTab {
             return;
         }
 
+        if self.is_change() && self.may_change_face {
+            self.ask_to_change_face(order, quote, window, cx);
+            return;
+        }
+        self.start(order, quote, cx);
+    }
+
+    fn start(&mut self, order: Order, quote: crate::creation::Quote, cx: &mut Context<Self>) {
         let session = self.session.clone();
         self.jobs.update(cx, |jobs, cx| {
-            jobs.start(order, &session, cx);
+            jobs.start(order, quote, &session, cx);
+        });
+    }
+
+    /// Nothing is cut or sent before the yes.
+    fn ask_to_change_face(
+        &mut self,
+        mut order: Order,
+        quote: crate::creation::Quote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(change) = &mut order.change {
+            change.allow_face_change(&order.prompt);
+        }
+
+        let tab = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (tab, order, quote) = (tab.clone(), order.clone(), quote.clone());
+            dialog
+                .confirm()
+                .centered()
+                .title(tr("Change a person's face?", "Изменить лицо человека?"))
+                .description(tr(
+                    "The clip goes to a paid model, and the face in the result can differ. Go on only if the person agreed to it.",
+                    "Клип уйдёт в платную модель, и лицо в результате может стать другим. Продолжайте, только если человек на это согласен.",
+                ))
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(tr("Change the face", "Изменить лицо"))
+                        .cancel_text(tr("Cancel", "Отмена")),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = tab.update(cx, |tab, cx| {
+                        tab.may_change_face = false;
+                        tab.start(order.clone(), quote.clone(), cx);
+                        cx.notify();
+                    });
+                    true
+                })
         });
     }
 
@@ -429,7 +509,9 @@ impl CreateTab {
                     .appearance(false)
                     .text_size(px(15.0))
                     .line_height(px(22.0)),
-            );
+            )
+            .relative()
+            .child(field_ring(&self.prompt, 12.0));
 
         let mut form = div()
             .flex()
@@ -459,10 +541,18 @@ impl CreateTab {
                         });
                     },
                 ))
-                .child(muted(tr(
-                    "Background, object or style, in your words. Faces and speech stay",
-                    "Фон, предмет или стиль своими словами. Лица и речь не меняются",
-                )));
+                .child(muted(if self.may_change_face {
+                    tr(
+                        "Your words may change the face. Speech stays",
+                        "Ваши слова могут изменить лицо. Речь не меняется",
+                    )
+                } else {
+                    tr(
+                        "Background, object or style, in your words. Faces and speech stay",
+                        "Фон, предмет или стиль своими словами. Лица и речь не меняются",
+                    )
+                }))
+                .child(self.face_row(cx));
         }
         let is_video = kind == Kind::Video && !self.is_change();
         if is_video || self.is_change() && self.is_extension {
@@ -496,6 +586,21 @@ impl CreateTab {
             ));
         }
         if kind == Kind::Music {
+            let tab = cx.weak_entity();
+            form = form.child(Segmented::new(
+                "music-voice",
+                [
+                    tr("Without voice", "Без голоса"),
+                    tr("With voice", "С голосом"),
+                ],
+                usize::from(self.has_voice),
+                move |index, _, cx| {
+                    let _ = tab.update(cx, |tab, cx| {
+                        tab.has_voice = index == 1;
+                        cx.notify();
+                    });
+                },
+            ));
             let label = tr("As long as the video", "По длине видео");
             let toggle = switch("fits-video", label, self.fits_video).on_click(cx.listener(
                 |tab, _, _, cx| {
@@ -517,13 +622,31 @@ impl CreateTab {
         form.child(self.price_button(cx)).into_any_element()
     }
 
+    fn face_row(&self, cx: &mut Context<Self>) -> Div {
+        let label = tr("Change the face", "Менять лицо");
+        let toggle = switch("change-face", label, self.may_change_face).on_click(cx.listener(
+            |tab, _, _, cx| {
+                tab.may_change_face = !tab.may_change_face;
+                cx.notify();
+            },
+        ));
+
+        div()
+            .h(px(32.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(label)
+            .child(toggle)
+    }
+
     fn price_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let order = self.order(cx);
         let price = match &self.jobs.read(cx).access {
             Access::Ready(catalog) => {
                 let chosen = &cx.global::<Settings>().models;
                 model_for(catalog, chosen, &order, Thoroughness::Normal)
-                    .and_then(|model| order.estimate(model))
+                    .and_then(|model| order.quote(model))
             }
             _ => None,
         };
@@ -540,14 +663,22 @@ impl CreateTab {
             };
             return muted(text).into_any_element();
         };
-        let label = format!("{} {}", tr("Create for", "Создать за"), price_up(price));
+        let label = format!(
+            "{} {}",
+            tr("Create for", "Создать за"),
+            price_up(price.estimate)
+        );
 
         primary_button("create", label)
             .w_full()
             .h(px(40.0))
             .text_size(px(15.0))
             .when(order.prompt.is_empty(), |button| button.opacity(0.4))
-            .on_click(cx.listener(|tab, _, window, cx| tab.create(window, cx)))
+            .on_click(cx.listener(move |tab, event: &ClickEvent, window, cx| {
+                if event.click_count() <= 1 {
+                    tab.create(price.clone(), window, cx);
+                }
+            }))
             .into_any_element()
     }
 
@@ -603,10 +734,41 @@ impl CreateTab {
         let mut changes: Vec<(MediaId, Change)> = Vec::new();
         for job in jobs.list.iter().rev().filter(mine) {
             match &job.state {
-                State::Done { media_id, is_aside } => {
+                State::Done {
+                    media_id,
+                    aside,
+                    library_failed,
+                    price_increased,
+                } => {
                     done.push(*media_id);
-                    if *is_aside {
-                        rows.push(aside_note(&job.order.prompt).into_any_element());
+                    if let Some(aside) = aside {
+                        rows.push(aside_note(&job.order.prompt, *aside).into_any_element());
+                    }
+                    if *library_failed {
+                        rows.push(
+                            card(
+                                "warning",
+                                job.order.prompt.clone(),
+                                tr(
+                                    "Saved to the project. Could not save to the library.",
+                                    "Сохранено в проекте. Не удалось сохранить в библиотеке.",
+                                )
+                                .into(),
+                                Vec::new(),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    if let Some(cost) = price_increased {
+                        rows.push(
+                            card(
+                                "warning",
+                                job.order.prompt.clone(),
+                                cost_increased(*cost),
+                                Vec::new(),
+                            )
+                            .into_any_element(),
+                        );
                     }
                     let change = job.order.change.clone();
                     changes.extend(
@@ -615,10 +777,28 @@ impl CreateTab {
                             .map(|change| (*media_id, change)),
                     );
                 }
-                _ => rows.push(self.waiting(job, cx)),
+                _ => rows.push(
+                    div()
+                        .relative()
+                        .child(self.waiting(job, cx))
+                        .children(self.probe(self.reveal_job == Some(job.job_id)))
+                        .into_any_element(),
+                ),
             }
         }
 
+        let session = self.session.read(cx);
+        if self.section == Section::Media {
+            for variant in session.video().generated_variants.iter().rev() {
+                if !done.contains(&variant.media_id) {
+                    done.push(variant.media_id);
+                    changes.push((
+                        variant.media_id,
+                        Change::from_variant(session.video_id(), variant),
+                    ));
+                }
+            }
+        }
         let variants: Vec<AnyElement> = match self.section {
             Section::Media => done
                 .iter()
@@ -674,27 +854,31 @@ impl CreateTab {
         let remove = || act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard);
 
         let (mark, text, actions): (&str, String, Vec<Stateful<gpui::Div>>) = match &job.state {
-            State::Running if self.cancelling == Some(job_id) => (
-                "warning",
-                tr(
-                    "It may be paid already. Cancel and lose it?",
-                    "Возможно, уже оплачено. Отменить и потерять?",
+            State::Running | State::Failed { is_kept: true, .. }
+                if self.cancelling == Some(job_id) =>
+            {
+                (
+                    "warning",
+                    tr(
+                        "It may be paid already. Give up the result?",
+                        "Возможно, уже оплачено. Отказаться от результата?",
+                    )
+                    .into(),
+                    vec![
+                        act(
+                            "job-discard",
+                            tr("Give up result", "Отказаться от результата").into(),
+                            Jobs::discard,
+                        ),
+                        act_button(("job-keep", job_id as usize), tr("Keep", "Оставить")).on_click(
+                            cx.listener(|tab, _, _, cx| {
+                                tab.cancelling = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ],
                 )
-                .into(),
-                vec![
-                    act(
-                        "job-discard",
-                        tr("Yes, cancel", "Да, отменить").into(),
-                        Jobs::discard,
-                    ),
-                    act_button(("job-keep", job_id as usize), tr("Keep", "Оставить")).on_click(
-                        cx.listener(|tab, _, _, cx| {
-                            tab.cancelling = None;
-                            cx.notify();
-                        }),
-                    ),
-                ],
-            ),
+            }
             State::Running => (
                 "effects",
                 tr(
@@ -717,23 +901,29 @@ impl CreateTab {
                 is_kept,
             } => {
                 let is_kept = *is_kept;
-                let price = match &self.jobs.read(cx).access {
+                let quote = match &self.jobs.read(cx).access {
                     Access::Ready(catalog) if !is_kept => {
                         let chosen = &cx.global::<Settings>().models;
                         model_for(catalog, chosen, &job.order, job.thoroughness)
-                            .and_then(|model| job.order.estimate(model))
+                            .and_then(|model| job.order.quote(model))
                     }
                     _ => None,
                 };
                 // A retry that buys anew says what it costs.
-                let again = price.map_or_else(
+                let again = quote.as_ref().map_or_else(
                     || tr("Retry", "Повторить").to_owned(),
-                    |price| format!("{} · {}", tr("Retry", "Повторить"), price_up(price)),
+                    |quote| {
+                        format!(
+                            "{} · {}",
+                            tr("Retry", "Повторить"),
+                            price_up(quote.estimate)
+                        )
+                    },
                 );
                 let kept = if is_kept {
                     tr(
-                        ". It is paid and kept: a retry costs nothing",
-                        ". Оплаченное сохранено: повтор бесплатный",
+                        ". Retry will only try to recover this result",
+                        ". Повтор попробует восстановить этот результат",
                     )
                 } else {
                     ""
@@ -742,7 +932,29 @@ impl CreateTab {
                     0 => String::new(),
                     cost => format!(". {} {}", tr("Cost: up to", "Расход: до"), price_up(*cost)),
                 };
-                let mut actions = vec![act("job-retry", again, Jobs::retry), remove()];
+                let mut actions = vec![if is_kept && !matches!(problem, Problem::Lost) {
+                    act_button(("job-remove", job_id as usize), tr("Remove", "Убрать")).on_click(
+                        cx.listener(move |tab, _, _, cx| {
+                            tab.cancelling = Some(job_id);
+                            cx.notify();
+                        }),
+                    )
+                } else {
+                    remove()
+                }];
+                if !matches!(problem, Problem::Lost) {
+                    actions.insert(
+                        0,
+                        act_button(("job-retry", job_id as usize), again).on_click(cx.listener(
+                            move |tab, _, _, cx| {
+                                tab.cancelling = None;
+                                tab.jobs
+                                    .update(cx, |jobs, cx| jobs.retry(job_id, quote.clone(), cx));
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
                 if matches!(
                     problem,
                     Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
@@ -755,7 +967,10 @@ impl CreateTab {
                     actions,
                 )
             }
-            State::Ask { .. } | State::OverLimit { .. } | State::Done { .. } => {
+            State::Ask { .. }
+            | State::OverLimit { .. }
+            | State::CostIncreased { .. }
+            | State::Done { .. } => {
                 return div().into_any_element();
             }
         };
@@ -776,7 +991,9 @@ impl CreateTab {
         let (_, change) = changes.iter().rev().find(|(_, change)| {
             !change.is_extension && change.clip.clip_id == newest.clip.clip_id
         })?;
-        let before = change.before.clone()?;
+        let before = change.before.clone();
+        let original_for_compare = change.clip.clone();
+        let video_id = change.video_id;
         let is_comparing = self.session.read(cx).compare.is_some();
         let label = if is_comparing {
             tr("Stop comparing", "Закрыть сравнение")
@@ -795,7 +1012,22 @@ impl CreateTab {
                 .child(
                     wide_button("compare", label)
                         .on_click(cx.listener(move |tab, _, window, cx| {
-                            let before = (!is_comparing).then(|| before.clone());
+                            let before = (!is_comparing)
+                                .then(|| {
+                                    before.clone().or_else(|| {
+                                        let mut project =
+                                            (**tab.session.read(cx).project()).clone();
+                                        let operations = swap_clip(
+                                            &project,
+                                            video_id,
+                                            clip_id,
+                                            original_for_compare.clone(),
+                                        )?;
+                                        Operation::Batch { operations }.apply(&mut project).ok()?;
+                                        Some(Arc::new(project))
+                                    })
+                                })
+                                .flatten();
                             if before.is_some() {
                                 show_clip(&tab.session, clip_id, window, cx);
                             }
@@ -912,14 +1144,14 @@ impl CreateTab {
                     .child(length)
             }))
             .children(insert)
-            .children(self.probe(media_id))
+            .children(self.probe(self.reveal == Some(media_id)))
             .into_any_element(),
         )
     }
 
     /// Scrolls the panel to the variant it sits in, once it has a place on the screen.
-    fn probe(&self, media_id: MediaId) -> Option<impl IntoElement + use<>> {
-        let scroll = (self.reveal == Some(media_id)).then(|| self.scroll.clone())?;
+    fn probe(&self, should_reveal: bool) -> Option<impl IntoElement + use<>> {
+        let scroll = should_reveal.then(|| self.scroll.clone())?;
         let seen = canvas(
             move |bounds, window, _| {
                 let view = scroll.bounds();
@@ -958,6 +1190,23 @@ impl CreateTab {
                 State::Done { media_id, .. } => Some(media_id),
                 _ => None,
             })
+    }
+
+    fn newest_action(&self, cx: &App) -> Option<u64> {
+        let folder = self.session.read(cx).folder();
+        self.jobs
+            .read(cx)
+            .list
+            .iter()
+            .rev()
+            .find(|job| job.folder == folder && self.shows(job.order.kind))
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    State::Ask { .. } | State::OverLimit { .. } | State::Failed { .. }
+                )
+            })
+            .map(|job| job.job_id)
     }
 
     fn shows(&self, kind: Kind) -> bool {
@@ -1072,7 +1321,7 @@ impl CreateTab {
                 }))
                 .child(row)
                 .children(insert)
-                .children(self.probe(media_id))
+                .children(self.probe(self.reveal == Some(media_id)))
                 .into_any_element(),
         )
     }
@@ -1088,8 +1337,9 @@ impl Render for CreateTab {
         self.follow_focus(window, cx);
         let results = self.results(cx);
         self.reveal = None;
+        self.reveal_job = None;
 
-        div()
+        let content = div()
             .id("create")
             .size_full()
             .overflow_y_scroll()
@@ -1102,9 +1352,16 @@ impl Render for CreateTab {
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
+                    .children(super::created::unanswered_payment(cx))
                     .child(top)
                     .child(results),
-            )
+            );
+        div().relative().size_full().child(content).child(
+            div().absolute().inset_0().child(
+                gpui_component::scroll::Scrollbar::vertical(&self.scroll)
+                    .mode(gpui_component::scroll::ScrollbarMode::Always),
+            ),
+        )
     }
 }
 
@@ -1150,13 +1407,41 @@ fn problem_text(problem: Problem) -> &'static str {
         ),
         Problem::NoPrice => tr("No price is known for this", "Цена неизвестна"),
         Problem::NoBudget => tr("The budget file cannot be read", "Не читается файл бюджета"),
+        Problem::UnconfirmedPayment => tr(
+            "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",
+            "Предыдущий платёж не подтверждён. Расходы приостановлены. Проверьте историю OpenRouter",
+        ),
         Problem::BadFile => tr(
             "The file that came back cannot be used",
             "Полученный файл нельзя использовать",
         ),
+        Problem::Busy => tr(
+            "Another copy of the app is handling this job",
+            "Задание выполняется в другом экземпляре приложения",
+        ),
+        Problem::RecoveryUnreadable => tr(
+            "The saved job cannot be read",
+            "Не удалось прочитать сохранённое задание",
+        ),
+        Problem::SaveFailed => tr(
+            "Could not save the created file to the project. Retry saves it locally.",
+            "Не удалось сохранить файл в проекте. Повтор сохранит его локально.",
+        ),
+        Problem::RemoveFailed => tr(
+            "The app could not remove this creation",
+            "Не удалось удалить это создание",
+        ),
+        Problem::AdviceOnly => tr(
+            "“Advice only” is on, so nothing was bought",
+            "Включено «Только советует», поэтому ничего не куплено",
+        ),
+        Problem::NoFrames => tr(
+            "This model cannot start from these frames, so nothing was bought. Choose another video model in Settings",
+            "Эта модель не принимает такие кадры, поэтому ничего не куплено. Выберите другую модель видео в настройках",
+        ),
         Problem::Lost => tr(
-            "The paid result can no longer be fetched",
-            "Оплаченный результат больше не получить",
+            "The result cannot be fetched and may have been charged. Check OpenRouter before creating it again",
+            "Результат недоступен. Деньги могли списаться. Проверьте расходы в OpenRouter перед новым запросом",
         ),
     }
 }

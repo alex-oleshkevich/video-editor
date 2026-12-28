@@ -5,16 +5,17 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
-    AgentEvent, ApiError, BuiltinAgent, BuiltinSettings, Catalog, ChatRequest, Confirmation,
-    EditRequest, Grouping, Halt, ImageRequest, Ledger, LedgerError, Limits, Message, Model, Price,
-    Reserved, Scope, Searchable, ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, search,
+    AgentEvent, ApiError, BuiltinAgent, BuiltinSettings, Catalog, ChatRequest, Checked,
+    Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger, LedgerError, Limits, Message,
+    Model, Price, Reserved, Scope, Searchable, Submission, ToolAction, ToolReply, TurnEnd, Usage,
+    VideoRequest, Work, in_background, search,
 };
 use editor_core::MediaId;
 use serde_json::json;
-use support::{Answer, DOLLAR, Folder, KEY, Server, limits};
+use support::{Answer, DOLLAR, Folder, KEY, Server, limits, set_limits};
 use ulid::Ulid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -30,17 +31,20 @@ fn chat_model() -> Model {
         price: Price::Tokens {
             input: 2_000_000,
             output: 10_000_000,
+            request: 0,
             long: Vec::new(),
         },
         durations: Vec::new(),
         resolutions: Vec::new(),
         tasks: Vec::new(),
         required_inputs: Vec::new(),
+        frame_images: Vec::new(),
     }
 }
 
 fn start(server: &Server, folder: &Folder) -> (BuiltinAgent, Receiver<AgentEvent>) {
     BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
@@ -58,7 +62,22 @@ fn media_model(price: Price) -> Model {
     }
 }
 
-fn video(ledger: &Ledger) -> Reserved<VideoRequest<'static>> {
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn checked<R>(reserved: Reserved<R>) -> Checked<R> {
+    reserved.checked(Submission::default(), now())
+}
+
+fn video(ledger: &Ledger) -> Checked<VideoRequest<'static>> {
+    checked(reserved_video(ledger))
+}
+
+fn reserved_video(ledger: &Ledger) -> Reserved<VideoRequest<'static>> {
     let model = media_model(Price::Video(vec![(
         "duration_seconds".into(),
         60_000_000_000,
@@ -95,10 +114,7 @@ fn message(text: &str) -> Message {
 #[test]
 fn a_call_over_budget_never_reaches_the_server() {
     let folder = Folder::new();
-    folder
-        .ledger()
-        .set_limits_chosen_by_the_person(limits(1))
-        .unwrap();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
     let server = Server::start(|_, _| Answer::Json("{}".into()));
     let (agent, events) = start(&server, &folder);
 
@@ -238,14 +254,12 @@ async fn the_key_never_goes_to_a_download_host() {
 async fn a_paid_submit_is_not_repeated_after_a_timeout() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     let server = Server::start(|_, _| Answer::Never);
 
     let model = media_model(Price::Image {
         each: 300_000_000_000,
-        input_each: 0,
+        input_each: None,
         prompt: 0,
     });
     let request = ImageRequest {
@@ -253,15 +267,31 @@ async fn a_paid_submit_is_not_repeated_after_a_timeout() {
         references_png: &[],
         aspect_ratio: None,
     };
+    assert_eq!(model.estimate(Usage::Images { inputs: 1 }), None);
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
         .unwrap();
     let destination = folder.0.join("picture.png");
-    let failed = server.client().image(reserved, &destination).await;
+    let failed = server.client().image(checked(reserved), &destination).await;
 
     assert!(matches!(failed, Err(ApiError::Timeout)));
     assert_eq!(server.requests().len(), 1);
     assert_eq!(ledger.spent_this_month().unwrap(), 300_000);
+    let reopened = folder.ledger();
+    assert!(matches!(
+        reopened.reserve_for(
+            "other",
+            "project",
+            &model,
+            ImageRequest {
+                prompt: "a cup",
+                references_png: &[],
+                aspect_ratio: None,
+            },
+            None
+        ),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
@@ -280,7 +310,7 @@ async fn the_catalog_reads_prices_and_refuses_a_huge_list() {
                 "supported_parameters": ["tools"], "pricing": pricing })
         };
         let data = if request.line.contains("/videos/models") {
-            json!([{ "id": "a/video",
+            json!([{ "id": "a/video", "supported_frame_images": ["first_frame"],
                 "pricing_skus": { "cents_per_video_output_second_720p": "3" } },
                 { "id": "bad/video", "pricing_skus": {
                     "cents_per_video_output_second_480p": "1",
@@ -332,6 +362,17 @@ async fn the_catalog_reads_prices_and_refuses_a_huge_list() {
         input_images: 0,
     };
     assert_eq!(video.estimate(five_seconds), Some(150_000));
+    assert!(video.accepts_frames(true, false));
+    assert!(!video.accepts_frames(true, true));
+    assert_eq!(
+        video.estimate(Usage::Video {
+            seconds: 5,
+            resolution: "720p",
+            input_video_seconds: 0,
+            input_images: 1,
+        }),
+        None
+    );
     assert!(server.requests().iter().all(|r| r.authorization.is_none()));
 
     let huge = Server::start(|_, _| Answer::Bytes(vec![b' '; 17 * 1024 * 1024]));
@@ -352,10 +393,7 @@ fn a_confirmed_task_goes_on_from_the_halted_call() {
     let folder = Folder::new();
     let mut ask_always = limits(DOLLAR);
     ask_always.confirm_above = Some(0);
-    folder
-        .ledger()
-        .set_limits_chosen_by_the_person(ask_always)
-        .unwrap();
+    set_limits(&folder.ledger(), ask_always).unwrap();
     let server = Server::start(|request, _| {
         let has_result = request.body["messages"]
             .to_string()
@@ -434,14 +472,403 @@ async fn a_known_cost_survives_a_broken_stream() {
         .reserve_for("task", "project", &chat_model(), request, None)
         .unwrap();
 
-    let failed = server.client().chat(reserved, |_| {}).await;
+    let failed = server.client().chat(checked(reserved), |_| {}).await;
 
     assert!(failed.is_err());
     assert_eq!(ledger.spent_this_month().unwrap(), 900_000);
 }
 
+// A zero price in a broken stream is not proof of refusal.
+// GIVEN a stream that reports zero cost before disconnecting
+// WHEN chat returns an error
+// THEN the reservation is never marked as refused
+#[tokio::test]
+async fn zero_cost_in_a_broken_stream_is_not_a_refusal() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| {
+        Answer::Broken(vec![json!({ "choices": [], "usage": { "cost": 0 } })])
+    });
+    let request = ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &chat_model(), request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let estimate = reserved.estimate_micro_dollars();
+
+    assert!(
+        server
+            .client()
+            .chat(checked(reserved), |_| {})
+            .await
+            .is_err()
+    );
+    assert!(!ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.cost_of(&call_id).unwrap(), estimate);
+}
+
+// A locked ledger file holds back only the call that writes it.
+// GIVEN one chat whose receipt file another process has locked
+// WHEN a second chat starts
+// THEN the second chat gets its answer while the file is still locked
+// AND the first one gets its answer once the lock ends, or says its receipt could not be written
+//     when the lock outlasted its wait
+#[tokio::test]
+async fn a_locked_receipt_database_does_not_block_another_chat() {
+    let slow_folder = Folder::new();
+    let quick_folder = Folder::new();
+    let request = || ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let slow_call = slow_folder
+        .ledger()
+        .reserve_for("slow", "project", &chat_model(), request(), None)
+        .unwrap();
+    let quick_call = quick_folder
+        .ledger()
+        .reserve_for("quick", "project", &chat_model(), request(), None)
+        .unwrap();
+    let locked = rusqlite::Connection::open(slow_folder.0.join("budget.receipts.db")).unwrap();
+    locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let server = Server::start(|_, _| Answer::Events(vec![json!({"usage": {"cost": 0.02}})]));
+    let slow_client = server.client();
+    let quick_client = server.client();
+
+    let slow = in_background(async move { slow_client.chat(checked(slow_call), |_| {}).await });
+    let quick =
+        in_background(async move { quick_client.chat(checked(quick_call), |_| {}).await }).await;
+    locked.execute_batch("COMMIT").unwrap();
+
+    assert_eq!(quick.unwrap().unwrap().cost_micro_dollars, Some(20_000));
+    // On a busy machine the quick chat can take longer than the slow one waits for its file.
+    match slow.await.unwrap() {
+        Ok(reply) => assert_eq!(reply.cost_micro_dollars, Some(20_000)),
+        Err(error) => assert!(matches!(error, ApiError::Receipt), "{error}"),
+    }
+}
+
+// Stop during the wait for the budget file buys nothing.
+// GIVEN a video whose reservation waits for another writer
+// WHEN the person presses Stop before the writer lets go
+// THEN nothing is sent and the money is given back
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_while_the_reservation_waits_sends_nothing() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let server = Server::start(|_, _| Answer::Never);
+    let submission = Submission::default();
+
+    let waiting = ledger.clone();
+    let reserved = tokio::task::spawn_blocking(move || reserved_video(&waiting));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    submission.stop();
+    writer.execute_batch("COMMIT").unwrap();
+    let request = reserved.await.unwrap().checked(submission, now());
+    let sent = server
+        .client()
+        .video(request, &folder.0.join("video"))
+        .await;
+
+    assert!(matches!(sent, Err(ApiError::Stopped)));
+    assert!(server.requests().is_empty());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// Only a documented refusal releases a rejected POST.
+// GIVEN a $0.30 reservation
+// WHEN the provider replies with 402 or 422
+// THEN 402 releases it and 422 leaves the estimate counted
+#[tokio::test]
+async fn only_documented_refusals_release_the_estimate() {
+    for (status, refused) in [(400, true), (402, true), (422, false)] {
+        let folder = Folder::new();
+        let ledger = folder.ledger();
+        let server = Server::start(move |_, _| Answer::Status(status));
+        let request = video(&ledger);
+        let call_id = request.call_id().to_owned();
+
+        assert!(
+            server
+                .client()
+                .video(request, &folder.0.join("video"))
+                .await
+                .is_err()
+        );
+        assert_eq!(ledger.was_free(&call_id).unwrap(), refused);
+        assert_eq!(
+            ledger.spent_on_task("task").unwrap(),
+            if refused { 0 } else { 300_000 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Status(400));
+    let request = || ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let model = chat_model();
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request(), None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let estimate = reserved.estimate_micro_dollars();
+
+    assert!(matches!(
+        server.client().chat(checked(reserved), |_| {}).await,
+        Err(ApiError::ModelRefused(400))
+    ));
+    let reopened = folder.ledger();
+    assert_eq!(
+        reopened.unanswered_payment().unwrap(),
+        Some((call_id.clone(), estimate))
+    );
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    receipts
+        .execute(
+            "INSERT INTO generations VALUES (?1, 'gen-slow')",
+            [&call_id],
+        )
+        .unwrap();
+    let querying = Arc::new(tokio::sync::Notify::new());
+    let slow = Server::start({
+        let querying = querying.clone();
+        move |_, _| {
+            querying.notify_one();
+            Answer::Never
+        }
+    });
+    let client = slow.client();
+    let (recovered, counted) = tokio::join!(ledger.recover_payment(&client, &call_id), async {
+        tokio::time::timeout(Duration::from_secs(2), querying.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reopened.reserve_for("task", "project", &model, request(), None),
+            Err(LedgerError::UnconfirmedPayment)
+        ));
+        reopened.count_unanswered_at_estimate(&call_id)
+    },);
+    recovered.unwrap();
+    assert!(matches!(counted, Err(LedgerError::PaymentLookup)));
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+
+    let active = std::fs::File::options()
+        .write(true)
+        .open(folder.0.join(format!("budget.db.{call_id}.lock")))
+        .unwrap();
+    let lookup = std::fs::File::options()
+        .write(true)
+        .open(folder.0.join("budget.db.payment-lookup.lock"))
+        .unwrap();
+    lookup.try_lock_shared().unwrap();
+    active.try_lock().unwrap();
+    // Another scan holds the call: that is no purchase, so nobody may read it as one.
+    assert!(matches!(
+        ledger.recover_payment(&client, &call_id).await,
+        Err(LedgerError::PaymentLookup)
+    ));
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    lookup.unlock().unwrap();
+    reopened
+        .reserve_for("task", "project", &model, request(), None)
+        .unwrap()
+        .release();
+    drop(active);
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    reopened.count_unanswered_at_estimate(&call_id).unwrap();
+    assert_eq!(reopened.unanswered_payment().unwrap(), None);
+    assert!(reopened.was_settled(&call_id).unwrap());
+    assert_eq!(reopened.spent_on_task("task").unwrap(), estimate);
+    lookup.try_lock().unwrap();
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    drop(lookup);
+    assert!(
+        reopened
+            .reserve_for("task", "project", &model, request(), None)
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn paid_picture_is_saved_when_the_receipt_cannot_be_written() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    receipts
+        .execute_batch(
+            "CREATE TRIGGER refuse_cost BEFORE INSERT ON receipts
+         WHEN NEW.kind = 'cost'
+         BEGIN SELECT RAISE(FAIL, 'receipt unavailable'); END;",
+        )
+        .unwrap();
+    let server = Server::start(|_, _| {
+        Answer::Json(
+            json!({ "data": [{ "b64_json": "cGljdHVyZQ==" }], "usage": { "cost": 0.2 } })
+                .to_string(),
+        )
+    });
+    let model = media_model(Price::Image {
+        each: 300_000_000_000,
+        input_each: None,
+        prompt: 0,
+    });
+    let request = ImageRequest {
+        prompt: "a cup",
+        references_png: &[],
+        aspect_ratio: None,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let destination = folder.0.join("picture");
+
+    server
+        .client()
+        .image(checked(reserved), &destination)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(destination).unwrap(), b"picture");
+    assert_eq!(
+        folder.ledger().unanswered_payment().unwrap(),
+        Some((call_id, 300_000))
+    );
+}
+
+#[test]
+fn stopping_chat_keeps_the_receipt_and_allows_the_next_turn() {
+    let folder = Folder::new();
+    let turns = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        let text = json!({ "choices": [{ "delta": { "content": "first part" } }] });
+        let usage = json!({ "usage": { "cost": 0.000001 } });
+        if turns.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Answer::Events(vec![text, usage]);
+        }
+        Answer::Halves(
+            format!(
+                "data: {text}\n:{}\ndata: {usage}\ndata: [DONE]\n",
+                " ".repeat(128)
+            )
+            .into_bytes(),
+        )
+    });
+    let (agent, events) = start(&server, &folder);
+    agent.send(message("first"));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::Text(_)
+    ));
+    agent.cancel();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Cancelled)
+    ));
+
+    agent.send(message("second"));
+    let mut second_done = false;
+    let mut first_settled = false;
+    while !second_done || !first_settled {
+        match events.recv_timeout(WAIT).unwrap() {
+            AgentEvent::TurnEnded(TurnEnd::Done) => second_done = true,
+            AgentEvent::TaskSpent {
+                task_id,
+                micro_dollars,
+            } if task_id == "first" => {
+                assert_eq!(micro_dollars, 1);
+                first_settled = true;
+            }
+            AgentEvent::Text(_) | AgentEvent::TaskSpent { .. } | AgentEvent::Cost { .. } => {}
+            _ => panic!("the second chat turn did not finish normally"),
+        }
+    }
+
+    let ledger = folder.ledger();
+    assert_eq!(ledger.spent_on_task("first").unwrap(), 1);
+    assert_eq!(ledger.spent_on_task("second").unwrap(), 1);
+    assert_eq!(server.requests().len(), 2);
+}
+
+// Stop releases a video reservation before the purchase.
+// GIVEN $0.30 reserved for a video
+// WHEN the person stops before the paid request starts
+// THEN the request is stopped and the server receives no POST
+// AND none of the task budget is used
+#[tokio::test]
+async fn stopping_before_submission_releases_the_reservation() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Json("{}".into()));
+    let submission = Submission::default();
+    let request = reserved_video(&ledger).checked(submission.clone(), now());
+    let call_id = request.call_id().to_owned();
+
+    submission.stop();
+    let result = server
+        .client()
+        .video(request, &folder.0.join("video"))
+        .await;
+
+    assert!(matches!(result, Err(ApiError::Stopped)));
+    assert!(server.requests().is_empty());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+    assert!(ledger.was_free(&call_id).unwrap());
+
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    receipts
+        .execute_batch(
+            "CREATE TRIGGER refuse_pending BEFORE INSERT ON submitted
+             BEGIN SELECT RAISE(FAIL, 'receipt unavailable'); END;",
+        )
+        .unwrap();
+    let request = video(&ledger);
+    let call_id = request.call_id().to_owned();
+    let result = server
+        .client()
+        .video(request, &folder.0.join("video"))
+        .await;
+    assert!(matches!(result, Err(ApiError::Receipt)));
+    assert!(server.requests().is_empty());
+    assert!(ledger.was_free(&call_id).unwrap());
+}
+
 // A running video job is not lost with the app.
-// GIVEN a video job that is still running when the app stops
+// GIVEN a video job that is still running and a busy budget database
 // WHEN the app starts again and resumes it
 // THEN the file is downloaded and the price written
 // AND nothing is submitted a second time
@@ -450,6 +877,8 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
     let folder = Folder::new();
     let is_done = Arc::new(AtomicBool::new(false));
     let done = is_done.clone();
+    let is_polled = Arc::new(AtomicBool::new(false));
+    let polled = is_polled.clone();
     let server = Server::start(move |request, base| {
         let job = if request.line.contains("/content") {
             return Answer::Bytes(b"mp4".to_vec());
@@ -459,6 +888,7 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
             json!({ "status": "completed", "unsigned_urls": [format!("{base}videos/job/content")],
                 "usage": { "cost": 0.25 } })
         } else {
+            polled.store(true, Ordering::SeqCst);
             json!({ "status": "in_progress" })
         };
         Answer::Json(job.to_string())
@@ -467,14 +897,29 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 
     let ledger = folder.ledger();
     let client = server.client();
-    let running = client.video(video(&ledger), &destination);
-    let stopped = tokio::time::timeout(Duration::from_millis(1500), running).await;
-    assert!(stopped.is_err());
-    drop(ledger);
+    let request = video(&ledger);
+    let call_id = request.call_id().to_owned();
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The app is closed once it waits for the job, however long the submit took.
+    let polling = async {
+        while !is_polled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        finished = client.video(request, &destination) => panic!("finished early: {finished:?}"),
+        () = polling => {}
+    }
+    writer.execute_batch("COMMIT").unwrap();
 
     is_done.store(true, Ordering::SeqCst);
-    let ledger = folder.ledger();
-    let job = ledger.unfinished_videos().unwrap().remove(0);
+    let reopened = folder.ledger();
+    let job = reopened.unfinished_video(&call_id).unwrap().unwrap();
+    let other = folder.ledger();
+    assert!(other.unfinished_video(&call_id).unwrap().is_none());
+    assert!(other.has_video_job(job.call_id()).unwrap());
+    reserved_video(&other).release();
     server
         .client()
         .resume_video(job, &destination)
@@ -482,8 +927,9 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         .unwrap();
 
     assert_eq!(std::fs::read(&destination).unwrap(), b"mp4");
-    assert_eq!(ledger.spent_this_month().unwrap(), 250_000);
-    assert!(ledger.unfinished_videos().unwrap().is_empty());
+    assert_eq!(reopened.spent_this_month().unwrap(), 250_000);
+    reopened.complete_video(&call_id).unwrap();
+    assert!(reopened.unfinished_video(&call_id).unwrap().is_none());
     let posts = server.requests();
     assert_eq!(
         posts.iter().filter(|r| r.line.starts_with("POST")).count(),
@@ -499,10 +945,7 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 #[test]
 fn a_stopped_task_goes_on_with_the_cheaper_model() {
     let folder = Folder::new();
-    folder
-        .ledger()
-        .set_limits_chosen_by_the_person(limits(DOLLAR / 100))
-        .unwrap();
+    set_limits(&folder.ledger(), limits(DOLLAR / 100)).unwrap();
     let server = Server::start(|_, _| {
         Answer::Events(vec![json!({
             "choices": [{ "delta": { "content": "Done." } }],
@@ -514,11 +957,13 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
         price: Price::Tokens {
             input: 1_000,
             output: 1_000,
+            request: 0,
             long: Vec::new(),
         },
         ..chat_model()
     };
     let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
@@ -559,12 +1004,14 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
 fn a_late_yes_does_not_run_a_cancelled_task() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(Limits {
+    set_limits(
+        &ledger,
+        Limits {
             confirm_above: Some(1),
             ..limits(DOLLAR)
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let server = Server::start(|_, _| Answer::Json("{}".into()));
     let (agent, events) = start(&server, &folder);
 
@@ -593,9 +1040,7 @@ fn a_late_yes_does_not_run_a_cancelled_task() {
 async fn two_videos_to_one_file_do_not_spoil_each_other() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     let server = Server::start(|request, base| {
         if request.line.starts_with("POST") {
             return Answer::Json(json!({ "polling_url": "videos/1" }).to_string());
@@ -614,17 +1059,84 @@ async fn two_videos_to_one_file_do_not_spoil_each_other() {
     let destination = folder.0.join("video.mp4");
     let read = || std::fs::read(&destination).unwrap();
 
+    let request = video(&ledger);
+    let call_id = request.call_id().to_owned();
+
     let first = async {
-        client.video(video(&ledger), &destination).await.unwrap();
+        client.video(request, &destination).await.unwrap();
         assert_eq!(read(), b"a whole video");
     };
     let second = async {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(ledger.unfinished_videos().unwrap().is_empty());
+        assert!(ledger.unfinished_video(&call_id).unwrap().is_none());
         client.video(video(&ledger), &destination).await.unwrap();
         assert_eq!(read(), b"a whole video");
     };
     tokio::join!(first, second);
+}
+
+// Each resume claims its own job only.
+// GIVEN two paid videos that are still being made
+// WHEN the app starts again
+// THEN both jobs can be held at the same time
+#[tokio::test]
+async fn two_unfinished_videos_are_claimed_side_by_side() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let server = Server::start(|request, _| {
+        if request.line.starts_with("POST") {
+            return Answer::Json(json!({ "polling_url": "videos/1" }).to_string());
+        }
+        Answer::Json(json!({ "status": "in_progress" }).to_string())
+    });
+    let client = server.client_waiting(WAIT);
+    let (first, second) = (video(&ledger), video(&ledger));
+    let first_id = first.call_id().to_owned();
+    let second_id = second.call_id().to_owned();
+    let (first_file, second_file) = (folder.0.join("1.mp4"), folder.0.join("2.mp4"));
+
+    let saved = async {
+        while !(ledger.has_video_job(&first_id).unwrap()
+            && ledger.has_video_job(&second_id).unwrap())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // A call that ends early says why at once, instead of the other one being waited for.
+    tokio::select! {
+        done = client.video(first, &first_file) => panic!("not ready yet: {done:?}"),
+        done = client.video(second, &second_file) => panic!("not ready yet: {done:?}"),
+        () = saved => {}
+    }
+
+    let reopened = folder.ledger();
+    let held = reopened.unfinished_video(&first_id).unwrap();
+    assert!(held.is_some());
+    assert!(reopened.unfinished_video(&second_id).unwrap().is_some());
+}
+
+// The window does not wait for an agent that waits for the budget.
+// GIVEN a built-in agent whose reservation waits for a locked budget file
+// WHEN the agent is dropped
+// THEN the drop returns at once
+#[test]
+fn an_agent_is_dropped_while_its_budget_is_locked() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(DOLLAR)).unwrap();
+    let server = Server::start(|_, _| Answer::Status(500));
+    let (agent, _events) = start(&server, &folder);
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    agent.send(message("cut the start"));
+    std::thread::sleep(Duration::from_millis(500));
+
+    let started = std::time::Instant::now();
+    drop(agent);
+    let dropped_in = started.elapsed();
+
+    writer.execute_batch("COMMIT").unwrap();
+    assert!(dropped_in < Duration::from_secs(2), "{dropped_in:?}");
 }
 
 // A poll that fails never gives up a paid job.
@@ -636,9 +1148,7 @@ async fn two_videos_to_one_file_do_not_spoil_each_other() {
 async fn a_poll_error_keeps_the_paid_job() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     let server = Server::start(|request, _| {
         if request.line.starts_with("POST") {
             return Answer::Json(json!({ "polling_url": "videos/1" }).to_string());
@@ -646,15 +1156,18 @@ async fn a_poll_error_keeps_the_paid_job() {
         Answer::Status(404)
     });
 
+    let request = video(&ledger);
+    let call_id = request.call_id().to_owned();
+
     let failed = server
         .client()
-        .video(video(&ledger), &folder.0.join("video.mp4"))
+        .video(request, &folder.0.join("video.mp4"))
         .await;
 
     assert!(failed.is_err());
-    let job = ledger.unfinished_videos().unwrap().remove(0);
+    let job = ledger.unfinished_video(&call_id).unwrap().unwrap();
     job.discard();
-    assert!(ledger.unfinished_videos().unwrap().is_empty());
+    assert!(ledger.unfinished_video(&call_id).unwrap().is_none());
     assert_eq!(ledger.spent_this_month().unwrap(), 300_000);
 }
 
@@ -667,19 +1180,20 @@ async fn a_poll_error_keeps_the_paid_job() {
 async fn a_video_without_a_job_address_saves_no_job() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     let server = Server::start(|_, _| Answer::Json("{}".into()));
+    let request = video(&ledger);
+    let call_id = request.call_id().to_owned();
 
     let failed = server
         .client()
-        .video(video(&ledger), &folder.0.join("video.mp4"))
+        .video(request, &folder.0.join("video.mp4"))
         .await;
 
     assert!(matches!(failed, Err(ApiError::Unreadable)));
-    assert!(ledger.unfinished_videos().unwrap().is_empty());
+    assert!(ledger.unfinished_video(&call_id).unwrap().is_none());
     assert_eq!(ledger.spent_this_month().unwrap(), 300_000);
+    assert!(!ledger.was_free(&call_id).unwrap());
 }
 
 // The model hears that a call did nothing, so it cannot report it as done.
@@ -697,7 +1211,9 @@ fn a_refused_tool_call_is_told_to_the_model() {
         } else {
             json!({ "content": "I could not add it." })
         };
-        Answer::Events(vec![json!({ "choices": [{ "delta": delta }] })])
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
     });
     let (agent, events) = start(&server, &folder);
 
@@ -728,7 +1244,9 @@ fn footage_that_gives_orders_stays_data() {
         } else {
             json!({ "content": "Found them." })
         };
-        Answer::Events(vec![json!({ "choices": [{ "delta": delta }] })])
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
     });
     let (agent, events) = start(&server, &folder);
     let media = [Searchable {
@@ -794,7 +1312,8 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
 
     let mut stops = 0;
     loop {
-        match events.recv_timeout(WAIT).unwrap() {
+        // No deadline: 41 calls each wait for the disk, and a dead agent closes the channel.
+        match events.recv().unwrap() {
             AgentEvent::Tool(call) => {
                 let done = ToolReply::Done {
                     text: "{}".into(),
@@ -825,9 +1344,7 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
 fn a_message_shares_its_budget_with_what_the_request_already_cost() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     ledger.record_agent_cost("cut the start", "project", "creation", DOLLAR - 1);
     let server = Server::start(|_, _| Answer::Json("{}".into()));
     let (agent, events) = start(&server, &folder);

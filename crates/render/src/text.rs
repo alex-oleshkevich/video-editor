@@ -6,9 +6,14 @@ use cosmic_text::{
     Wrap, fontdb,
 };
 use editor_core::{
-    Alignment, CaptionStyle, FONT_FAMILIES, FontFamily, Percent, Rgb, TextLook, TextPose, Title,
-    TitleStyle,
+    Alignment, Background, CaptionStyle, FONT_FAMILIES, FontFamily, Percent, Rgb, TextLook,
+    TextPose, Title, TitleStyle,
 };
+use icu_properties::{
+    CodePointSetData,
+    props::{Emoji, EmojiPresentation},
+};
+use unicode_segmentation::UnicodeSegmentation;
 
 macro_rules! fonts {
     ($($file:literal),+ $(,)?) => {
@@ -47,10 +52,16 @@ pub const FONTS: [&[u8]; 27] = fonts![
     "jetbrains-mono/JetBrainsMono-Italic.ttf",
 ];
 
+const EMOJI_FONT: &[u8] =
+    include_bytes!("../../../assets/fonts/noto-color-emoji/NotoColorEmoji.ttf");
+const EMOJI_FAMILY: &str = "Noto Color Emoji";
+
 // All sizes are in units of a frame whose short side is 324.
 pub(crate) const REFERENCE_SHORT_SIDE: f32 = 324.0;
 const SIDE_MARGIN: f32 = 24.0;
 const TEXT_WIDTH: f32 = REFERENCE_SHORT_SIDE - 2.0 * SIDE_MARGIN;
+/// Clears the column of buttons the platforms put on the right of a vertical video.
+const BUTTON_MARGIN: f32 = 46.0;
 pub(crate) const CAPTION_BOTTOM_MARGIN: f32 = 32.0;
 const CAPTION_LINES: usize = 2;
 const CAPTION_SIZE: f32 = 20.0;
@@ -73,6 +84,14 @@ const UNDERLINE_THICKNESS: f32 = 0.065;
 const UNSAID: Rgb = 0x8E8E93;
 const STEP_LABEL: Rgb = 0xB8B8BD;
 const BALANCE_STEPS: usize = 8;
+const MARK_PADDING: f32 = 3.0;
+/// Room for the rounding of glyph widths when a word is fitted into a line.
+const FIT_MARGIN: f32 = 0.98;
+const MARK_EDGE: f32 = 1.0;
+const CARET_WIDTH: f32 = 2.0;
+/// The part of the line left free above and below the caret.
+const CARET_TOP: f32 = 0.18;
+const BRIGHT_LUMINANCE: u32 = 160_000;
 
 const MAX_TEXT_CHARS: usize = 500;
 const MIN_TITLE_SCALE_PERCENT: u32 = 20;
@@ -143,6 +162,8 @@ pub(crate) struct Block {
     pub height: f32,
     pub glyphs: Vec<Glyph>,
     pub plate: Option<Plate>,
+    /// Behind the letters of a marked word.
+    pub marks: Vec<(Area, Rgb, Percent)>,
     pub bars: Vec<(Area, Rgb)>,
     pub outline: Option<Outline>,
     pub shadow: Option<Shadow>,
@@ -289,6 +310,7 @@ impl Design {
 pub(crate) struct Fonts {
     pub system: FontSystem,
     pub swash: SwashCache,
+    has_emoji_font: bool,
 }
 
 impl Fonts {
@@ -301,10 +323,22 @@ impl Fonts {
         Self {
             system: FontSystem::new_with_locale_and_db("ru-RU".to_owned(), database),
             swash: SwashCache::new(),
+            has_emoji_font: false,
         }
     }
 
     fn shape(&mut self, text: &str, font: Font, max_width: f32) -> Vec<Line> {
+        self.shape_with(text, font, max_width, (&[], 1.0))
+    }
+
+    /// `big` are the parts of the text set `grown` times larger.
+    fn shape_with(
+        &mut self,
+        text: &str,
+        font: Font,
+        max_width: f32,
+        (big, grown): (&[Range<usize>], f32),
+    ) -> Vec<Line> {
         let attrs = Attrs::new()
             .family(Family::Name(font.family))
             .weight(Weight(font.weight))
@@ -315,7 +349,9 @@ impl Fonts {
             })
             .letter_spacing(font.letter_spacing / font.size);
         let mut buffer = Buffer::new_empty(Metrics::new(font.size, font.line_height));
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        let large = Metrics::new(font.size * grown, font.line_height * grown);
+        let grown_attrs = (big, large);
+        self.set_text(&mut buffer, text, &attrs, grown_attrs);
 
         self.wrap(&mut buffer, max_width);
         self.balance(&mut buffer, max_width);
@@ -348,6 +384,63 @@ impl Fonts {
                 }
             })
             .collect()
+    }
+
+    fn set_text(
+        &mut self,
+        buffer: &mut Buffer,
+        text: &str,
+        attrs: &Attrs<'_>,
+        big: (&[Range<usize>], Metrics),
+    ) {
+        let presentation = CodePointSetData::new::<EmojiPresentation>();
+        if text.is_ascii()
+            || !text.chars().any(|letter| {
+                presentation.contains(letter)
+                    || matches!(letter, '\u{fe0f}' | '\u{20e3}' | '\u{200d}')
+            })
+        {
+            set_spans(buffer, text, vec![(text, attrs.clone())], attrs, big);
+            return;
+        }
+
+        let emoji = CodePointSetData::new::<Emoji>();
+        let emoji_attrs = attrs
+            .clone()
+            .family(Family::Name(EMOJI_FAMILY))
+            .weight(Weight::NORMAL)
+            .style(Style::Normal);
+        let mut spans = Vec::new();
+        let mut after = 0;
+        for (start, cluster) in text.grapheme_indices(true) {
+            let first = cluster.chars().next().expect("a grapheme is nonempty");
+            let wants_color = presentation.contains(first)
+                || (emoji.contains(first) && cluster.contains(['\u{fe0f}', '\u{200d}']))
+                || (matches!(first, '0'..='9' | '#' | '*') && cluster.ends_with('\u{20e3}'));
+            if !wants_color || cluster.contains('\u{fe0e}') {
+                continue;
+            }
+            if after < start {
+                spans.push((&text[after..start], attrs.clone()));
+            }
+            spans.push((cluster, emoji_attrs.clone()));
+            after = start + cluster.len();
+        }
+        if spans.is_empty() {
+            set_spans(buffer, text, vec![(text, attrs.clone())], attrs, big);
+            return;
+        }
+        if after < text.len() {
+            spans.push((&text[after..], attrs.clone()));
+        }
+
+        if !self.has_emoji_font {
+            self.system
+                .db_mut()
+                .load_font_source(fontdb::Source::Binary(Arc::new(EMOJI_FONT)));
+            self.has_emoji_font = true;
+        }
+        set_spans(buffer, text, spans, attrs, big);
     }
 
     fn wrap(&mut self, buffer: &mut Buffer, width: f32) {
@@ -384,10 +477,52 @@ impl Fonts {
     }
 }
 
+/// Sets `spans`, parts of `text`, with the ranges of `big` in their own size. A grapheme of a
+/// span is never split: the ranges are whole words.
+fn set_spans<'a>(
+    buffer: &mut Buffer,
+    text: &'a str,
+    spans: Vec<(&'a str, Attrs<'a>)>,
+    attrs: &Attrs<'a>,
+    (big, large): (&[Range<usize>], Metrics),
+) {
+    if big.is_empty() {
+        if spans.len() == 1 {
+            buffer.set_text(text, attrs, Shaping::Advanced, None);
+        } else {
+            buffer.set_rich_text(spans, attrs, Shaping::Advanced, None);
+        }
+        return;
+    }
+    let mut sized = Vec::with_capacity(spans.len() + 2 * big.len());
+    for (span, attrs) in spans {
+        let start = span.as_ptr().addr() - text.as_ptr().addr();
+        let end = start + span.len();
+        let mut from = start;
+        for word in big
+            .iter()
+            .filter(|word| word.start < end && word.end > start)
+        {
+            let (word_start, word_end) = (word.start.max(start), word.end.min(end));
+            if from < word_start {
+                sized.push((&text[from..word_start], attrs.clone()));
+            }
+            sized.push((&text[word_start..word_end], attrs.clone().metrics(large)));
+            from = word_end;
+        }
+        if from < end {
+            sized.push((&text[from..end], attrs.clone()));
+        }
+    }
+    buffer.set_rich_text(sized, attrs, Shaping::Advanced, None);
+}
+
 pub(crate) struct CaptionLines {
     lines: Vec<Line>,
     style: CaptionStyle,
     design: Design,
+    size: f32,
+    key_look: TextLook,
     /// As it is shown: the words said are counted in this text.
     pub text: String,
 }
@@ -444,6 +579,49 @@ pub(crate) fn same_place(from: &str, to: &str, at: usize) -> usize {
         }
 }
 
+/// The end of the last letter typed, in bytes. Words with times are typed while they sound;
+/// otherwise the letters share the time of the phrase evenly.
+pub(crate) fn typed_bytes(
+    text: &str,
+    words_said: Option<usize>,
+    word_percent: u32,
+    progress_percent: u32,
+) -> usize {
+    match words_said {
+        None => share_bytes(text, progress_percent),
+        Some(0) => 0,
+        Some(count) => {
+            let from = word_bytes(text, count - 1);
+            from + share_bytes(&text[from..word_bytes(text, count)], word_percent)
+        }
+    }
+}
+
+/// The end of `percent` of the letters, at least one, in bytes. A composed emoji is one letter.
+fn share_bytes(text: &str, percent: u32) -> usize {
+    let count = text.graphemes(true).count();
+    let shown = (count * percent.min(100) as usize).div_ceil(100).max(1);
+
+    text.grapheme_indices(true)
+        .nth(shown)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+fn word_range(text: &str, index: usize) -> Option<Range<usize>> {
+    let word = text.split_whitespace().nth(index)?;
+    let start = word.as_ptr().addr() - text.as_ptr().addr();
+
+    Some(start..start + word.len())
+}
+
+/// Letters that can be read on a background of `color`.
+fn readable_on(color: Rgb) -> Rgb {
+    let [_, red, green, blue] = color.to_be_bytes().map(u32::from);
+    let is_bright = red * 299 + green * 587 + blue * 114 > BRIGHT_LUMINANCE;
+
+    if is_bright { 0 } else { 0xFF_FFFF }
+}
+
 /// The end of the word number `count`, in bytes.
 pub(crate) fn word_bytes(text: &str, count: usize) -> usize {
     text.split_inclusive(char::is_whitespace)
@@ -452,15 +630,33 @@ pub(crate) fn word_bytes(text: &str, count: usize) -> usize {
         .sum()
 }
 
+/// All that decides how the lines of a caption are set.
+#[derive(Clone, PartialEq)]
+pub(crate) struct CaptionSetting {
+    pub text: String,
+    pub style: CaptionStyle,
+    pub look: TextLook,
+    pub words_per_line: Option<u32>,
+    /// Narrowed, to stay clear of the platform's buttons.
+    pub is_inset: bool,
+    pub keys: Vec<usize>,
+    pub key_look: TextLook,
+}
+
 /// The caption as one paragraph: line breaks are chosen here, not by the text.
-pub(crate) fn caption_lines(
-    fonts: &mut Fonts,
-    text: &str,
-    style: CaptionStyle,
-    look: &TextLook,
-    words_per_line: Option<u32>,
-) -> CaptionLines {
-    let design = Design::new(style.base_look(), look, 1.0);
+pub(crate) fn caption_lines(fonts: &mut Fonts, setting: &CaptionSetting) -> CaptionLines {
+    let CaptionSetting {
+        ref text,
+        style,
+        ref look,
+        words_per_line,
+        is_inset,
+        ref keys,
+        ref key_look,
+    } = *setting;
+    let base = style.base_look();
+    let size = base.size.map_or(CAPTION_SIZE, |size| size as f32);
+    let mut design = Design::new(base, look, 1.0);
     let words: Vec<&str> = text.split_whitespace().collect();
     let per_line = words_per_line.map_or(words.len(), |count| count as usize);
     let lines: Vec<String> = words
@@ -468,12 +664,35 @@ pub(crate) fn caption_lines(
         .map(|line| line.join(" "))
         .collect();
     let text = design.cased(lines.join("\n").chars().take(MAX_TEXT_CHARS).collect());
-    let width = TEXT_WIDTH - 2.0 * design.padding(CAPTION_PLATE_PADDING);
+    let margin = if is_inset { BUTTON_MARGIN } else { SIDE_MARGIN };
+    let width = REFERENCE_SHORT_SIDE - 2.0 * margin - 2.0 * design.padding(CAPTION_PLATE_PADDING);
+
+    // A key word grows as the track's size does: both are counted against the style.
+    let grown = key_look.size.map_or(1.0, |key| key as f32 / size);
+    let big: Vec<Range<usize>> = keys
+        .iter()
+        .filter(|_| grown != 1.0)
+        .filter_map(|&index| word_range(&text, index))
+        .collect();
+
+    let mut set = |design: &Design, width: f32| {
+        let font = design.font(size, size * CAPTION_LINE_HEIGHT / CAPTION_SIZE);
+        fonts.shape_with(&text, font, width, (&big, grown))
+    };
+    let mut lines = set(&design, width);
+    // One word at a time is never broken: a long one is set smaller.
+    if style == CaptionStyle::OneWord && lines.len() > 1 {
+        let whole = widest(&set(&design, f32::from(u16::MAX)));
+        design.grown *= width / whole * FIT_MARGIN;
+        lines = set(&design, width);
+    }
 
     CaptionLines {
-        lines: fonts.shape(&text, design.font(CAPTION_SIZE, CAPTION_LINE_HEIGHT), width),
+        lines,
+        key_look: key_look.clone(),
         style,
         design,
+        size,
         text,
     }
 }
@@ -489,7 +708,8 @@ impl CaptionLines {
         current.unwrap_or(0) / CAPTION_LINES
     }
 
-    pub(crate) fn block(&self, page: usize, said_bytes: usize) -> Block {
+    /// `marks` are the numbers of the words that are set apart.
+    pub(crate) fn block(&self, page: usize, said_bytes: usize, marks: &[usize]) -> Block {
         let lines = self.lines.chunks(CAPTION_LINES).nth(page).unwrap_or(&[]);
         let padding = self.design.padding(CAPTION_PLATE_PADDING);
         let ink = self.design.ink();
@@ -497,18 +717,43 @@ impl CaptionLines {
             color: UNSAID,
             gradient: None,
         };
+        let key = &self.key_look;
+        let key_color = key.color.or(key
+            .background
+            .map(|background| readable_on(background.color)));
+        let marked: Vec<Range<usize>> = marks
+            .iter()
+            .filter_map(|&index| word_range(&self.text, index))
+            .collect();
 
         let mut block = Block {
             width: widest(lines) + 2.0 * padding,
             ..Block::default()
         };
         for line in lines {
+            let from = block.cells.len();
             block.add_line(line, &self.design, padding, 0, |start| {
                 let is_unsaid = self.style == CaptionStyle::CurrentWord && start >= said_bytes;
-                if is_unsaid { unsaid } else { ink }
+                let is_marked = marked.iter().any(|word| word.contains(&start));
+                match key_color {
+                    _ if is_unsaid => unsaid,
+                    Some(color) if is_marked => Ink {
+                        color,
+                        gradient: None,
+                    },
+                    _ => ink,
+                }
             });
+            if let Some(background) = key.background {
+                for word in &marked {
+                    block.mark(from, word, background, self.design.grown);
+                }
+            }
         }
-        self.design.finish(&mut block, false, CAPTION_SIZE);
+        self.design.finish(&mut block, false, self.size);
+        if self.style == CaptionStyle::Typewriter {
+            block.type_to(said_bytes, self.text.len(), ink.color, self.design.grown);
+        }
 
         block
     }
@@ -521,9 +766,9 @@ pub(crate) fn hide_letters(block: &mut Block, title: &Title, pose: TextPose) {
     let text = title_text(title);
     let share = |count: usize, percent: u32| (count * percent as usize).div_ceil(100);
 
-    let letters = share(text.chars().count(), pose.letters_percent);
+    let letters = share(text.graphemes(true).count(), pose.letters_percent);
     let typed = text
-        .char_indices()
+        .grapheme_indices(true)
         .nth(letters)
         .map_or(text.len(), |(index, _)| index);
     let words = share(text.split_whitespace().count(), pose.words_percent);
@@ -614,6 +859,57 @@ pub(crate) fn title_block(fonts: &mut Fonts, title: &Title, max_height: f32) -> 
     }
 
     block
+}
+
+impl Block {
+    /// A background behind the letters of `word` in the line whose cells start at `from`.
+    fn mark(&mut self, from: usize, word: &Range<usize>, background: Background, grown: f32) {
+        let cells = self.cells[from..]
+            .iter()
+            .filter(|cell| word.contains(&cell.bytes.start));
+        let Some(area) = cells.map(|cell| cell.area).reduce(|all, next| {
+            let left = all.x.min(next.x);
+            Area {
+                x: left,
+                width: (all.x + all.width).max(next.x + next.width) - left,
+                ..all
+            }
+        }) else {
+            return;
+        };
+
+        let (side, edge) = (MARK_PADDING * grown, MARK_EDGE * grown);
+        let area = Area {
+            x: area.x - side,
+            y: area.y + edge,
+            width: area.width + 2.0 * side,
+            height: area.height - 2.0 * edge,
+            radius: background.corner as f32,
+        };
+        self.marks
+            .push((area, background.color, background.opacity));
+        self.overhang = self.overhang.max(side);
+    }
+
+    /// Leaves only the letters before `typed`, with a caret after them while there is more.
+    fn type_to(&mut self, typed: usize, length: usize, color: Rgb, grown: f32) {
+        let last = self.cells.iter().rfind(|cell| cell.bytes.start < typed);
+        let caret = match last {
+            Some(cell) => Some((cell.area.x + cell.area.width, cell.area)),
+            None => self.cells.first().map(|cell| (cell.area.x, cell.area)),
+        };
+        if let Some((x, line)) = caret.filter(|_| typed < length) {
+            let area = Area {
+                x: x + grown,
+                y: line.y + line.height * CARET_TOP,
+                width: CARET_WIDTH * grown,
+                height: line.height * (1.0 - 2.0 * CARET_TOP),
+                radius: 0.0,
+            };
+            self.bars.push((area, color));
+        }
+        self.glyphs.retain(|glyph| glyph.glyph.start < typed);
+    }
 }
 
 fn widest(lines: &[Line]) -> f32 {

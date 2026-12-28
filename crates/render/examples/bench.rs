@@ -118,6 +118,8 @@ fn layers(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
         scale_percent: 100,
         volume_percent: 100,
         green_screen,
+        is_denoised: false,
+        is_cut_out: false,
         placement: Some(Placement {
             has_shadow,
             ..Placement::default()
@@ -155,6 +157,8 @@ fn layers(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
         let layout = &layout;
         percentiles(&format!("Bgra8 1080x1920, {name}"), |_| {
             let scene = FrameScene {
+                effect_layers: Vec::new(),
+                progress_bar: None,
                 picture: Some(Picture {
                     frame: clip,
                     color: ColorAdjustment::default(),
@@ -173,6 +177,7 @@ fn layers(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
                             Backdrop::Blur => Backdrop::Blur,
                             _ => Backdrop::Black,
                         },
+                        mask: None,
                     }),
                 }),
                 incoming: None,
@@ -184,6 +189,7 @@ fn layers(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
                         pose: overlay.pose_at(0),
                         frame: &keyed,
                         screen,
+                        mask: None,
                     })
                     .collect(),
                 caption: None,
@@ -211,6 +217,8 @@ fn transitions(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
     for kind in TransitionKind::ALL {
         percentiles(&format!("Nv12 1080x1920, {kind:?}"), |_| {
             let scene = FrameScene {
+                effect_layers: Vec::new(),
+                progress_bar: None,
                 picture: Some(picture(clip)),
                 incoming: Some(Incoming {
                     picture: picture(&next),
@@ -262,6 +270,8 @@ fn looks(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
     for (name, color, effect) in cases {
         percentiles(&format!("Nv12 1080x1920, {name}"), |_| {
             let scene = FrameScene {
+                effect_layers: Vec::new(),
+                progress_bar: None,
                 picture: Some(Picture {
                     frame: clip,
                     color,
@@ -301,6 +311,8 @@ fn main() -> Result<()> {
     let mut run =
         |frame: &VideoFrame, text: &str, style, progress_percent, width, height, output| {
             let scene = FrameScene {
+                effect_layers: Vec::new(),
+                progress_bar: None,
                 picture: Some(Picture {
                     frame,
                     color: ColorAdjustment::default(),
@@ -317,7 +329,11 @@ fn main() -> Result<()> {
                     look: Default::default(),
                     progress_percent,
                     words_said: None,
+                    word_percent: 0,
+                    keys: Vec::new(),
+                    key_look: Default::default(),
                     words_per_line: None,
+                    center_y: None,
                 }),
                 titles: Vec::new(),
             };

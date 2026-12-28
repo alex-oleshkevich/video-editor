@@ -1,18 +1,28 @@
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::operation::{Operation, OperationError};
-use crate::project::{MessageId, Project, Video, VideoId};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::operation::{Operation, OperationError};
+use crate::project::{MessageId, Project, ProjectId, Video, VideoId};
+use crate::storage::{folder_inside, validate};
+
+const HISTORY_VERSION: u32 = 1;
+const MAX_HISTORY_STEPS: usize = 100;
+const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
     Person,
     /// The agent, while it answers this message of the person.
     Agent(MessageId),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub operation: Operation,
     pub author: Author,
@@ -46,36 +56,156 @@ impl HistoryEntry {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct History {
-    entries: Vec<HistoryEntry>,
+    entries: Vec<Arc<HistoryEntry>>,
     /// Entries before this index are applied, the rest can be redone.
     applied: usize,
     /// The last `apply` made a step, so a drag that started with it can replace that step.
+    #[serde(skip)]
     has_open_step: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HistoryFile<T> {
+    version: u32,
+    project_id: ProjectId,
+    history: T,
+}
+
+struct HistoryWriter {
+    file: File,
+    remaining: u64,
+}
+
+impl Write for HistoryWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::other("history file exceeds its limit"));
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// The project, and an undo history for each of its videos. New files and new videos belong to
 /// the whole project, so no undo takes them away. The project is shared, so a render thread can
 /// keep the version it started with.
+#[derive(Clone)]
 pub struct Editor {
     project: Arc<Project>,
-    histories: HashMap<VideoId, History>,
+    histories: Arc<HashMap<VideoId, History>>,
 }
 
 impl Editor {
     pub fn new(project: Project) -> Self {
         Self {
             project: Arc::new(project),
-            histories: HashMap::new(),
+            histories: Arc::default(),
         }
+    }
+
+    pub(crate) fn load_history(project: Project, folder: &Path) -> Self {
+        let mut editor = Self::new(project);
+        let directory = folder.join("history");
+        if !fs::symlink_metadata(&directory).is_ok_and(|entry| entry.is_dir()) {
+            return editor;
+        }
+        for video in &editor.project.videos {
+            let path = directory.join(format!("{}.json", video.video_id));
+            let Some(history) =
+                [path.with_extension("pending"), path]
+                    .into_iter()
+                    .find_map(|file| {
+                        let saved = read_history(&file)?;
+                        let history = saved.history;
+                        let is_valid = saved.version == HISTORY_VERSION
+                            && saved.project_id == editor.project.project_id
+                            && history.entries.len() <= MAX_HISTORY_STEPS
+                            && history.applied <= history.entries.len();
+                        let current = history.entries.get(history.applied).map_or_else(
+                            || history.entries.last().map(|entry| &entry.after),
+                            |entry| Some(&entry.before),
+                        );
+                        (is_valid && current == Some(video)).then_some(history)
+                    })
+            else {
+                continue;
+            };
+            let mut candidate = Project::clone(&editor.project);
+            let valid = history.entries.iter().all(|entry| {
+                [&entry.before, &entry.after].into_iter().all(|snapshot| {
+                    if snapshot.video_id != video.video_id {
+                        return false;
+                    }
+                    put(&mut candidate, snapshot);
+                    validate(&candidate).is_ok()
+                })
+            });
+            if valid {
+                Arc::make_mut(&mut editor.histories).insert(video.video_id, history);
+            }
+        }
+        editor
+    }
+
+    pub(crate) fn prepare_history(&self, folder: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+        let mut prepared = Vec::new();
+        if self.histories.is_empty() {
+            return prepared;
+        }
+        let Ok(directory) = folder_inside(folder, "history") else {
+            return prepared;
+        };
+        for (video_id, history) in self.histories.iter() {
+            let path = directory.join(format!("{video_id}.json"));
+            let saved = HistoryFile {
+                version: HISTORY_VERSION,
+                project_id: self.project.project_id,
+                history,
+            };
+            let pending = path.with_extension("pending");
+            let _ = fs::remove_file(&pending);
+            if history.entries.is_empty() {
+                prepared.push((path, None));
+                continue;
+            }
+            if let Ok(file) = File::create_new(&pending) {
+                let mut writer = io::BufWriter::new(HistoryWriter {
+                    file,
+                    remaining: MAX_HISTORY_BYTES,
+                });
+                if serde_json::to_writer(&mut writer, &saved).is_ok()
+                    && writer.flush().is_ok()
+                    && writer.get_ref().file.sync_all().is_ok()
+                {
+                    drop(writer);
+                    prepared.push((path, Some(pending)));
+                } else {
+                    drop(writer);
+                    let _ = fs::remove_file(&pending);
+                }
+            }
+        }
+        #[cfg(unix)]
+        let _ = File::open(directory).and_then(|directory| directory.sync_all());
+        prepared
     }
 
     pub fn project(&self) -> &Arc<Project> {
         &self.project
     }
 
-    pub fn entries(&self, video_id: VideoId) -> &[HistoryEntry] {
+    pub(crate) fn project_mut(&mut self) -> &mut Project {
+        Arc::make_mut(&mut self.project)
+    }
+
+    pub fn entries(&self, video_id: VideoId) -> &[Arc<HistoryEntry>] {
         self.histories
             .get(&video_id)
             .map_or(&[], |history| &history.entries)
@@ -105,22 +235,31 @@ impl Editor {
         self.apply_as(Author::Person, operation)
     }
 
+    pub fn restore_video(&mut self, video: Video) -> Result<(), OperationError> {
+        let video_id = video.video_id;
+        let operation = Operation::RestoreVideo {
+            video: Box::new(video),
+        };
+        if self.can_redo(video_id) {
+            operation.apply_checked(&mut Project::clone(&self.project))?;
+        }
+        let mut candidate = self.clone();
+        candidate.go_to(video_id, candidate.entries(video_id).len());
+        candidate.apply(operation)?;
+        *self = candidate;
+        Ok(())
+    }
+
     /// Everything the agent does for one message is one step, unless the person edits in between.
     /// A locked track refuses the edit, whoever makes it.
     pub fn apply_as(&mut self, author: Author, operation: Operation) -> Result<(), OperationError> {
-        let video_id = operation.video_id()?;
-        let video = video_id.and_then(|video_id| self.project.video(video_id));
-        let locked = video.and_then(|video| operation.locked_track(video));
         let mut project = Project::clone(&self.project);
-        let result = match locked {
-            Some((kind, index)) => Err(OperationError::LockedTrack(kind, index)),
-            None => operation.apply(&mut project),
-        };
+        let result = operation.apply_checked(&mut project);
         if let Err(error) = result {
             // A drag whose first step is refused must not replace the step before it.
             let history = operation
                 .video_id()?
-                .and_then(|video_id| self.histories.get_mut(&video_id));
+                .and_then(|video_id| Arc::make_mut(&mut self.histories).get_mut(&video_id));
             if let Some(history) = history {
                 history.has_open_step = false;
             }
@@ -130,7 +269,9 @@ impl Editor {
         if let Some(video_id) = operation.video_id()? {
             let before = found(&self.project, video_id)?;
             let after = found(&project, video_id)?;
-            let history = self.histories.entry(video_id).or_default();
+            let history = Arc::make_mut(&mut self.histories)
+                .entry(video_id)
+                .or_default();
             let is_changed = before != after;
             history.has_open_step = is_changed && author == Author::Person;
 
@@ -140,6 +281,7 @@ impl Editor {
                 if let Some(entry) =
                     last.filter(|entry| author != Author::Person && entry.author == author)
                 {
+                    let entry = Arc::make_mut(entry);
                     entry.add(operation);
                     entry.at = SystemTime::now();
                     entry.after = after.clone();
@@ -147,14 +289,17 @@ impl Editor {
                     return Ok(());
                 }
 
-                history.entries.push(HistoryEntry {
+                history.entries.push(Arc::new(HistoryEntry {
                     operation,
                     author,
                     at: SystemTime::now(),
                     before: before.clone(),
                     after: after.clone(),
-                });
-                history.applied += 1;
+                }));
+                if history.entries.len() > MAX_HISTORY_STEPS {
+                    history.entries.remove(0);
+                }
+                history.applied = history.entries.len();
             }
         }
         self.project = Arc::new(project);
@@ -167,12 +312,13 @@ impl Editor {
     pub fn replace_last(&mut self, operation: Operation) -> Result<bool, OperationError> {
         let open_step = operation
             .video_id()?
-            .and_then(|video_id| self.histories.get_mut(&video_id))
+            .and_then(|video_id| Arc::make_mut(&mut self.histories).get_mut(&video_id))
             .filter(|history| history.has_open_step)
             .and_then(|history| history.entries.get_mut(history.applied - 1));
         let Some(entry) = open_step else {
             return self.apply(operation).map(|()| true);
         };
+        let entry = Arc::make_mut(entry);
         if entry.operation == operation {
             return Ok(false);
         }
@@ -189,7 +335,7 @@ impl Editor {
             media: self.project.media.clone(),
             videos: videos.collect(),
         };
-        operation.apply(&mut project)?;
+        operation.apply_checked(&mut project)?;
 
         entry.after = found(&project, entry.before.video_id)?.clone();
         entry.operation = operation;
@@ -206,7 +352,7 @@ impl Editor {
             .is_some_and(|history| history.has_open_step);
         if is_open {
             self.undo(video_id);
-            if let Some(history) = self.histories.get_mut(&video_id) {
+            if let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) {
                 history.entries.truncate(history.applied);
             }
         }
@@ -221,7 +367,7 @@ impl Editor {
     }
 
     pub fn go_to(&mut self, video_id: VideoId, applied: usize) {
-        let Some(history) = self.histories.get_mut(&video_id) else {
+        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
             return;
         };
         history.applied = applied.min(history.entries.len());
@@ -235,6 +381,23 @@ impl Editor {
             put(Arc::make_mut(&mut self.project), video);
         }
     }
+}
+
+fn read_history(path: &Path) -> Option<HistoryFile<History>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_HISTORY_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_HISTORY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_HISTORY_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn found(project: &Project, video_id: VideoId) -> Result<&Video, OperationError> {

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::fmt::{self, Display, Formatter};
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -222,6 +223,70 @@ pub fn tried_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr: boo
         .copied()
 }
 
+/// A failed trial may have been a passing fault of the GPU, so it is tried again.
+pub fn forget_failed_trials() {
+    if let Some(tried) = TRIED.get() {
+        let mut tried = tried.lock().unwrap_or_else(PoisonError::into_inner);
+        tried.retain(|_, can| *can);
+    }
+}
+
+#[derive(Debug)]
+struct NoEncoder(String);
+
+impl Display for NoEncoder {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoEncoder {}
+
+/// Why an export could not be written, so the person can always be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportFailure {
+    NoEncoder,
+    /// The disk or the folder refused the file.
+    Io(io::ErrorKind),
+    /// The innermost cause in the words of the system or of FFmpeg. It holds no path.
+    Other(String),
+}
+
+impl ExportFailure {
+    pub fn of(error: &anyhow::Error) -> Self {
+        if error.is::<NoEncoder>() {
+            return Self::NoEncoder;
+        }
+
+        let kind = error.chain().find_map(|cause| {
+            if let Some(error) = cause.downcast_ref::<io::Error>() {
+                return Some(error.kind());
+            }
+
+            match cause.downcast_ref::<ffmpeg::Error>()? {
+                ffmpeg::Error::Other { errno } => match *errno {
+                    ffmpeg::error::ENOSPC => Some(io::ErrorKind::StorageFull),
+                    ffmpeg::error::EACCES => Some(io::ErrorKind::PermissionDenied),
+                    ffmpeg::error::EROFS => Some(io::ErrorKind::ReadOnlyFilesystem),
+                    _ => None,
+                },
+                _ => None,
+            }
+        });
+
+        match kind {
+            Some(
+                kind @ (io::ErrorKind::StorageFull
+                | io::ErrorKind::QuotaExceeded
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::NotFound),
+            ) => Self::Io(kind),
+            _ => Self::Other(error.root_cause().to_string()),
+        }
+    }
+}
+
 /// An encoder can take a codec and still refuse a size, so each size is tried once.
 pub fn can_encode_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr: bool) -> bool {
     let found = tried_video(video_codec, width, height, is_hdr);
@@ -242,7 +307,7 @@ pub fn can_encode_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr
         };
         let can = encoder_names(video_codec, is_hdr)
             .iter()
-            .any(|name| try_encoder(name, &settings).is_ok());
+            .any(|name| try_encoder(name, &settings, false).is_ok());
         TRIED
             .get_or_init(Mutex::default)
             .lock()
@@ -332,8 +397,8 @@ pub fn save_still(
         .with_context(|| format!("cannot save {name}"))
 }
 
-fn try_encoder(name: &'static str, settings: &ExportSettings) -> Result<()> {
-    let mut video = VideoEncoder::open(name, settings, false)?;
+fn try_encoder(name: &'static str, settings: &ExportSettings, global_header: bool) -> Result<()> {
+    let mut video = VideoEncoder::open(name, settings, global_header)?;
     let pixels = (settings.width * settings.height) as usize;
     let (layout, sample_bytes) = if settings.is_hdr {
         (PixelLayout::P010, 2)
@@ -461,6 +526,11 @@ impl VideoEncoder {
                 options.set("deadline", "good");
                 options.set("cpu-used", "4");
                 options.set("row-mt", "1");
+                // Its variable rate spends up to three times a chosen one on noisy footage.
+                if settings.video_bit_rate.is_some() {
+                    options.set("minrate", &bit_rate.to_string());
+                    options.set("maxrate", &bit_rate.to_string());
+                }
             }
             _ => {}
         }
@@ -605,7 +675,8 @@ fn write_packets(
     output: &mut Output,
     stream_index: usize,
     time_base: Rational,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut bytes = 0;
     let stream_time_base = output
         .stream(stream_index)
         .context("the output lost a stream")?
@@ -622,12 +693,13 @@ fn write_packets(
                 }
                 packet.set_stream(stream_index);
                 packet.rescale_ts(time_base, stream_time_base);
+                bytes += packet.size() as u64;
                 packet.write_interleaved(output)?;
             }
             Err(ffmpeg::Error::Eof)
             | Err(ffmpeg::Error::Other {
                 errno: ffmpeg::error::EAGAIN,
-            }) => return Ok(()),
+            }) => return Ok(bytes),
             Err(error) => return Err(anyhow!(error)),
         }
     }
@@ -642,6 +714,7 @@ pub struct Exporter {
     audio: Option<AudioEncoder>,
     width: u32,
     height: u32,
+    video_bytes: u64,
 }
 
 impl Exporter {
@@ -670,6 +743,7 @@ impl Exporter {
 
         match Self::start(&mut output, settings) {
             Ok((video, audio)) => Ok(Self {
+                video_bytes: 0,
                 name,
                 part: Some(part),
                 output: Some(output),
@@ -745,7 +819,8 @@ impl Exporter {
         encoder_names(settings.video_codec, settings.is_hdr)
             .iter()
             .find_map(|name| {
-                VideoEncoder::open(name, settings, global_header)
+                try_encoder(name, settings, global_header)
+                    .and_then(|()| VideoEncoder::open(name, settings, global_header))
                     .inspect_err(|error| {
                         debug!(
                             video_encoder = name,
@@ -755,17 +830,22 @@ impl Exporter {
                     })
                     .ok()
             })
-            .with_context(|| {
+            .ok_or_else(|| {
                 let range = if settings.is_hdr { " in HDR" } else { "" };
-                format!(
+                anyhow::Error::new(NoEncoder(format!(
                     "this computer cannot encode {:?}{range}",
                     settings.video_codec
-                )
+                )))
             })
     }
 
     pub fn encoder_name(&self) -> Option<&'static str> {
         self.video.as_ref().map(|video| video.name)
+    }
+
+    /// The bytes of picture written so far; the encoder holds the last few frames back.
+    pub fn video_bytes(&self) -> u64 {
+        self.video_bytes
     }
 
     pub fn push_video(&mut self, frame: &VideoFrame) -> Result<()> {
@@ -788,13 +868,15 @@ impl Exporter {
             .encode(frame)
             .with_context(|| format!("cannot encode a picture of {}", self.name))?;
         let time_base = video.encoder.time_base();
-        write_packets(
+        self.video_bytes += write_packets(
             &mut video.encoder,
             self.output.as_mut().context("the export is finished")?,
             VIDEO_STREAM,
             time_base,
         )
-        .with_context(|| format!("cannot write {}", self.name))
+        .with_context(|| format!("cannot write {}", self.name))?;
+
+        Ok(())
     }
 
     pub fn push_audio(&mut self, samples: &[f32]) -> Result<()> {

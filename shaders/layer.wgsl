@@ -2,6 +2,13 @@
 const LOWEST_EDGE: f32 = 0.05;
 const EDGE_PER_STRENGTH: f32 = 0.5;
 const SPILL_FADE: f32 = 0.35;
+// A screen whose own channel leads by less than this is flat or poorly lit.
+const WEAK_SCREEN: f32 = 0.15;
+// Below this brightness the hue is mostly noise.
+const DARKEST_SHADE: f32 = 0.1;
+// Up to the first distance in hue a pixel is surely screen, from the second surely not.
+const SCREEN_HUE: f32 = 0.06;
+const OTHER_HUE: f32 = 0.2;
 const SHADOW_OPACITY: f32 = 0.5;
 const SHADOW_TAPS: u32 = 16u;
 // Turns each tap away from the one before, so that they fill the disc evenly.
@@ -36,9 +43,13 @@ struct Layer {
     preview_tone: vec4f,
     // the key is a color picked on the preview, so it is compared with what the preview shows
     is_picked: u32,
+    // the mask of a cut-out, and from a point of the box to it
+    has_mask: u32,
+    mask_scale: vec2f,
 }
 
 @group(0) @binding(4) var<uniform> layer: Layer;
+@group(0) @binding(5) var mask_texture: texture_2d<f32>;
 
 @vertex
 fn vs_layer(@builtin(vertex_index) index: u32, @location(0) area: vec4f) -> @builtin(position) vec4f {
@@ -56,10 +67,20 @@ fn excess(color: vec3f, channel: vec3f) -> f32 {
     return dot(color, channel) - dot(color, vec3f(1.0) - channel) / 2.0;
 }
 
-// The distance to the screen in chroma.
+// The distance to the screen in chroma. Uneven light makes a screen darker or lighter in places
+// but keeps its hue, so a pixel with the found hue at its own brightness is screen. All others are
+// compared as they are, or dark hair and skin would move towards the key.
 fn key_distance(color: vec3f) -> f32 {
     let key = chroma_of(layer.key);
-    return distance(chroma_of(color), key) / max(length(key), 1e-3);
+    let span = max(length(key), 1e-3);
+    let plain = distance(chroma_of(color), key) / span;
+    if layer.is_picked != 0u {
+        return plain;
+    }
+
+    let shade = dot(color, LUMA_709) / max(dot(layer.key, LUMA_709), DARKEST_SHADE);
+    let shaded = distance(chroma_of(color) / max(shade, DARKEST_SHADE), key) / span;
+    return mix(plain, min(plain, shaded), 1.0 - smoothstep(SCREEN_HUE, OTHER_HUE, shaded));
 }
 
 fn inner_edge() -> f32 {
@@ -84,6 +105,12 @@ fn despill(color: vec3f) -> vec3f {
     let outer = inner_edge() + layer.softness;
     let is_green = step(layer.key.b, layer.key.g);
     let channel = vec3f(0.0, is_green, 1.0 - is_green);
+    // A weak screen is too close to the subject to be taken out of it: the division blows up
+    // into white specks.
+    if excess(layer.key, channel) < WEAK_SCREEN {
+        return hold_down(color);
+    }
+
     let near = 1.0 - smoothstep(outer, outer + SPILL_FADE, key_distance(color));
     let share = layer.spill * near * clamp(excess(color, channel) / max(excess(layer.key, channel), 1e-3), 0.0, 1.0);
     let own = (color - share * layer.key) / max(1.0 - share, 0.05);
@@ -118,11 +145,21 @@ fn matte_at(pixel: vec2f) -> f32 {
     return matte(as_compared(sample_signal(pixel).rgb));
 }
 
+// How much the cut-out keeps at a pixel; all of it without one.
+fn mask_at(pixel: vec2f) -> f32 {
+    if layer.has_mask == 0u {
+        return 1.0;
+    }
+
+    let point = layer.axis_x * pixel.x + layer.axis_y * pixel.y + layer.origin;
+    return textureSampleLevel(mask_texture, linear_sampler, point * layer.mask_scale + 0.5, 0.0).x;
+}
+
 // The picture without its screen, premultiplied, in the working space.
 fn keyed(pixel: vec2f) -> vec4f {
     let texel = sample_signal(pixel);
     var color = texel.rgb;
-    var alpha = texel.a;
+    var alpha = texel.a * mask_at(pixel);
     var light: vec3f;
     if layer.strength >= 0.0 {
         var kept = matte(as_compared(color));
@@ -178,7 +215,7 @@ fn opacity_at(pixel: vec2f) -> f32 {
         alpha *= matte(as_compared(color));
     }
 
-    return alpha;
+    return alpha * mask_at(pixel);
 }
 
 fn shadow_of_shape(pixel: vec2f) -> f32 {

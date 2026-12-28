@@ -1,19 +1,23 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ulid::Ulid;
 
-use crate::animation::{Camera, Keyframe};
+use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
-use crate::placement::{ClipBackground, GreenScreen, Placement};
-use crate::platform::Platform;
+use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
+use crate::platform::{Platform, PlatformTable};
 use crate::storage::{MAX_FRAME_SIDE, MIN_FRAME_SIDE};
+use crate::style::{StyleOverride, VideoStyle};
 use crate::text_animation::TextAnimation;
 use crate::time::{FrameRate, TimeBase};
+use crate::{DEFAULT_GREEN_STRENGTH, DEFAULT_OVERLAY_SCALE_PERCENT, DEFAULT_OVERLAY_VOLUME};
 
 /// How many tracks of music or of text a video can have.
 pub const MAX_TRACKS: u32 = 32;
+pub const MAX_ACTIVE_EFFECT_LAYERS: usize = 8;
 
 /// Draft: version 0 can change without a migration until the owner approves the format.
 pub const SCHEMA_VERSION: u32 = 0;
@@ -48,11 +52,16 @@ macro_rules! ids {
 }
 
 ids!(
-    ProjectId, MediaId, VideoId, ClipId, MusicId, CaptionId, TitleId, OverlayId, MessageId
+    ProjectId, MediaId, VideoId, ClipId, MusicId, CaptionId, TitleId, OverlayId, MessageId,
+    EffectId
 );
 
 const DEFAULT_WIDTH: u32 = 1080;
 const DEFAULT_HEIGHT: u32 = 1920;
+const CAPTION_CENTER_Y: i32 = 720;
+const BAR_HEIGHT_PERCENT: u32 = 2;
+/// From the edge of a frame with no platform, in thousandths of its height.
+const BAR_MARGIN: i32 = 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -85,7 +94,18 @@ pub struct Media {
     pub height: u32,
     pub has_audio: bool,
     pub is_hdr: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub is_generated: bool,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedVariant {
+    pub media_id: MediaId,
+    pub original: Clip,
+    pub is_extension: bool,
+}
+
+pub(crate) const MAX_GENERATED_VARIANTS: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Video {
@@ -103,17 +123,78 @@ pub struct Video {
     pub caption_look: TextLook,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words_per_line: Option<u32>,
+    /// The center of the captions, in thousandths of the frame height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_center_y: Option<i32>,
+    /// How key words stand out; empty leaves it to the style.
+    #[serde(default, skip_serializing_if = "TextLook::is_empty")]
+    pub caption_key_look: TextLook,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_bar: Option<ProgressBar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<VideoStyle>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub style_overrides: BTreeMap<ClipId, StyleOverride>,
     pub titles: Vec<Title>,
     /// Drawn above the clips; a later one is on top.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<Overlay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EffectLayer>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub tracks: Tracks,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_media_id: Option<MediaId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_variants: Vec<GeneratedVariant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_hashtags: Option<Vec<String>>,
     /// Frames the person marked, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressBar {
+    #[schemars(range(min = 0, max = 1000))]
+    pub center_y: i32,
+    #[schemars(range(min = 1, max = 100))]
+    pub height_percent: u32,
+    #[schemars(range(min = 0, max = 16777215))]
+    pub color: u32,
+}
+
+impl ProgressBar {
+    pub fn is_valid(self) -> bool {
+        (0..=1000).contains(&self.center_y)
+            && (1..=100).contains(&self.height_percent)
+            && self.color <= 0xff_ffff
+    }
+
+    pub fn filled_width(frame: i64, duration: i64, width: u32) -> u32 {
+        let last = duration.saturating_sub(1).max(0);
+        if last == 0 {
+            return width;
+        }
+        let frame = frame.clamp(0, last) as u128;
+        (u128::from(width) * frame / last as u128) as u32
+    }
+
+    pub fn vertical_bounds(self, height: u32) -> (u32, u32) {
+        let thick = (height * self.height_percent / 100).clamp(1, height.max(1));
+        let center = height * self.center_y as u32 / 1000;
+        let top = center
+            .saturating_sub(thick / 2)
+            .min(height.saturating_sub(thick));
+        (top, thick)
+    }
 }
 
 /// The head of a track.
@@ -168,6 +249,8 @@ pub struct Tracks {
     pub main: Track,
     #[serde(default, skip_serializing_if = "is_default")]
     pub overlays: Track,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub effects: Track,
     // One track is written as an object, as files from before several tracks have it.
     #[serde(
         default,
@@ -212,6 +295,7 @@ fn from_one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Tr
 pub enum TrackKind {
     Main,
     Overlays,
+    Effects,
     Music,
     Text,
     Captions,
@@ -222,6 +306,7 @@ impl TrackKind {
         match self {
             Self::Main => "main video",
             Self::Overlays => "overlay",
+            Self::Effects => "effects",
             Self::Music => "music",
             Self::Text => "text",
             Self::Captions => "captions",
@@ -236,6 +321,7 @@ impl Tracks {
         match kind {
             TrackKind::Main => self.main.clone(),
             TrackKind::Overlays => self.overlays.clone(),
+            TrackKind::Effects => self.effects.clone(),
             TrackKind::Music => listed(&self.music),
             TrackKind::Text => listed(&self.text),
             TrackKind::Captions => self.captions.clone(),
@@ -246,7 +332,9 @@ impl Tracks {
         match kind {
             TrackKind::Music => Some(&mut self.music),
             TrackKind::Text => Some(&mut self.text),
-            TrackKind::Main | TrackKind::Overlays | TrackKind::Captions => None,
+            TrackKind::Main | TrackKind::Overlays | TrackKind::Captions | TrackKind::Effects => {
+                None
+            }
         }
     }
 
@@ -255,6 +343,7 @@ impl Tracks {
         match kind {
             TrackKind::Main => self.main = track,
             TrackKind::Overlays => self.overlays = track,
+            TrackKind::Effects => self.effects = track,
             TrackKind::Captions => self.captions = track,
             TrackKind::Music | TrackKind::Text => {
                 if let Some(tracks) = self.list_mut(kind) {
@@ -297,6 +386,9 @@ pub struct Clip {
     pub placement: Option<Placement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub green_screen: Option<GreenScreen>,
+    /// Only what the cut-out model finds in the picture is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cut_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<ClipBackground>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -311,9 +403,12 @@ pub struct Clip {
     pub fade_in: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fade_out: i64,
+    /// Steady noise is taken out of its sound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_denoised: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectKind {
     Film,
@@ -391,6 +486,49 @@ pub struct Filter {
 pub struct Effect {
     pub kind: EffectKind,
     pub strength_percent: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectLayer {
+    pub effect_id: EffectId,
+    pub start: i64,
+    pub duration: i64,
+    pub kind: EffectKind,
+    pub strength_percent: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<Keyframe>,
+}
+
+impl EffectLayer {
+    pub fn end(&self) -> i64 {
+        self.start + self.duration
+    }
+
+    pub fn effect_at(&self, frame: i64) -> Effect {
+        Effect {
+            kind: self.kind,
+            strength_percent: value_at(
+                &self.keyframes,
+                Property::EffectStrengthPercent,
+                frame - self.start,
+                self.strength_percent as f32,
+            )
+            .round() as u32,
+        }
+    }
+
+    pub fn with_span(&self, start: i64, duration: i64, head: i64) -> Self {
+        let mut layer = Self {
+            start,
+            duration,
+            ..self.clone()
+        };
+        for keyframe in &mut layer.keyframes {
+            keyframe.at -= head;
+        }
+        layer
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,6 +689,36 @@ pub struct MusicClip {
     pub fade_out: i64,
     #[serde(default, skip_serializing_if = "is_default")]
     pub track: u32,
+    /// Quieter while a voice speaks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ducked: bool,
+    /// How loud it is along the way; only of the volume, in frames from its start. They take the
+    /// place of `volume_percent`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<Keyframe>,
+    /// The clip it travels with: it moves, is cut and goes away with that clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_clip_id: Option<ClipId>,
+    /// Somebody speaks in it, so other music gets quieter under it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_voice: bool,
+    /// Steady noise is taken out of its sound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_denoised: bool,
+}
+
+impl MusicClip {
+    /// The volume points after the head moved by `head` frames: they stay on the same moments of
+    /// the sound.
+    pub fn keyframes_from(&self, head: i64) -> Vec<Keyframe> {
+        self.keyframes
+            .iter()
+            .map(|point| Keyframe {
+                at: point.at - head,
+                ..*point
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +729,11 @@ pub enum CaptionStyle {
     Outline,
     Plate,
     CurrentWord,
+    Accent,
+    Marker,
+    OneWord,
+    Typewriter,
+    Handwriting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -572,6 +745,9 @@ pub struct Caption {
     /// What this phrase alone changes in the look of the track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<TextLook>,
+    /// The style of this phrase when it is not the one of the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<CaptionStyle>,
     /// When each word of `text` is heard. Empty for a caption written by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<CaptionWord>,
@@ -634,6 +810,9 @@ pub struct Overlay {
     pub volume_percent: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub green_screen: Option<GreenScreen>,
+    /// Only what the cut-out model finds in the picture is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cut_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -643,6 +822,32 @@ pub struct Overlay {
     pub fade_in: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fade_out: i64,
+    /// Steady noise is taken out of its sound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_denoised: bool,
+}
+
+impl Overlay {
+    pub fn new(media_id: MediaId, start: i64, duration: i64, has_green_screen: bool) -> Self {
+        Self {
+            overlay_id: OverlayId::new(),
+            media_id,
+            start,
+            duration,
+            source_start: 0,
+            center_x: 500,
+            center_y: 500,
+            scale_percent: DEFAULT_OVERLAY_SCALE_PERCENT,
+            volume_percent: DEFAULT_OVERLAY_VOLUME,
+            green_screen: has_green_screen.then_some(GreenScreen::new(DEFAULT_GREEN_STRENGTH)),
+            is_cut_out: false,
+            placement: None,
+            keyframes: Vec::new(),
+            fade_in: 0,
+            fade_out: 0,
+            is_denoised: false,
+        }
+    }
 }
 
 /// A clip of the main track with its derived position.
@@ -691,6 +896,20 @@ impl Media {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
     }
+
+    /// Whether it was filmed, and so may cover a jump. A sticker or an animated meme was not: a
+    /// photo counts only in a format a camera writes, which has nothing to see through.
+    pub fn is_footage(&self) -> bool {
+        match self.kind {
+            MediaKind::Video => !self.is_loop(),
+            MediaKind::Image => self.file.extension().is_some_and(|extension| {
+                ["jpg", "jpeg", "heic", "heif"]
+                    .iter()
+                    .any(|photo| extension.eq_ignore_ascii_case(photo))
+            }),
+            MediaKind::Audio => false,
+        }
+    }
 }
 
 impl Media {
@@ -705,7 +924,46 @@ impl Media {
     }
 }
 
+impl Overlay {
+    /// Makes it a shot over a jump: the whole frame, and silent so the speech below goes on.
+    pub fn make_cover(&mut self, video: &Video, media: &Media) {
+        // At 100 a picture only fits into the frame.
+        let wide = u64::from(media.width) * u64::from(video.height);
+        let tall = u64::from(media.height) * u64::from(video.width);
+        let filling = (wide.max(tall) * 100).div_ceil(wide.min(tall).max(1));
+
+        self.center_x = 500;
+        self.center_y = 500;
+        self.scale_percent = filling.min(u64::from(MAX_SCALE_PERCENT)) as u32;
+        self.volume_percent = 0;
+    }
+}
+
 impl Project {
+    /// The frames where the main track jumps inside one source video: the person sees a jump
+    /// there, unless a transition or a picture above hides it.
+    pub fn joins(&self, video: &Video) -> Vec<i64> {
+        video
+            .placed_clips()
+            .zip(video.placed_clips().skip(1))
+            .filter(|(before, after)| {
+                let (clip, next) = (before.clip, after.clip);
+                let source = self
+                    .media(clip.media_id)
+                    .filter(|media| media.kind == MediaKind::Video);
+                clip.media_id == next.media_id
+                    && clip.transition.is_none()
+                    && source.is_some_and(|media| {
+                        let time_base = media.time_base;
+                        let end = clip.source_ticks_at(clip.duration, video.frame_rate, time_base);
+                        let one_frame = time_base.ticks_of_frames(1, video.frame_rate, 100);
+                        (next.source_start - end).abs() > one_frame
+                    })
+            })
+            .map(|(_, after)| after.start)
+            .collect()
+    }
+
     pub fn source_frame(&self, video: &Video) -> Option<(u32, u32)> {
         let mut media = video
             .clips
@@ -763,7 +1021,9 @@ impl Video {
                 self.tracks.text.len(),
                 self.titles.iter().map(|title| title.track).max(),
             ),
-            TrackKind::Main | TrackKind::Overlays | TrackKind::Captions => return 1,
+            TrackKind::Main | TrackKind::Overlays | TrackKind::Captions | TrackKind::Effects => {
+                return 1;
+            }
         };
 
         (listed as u32)
@@ -796,7 +1056,10 @@ impl Video {
                             && !except.contains(&Item::Title(title.title_id))
                             && overlaps(title.start, title.duration)
                     }),
-                    TrackKind::Main | TrackKind::Overlays | TrackKind::Captions => true,
+                    TrackKind::Main
+                    | TrackKind::Overlays
+                    | TrackKind::Captions
+                    | TrackKind::Effects => true,
                 }
         };
         let count = self.track_count(kind);
@@ -873,11 +1136,22 @@ impl Video {
             caption_style: CaptionStyle::default(),
             caption_look: TextLook::default(),
             words_per_line: None,
+            caption_center_y: None,
+            caption_key_look: TextLook::default(),
+            progress_bar: None,
+            style: None,
+            style_overrides: BTreeMap::new(),
             titles: Vec::new(),
             overlays: Vec::new(),
+            effects: Vec::new(),
             tracks: Tracks::default(),
             platform: None,
             markers: Vec::new(),
+            cover_ms: None,
+            cover_media_id: None,
+            generated_variants: Vec::new(),
+            post_text: None,
+            post_hashtags: None,
         }
     }
 
@@ -898,6 +1172,15 @@ impl Video {
             for keyframe in &mut clip.keyframes {
                 keyframe.at = convert(keyframe.at);
             }
+            if let Some(camera) = &mut clip.camera {
+                if let Some(timing) = &mut camera.timing {
+                    timing.offset = convert(timing.offset);
+                    timing.length = convert(timing.length).max(1);
+                }
+                for shake in &mut camera.shakes {
+                    *shake = convert(*shake);
+                }
+            }
             clip.fade_in = convert(clip.fade_in);
             clip.fade_out = convert(clip.fade_out);
             if let Some(transition) = &mut clip.transition {
@@ -908,6 +1191,9 @@ impl Video {
             move_span(&mut music.start, &mut music.duration);
             music.fade_in = convert(music.fade_in);
             music.fade_out = convert(music.fade_out);
+            for keyframe in &mut music.keyframes {
+                keyframe.at = convert(keyframe.at);
+            }
         }
         for caption in &mut self.captions {
             move_span(&mut caption.start, &mut caption.duration);
@@ -931,12 +1217,30 @@ impl Video {
             overlay.fade_in = convert(overlay.fade_in);
             overlay.fade_out = convert(overlay.fade_out);
         }
+        for layer in &mut self.effects {
+            move_span(&mut layer.start, &mut layer.duration);
+            for keyframe in &mut layer.keyframes {
+                keyframe.at = convert(keyframe.at);
+            }
+        }
         self.frame_rate = frame_rate;
     }
 
     /// In frames. Music never makes the video longer.
     pub fn duration(&self) -> i64 {
         self.clips.iter().map(|clip| clip.duration).sum()
+    }
+
+    pub fn is_clip_audible(&self, clip: &Clip) -> bool {
+        !clip.is_muted
+            && !clip.is_frozen
+            && !self.tracks.main.is_silent()
+            && self.tracks.main.volume_percent > 0
+            && (clip.volume_percent > 0
+                || clip
+                    .keyframes
+                    .iter()
+                    .any(|key| key.property == Property::VolumePercent))
     }
 
     pub fn placed_clips(&self) -> impl Iterator<Item = PlacedClip<'_>> {
@@ -981,11 +1285,68 @@ impl Video {
             .find(|placed| placed.clip.clip_id == clip_id)
     }
 
-    /// What a phrase changes in its style: the look of the track with its own on top.
+    pub fn caption_style_of(&self, caption: &Caption) -> CaptionStyle {
+        caption.style.unwrap_or(self.caption_style)
+    }
+
+    /// What a phrase changes in its style: the look of the track with its own on top. A phrase
+    /// with another style takes nothing of the track, as a new style of the track drops the look.
     pub fn caption_look_of(&self, caption: &Caption) -> TextLook {
-        match &caption.look {
-            Some(own) => self.caption_look.merged(own),
-            None => self.caption_look.clone(),
+        let own = caption.look.clone().unwrap_or_default();
+        if self.caption_style_of(caption) == self.caption_style {
+            self.caption_look.merged(&own)
+        } else {
+            own
+        }
+    }
+
+    /// A new progress bar: at the edge the captions leave free, clear of the platform's buttons.
+    pub fn default_progress_bar(&self) -> ProgressBar {
+        let platform = self.platform.filter(|_| self.has_platform_buttons());
+        let rules = platform.map(|platform| PlatformTable::default().rules(platform));
+        let are_captions_on_top = self.caption_center_y.is_some_and(|center| center < 500);
+        let covered = rules.map(|rules| {
+            if are_captions_on_top {
+                rules.bottom_percent
+            } else {
+                rules.top_percent
+            }
+        });
+        let inset = covered.map_or(BAR_MARGIN, |percent| percent as i32 * 10);
+        let from_edge = inset + BAR_HEIGHT_PERCENT as i32 * 5;
+
+        ProgressBar {
+            center_y: if are_captions_on_top {
+                1000 - from_edge
+            } else {
+                from_edge
+            },
+            height_percent: BAR_HEIGHT_PERCENT,
+            color: 0xff_ffff,
+        }
+    }
+
+    /// Where new captions of a vertical video go: above the buttons of the platforms.
+    pub fn default_caption_center_y(&self) -> Option<i32> {
+        let is_free = self.caption_center_y.is_none() && self.height > self.width;
+
+        is_free.then_some(CAPTION_CENTER_Y)
+    }
+
+    pub fn shown_key_look(&self) -> TextLook {
+        if self.caption_key_look.is_empty() {
+            self.caption_style.key_look()
+        } else {
+            self.caption_key_look.clone()
+        }
+    }
+
+    pub fn caption_key_look_of(&self, caption: &Caption) -> TextLook {
+        let style = self.caption_style_of(caption);
+        if style == self.caption_style {
+            self.shown_key_look()
+        } else {
+            style.key_look()
         }
     }
 
@@ -1006,12 +1367,14 @@ impl Clip {
             speed_percent: 100,
             volume_percent: 100,
             is_muted: false,
+            is_denoised: false,
             color: ColorAdjustment::default(),
             filter: None,
             effect: None,
             transition: None,
             placement: None,
             green_screen: None,
+            is_cut_out: false,
             background: None,
             keyframes: Vec::new(),
             camera: None,

@@ -75,6 +75,8 @@ impl FontFamily {
         rounded.clamp(self.min_weight, self.max_weight)
     }
 }
+const MARKER_COLOR: Rgb = 0xFF_375F;
+const ACCENT_COLOR: Rgb = 0xFF_D60A;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -351,10 +353,36 @@ impl TitleStyle {
 impl CaptionStyle {
     pub fn base_look(self) -> TextLook {
         let plain = TextLook::style(20, 600);
+        let in_font = |font: &str, size, weight| TextLook {
+            font: Some(font.to_owned()),
+            ..TextLook::style(size, weight)
+        };
         match self {
-            Self::Plain | Self::CurrentWord => plain,
+            Self::Plain | Self::CurrentWord | Self::Accent | Self::Marker => plain,
             Self::Outline => plain.outlined(0, 15),
             Self::Plate => plain.on_plate(),
+            Self::OneWord => TextLook::style(30, 700),
+            Self::Typewriter => in_font("JetBrains Mono", 18, 600),
+            Self::Handwriting => in_font("Caveat", 28, 600),
+        }
+    }
+
+    /// What sets a marked word apart from the rest of its phrase.
+    pub fn key_look(self) -> TextLook {
+        match self {
+            Self::Marker => TextLook {
+                background: Some(Background {
+                    color: MARKER_COLOR,
+                    opacity: MAX_PERCENT,
+                    corner: 4,
+                }),
+                ..TextLook::default()
+            },
+            _ => TextLook {
+                color: Some(ACCENT_COLOR),
+                size: (self == Self::Accent).then_some(24),
+                ..TextLook::default()
+            },
         }
     }
 }

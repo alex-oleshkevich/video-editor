@@ -16,14 +16,14 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use ulid::Ulid;
 
 use crate::key::ApiKey;
 use crate::ledger::{Reservation, UnfinishedVideo};
-use crate::models::micro_dollars;
+use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
-    ChatRequest, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
+    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
 };
 use crate::tools::base64;
 
@@ -49,6 +49,12 @@ const MAX_TOOL_CALLS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
+    #[error("the model prices expired")]
+    PriceExpired,
+    #[error("the provider receipt could not be saved")]
+    Receipt,
+    #[error("the person stopped the request before it was sent")]
+    Stopped,
     #[error("OpenRouter refused the key")]
     KeyRefused,
     #[error("there is no money on the OpenRouter key")]
@@ -108,8 +114,10 @@ pub(crate) fn block_on<T>(
 }
 
 // The calls of an app with another kind of executor run here.
-static RUNTIME: LazyLock<std::io::Result<Handle>> = LazyLock::new(|| {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+pub(crate) static RUNTIME: LazyLock<std::io::Result<Handle>> = LazyLock::new(|| {
+    // Multi-thread, so a ledger step that waits for its file does not stop the other calls.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
@@ -199,6 +207,7 @@ impl Client {
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(IDLE_TIMEOUT)
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             // A proxy from the environment would see the key and skip the address check.
             .no_proxy()
             .dns_resolver(Arc::new(PublicOnly))
@@ -263,7 +272,7 @@ impl Client {
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
-                    let error = refusal(response).await;
+                    let (error, _) = refusal(response).await;
                     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
                         return Err(error);
                     }
@@ -297,7 +306,7 @@ impl Client {
         path: &str,
         body: &Value,
         timeout: Duration,
-        reservation: Reservation,
+        mut reservation: Reservation,
     ) -> Result<(Response, Reservation), ApiError> {
         let url = match self.url(path) {
             Ok(url) if self.key.is_some() => url,
@@ -307,26 +316,55 @@ impl Client {
             }
         };
         let body = body.to_string();
-
         let mut attempt = 1;
         loop {
-            let sent = self
+            if reservation
+                .catalog_fetched_at
+                .is_some_and(|date| !Catalog::prices_are_fresh(date))
+            {
+                reservation.release();
+                return Err(ApiError::PriceExpired);
+            }
+            let request = self
                 .request(Method::POST, url.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.clone())
-                .timeout(timeout)
-                .send()
-                .await;
+                .timeout(timeout);
+            if reservation.check_cost_hold().is_err() || reservation.prepare_receipt().is_err() {
+                reservation.release();
+                return Err(ApiError::Receipt);
+            }
+            if reservation
+                .submission
+                .as_ref()
+                .is_some_and(|submission| !submission.start())
+            {
+                reservation.release();
+                return Err(ApiError::Stopped);
+            }
+            let sent = request.send().await;
             let (error, is_free, wait) = match sent {
                 Ok(response) if response.status().is_success() => {
+                    if let Some(id) = generation_header(&response) {
+                        let _ = reservation.save_generation(id);
+                    }
                     return Ok((response, reservation));
                 }
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
-                    // 408 and 409 do not tell whether the work started; neither does a 5xx.
-                    let is_free = status.is_client_error() && !matches!(status.as_u16(), 408 | 409);
-                    (refusal(response).await, is_free, wait)
+                    // https://openrouter.ai/docs/api_reference/errors-and-debugging
+                    let (error, generation_id) = refusal(response).await;
+                    let is_free = status.as_u16() == 401
+                        || (status.as_u16() == 400 && path == "videos")
+                        || matches!(error, ApiError::NoMoney);
+                    if !is_free && let Some(id) = generation_id.as_deref() {
+                        let _ = reservation.save_generation(id);
+                        if let Some(cost) = self.generation_cost(Some(id)).await {
+                            let _ = reservation.record(cost, None);
+                        }
+                    }
+                    (error, is_free, wait)
                 }
                 Err(error) => {
                     let is_free = error.is_connect();
@@ -349,13 +387,18 @@ impl Client {
     /// `on_text` gets the reply piece by piece.
     pub async fn chat(
         &self,
-        reserved: Reserved<ChatRequest<'_>>,
-        mut on_text: impl FnMut(&str),
+        checked: Checked<ChatRequest<'_>>,
+        on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
-        let Reserved {
+        let (body, reservation) = Self::chat_body(checked);
+        self.chat_paid(body, reservation, on_text).await
+    }
+
+    pub(crate) fn chat_body(checked: Checked<ChatRequest<'_>>) -> (Value, Reservation) {
+        let Checked(Reserved {
             reservation,
             request,
-        } = reserved;
+        }) = checked;
         let mut body = json!({
             "model": reservation.model(),
             "messages": request.messages,
@@ -365,10 +408,28 @@ impl Client {
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools);
         }
+        (body, reservation)
+    }
+
+    pub(crate) async fn chat_paid(
+        &self,
+        body: Value,
+        reservation: Reservation,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<Reply, ApiError> {
         let (response, reservation) = self
             .submit("chat/completions", &body, STREAM_TIMEOUT, reservation)
             .await?;
-        let reply = read_stream(response, MAX_CHAT_BYTES, &reservation, &mut on_text).await?;
+        let mut reply = Streamed::default();
+        read_stream(
+            response,
+            MAX_CHAT_BYTES,
+            &reservation,
+            true,
+            &mut reply,
+            &mut on_text,
+        )
+        .await?;
 
         Ok(Reply {
             text: reply.text,
@@ -380,9 +441,10 @@ impl Client {
     /// A song or a fragment of music, saved to `destination`.
     pub async fn music(
         &self,
-        reserved: Reserved<MusicRequest<'_>>,
+        checked: Checked<MusicRequest<'_>>,
         destination: &Path,
     ) -> Result<(), ApiError> {
+        let Checked(reserved) = checked;
         let body = json!({
             "model": reserved.reservation.model(),
             "messages": [{ "role": "user", "content": reserved.request.prompt }],
@@ -397,20 +459,35 @@ impl Client {
                 reserved.reservation,
             )
             .await?;
-        let reply = read_stream(response, MAX_MEDIA_BYTES, &reservation, &mut |_| {}).await?;
-        if reply.audio.is_empty() {
-            return Err(ApiError::Unreadable);
+        let mut reply = Streamed::default();
+        let stream = read_stream(
+            response,
+            MAX_MEDIA_BYTES,
+            &reservation,
+            false,
+            &mut reply,
+            &mut |_| {},
+        )
+        .await;
+        let complete = stream.is_ok();
+        let saved = match stream {
+            Ok(()) if reply.audio.is_empty() => Err(ApiError::Unreadable),
+            Ok(()) => save(destination, &reply.audio).await,
+            Err(error) => Err(error),
+        };
+        if let Some(cost) = reply.cost.filter(|cost| *cost > 0 || complete) {
+            let _ = reservation.settle(cost, None);
         }
-
-        save(destination, &reply.audio).await
+        saved
     }
 
     /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
     pub async fn sound(
         &self,
-        reserved: Reserved<SoundRequest<'_>>,
+        checked: Checked<SoundRequest<'_>>,
         destination: &Path,
     ) -> Result<(), ApiError> {
+        let Checked(reserved) = checked;
         let body = json!({
             "model": reserved.reservation.model(),
             "input": reserved.request.prompt,
@@ -424,25 +501,25 @@ impl Client {
                 reserved.reservation,
             )
             .await?;
-        let generation_id = response
-            .headers()
-            .get("x-generation-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let audio = bytes(response, MAX_MEDIA_BYTES).await;
+        let generation_id = generation_header(&response).map(str::to_owned);
+        let saved = match bytes(response, MAX_MEDIA_BYTES).await {
+            Ok(audio) => save(destination, &audio).await,
+            Err(error) => Err(error),
+        };
         if let Some(cost) = self.generation_cost(generation_id.as_deref()).await {
-            reservation.settle(cost, None);
+            let _ = reservation.settle(cost, None);
         }
 
-        save(destination, &audio?).await
+        saved
     }
 
     /// A picture, saved to `destination`.
     pub async fn image(
         &self,
-        reserved: Reserved<ImageRequest<'_>>,
+        checked: Checked<ImageRequest<'_>>,
         destination: &Path,
     ) -> Result<(), ApiError> {
+        let Checked(reserved) = checked;
         let Reserved {
             reservation,
             request,
@@ -464,33 +541,42 @@ impl Client {
             .await?;
 
         let answer: ImageAnswer = json_body(response, MAX_MEDIA_BYTES).await?;
-        if let Some(cost) = answer.usage.as_ref().and_then(UsageBlock::cost) {
-            reservation.settle(cost, Some(1));
-        }
         let picture = answer
             .data
             .first()
-            .and_then(|picture| unbase64(picture.b64_json.as_deref()?))
-            .ok_or(ApiError::Unreadable)?;
-
-        save(destination, &picture).await
+            .and_then(|picture| unbase64(picture.b64_json.as_deref()?));
+        let saved = match picture {
+            Some(picture) => save(destination, &picture).await,
+            None => Err(ApiError::Unreadable),
+        };
+        if let Some(cost) = answer.usage.as_ref().and_then(UsageBlock::cost) {
+            let _ = reservation.settle(cost, Some(1));
+        }
+        saved
     }
 
     /// Submits the job, waits for it and downloads the file. Dropping the future stops the wait;
     /// the money stays reserved and `resume_video` picks the job up again.
     pub async fn video(
         &self,
-        reserved: Reserved<VideoRequest<'_>>,
+        checked: Checked<VideoRequest<'_>>,
         destination: &Path,
     ) -> Result<(), ApiError> {
+        let Checked(reserved) = checked;
         let body = video_body(reserved.reservation.model(), &reserved.request);
-        let (response, mut reservation) = self
-            .submit("videos", &body, self.request_timeout, reserved.reservation)
+        let mut reservation = reserved.reservation;
+        if !reservation.claim() {
+            reservation.release();
+            return Err(ApiError::Receipt);
+        }
+        let (response, reservation) = self
+            .submit("videos", &body, self.request_timeout, reservation)
             .await?;
         let job: Job = json_body(response, MAX_JSON_BYTES).await?;
         let polling_url = self.polling_url(&job.address().ok_or(ApiError::Unreadable)?)?;
-        reservation.claim();
-        reservation.save_job(Some(polling_url.as_str()));
+        reservation
+            .save_job(Some(polling_url.as_str()))
+            .map_err(|_| ApiError::Receipt)?;
 
         let seconds = i64::from(reserved.request.seconds);
         self.finish_video(reservation, polling_url, Some(seconds), destination)
@@ -556,16 +642,21 @@ impl Client {
         };
 
         // A failed job can be billed too.
+        if let Some(id) = job.generation_id.as_deref() {
+            let _ = reservation.save_generation(id);
+        }
         let cost = match job.usage.as_ref().and_then(UsageBlock::cost) {
             Some(cost) => Some(cost),
             None => self.generation_cost(job.generation_id.as_deref()).await,
         };
         if let Some(cost) = cost {
-            reservation.record(cost, seconds);
+            reservation
+                .record(cost, seconds)
+                .map_err(|_| ApiError::Receipt)?;
         }
         if job.status != "completed" {
             if matches!(job.status.as_str(), "failed" | "cancelled") {
-                reservation.save_job(None);
+                reservation.save_job(None).map_err(|_| ApiError::Receipt)?;
             }
             return Err(ApiError::JobFailed);
         }
@@ -588,17 +679,19 @@ impl Client {
         if cost.is_none() {
             reservation.mark_unconfirmed();
         }
-        reservation.save_job(None);
 
         Ok(())
     }
 
-    async fn generation_cost(&self, generation_id: Option<&str>) -> Option<i64> {
+    pub(crate) async fn generation_cost(&self, generation_id: Option<&str>) -> Option<i64> {
         let mut url = self.url("generation").ok()?;
         url.query_pairs_mut().append_pair("id", generation_id?);
-        let answer: Generation = json_body(self.get(url).await.ok()?, MAX_JSON_BYTES)
-            .await
-            .ok()?;
+        let answer: Generation = timeout(self.request_timeout, async {
+            json_body(self.get(url).await?, MAX_JSON_BYTES).await
+        })
+        .await
+        .ok()?
+        .ok()?;
         micro_dollars(&answer.data.total_cost)
     }
 
@@ -624,7 +717,7 @@ impl Client {
                 continue;
             }
             if !response.status().is_success() {
-                return Err(refusal(response).await);
+                return Err(refusal(response).await.0);
             }
             return write_stream(response, destination).await;
         }
@@ -639,6 +732,11 @@ struct Streamed {
     tool_uses: BTreeMap<usize, ToolUse>,
     audio: Vec<u8>,
     cost: Option<i64>,
+    generation_saved: bool,
+}
+
+fn generation_header(response: &Response) -> Option<&str> {
+    response.headers().get("x-generation-id")?.to_str().ok()
 }
 
 // An index the model skipped, or a call that never got a name.
@@ -648,6 +746,7 @@ fn is_call(tool_use: &ToolUse) -> bool {
 
 #[derive(Deserialize)]
 struct Chunk {
+    id: Option<String>,
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<UsageBlock>,
@@ -702,14 +801,24 @@ impl Streamed {
         &mut self,
         chunk: Chunk,
         reservation: &Reservation,
+        record_cost: bool,
         on_text: &mut impl FnMut(&str),
     ) -> Result<(), ApiError> {
+        if !self.generation_saved
+            && let Some(id) = chunk.id.as_deref()
+        {
+            self.generation_saved = reservation.save_generation(id).is_ok();
+        }
         // Written at once: whatever happens to the stream later, the price is known.
         if let Some(usage) = chunk.usage
             && let Some(cost) = usage.cost()
         {
             self.cost = Some(cost);
-            reservation.record(cost, usage.total_tokens);
+            if cost > 0 && record_cost {
+                reservation
+                    .record(cost, usage.total_tokens)
+                    .map_err(|_| ApiError::Receipt)?;
+            }
         }
         if let Some(error) = chunk.error {
             let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
@@ -753,9 +862,10 @@ async fn read_stream(
     mut response: Response,
     max_bytes: usize,
     reservation: &Reservation,
+    record_cost: bool,
+    streamed: &mut Streamed,
     on_text: &mut impl FnMut(&str),
-) -> Result<Streamed, ApiError> {
-    let mut streamed = Streamed::default();
+) -> Result<(), ApiError> {
     let mut waiting = Vec::new();
     let mut size = 0;
     while let Some(piece) = response.chunk().await? {
@@ -775,10 +885,13 @@ async fn read_stream(
             };
             let data = data.trim_ascii();
             if data == b"[DONE]" {
-                return Ok(streamed);
+                if streamed.cost == Some(0) && record_cost {
+                    reservation.record(0, None).map_err(|_| ApiError::Receipt)?;
+                }
+                return Ok(());
             }
             let chunk = serde_json::from_slice(data).map_err(|_| ApiError::Unreadable)?;
-            streamed.take(chunk, reservation, on_text)?;
+            streamed.take(chunk, reservation, record_cost, on_text)?;
         }
     }
 
@@ -891,12 +1004,19 @@ fn retry_after(response: &Response) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-async fn refusal(response: Response) -> ApiError {
+async fn refusal(response: Response) -> (ApiError, Option<String>) {
     let code = response.status().as_u16();
+    let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     let is_key_limit = body["error"]["metadata"]["limit_source"] == "openrouter_key_limit";
-    status_error(code, is_key_limit)
+    let generation_id = generation_id.or_else(|| {
+        body["request_id"]
+            .as_str()
+            .filter(|id| id.starts_with("gen-"))
+            .map(str::to_owned)
+    });
+    (status_error(code, is_key_limit), generation_id)
 }
 
 async fn bytes(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, ApiError> {

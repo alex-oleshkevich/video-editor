@@ -3,17 +3,18 @@ use editor_core::{
     TextLook, Title, TitleId, TitleStyle,
 };
 mod animation;
+mod captions;
 
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FontWeight, Hsla, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, Hsla,
+    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 
-use super::captions_panel::STYLES as CAPTION_STYLES;
+use super::captions_panel::offered_styles;
 use super::font_items::{FontItem, WeightItem};
 use super::look_edits::{
     BLACK, PAINTS, PERCENT_STEP, Paint, WHITE, YELLOW, amount_of, color_of, set_color, step_amount,
@@ -26,7 +27,9 @@ use super::property_parts::{
 use super::style_sample::{caption_sample, sample, title_sample};
 use super::text_panel::STYLES as TITLE_STYLES;
 use crate::language::tr;
-use crate::parts::{Segmented, button, icon, is_news, plain_button, quiet_button};
+use crate::parts::{
+    Rows, Segmented, button, field_ring, icon, is_news, plain_button, quiet_button, revealed, rows,
+};
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
@@ -80,6 +83,7 @@ pub struct TextProperties {
     /// What was last shown, to tell a new selection from a change of the same one.
     shown: Option<Identity>,
     history: History<Run>,
+    scroll: ScrollHandle,
     /// A change of the selected phrase goes to all phrases.
     is_for_all: bool,
     /// A title shows its movement, not its look.
@@ -101,26 +105,46 @@ impl TextProperties {
 
         let mut shown = None;
         let mut changed = vec![
-            cx.observe_in(&session, window, move |view, _, window, cx| {
-                // The click handlers keep a copy of the target, so all of it is compared.
-                let session = view.session.read(cx);
-                let video = session.video();
-                let now = (
-                    view.target(cx),
-                    video.caption_style,
-                    video.caption_look.clone(),
-                    video.frame_rate,
-                    session.is_typing_requested,
-                );
-                if is_news(&mut shown, now) {
-                    view.refresh(window, cx);
-                    cx.notify();
-                }
-            }),
+            cx.observe_in(
+                &session.read(cx).echo.clone(),
+                window,
+                move |view, echo, window, cx| {
+                    if echo.read(cx).is_late && view.words.focus_handle(cx).is_focused(window) {
+                        return;
+                    }
+                    let mut target = view.target(cx);
+                    // A phrase's time is not shown, so a drag of its block redraws nothing here.
+                    if let Some(Target::Phrase(caption)) = &mut target {
+                        (caption.start, caption.duration) = (0, 0);
+                    }
+                    let session = view.session.read(cx);
+                    let video = session.video();
+                    let now = (
+                        target,
+                        video.caption_style,
+                        video.caption_look.clone(),
+                        (
+                            video.caption_center_y,
+                            video.words_per_line,
+                            video.caption_key_look.clone(),
+                        ),
+                        video.frame_rate,
+                        session.is_typing_requested,
+                    );
+                    if is_news(&mut shown, now) {
+                        view.refresh(window, cx);
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(&words, window, |view, _, event, window, cx| match event {
                 InputEvent::Change => view.type_words(window, cx),
-                InputEvent::Focus | InputEvent::Blur => view.history.close(),
-                InputEvent::PressEnter { .. } => {}
+                InputEvent::Focus => view.history.close(),
+                InputEvent::Blur => {
+                    view.history.close();
+                    view.session.update(cx, Session::draw_typed);
+                }
+                InputEvent::PressEnter { .. } => view.session.update(cx, Session::draw_typed),
             }),
             cx.subscribe_in(&font, window, |view, _, event, window, cx| {
                 let SelectEvent::Confirm(Some(name)) = event else {
@@ -165,6 +189,7 @@ impl TextProperties {
             shown_family: None,
             shown: None,
             history: History::default(),
+            scroll: ScrollHandle::new(),
             is_for_all: false,
             is_animating: false,
             moment: Default::default(),
@@ -201,7 +226,7 @@ impl TextProperties {
                 look
             }
             Target::Phrase(caption) if !self.is_for_all => video
-                .caption_style
+                .caption_style_of(caption)
                 .base_look()
                 .merged(&video.caption_look_of(caption)),
             Target::Phrase(_) | Target::Track => {
@@ -370,6 +395,8 @@ impl TextProperties {
             _ => return,
         };
         self.commit(Some(Run::Words), operation, window, cx);
+        self.session
+            .update(cx, |session, _| session.is_typed = true);
     }
 
     fn cancel_words(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,7 +409,7 @@ impl TextProperties {
             .update(cx, |session, cx| session.cancel_open_step(window, cx));
     }
 
-    fn style_tiles(&self, target: &Target, cx: &mut Context<Self>) -> AnyElement {
+    fn style_tiles(&self, target: &Target, cx: &mut Context<Self>) -> Rows {
         let tiles: Vec<AnyElement> = match target {
             Target::Title(title) => TITLE_STYLES
                 .iter()
@@ -398,12 +425,14 @@ impl TextProperties {
                 })
                 .collect(),
             Target::Phrase(_) | Target::Track => {
-                let current = self.session.read(cx).video().caption_style;
-                CAPTION_STYLES
-                    .iter()
+                let video = self.session.read(cx).video();
+                let current = match target {
+                    Target::Phrase(caption) if !self.is_for_all => video.caption_style_of(caption),
+                    _ => video.caption_style,
+                };
+                offered_styles(current)
                     .enumerate()
                     .map(|(index, (style, name))| {
-                        let style = *style;
                         tile(index, name.text(), current == style)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.choose_caption_style(style, window, cx);
@@ -415,13 +444,12 @@ impl TextProperties {
             }
         };
 
-        div()
+        rows("text-styles", &self.scroll)
             .mt(px(12.0))
             .flex()
             .flex_wrap()
             .gap(px(8.0))
             .children(tiles)
-            .into_any_element()
     }
 
     // A style keeps nothing of the old look, only the words and the place.
@@ -448,10 +476,25 @@ impl TextProperties {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let operation = Operation::SetCaptionStyle {
-            video_id: self.session.read(cx).video_id(),
-            style,
-            look: TextLook::default(),
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
+        let operation = match self.target(cx) {
+            Some(Target::Phrase(caption)) if !self.is_for_all => {
+                let is_own = style != session.video().caption_style;
+                Operation::UpdateCaption {
+                    video_id,
+                    caption: Caption {
+                        style: is_own.then_some(style),
+                        look: None,
+                        ..caption
+                    },
+                }
+            }
+            _ => Operation::SetCaptionStyle {
+                video_id,
+                style,
+                look: TextLook::default(),
+            },
         };
         self.commit(None, operation, window, cx);
     }
@@ -679,27 +722,38 @@ impl TextProperties {
         ];
         let selected = usize::from(self.is_for_all);
 
+        let reset = match target {
+            Target::Phrase(caption)
+                if !self.is_for_all && (caption.look.is_some() || caption.style.is_some()) =>
+            {
+                Some(self.reset_phrase(cx))
+            }
+            _ => None,
+        };
+
         Some(
             div()
                 .mb(px(12.0))
                 .child(Segmented::new("caption-scope", options, selected, choose))
+                .children(reset)
                 .into_any_element(),
         )
     }
 
     /// The buttons that move the ends of a title to the playhead.
-    fn timing(&self, title: &Title, cx: &mut Context<Self>) -> AnyElement {
-        let from_here = title.clone();
-        let to_here = title.clone();
+    fn timing(&self, cx: &mut Context<Self>) -> AnyElement {
         let start_here = quiet_button("title-start", tr("Start here", "Начать здесь")).on_click(
             cx.listener(move |view, _, window, cx| {
+                let Some(Target::Title(title)) = view.target(cx) else {
+                    return;
+                };
                 let frame = view.session.read(cx).playback.read(cx).frame();
-                let end = from_here.start + from_here.duration;
+                let end = title.start + title.duration;
                 if frame < end {
                     let title = Title {
                         start: frame,
                         duration: end - frame,
-                        ..from_here.clone()
+                        ..title
                     };
                     view.update_title(title, window, cx);
                 }
@@ -707,11 +761,14 @@ impl TextProperties {
         );
         let end_here = quiet_button("title-end", tr("End here", "Закончить здесь")).on_click(
             cx.listener(move |view, _, window, cx| {
+                let Some(Target::Title(title)) = view.target(cx) else {
+                    return;
+                };
                 let frame = view.session.read(cx).playback.read(cx).frame();
-                if frame >= to_here.start {
+                if frame >= title.start {
                     let title = Title {
-                        duration: frame - to_here.start + 1,
-                        ..to_here.clone()
+                        duration: frame - title.start + 1,
+                        ..title
                     };
                     view.update_title(title, window, cx);
                 }
@@ -734,6 +791,7 @@ impl Render for TextProperties {
             .id("properties")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(24.0))
             .pt(px(4.0))
             .pb(px(24.0));
@@ -802,17 +860,26 @@ impl Render for TextProperties {
 
             div()
                 .on_action(cx.listener(Self::cancel_words))
+                .relative()
                 .child(field)
+                .child(field_ring(&self.words, 8.0))
         });
         let timing = match &target {
-            Target::Title(title) => Some(self.timing(title, cx)),
+            Target::Title(_) => Some(self.timing(cx)),
             _ => None,
         };
 
+        let settings = (!matches!(target, Target::Title(_))).then(|| self.caption_settings(cx));
+        let keys = match &target {
+            Target::Title(_) => None,
+            Target::Phrase(caption) => Some(self.key_words(Some(caption), cx)),
+            Target::Track => Some(self.key_words(None, cx)),
+        };
         let content = content.text_size(px(13.0));
         let content = match &target {
             Target::Title(title) => {
-                let content = content.child(self.title_tabs(cx));
+                let tabs = self.title_tabs(cx);
+                let content = content.child(revealed("title-tabs", &self.scroll, tabs));
                 if self.is_animating {
                     return content.child(self.animation_tab(title, cx));
                 }
@@ -820,11 +887,13 @@ impl Render for TextProperties {
             }
             _ => content,
         };
-
-        content
+        let head = rows("text-head", &self.scroll)
             .children(self.scope(&target, cx))
             .children(words)
-            .child(self.style_tiles(&target, cx))
+            .children(keys);
+        let styles = self.style_tiles(&target, cx);
+        let body = rows("text-body", &self.scroll)
+            .children(settings)
             .child(
                 div()
                     .mt(px(16.0))
@@ -832,12 +901,15 @@ impl Render for TextProperties {
                     .child(label(tr("Font", "Шрифт"))),
             )
             .child(
-                field().child(
-                    Select::new(&self.font)
-                        .appearance(false)
-                        .accessibility_label(tr("Font", "Шрифт"))
-                        .menu_max_h(px(FONT_MENU_HEIGHT)),
-                ),
+                field()
+                    .relative()
+                    .child(
+                        Select::new(&self.font)
+                            .appearance(false)
+                            .accessibility_label(tr("Font", "Шрифт"))
+                            .menu_max_h(px(FONT_MENU_HEIGHT)),
+                    )
+                    .child(field_ring(&self.font, 8.0)),
             )
             .child(
                 div()
@@ -847,11 +919,14 @@ impl Render for TextProperties {
                     .child(column(tr("Size", "Размер"), size_stepper))
                     .child(column(
                         tr("Weight", "Толщина"),
-                        field().child(
-                            Select::new(&self.weight)
-                                .appearance(false)
-                                .accessibility_label(tr("Weight", "Толщина")),
-                        ),
+                        field()
+                            .relative()
+                            .child(
+                                Select::new(&self.weight)
+                                    .appearance(false)
+                                    .accessibility_label(tr("Weight", "Толщина")),
+                            )
+                            .child(field_ring(&self.weight, 8.0)),
                     )),
             )
             .child(self.toggles(&look, cx))
@@ -860,7 +935,9 @@ impl Render for TextProperties {
             .child(div().mt(px(8.0)).children(self.effects(&look, cx)))
             .child(row(tr("Letter spacing", "Между буквами")).child(letters))
             .child(row(tr("Line spacing", "Между строками")).child(lines))
-            .children(timing)
+            .children(timing);
+
+        content.child(head).child(styles).child(body)
     }
 }
 

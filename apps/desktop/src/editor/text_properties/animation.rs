@@ -6,7 +6,7 @@ use gpui::{
 
 use super::{Run, TextProperties};
 use crate::language::{Label, tr};
-use crate::parts::{Segmented, Slider, plain_button, quiet_button};
+use crate::parts::{Revealed, Segmented, Slider, plain_button, quiet_button, revealed};
 use crate::theme;
 
 const TILE_COLUMNS: u16 = 3;
@@ -103,7 +103,7 @@ impl TextProperties {
             })
             .collect();
         let current = effect_of(title, moment);
-        let tiles: Vec<AnyElement> = EFFECTS
+        let tiles: Vec<Revealed> = EFFECTS
             .into_iter()
             .enumerate()
             .map(|(index, (effect, name))| {
@@ -148,6 +148,8 @@ impl TextProperties {
                     )
                     .into_any_element()
             })
+            .enumerate()
+            .map(|(index, tile)| revealed(("motion-tile", index), &self.scroll, tile))
             .collect();
         let motion = match moment {
             Moment::In => title.animation.enter,
@@ -161,8 +163,11 @@ impl TextProperties {
         });
         let for_all = title.animation;
 
+        let moments = div().flex().gap(px(20.0)).mb(px(12.0)).children(tabs);
+        let length = length.map(|length| revealed("motion-length-row", &self.scroll, length));
+
         div()
-            .child(div().flex().gap(px(20.0)).mb(px(12.0)).children(tabs))
+            .child(revealed("motion-moments", &self.scroll, moments))
             .child(
                 div()
                     .grid()
@@ -171,7 +176,9 @@ impl TextProperties {
                     .children(tiles),
             )
             .children(length)
-            .child(
+            .child(revealed(
+                "motion-for-all",
+                &self.scroll,
                 quiet_button("animation-for-all", tr("On all texts", "На все тексты"))
                     .mt(px(16.0))
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -193,7 +200,7 @@ impl TextProperties {
                             view.commit(None, all, window, cx);
                         }
                     })),
-            )
+            ))
     }
 
     fn length(&self, title: &Title, tenths: i64, cx: &mut Context<Self>) -> Div {

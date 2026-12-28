@@ -1,16 +1,18 @@
-use editor_core::{Operation, TextLook, Title, TitleId, TitleStyle, TrackKind};
+use editor_core::{Operation, ProgressBar, TextLook, Title, TitleId, TitleStyle, TrackKind};
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Render, ScrollHandle,
     ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 
-use super::panel::panel_header;
+use super::panel::{labelled_slider, panel_header, slide};
 use super::track_heads::track_name;
 use super::{PANEL_RIGHT, RAIL_WIDTH};
 use crate::language::{Label, tr};
-use crate::parts::{Segmented, clock_text, icon, plain_button, search_field, wide_button};
+use crate::parts::{
+    Segmented, Slider, clock_text, icon, plain_button, revealed, search_field, wide_button,
+};
 use crate::session::Session;
 use crate::theme;
 
@@ -35,10 +37,145 @@ pub struct TextPanel {
     is_listing: bool,
     search: Entity<InputState>,
     rows: UniformListScrollHandle,
+    styles_scroll: ScrollHandle,
     _changed: [Subscription; 2],
 }
 
 impl TextPanel {
+    fn set_progress_bar(
+        &self,
+        bar: Option<ProgressBar>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.update(cx, |session, cx| {
+            session.apply(
+                Operation::SetProgressBar {
+                    video_id: session.video_id(),
+                    bar,
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn progress_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let video = self.session.read(cx).video();
+        let bar = video.progress_bar;
+        let default_bar = video.default_progress_bar();
+        let toggle = if bar.is_some() {
+            tr("Remove progress bar", "Убрать полосу прогресса")
+        } else {
+            tr("Add progress bar", "Добавить полосу прогресса")
+        };
+        let warning = bar.is_some() && video.platform.is_some();
+        let settings = bar.map(|bar| {
+            let heights = [1, 2, 4];
+            let colors = [0xff_ffff, 0xff_d34d, 0x78_caff];
+            let panel = cx.weak_entity();
+            let choose_height = move |index: usize, window: &mut Window, cx: &mut App| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_progress_bar(
+                        Some(ProgressBar {
+                            height_percent: heights[index],
+                            ..bar
+                        }),
+                        window,
+                        cx,
+                    );
+                });
+            };
+            let panel = cx.weak_entity();
+            let choose_color = move |index: usize, window: &mut Window, cx: &mut App| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.set_progress_bar(
+                        Some(ProgressBar {
+                            color: colors[index],
+                            ..bar
+                        }),
+                        window,
+                        cx,
+                    );
+                });
+            };
+            let session = self.session.clone();
+            let position = tr("Vertical position", "Положение по высоте");
+            let slider = Slider::new(
+                "progress-position",
+                position,
+                bar.center_y as f32 / 1000.0,
+                move |position, phase, window, cx| {
+                    session.update(cx, |session, cx| {
+                        let operation = Operation::SetProgressBar {
+                            video_id: session.video_id(),
+                            bar: Some(ProgressBar {
+                                center_y: (position * 1000.0).round() as i32,
+                                ..bar
+                            }),
+                        };
+                        slide(session, operation, phase, window, cx);
+                    })
+                },
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(tr("Bar height", "Высота полосы"))
+                .child(Segmented::new(
+                    "progress-height",
+                    ["1%", "2%", "4%"],
+                    heights
+                        .iter()
+                        .position(|height| *height == bar.height_percent)
+                        .unwrap_or(usize::MAX),
+                    choose_height,
+                ))
+                .child(Segmented::new(
+                    "progress-color",
+                    [
+                        tr("White", "Белый"),
+                        tr("Gold", "Золотой"),
+                        tr("Blue", "Голубой"),
+                    ],
+                    colors
+                        .iter()
+                        .position(|color| *color == bar.color)
+                        .unwrap_or(usize::MAX),
+                    choose_color,
+                ))
+                .child(labelled_slider(
+                    position,
+                    format!("{}%", bar.center_y / 10),
+                    slider,
+                ))
+                .child(tr(
+                    "Drag the bar to move it",
+                    "Перетащите полосу, чтобы переместить её",
+                ))
+                .when(warning, |element| {
+                    element.child(tr(
+                        "Platform controls may cover the bar",
+                        "Кнопки платформы могут закрыть полосу",
+                    ))
+                })
+        });
+        div()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                wide_button("toggle-progress-bar", toggle)
+                    .child(toggle)
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.set_progress_bar(bar.is_none().then_some(default_bar), window, cx);
+                    })),
+            )
+            .children(settings)
+    }
+
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find text", "Найти текст")));
@@ -56,6 +193,7 @@ impl TextPanel {
             is_listing: false,
             search,
             rows: UniformListScrollHandle::new(),
+            styles_scroll: ScrollHandle::new(),
         }
     }
 
@@ -375,7 +513,11 @@ impl TextPanel {
     fn styles(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_clips = !self.session.read(cx).video().clips.is_empty();
         let tiles: Vec<AnyElement> = (0..STYLES.len())
-            .map(|index| self.style_tile(index, cx))
+            .map(|index| {
+                let tile = self.style_tile(index, cx);
+                revealed(("reveal-title-style", index), &self.styles_scroll, tile)
+                    .into_any_element()
+            })
             .collect();
 
         div()
@@ -383,6 +525,7 @@ impl TextPanel {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.styles_scroll)
             .px(px(PADDING))
             .pb(px(PADDING))
             .child(
@@ -402,6 +545,7 @@ impl TextPanel {
                     .gap(px(8.0))
                     .children(tiles),
             )
+            .child(self.progress_bar(cx))
             .into_any_element()
     }
 }

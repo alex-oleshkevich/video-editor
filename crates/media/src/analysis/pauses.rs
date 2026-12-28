@@ -43,14 +43,14 @@ const FILLER_WORDS: &[&str] = &[
     "actually",
 ];
 
-pub(super) fn level_db(samples: &[f32]) -> f32 {
+pub(crate) fn level_db(samples: &[f32]) -> f32 {
     let power = samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32;
 
     10.0 * power.max(1e-12).log10()
 }
 
 /// A level under this is quiet, for this particular sound.
-pub(super) fn quiet_level(levels: &[f32]) -> f32 {
+pub fn quiet_level(levels: &[f32]) -> f32 {
     let mut sorted = levels.to_vec();
     sorted.sort_by(f32::total_cmp);
     let at = |percent: usize| {

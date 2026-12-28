@@ -1,5 +1,7 @@
 mod copy;
+pub mod terms;
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,14 +11,18 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use ulid::Ulid;
 
 pub use copy::{CopyError, copy_in, copy_out, remove_leftovers};
+use terms::{score, strength, words};
 
 const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT_MILLIS: u64 = 5_000;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
 const MAX_EXTENSION_CHARS: usize = 8;
-// The trigram index cannot find anything shorter.
-const MIN_INDEXED_CHARS: usize = 3;
+// Shorter words say little on their own: "на", "и", "a".
+const MIN_TELLING_CHARS: usize = 3;
+
+// After the columns of an item.
+const TEXT_COLUMN: usize = 18;
 
 const DATABASE: &str = "library.db";
 const FILES: &str = "files";
@@ -261,40 +267,89 @@ impl Library {
     }
 
     pub fn list(&self, filter: Filter, query: &str, limit: u32) -> Result<Vec<Item>, LibraryError> {
+        self.list_kind(filter, None, query, limit)
+    }
+
+    /// Words are found in any order and with any ending. Items with all of them win; without
+    /// one, those with some come, the most first. Ties keep the newest first.
+    pub fn list_kind(
+        &self,
+        filter: Filter,
+        kind: Option<MediaKind>,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<Item>, LibraryError> {
         let query = query.trim().to_lowercase();
+        let mut wanted: Vec<String> = words(&query).map(|(_, _, word)| word).collect();
+        if wanted
+            .iter()
+            .any(|word| word.chars().count() >= MIN_TELLING_CHARS)
+        {
+            wanted.retain(|word| word.chars().count() >= MIN_TELLING_CHARS);
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
         let of_filter = match filter {
             Filter::All => "1",
             Filter::Created => "origin = 'created'",
             Filter::Memes => "is_meme",
         };
-        let (matching, pattern) = if query.is_empty() {
-            ("?1 = ''", String::new())
-        } else if query.chars().count() < MIN_INDEXED_CHARS {
-            let escaped = query
-                .replace('\\', r"\\")
-                .replace('%', r"\%")
-                .replace('_', r"\_");
-            (
-                r"library_id IN (SELECT library_id FROM items_search WHERE text LIKE ?1 ESCAPE '\')",
-                format!("%{escaped}%"),
-            )
+        // With words, every item is read and ranked here: the database cannot do endings.
+        let most = if query.is_empty() {
+            i64::from(limit)
         } else {
-            // In quotes the whole query is one phrase, never search syntax.
-            (
-                "library_id IN (SELECT library_id FROM items_search WHERE items_search MATCH ?1)",
-                format!("\"{}\"", query.replace('"', "\"\"")),
-            )
+            -1
         };
 
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {COLUMNS} FROM items WHERE {of_filter} AND {matching} \
-             ORDER BY added_at DESC, library_id DESC LIMIT ?2"
+            "SELECT {COLUMNS}, items_search.text FROM items \
+             JOIN items_search ON items_search.library_id = items.library_id \
+             WHERE {of_filter} AND (?2 IS NULL OR kind = ?2) \
+             ORDER BY added_at DESC, items.library_id DESC LIMIT ?1"
         ))?;
-        let items = statement
-            .query_map(params![pattern, limit], read_item)?
-            .collect::<Result<_, _>>()?;
+        let rows = statement.query_map(params![most, kind.map(kind_name)], |row| {
+            Ok((read_item(row)?, row.get::<_, String>(TEXT_COLUMN)?))
+        })?;
 
-        Ok(items)
+        let mut found = Vec::new();
+        for row in rows {
+            let (item, text) = row?;
+            // A query of signs only is found as it is written.
+            if wanted.is_empty() {
+                if text.contains(&query) {
+                    found.push((0, 0, item));
+                }
+                continue;
+            }
+            let text: Vec<String> = words(&text).map(|(_, _, word)| word).collect();
+            let matched = wanted
+                .iter()
+                .filter(|wanted| {
+                    text.iter()
+                        .any(|word| word.starts_with(*wanted) || strength(wanted, word) > 0)
+                })
+                .count();
+            if matched > 0 {
+                found.push((matched, score(&wanted, &text), item));
+            }
+        }
+        if found.iter().any(|(matched, ..)| *matched == wanted.len()) {
+            found.retain(|(matched, ..)| *matched == wanted.len());
+        }
+        found.sort_by_key(|(matched, score, _)| Reverse((*matched, *score)));
+
+        Ok(found
+            .into_iter()
+            .take(limit as usize)
+            .map(|(.., item)| item)
+            .collect())
+    }
+
+    pub fn item(&self, library_id: &str) -> Result<Option<Item>, LibraryError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {COLUMNS} FROM items WHERE library_id = ?1"
+        ))?;
+        Ok(statement.query_row([library_id], read_item).optional()?)
     }
 
     pub fn update(
@@ -360,6 +415,14 @@ impl Library {
     }
 }
 
+/// The site of a found file's address; nothing for an address that is not a plain web page.
+pub fn source_host(url: &str) -> Option<&str> {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|address| address.split(['/', '?', '#']).next())
+        .filter(|host| !host.is_empty() && !host.contains('@'))
+}
+
 fn schema_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.pragma_query_value(None, "user_version", |row| row.get(0))
 }
@@ -368,7 +431,6 @@ fn capped(text: &str, max_chars: usize) -> String {
     text.trim().chars().take(max_chars).collect()
 }
 
-// SQLite folds the case of ASCII letters only in LIKE, so the text is folded here.
 fn search_text(name: &str, description: &str) -> String {
     format!("{name}\n{description}").to_lowercase()
 }

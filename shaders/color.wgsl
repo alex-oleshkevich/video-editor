@@ -5,6 +5,13 @@ const HLG_GAMMA: f32 = 1.2;
 const HLG_A: f32 = 0.17883277;
 const HLG_B: f32 = 0.28466892;
 const HLG_C: f32 = 0.55991073;
+// Apple Log Profile white paper, as core/src/frame.rs has them.
+const APPLE_LOG_R0: f32 = -0.05641088;
+const APPLE_LOG_RT: f32 = 0.01;
+const APPLE_LOG_C: f32 = 47.28711236;
+const APPLE_LOG_BETA: f32 = 0.00964052;
+const APPLE_LOG_GAMMA: f32 = 0.08550479;
+const APPLE_LOG_DELTA: f32 = 0.69336945;
 const LUMA_709: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 const LUMA_2020: vec3f = vec3f(0.2627, 0.6780, 0.0593);
 

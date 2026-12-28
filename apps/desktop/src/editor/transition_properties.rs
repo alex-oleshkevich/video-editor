@@ -1,11 +1,16 @@
-use editor_core::{ClipId, FrameRate, Operation, Transition, TransitionSound};
+use std::time::Duration;
+
+use editor_core::{ClipId, FrameRate, Operation, Transition, TransitionKind, TransitionSound};
+use editor_engine::FileSound;
 use gpui::{
     App, Context, Entity, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, prelude::*, px,
+    Subscription, Task, Window, div, prelude::*, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 
 use super::panel::slide;
-use super::property_parts::{row, switch_row};
+use super::property_parts::row;
 use super::transitions_panel::TRANSITIONS;
 use crate::language::tr;
 use crate::parts::{Slider, button, icon, wide_button};
@@ -15,10 +20,15 @@ use crate::theme;
 const MIN_TRANSITION_MILLIS: i64 = 100;
 const MAX_TRANSITION_MILLIS: i64 = 1500;
 const SLIDER_WIDTH: f32 = 140.0;
+const SOUNDS_HEIGHT: f32 = 320.0;
+// Opening the sound device takes a moment before the sound starts.
+const HEAR_TAIL: Duration = Duration::from_millis(500);
 
 pub struct TransitionProperties {
     session: Entity<Session>,
     cut: Option<(ClipId, Option<Transition>)>,
+    /// The sound picked last, until it ends.
+    heard: Option<(FileSound, Task<()>)>,
     _changed: [Subscription; 2],
 }
 
@@ -37,6 +47,7 @@ impl TransitionProperties {
             ],
             session,
             cut: None,
+            heard: None,
         }
     }
 
@@ -44,6 +55,79 @@ impl TransitionProperties {
         let (from, _) = self.session.read(cx).nearest_cut(cx)?;
 
         Some((from.clip.clip_id, from.clip.transition))
+    }
+
+    fn choose_sound(
+        &mut self,
+        clip_id: ClipId,
+        transition: Transition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        set_transition(&self.session, clip_id, Some(transition), window, cx);
+        self.heard = None;
+        let Some(kind) = transition.swoosh() else {
+            return;
+        };
+
+        let frame_rate = self.session.read(cx).video().frame_rate;
+        let micros = frame_rate.frames_to_micros(transition.duration);
+        match FileSound::swoosh(kind, micros) {
+            Ok(sound) => {
+                let length = Duration::from_micros(micros.max(0) as u64) + HEAR_TAIL;
+                let ended = cx.spawn(async move |properties, cx| {
+                    cx.background_executor().timer(length).await;
+                    let _ = properties.update(cx, |properties, _| properties.heard = None);
+                });
+                self.heard = Some((sound, ended));
+            }
+            Err(error) => tracing::warn!(%error, "cannot play a sound"),
+        }
+    }
+
+    fn sound(
+        &self,
+        clip_id: ClipId,
+        transition: Transition,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let properties = cx.weak_entity();
+        let label = sound_name(transition.sound);
+        let choices: Vec<_> = [None, Some(TransitionSound::Silent)]
+            .into_iter()
+            .chain(
+                TRANSITIONS
+                    .iter()
+                    .filter(|(kind, _)| *kind != transition.kind)
+                    .map(|(kind, _)| Some(TransitionSound::Of(*kind))),
+            )
+            .collect();
+        let menu = Button::new("transition-sound")
+            .ghost()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(SOUNDS_HEIGHT));
+                for sound in choices.clone() {
+                    let properties = properties.clone();
+                    let item = PopupMenuItem::new(sound_name(sound))
+                        .checked(sound == transition.sound)
+                        .on_click(move |_, window, cx| {
+                            let changed = Transition {
+                                sound,
+                                ..transition
+                            };
+                            let _ = properties.update(cx, |properties, cx| {
+                                properties.choose_sound(clip_id, changed, window, cx);
+                            });
+                        });
+                    menu = menu.item(item);
+                }
+
+                menu
+            });
+
+        row(tr("Sound", "Звук")).child(menu)
     }
 
     fn length(
@@ -111,23 +195,7 @@ impl Render for TransitionProperties {
             .find(|(kind, _)| *kind == transition.kind)
             .map_or("", |(_, name)| name.text());
         let frame_rate = self.session.read(cx).video().frame_rate;
-        let session = self.session.clone();
-        let sound = switch_row(
-            "transition-sound",
-            tr("With sound", "Со звуком"),
-            transition.sound != Some(TransitionSound::Silent),
-            None::<gpui::Div>,
-            move |_, window, cx| {
-                let changed = Transition {
-                    sound: transition
-                        .swoosh()
-                        .is_some()
-                        .then_some(TransitionSound::Silent),
-                    ..transition
-                };
-                set_transition(&session, clip_id, Some(changed), window, cx);
-            },
-        );
+        let sound = self.sound(clip_id, transition, cx);
 
         let session = self.session.clone();
         let label = tr("Apply to all cuts", "На все стыки");
@@ -194,4 +262,19 @@ fn set_transition(
         };
         session.apply(operation, window, cx);
     });
+}
+
+fn sound_name(sound: Option<TransitionSound>) -> &'static str {
+    let of_kind = |kind: TransitionKind| {
+        TRANSITIONS
+            .iter()
+            .find(|(listed, _)| *listed == kind)
+            .map_or("", |(_, name)| name.text())
+    };
+
+    match sound {
+        None => tr("Its own", "Свой"),
+        Some(TransitionSound::Silent) => tr("No sound", "Без звука"),
+        Some(TransitionSound::Of(kind)) => of_kind(kind),
+    }
 }

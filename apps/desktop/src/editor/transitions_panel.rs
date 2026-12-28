@@ -13,6 +13,7 @@ use super::effects_panel::{clip_picture, resolved};
 use super::panel::{panel_shell, sample_tile};
 use crate::files::render_image;
 use crate::language::{Label, tr};
+use crate::parts::revealed;
 use crate::session::{Panel, RightTab, Session};
 use crate::theme;
 
@@ -60,6 +61,7 @@ pub const TRANSITIONS: [(TransitionKind, Label); 15] = [
 type Cut = (ClipPicture, ClipPicture);
 
 pub struct TransitionsPanel {
+    scroll: gpui::ScrollHandle,
     session: Entity<Session>,
     subject: Option<Cut>,
     stills: Vec<Option<Arc<RenderImage>>>,
@@ -79,6 +81,7 @@ impl TransitionsPanel {
             .collect();
 
         Self {
+            scroll: gpui::ScrollHandle::new(),
             _changed: [
                 // The cut's properties are what the panel is opened for.
                 cx.observe(&session, |panel, session, cx| {
@@ -252,6 +255,7 @@ impl Render for TransitionsPanel {
             return panel_shell(
                 tr("Transitions", "Переходы"),
                 &self.session,
+                &self.scroll,
                 hint(tr(
                     "Add a second clip to the timeline: a transition goes on the cut between two clips.",
                     "Добавьте на дорожку второй клип: переход ставится на стык двух клипов.",
@@ -271,7 +275,8 @@ impl Render for TransitionsPanel {
                 .zip(&self.focus)
                 .enumerate()
                 .map(|(index, (&(kind, _), focus))| {
-                    self.tile(index, current == Some(kind), moving == Some(index))
+                    let tile = self
+                        .tile(index, current == Some(kind), moving == Some(index))
                         .track_focus(focus)
                         .on_hover(cx.listener(move |panel, is_hovered: &bool, _, cx| {
                             if *is_hovered {
@@ -283,12 +288,14 @@ impl Render for TransitionsPanel {
                         }))
                         .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.choose(clip_id, kind, cut, window, cx);
-                        }))
+                        }));
+                    revealed(("reveal-transition", index), &self.scroll, tile)
                 });
 
         panel_shell(
             tr("Transitions", "Переходы"),
             &self.session,
+            &self.scroll,
             div().flex().flex_wrap().gap(px(TILE_GAP)).children(tiles),
         )
     }

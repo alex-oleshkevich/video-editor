@@ -2,6 +2,7 @@ mod captions_panel;
 mod chat;
 mod clip_properties;
 mod color_panel;
+mod commands;
 mod compare;
 mod create_tab;
 mod created;
@@ -11,12 +12,15 @@ mod effects_panel;
 mod export_choice;
 mod export_dialog;
 mod export_fields;
+mod export_result;
 mod font_items;
 mod history_tab;
 pub mod history_text;
 mod look_edits;
+mod media_match;
 mod media_panel;
 mod menus;
+mod palette;
 mod panel;
 mod platform_view;
 mod preview;
@@ -24,23 +28,26 @@ mod project_files;
 mod property_parts;
 mod rail;
 mod right_panel;
+mod scene_dialog;
 mod shortcuts;
 mod sound_panel;
-mod speech_job;
+pub mod speech_job;
+mod speech_tab;
 mod style_sample;
 mod text_panel;
 mod text_properties;
 mod timeline;
 mod title_bar;
 mod track_heads;
+mod voice_tab;
 pub(crate) use track_heads::track_name;
 mod transition_properties;
 mod transitions_panel;
 mod video_list;
 
-use std::path::PathBuf;
+use std::time::Duration;
 
-use editor_core::Edge;
+use editor_core::{Edge, Split};
 
 use gpui::profiler::{FrameDurationSnapshot, InputLatencySnapshot};
 use gpui::{
@@ -48,13 +55,13 @@ use gpui::{
     InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, StyleRefinement,
     Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
 };
-use gpui::{ClickEvent, CursorStyle, DragMoveEvent, Empty, StatefulInteractiveElement};
+use gpui::{ClickEvent, CursorStyle, DragMoveEvent, Empty, StatefulInteractiveElement, Task};
 
 use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
-use crate::parts::{icon, quiet_button};
-use crate::session::{Panel, Session};
+use crate::parts::{icon, icon_button, quiet_button};
+use crate::session::{ExportSummary, Panel, Session};
 use crate::settings::{Page, Settings};
 use crate::theme;
 use gpui_component::window_paddings;
@@ -62,17 +69,23 @@ use gpui_component::window_paddings;
 use captions_panel::CaptionsPanel;
 use chat::ChatView;
 use color_panel::ColorPanel;
+use commands::Run;
+pub use crop::is_cropping;
 pub use dragged::{DragGhost, DraggedFile};
 use effects_panel::EffectsPanel;
 pub use export_choice::ExportChoice;
+pub(crate) use export_choice::{YOUTUBE, platform_files};
 use export_dialog::{ExportDialog, ExportQueue};
+use export_result::ExportResult;
 use media_panel::MediaPanel;
+use palette::{Chosen, Palette};
 use platform_view::FormatBar;
 use preview::PreviewView;
 use project_files::ProjectFiles;
 use rail::RailView;
 use right_panel::RightPanel;
 use sound_panel::SoundPanel;
+use speech_tab::SpeechTab;
 use text_panel::TextPanel;
 use timeline::{TimelineView, Toward};
 use title_bar::TitleBarView;
@@ -81,9 +94,15 @@ use transitions_panel::TransitionsPanel;
 pub const TITLE_HEIGHT: Pixels = px(52.0);
 pub const TIMELINE_HEIGHT: f32 = 252.0;
 /// The tools, the ruler and two rows.
+const CLOSE_STAYS: Duration = Duration::from_secs(2);
 const LOWEST_TIMELINE: f32 = 168.0;
+const PLAY_BUTTON_EDGE: f32 = 40.0;
+const PLAYBACK_BOTTOM: f32 = 10.0;
+const PLAYBACK_HEIGHT: f32 = PLAY_BUTTON_EDGE + PLAYBACK_BOTTOM;
 /// The picture never gets smaller than 200, plus the room around it.
-const LOWEST_CENTER: f32 = 254.0;
+const LOWEST_CENTER: f32 = 254.0 + PLAYBACK_HEIGHT;
+const PALETTE_TOP: f32 = 64.0;
+const RECENT_COMMANDS: usize = 5;
 const RESIZE_REACH: Pixels = px(6.0);
 pub const RAIL_WIDTH: Pixels = px(72.0);
 pub const PANEL_RIGHT: Pixels = px(372.0);
@@ -92,8 +111,8 @@ pub const CHAT_WIDTH: Pixels = px(340.0);
 const LEAP_FRAMES: i64 = 10;
 
 const KEY_CONTEXT: &str = "Editor";
-const EDITING_KEYS: &str = "Editor && !Input && !Dialog";
-const STEP_KEYS: &str = "Editor && !Input && !Dialog && !Slider";
+const EDITING_KEYS: &str = "Editor && !Input && !Dialog && !ColorPick";
+const STEP_KEYS: &str = "Editor && !Input && !Dialog && !Slider && !ColorPick";
 const DIALOG_KEY_CONTEXT: &str = "Dialog";
 
 actions!(
@@ -103,6 +122,7 @@ actions!(
         Undo,
         Redo,
         SplitClip,
+        FreezeFrame,
         DeleteClip,
         EditText,
         EditTextByEnter,
@@ -139,68 +159,69 @@ actions!(
         CutItems,
         PasteItems,
         DuplicateItems,
+        CopySettings,
+        ReplaceSource,
         MuteItems,
+        SplitStacked,
+        SplitSideBySide,
         ToggleFullScreen,
         ShowShortcuts,
+        ShowPalette,
     ]
 );
 
-macro_rules! secondary {
-    ($key:literal) => {
-        if cfg!(target_os = "macos") {
-            concat!("cmd-", $key)
-        } else {
-            concat!("ctrl-", $key)
-        }
-    };
-}
-
 pub fn bind_keys(cx: &mut App) {
+    let commands = commands::key_bindings(cx);
+    cx.bind_keys(commands);
+
+    // These are not commands: they move inside what is open.
     cx.bind_keys([
-        KeyBinding::new("space", TogglePlayback, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("z"), Undo, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("shift-z"), Redo, Some(EDITING_KEYS)),
-        KeyBinding::new("s", SplitClip, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("b"), SplitClip, Some(EDITING_KEYS)),
-        KeyBinding::new("delete", DeleteClip, Some(EDITING_KEYS)),
-        KeyBinding::new("backspace", DeleteClip, Some(EDITING_KEYS)),
-        KeyBinding::new("left", StepBack, Some(STEP_KEYS)),
-        KeyBinding::new("right", StepForward, Some(STEP_KEYS)),
-        KeyBinding::new("home", GoToStart, Some(EDITING_KEYS)),
-        KeyBinding::new("end", GoToEnd, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("="), ZoomIn, Some(KEY_CONTEXT)),
-        KeyBinding::new(secondary!("-"), ZoomOut, Some(KEY_CONTEXT)),
-        KeyBinding::new(secondary!("i"), ImportFiles, Some(KEY_CONTEXT)),
-        KeyBinding::new(secondary!("e"), OpenExport, Some(KEY_CONTEXT)),
         KeyBinding::new("tab", NextControl, Some(DIALOG_KEY_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_KEY_CONTEXT)),
         KeyBinding::new("escape", CloseTop, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", EditTextByEnter, Some(EDITING_KEYS)),
-        KeyBinding::new("q", TrimStart, Some(EDITING_KEYS)),
-        KeyBinding::new("w", TrimEnd, Some(EDITING_KEYS)),
-        KeyBinding::new("j", PlayBack, Some(EDITING_KEYS)),
-        KeyBinding::new("k", Pause, Some(EDITING_KEYS)),
-        KeyBinding::new("l", Play, Some(EDITING_KEYS)),
-        KeyBinding::new("n", ToggleSnapping, Some(EDITING_KEYS)),
-        KeyBinding::new("shift-z", FitTimeline, Some(EDITING_KEYS)),
-        KeyBinding::new("shift-left", LeapBack, Some(STEP_KEYS)),
-        KeyBinding::new("shift-right", LeapForward, Some(STEP_KEYS)),
-        KeyBinding::new("up", PreviousCut, Some(STEP_KEYS)),
-        KeyBinding::new("down", NextCut, Some(STEP_KEYS)),
-        KeyBinding::new("alt-left", SelectPrevious, Some(STEP_KEYS)),
-        KeyBinding::new("alt-right", SelectNext, Some(STEP_KEYS)),
-        KeyBinding::new("alt-up", SelectAbove, Some(STEP_KEYS)),
-        KeyBinding::new("alt-down", SelectBelow, Some(STEP_KEYS)),
-        KeyBinding::new("m", ToggleMarker, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("y"), Redo, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("a"), SelectAll, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("c"), CopyItems, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("x"), CutItems, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("v"), PasteItems, Some(EDITING_KEYS)),
-        KeyBinding::new(secondary!("d"), DuplicateItems, Some(EDITING_KEYS)),
-        KeyBinding::new("f", ToggleFullScreen, Some(EDITING_KEYS)),
-        KeyBinding::new("?", ShowShortcuts, Some(EDITING_KEYS)),
-        KeyBinding::new("f1", ShowShortcuts, Some(EDITING_KEYS)),
+        // Deeper than the editor's keys, so these win while the words have the focus.
+        KeyBinding::new("right", speech_tab::NextWord, Some(speech_tab::KEY_CONTEXT)),
+        KeyBinding::new(
+            "left",
+            speech_tab::PreviousWord,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-right",
+            speech_tab::ExtendNext,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-left",
+            speech_tab::ExtendPrevious,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "down",
+            speech_tab::NextPhrase,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "up",
+            speech_tab::PreviousPhrase,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "delete",
+            speech_tab::CutSpoken,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "backspace",
+            speech_tab::CutSpoken,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "escape",
+            speech_tab::ClearSpoken,
+            Some(speech_tab::KEY_CONTEXT),
+        ),
         KeyBinding::new("f12", LogFrameTimes, Some(KEY_CONTEXT)),
     ]);
 }
@@ -209,6 +230,8 @@ pub struct EditorView {
     workspace: WeakEntity<Workspace>,
     session: Entity<Session>,
     focus: FocusHandle,
+    /// What the last mouse press left the focus on.
+    clicked_focus: Option<FocusHandle>,
     title_bar: Entity<TitleBarView>,
     rail: Entity<RailView>,
     preview: Entity<PreviewView>,
@@ -223,6 +246,8 @@ pub struct EditorView {
     effects_panel: Entity<EffectsPanel>,
     transitions_panel: Entity<TransitionsPanel>,
     overlay: Option<Overlay>,
+    /// Run from the palette in this session, the last one first.
+    recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
     files: Option<Entity<ProjectFiles>>,
     full_screen: Option<FullScreen>,
@@ -235,6 +260,13 @@ pub struct EditorView {
 struct FullScreen {
     /// Whether the window has to leave full screen again.
     has_taken_the_window: bool,
+    /// Runs while the close button is on screen; the mouse starts it again.
+    close_shown: Option<Task<()>>,
+}
+
+pub fn toggle_playback(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
+    let playback = session.read(cx).playback.clone();
+    playback.update(cx, |playback, cx| playback.toggle(window, cx));
 }
 
 /// Marks the drag of the timeline's top edge.
@@ -254,8 +286,26 @@ pub fn timeline_height(window: &Window, cx: &App) -> f32 {
 enum Overlay {
     Export(Entity<ExportDialog>),
     Queue(Entity<ExportQueue>),
+    Result(Entity<ExportResult>),
     Videos(FocusHandle),
+    Palette {
+        palette: Entity<Palette>,
+        /// Where the keyboard was, to give it back.
+        back: Option<FocusHandle>,
+    },
     Shortcuts(FocusHandle),
+}
+
+fn move_dialog_focus(
+    focus: &FocusHandle,
+    step: fn(&mut Window, &mut App),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    step(window, cx);
+    while !focus.contains_focused(window, cx) {
+        step(window, cx);
+    }
 }
 
 impl EditorView {
@@ -270,9 +320,12 @@ impl EditorView {
         window.focus(&focus, cx);
         crate::creation::jobs(cx).update(cx, |jobs, _| jobs.opened(&session, window));
 
+        let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
+
         Self {
             workspace: workspace.clone(),
             focus,
+            clicked_focus: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
             preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
@@ -281,16 +334,18 @@ impl EditorView {
             right_panel: {
                 let chat =
                     cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
-                cx.new(|cx| RightPanel::new(session.clone(), chat, window, cx))
+                cx.new(|cx| RightPanel::new(session.clone(), chat, speech_tab.clone(), window, cx))
             },
-            media_panel: cx.new(|cx| MediaPanel::new(session.clone(), editor.clone(), cx)),
+            media_panel: cx.new(|cx| MediaPanel::new(session.clone(), editor.clone(), window, cx)),
             text_panel: cx.new(|cx| TextPanel::new(session.clone(), window, cx)),
-            captions_panel: cx.new(|cx| CaptionsPanel::new(session.clone(), window, cx)),
+            captions_panel: cx
+                .new(|cx| CaptionsPanel::new(session.clone(), speech_tab, window, cx)),
             sound_panel: cx.new(|cx| SoundPanel::new(session.clone(), editor.clone(), cx)),
             color_panel: cx.new(|cx| ColorPanel::new(session.clone(), window, cx)),
             effects_panel: cx.new(|cx| EffectsPanel::new(session.clone(), cx)),
             transitions_panel: cx.new(|cx| TransitionsPanel::new(session.clone(), cx)),
             overlay: None,
+            recent_commands: Vec::new(),
             files: None,
             full_screen: None,
             measured: None,
@@ -317,6 +372,12 @@ impl EditorView {
     }
 
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Result(_))) {
+            self.close_overlay(window, cx);
+            if self.overlay.is_some() {
+                return;
+            }
+        }
         if self.session.read(cx).video().clips.is_empty() {
             return;
         }
@@ -329,20 +390,63 @@ impl EditorView {
         cx.notify();
     }
 
-    pub fn toggle_export_queue(&mut self, cx: &mut Context<Self>) {
-        self.overlay = match self.overlay {
-            Some(Overlay::Queue(_)) => None,
-            _ => {
-                let session = self.session.clone();
-                Some(Overlay::Queue(cx.new(|cx| ExportQueue::new(session, cx))))
-            }
+    pub fn toggle_export_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Queue(_) | Overlay::Result(_))) {
+            self.close_overlay(window, cx);
+            return;
+        }
+        let session = self.session.read(cx);
+        let ready =
+            if !session.is_exporting() && session.export_summary() == Some(ExportSummary::Done) {
+                let mut finished = session.exports.iter().rev().filter_map(|export| {
+                    export
+                        .rendered_project()
+                        .map(|project| (export.video_id, project, export.edit().clone()))
+                });
+                finished
+                    .clone()
+                    .find(|(video_id, _, _)| *video_id == session.video_id())
+                    .or_else(|| finished.next())
+            } else {
+                None
+            };
+        let session = self.session.clone();
+        self.overlay = if let Some((video_id, project, edit)) = ready {
+            let editor = cx.weak_entity();
+            Some(Overlay::Result(cx.new(|cx| {
+                ExportResult::new(session, editor, video_id, project, edit, window, cx)
+            })))
+        } else {
+            let editor = cx.weak_entity();
+            Some(Overlay::Queue(
+                cx.new(|cx| ExportQueue::new(session, editor, cx)),
+            ))
         };
         cx.notify();
     }
 
+    pub fn save_export_post(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match &self.overlay {
+            Some(Overlay::Result(dialog)) => {
+                dialog.update(cx, |dialog, cx| dialog.save(false, window, cx))
+            }
+            _ => true,
+        }
+    }
+
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        window.focus(&self.focus, cx);
+        if !self.save_export_post(window, cx) {
+            return;
+        }
+        self.dismiss_overlay(window, cx);
+    }
+
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = match self.overlay.take() {
+            Some(Overlay::Palette { back, .. }) => back,
+            _ => None,
+        };
+        window.focus(back.as_ref().unwrap_or(&self.focus), cx);
         cx.notify();
     }
 
@@ -377,19 +481,8 @@ impl EditorView {
     }
 
     pub fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.session.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let Some(files) = rfd::AsyncFileDialog::new()
-                .set_title(tr("Add files", "Добавить файлы"))
-                .pick_files()
-                .await
-            else {
-                return;
-            };
-            let paths: Vec<PathBuf> = files.iter().map(|file| file.path().to_owned()).collect();
-            let _ = session.update_in(cx, |session, window, cx| session.import(paths, window, cx));
-        })
-        .detach();
+        self.session
+            .update(cx, |session, cx| session.choose_files(None, window, cx));
     }
 
     fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,6 +500,7 @@ impl EditorView {
                 self.overlay = None;
                 self.full_screen = Some(FullScreen {
                     has_taken_the_window,
+                    close_shown: None,
                 });
             }
         }
@@ -414,10 +508,74 @@ impl EditorView {
         cx.notify();
     }
 
+    fn show_full_screen_close(&mut self, cx: &mut Context<Self>) {
+        let Some(full_screen) = &mut self.full_screen else {
+            return;
+        };
+        let was_hidden = full_screen.close_shown.is_none();
+        full_screen.close_shown = Some(cx.spawn(async move |editor, cx| {
+            cx.background_executor().timer(CLOSE_STAYS).await;
+            let _ = editor.update(cx, |editor, cx| {
+                if let Some(full_screen) = &mut editor.full_screen {
+                    full_screen.close_shown = None;
+                    cx.notify();
+                }
+            });
+        }));
+        if was_hidden {
+            cx.notify();
+        }
+    }
+
     pub fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.overlay = Some(Overlay::Shortcuts(focus));
+        cx.notify();
+    }
+
+    fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A dialog with work in it is not replaced.
+        let is_busy = matches!(
+            self.overlay,
+            Some(Overlay::Export(_) | Overlay::Result(_) | Overlay::Palette { .. })
+        );
+        if is_busy || self.full_screen.is_some() || self.files.is_some() {
+            return;
+        }
+
+        let session = self.session.read(cx);
+        let mut commands: Vec<_> = commands::table()
+            .into_iter()
+            .chain(commands::of_tracks(session))
+            // It is already open.
+            .filter(|command| {
+                !matches!(&command.run, Run::Action(action) if action.partial_eq(&ShowPalette))
+            })
+            .map(|command| {
+                let blocked = command.blocked(session, window, cx);
+                (command, blocked)
+            })
+            .collect();
+        commands.sort_by_key(|(command, _)| command.rank(&self.recent_commands));
+        let back = window.focused(cx);
+        let palette = cx.new(|cx| Palette::new(commands, window, cx));
+        cx.subscribe_in(
+            &palette,
+            window,
+            |editor, palette, chosen: &Chosen, window, cx| {
+                let command = palette.update(cx, |palette, _| palette.take(chosen.0));
+                editor.dismiss_overlay(window, cx);
+                let used = command.id();
+                editor.recent_commands.retain(|id| *id != used);
+                editor.recent_commands.insert(0, used);
+                editor.recent_commands.truncate(RECENT_COMMANDS);
+                editor.run_command(command.run, window, cx);
+            },
+        )
+        .detach();
+        window.focus(&palette.focus_handle(cx), cx);
+        self.overlay = Some(Overlay::Palette { palette, back });
         cx.notify();
     }
 
@@ -428,6 +586,11 @@ impl EditorView {
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
+            return;
+        }
+        if self.session.read(cx).screen_pick.is_some() {
+            self.session
+                .update(cx, |session, cx| session.close_source_preview(cx));
             return;
         }
         if self
@@ -513,7 +676,25 @@ impl EditorView {
                 )
                 .into_any_element(),
             ),
+            Overlay::Result(dialog) => Some(
+                crate::parts::dialog_shade(
+                    cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                    dialog.clone().into_any_element(),
+                )
+                .into_any_element(),
+            ),
             Overlay::Videos(focus) => Some(self.video_list(focus, cx)),
+            Overlay::Palette { palette, .. } => Some(
+                crate::parts::dialog_shade(
+                    cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                    palette.clone().into_any_element(),
+                )
+                // The title bar is behind the palette too.
+                .top_0()
+                .items_start()
+                .pt(TITLE_HEIGHT + px(PALETTE_TOP))
+                .into_any_element(),
+            ),
             Overlay::Shortcuts(focus) => Some(
                 crate::parts::dialog_shade(
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
@@ -548,8 +729,8 @@ impl EditorView {
         let is_unsaved = session.is_unsaved();
         let message = if is_unsaved {
             tr(
-                "Not saved. Check the free disk space",
-                "Не сохранено. Проверьте место на диске",
+                "Not saved. Check disk space and folder access",
+                "Не сохранено. Проверьте место на диске и доступ к папке",
             )
             .to_owned()
         } else {
@@ -573,16 +754,17 @@ impl EditorView {
         Some(
             crate::parts::popover_surface()
                 .absolute()
-                .bottom(timeline_height + px(16.0))
+                .bottom(timeline_height + px(PLAYBACK_HEIGHT + 16.0))
                 .left(px(96.0))
                 .pl(px(16.0))
                 .pr(px(8.0))
-                .h(px(48.0))
+                .min_h(px(48.0))
+                .py(px(8.0))
                 .flex()
                 .items_center()
                 .gap(px(12.0))
                 .child(icon("warning", px(20.0), theme::text()))
-                .child(div().max_w(px(360.0)).truncate().child(message))
+                .child(div().w(px(360.0)).whitespace_normal().child(message))
                 .child(button.mx_0().px(px(8.0)))
                 .into_any_element(),
         )
@@ -696,7 +878,7 @@ impl Render for EditorView {
         let timeline_height = px(timeline_height(window, cx));
         let overlay = self.overlay(cx);
         let message = self.message(timeline_height, cx);
-        let moving_parts = self.timeline.read(cx).moving_parts(cx);
+        let moving_parts = self.timeline.read(cx).moving_parts();
 
         div()
             .id("editor")
@@ -704,9 +886,22 @@ impl Render for EditorView {
             .track_focus(&self.focus)
             .size_full()
             .relative()
+            .capture_any_mouse_down(cx.listener(|_, _, window, cx| {
+                cx.defer_in(window, |editor, window, cx| {
+                    editor.clicked_focus = window.focused(cx);
+                });
+            }))
+            // The timeline's items and the video play before this is reached. Any other control the
+            // keyboard is on takes Space itself; a mouse press alone does not give it the key.
             .on_action(cx.listener(|editor, _: &TogglePlayback, window, cx| {
-                let playback = editor.session.read(cx).playback.clone();
-                playback.update(cx, |playback, cx| playback.toggle(window, cx));
+                let is_on_a_control = window.focused(cx).is_some_and(|focused| {
+                    focused != editor.focus && editor.clicked_focus.as_ref() != Some(&focused)
+                });
+                if is_on_a_control {
+                    cx.propagate();
+                } else {
+                    toggle_playback(&editor.session, window, cx);
+                }
             }))
             .on_action(cx.listener(|editor, _: &Undo, window, cx| {
                 editor
@@ -718,12 +913,23 @@ impl Render for EditorView {
                     .session
                     .update(cx, |session, cx| session.redo(window, cx));
             }))
+            .on_action(cx.listener(|editor, _: &FreezeFrame, window, cx| {
+                editor
+                    .session
+                    .update(cx, |session, cx| session.freeze_at_playhead(window, cx));
+            }))
             .on_action(cx.listener(|editor, _: &SplitClip, window, cx| {
                 editor
                     .session
                     .update(cx, |session, cx| session.split_at_playhead(window, cx));
             }))
             .on_action(cx.listener(|editor, _: &DeleteClip, window, cx| {
+                if editor
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.delete_keyframe(window, cx))
+                {
+                    return;
+                }
                 editor
                     .session
                     .update(cx, |session, cx| session.delete_selected(window, cx));
@@ -779,11 +985,26 @@ impl Render for EditorView {
             .on_action(cx.listener(|editor, _: &PasteItems, window, cx| {
                 editor.edit(window, cx, Session::paste);
             }))
+            .on_action(cx.listener(|editor, _: &CopySettings, window, cx| {
+                editor
+                    .session
+                    .update(cx, |session, cx| session.copy_settings(window, cx));
+            }))
             .on_action(cx.listener(|editor, _: &DuplicateItems, window, cx| {
                 editor.edit(window, cx, Session::duplicate_selected);
             }))
             .on_action(cx.listener(|editor, _: &MuteItems, window, cx| {
                 editor.edit(window, cx, Session::mute_selected);
+            }))
+            .on_action(cx.listener(|editor, _: &SplitStacked, window, cx| {
+                editor.edit(window, cx, |session, window, cx| {
+                    session.split_screen(Split::Stacked, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &SplitSideBySide, window, cx| {
+                editor.edit(window, cx, |session, window, cx| {
+                    session.split_screen(Split::SideBySide, window, cx);
+                });
             }))
             .on_action(cx.listener(|editor, _: &PlayBack, window, cx| editor.play_back(window, cx)))
             .on_action(cx.listener(|editor, _: &Pause, window, cx| editor.play(false, window, cx)))
@@ -839,6 +1060,9 @@ impl Render for EditorView {
             .on_action(cx.listener(|editor, _: &ToggleFullScreen, window, cx| {
                 editor.toggle_full_screen(window, cx);
             }))
+            .on_action(cx.listener(|editor, _: &ShowPalette, window, cx| {
+                editor.show_palette(window, cx);
+            }))
             .on_action(cx.listener(|editor, _: &ShowShortcuts, window, cx| {
                 editor.show_shortcuts(window, cx);
             }))
@@ -870,13 +1094,28 @@ impl Render for EditorView {
                 let paths = paths.paths().to_vec();
                 editor
                     .session
-                    .update(cx, |session, cx| session.import(paths, window, cx));
+                    .update(cx, |session, cx| session.import(paths, None, window, cx));
             }))
             .map(|root| {
-                if self.full_screen.is_some() {
+                if let Some(full_screen) = &self.full_screen {
+                    let close = full_screen.close_shown.is_some().then(|| {
+                        let label = tr("Close full screen", "Закрыть полный экран");
+                        icon_button("close-full-screen", "close", label, theme::text())
+                            .absolute()
+                            .top(px(12.0))
+                            .right(px(12.0))
+                            .bg(theme::raised())
+                            .on_click(cx.listener(|editor, _, window, cx| {
+                                editor.toggle_full_screen(window, cx);
+                            }))
+                    });
                     return root
                         .bg(theme::background())
-                        .child(self.preview.clone().cached(fill.clone()));
+                        .on_mouse_move(cx.listener(|editor, _, _, cx| {
+                            editor.show_full_screen_close(cx);
+                        }))
+                        .child(self.preview.clone().cached(fill.clone()))
+                        .children(close);
                 }
 
                 root.child(
@@ -915,7 +1154,24 @@ impl Render for EditorView {
                         .bottom(timeline_height)
                         .left(panel_right)
                         .right(CHAT_WIDTH)
-                        .child(self.preview.clone().cached(fill.clone())),
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom(px(PLAYBACK_HEIGHT))
+                                .child(self.preview.clone().cached(fill.clone())),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(PLAYBACK_BOTTOM))
+                                .left_0()
+                                .right_0()
+                                .h(px(PLAY_BUTTON_EDGE))
+                                .child(self.timeline.read(cx).play_controls()),
+                        ),
                 )
                 .child(
                     div()

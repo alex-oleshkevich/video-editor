@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -9,28 +12,45 @@ use agent_client_protocol::v1::schema::{
     AuthStatusUpdateNotification, CancelNotification, ContentBlock, EnvVariable, ErrorCode,
     ImageContent, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest,
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc as commands, oneshot};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Notify, mpsc as commands, oneshot};
 
 use crate::models::micro_from_text;
+use crate::permission::Announced;
 use crate::tools::{
-    ADDRESS_VARIABLE, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT, ToolServer, base64,
+    ADDRESS_VARIABLE, CREATION_TIMEOUT, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT, ToolServer,
+    base64,
 };
-use crate::{AgentCommand, AgentEvent, AgentFailure, Message, PermissionRequest, TurnEnd};
+use crate::{
+    AgentCommand, AgentEvent, AgentFailure, AgentModel, Message, PermissionRequest, TurnEnd,
+};
+
+const MAX_MODELS: usize = 100;
+const MAX_MODEL_TEXT: usize = 100;
+// The modes in which Claude Code and Gemini CLI ("default") and Goose ("approve") ask the person.
+const ASKING_MODES: [&str; 2] = ["default", "approve"];
+// Codex's other modes let it write, or have a second model answer in the person's place.
+const CODEX_ASKING_MODE: &str = "read-only";
 
 enum Command {
     Prompt(Message),
     Cancel,
+    Model(Option<String>),
 }
 
 /// A running agent. Dropping it ends the process.
 pub struct Agent {
     commands: commands::UnboundedSender<Command>,
+    project: Arc<Mutex<Option<PathBuf>>>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -50,12 +70,15 @@ impl Agent {
             .enable_all()
             .build()?;
 
+        let project = Arc::default();
+        let session_project = Arc::clone(&project);
+
         let thread = thread::Builder::new()
             .name("agent".to_owned())
             .spawn(move || {
                 runtime.block_on(async {
                     tokio::select! {
-                        result = session(command, folder, tools_program, queue, events.clone()) => {
+                        result = session(command, folder, tools_program, session_project, queue, events.clone()) => {
                             if let Err(error) = result {
                                 let failure = failure(&error);
                                 // The error text can hold the output of the agent: never log it.
@@ -72,6 +95,7 @@ impl Agent {
 
         let agent = Self {
             commands,
+            project,
             stop: Some(stop),
             thread: Some(thread),
         };
@@ -82,8 +106,19 @@ impl Agent {
         let _ = self.commands.send(Command::Prompt(message));
     }
 
+    /// The folder of the open project: a question about a file says where it is from here.
+    pub fn work_on(&self, project_folder: PathBuf) {
+        let mut project = self.project.lock().unwrap_or_else(PoisonError::into_inner);
+        *project = Some(project_folder);
+    }
+
     pub fn cancel(&self) {
         let _ = self.commands.send(Command::Cancel);
+    }
+
+    /// For the messages sent after this; None is the model the agent starts with.
+    pub fn choose_model(&self, model_id: Option<String>) {
+        let _ = self.commands.send(Command::Model(model_id));
     }
 }
 
@@ -97,6 +132,15 @@ impl Drop for Agent {
 }
 
 fn failure(error: &Error) -> AgentFailure {
+    if error.data.as_ref().and_then(Value::as_str) == Some(CODEX_CONFIG_FAILURE) {
+        return AgentFailure::UnsafeConfiguration;
+    }
+    if error.data.as_ref().and_then(Value::as_str) == Some(CODEX_CONFIG_SLOW) {
+        return AgentFailure::SlowConfiguration;
+    }
+    if error.data.as_ref().and_then(Value::as_str) == Some(NOT_ASKING_FAILURE) {
+        return AgentFailure::NotAsking;
+    }
     if error.code == ErrorCode::AuthRequired {
         return AgentFailure::SignInNeeded;
     }
@@ -123,6 +167,7 @@ fn claude_options() -> Map<String, Value> {
                 "allowedTools": [format!("mcp__{SERVER_NAME}")],
                 "settingSources": [],
                 "strictMcpConfig": true,
+                "allowDangerouslySkipPermissions": false,
                 "settings": { "disableAllHooks": true, "autoMemoryEnabled": false },
             }
         }
@@ -131,14 +176,116 @@ fn claude_options() -> Map<String, Value> {
     meta.as_object().cloned().unwrap_or_default()
 }
 
+const CODEX_CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CODEX_CONFIG_BYTES: u64 = 1024 * 1024;
+const CODEX_CONFIG_FAILURE: &str = "cannot check Codex configuration";
+const CODEX_CONFIG_SLOW: &str = "the check of Codex configuration took too long";
+const NOT_ASKING_FAILURE: &str = "the agent is not in its asking mode";
+
+#[derive(Deserialize)]
+struct CodexServer {
+    name: String,
+}
+
+async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgentConfig, Error> {
+    let program = match command {
+        AgentCommand::Codex { program } => program,
+        AgentCommand::ClaudeCode { program, arguments }
+        | AgentCommand::Outside { program, arguments } => {
+            return Ok(AcpAgentConfig::new(program).args(arguments));
+        }
+    };
+
+    let failed = || Error::internal_error().data(CODEX_CONFIG_FAILURE);
+    let launch = AcpAgentConfig::new(program).env("INITIAL_AGENT_MODE", "read-only");
+    let launch_folder = std::env::current_dir().map_err(|_| failed())?;
+    let mut servers = Map::new();
+    let session_folder = (folder != launch_folder).then_some(folder);
+    for folder in std::iter::once(launch_folder.as_path()).chain(session_folder) {
+        let mut inventory = tokio::process::Command::new(launch.command());
+        inventory
+            .args([
+                "cli",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.remote_plugin=false",
+                "-c",
+                "features.apps=false",
+                "mcp",
+                "list",
+                "--json",
+            ])
+            .current_dir(folder)
+            .envs(launch.environment())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = inventory.spawn().map_err(|_| failed())?;
+        let stdout = child.stdout.take().ok_or_else(failed)?;
+        let configured = tokio::time::timeout(CODEX_CONFIG_TIMEOUT, async {
+            let mut output = Vec::new();
+            stdout
+                .take(MAX_CODEX_CONFIG_BYTES + 1)
+                .read_to_end(&mut output)
+                .await
+                .map_err(|_| failed())?;
+            if output.len() as u64 > MAX_CODEX_CONFIG_BYTES
+                || !child.wait().await.map_err(|_| failed())?.success()
+            {
+                return Err(failed());
+            }
+            serde_json::from_slice::<Vec<CodexServer>>(&output).map_err(|_| failed())
+        })
+        .await
+        .map_err(|_| Error::internal_error().data(CODEX_CONFIG_SLOW))??;
+        servers.extend(
+            configured
+                .into_iter()
+                .map(|server| (server.name, json!({ "enabled": false }))),
+        );
+    }
+    if servers.contains_key(SERVER_NAME) {
+        return Err(failed());
+    }
+    servers.insert(
+        SERVER_NAME.into(),
+        json!({
+            "default_tools_approval_mode": "approve",
+            "tool_timeout_sec": CREATION_TIMEOUT.as_secs() + CODEX_CONFIG_TIMEOUT.as_secs(),
+        }),
+    );
+    let config = json!({
+        "agents": { "enabled": false },
+        "approval_policy": "on-request",
+        "web_search": "disabled",
+        "hooks": {},
+        "mcp_servers": servers,
+        "features": {
+            "apps": false, "browser_use": false, "code_mode": false, "code_mode_only": false,
+            "computer_use": false, "hooks": false, "host_skills_read": false,
+            "image_generation": false, "in_app_browser": false,
+            "memories": false, "multi_agent": false, "multi_agent_v2": false, "plugin_hooks": false,
+            "plugins": false, "remote_plugin": false, "shell_snapshot": false, "shell_tool": false,
+            "skip_host_skill_discovery": true, "unified_exec": false, "view_image": false
+        }
+    });
+    Ok(launch.env("CODEX_CONFIG", config.to_string()))
+}
+
 /// Returns only with an error: when the process ends or cannot start.
 async fn session(
     command: AgentCommand,
     folder: PathBuf,
     tools_program: PathBuf,
+    project: Arc<Mutex<Option<PathBuf>>>,
     mut queue: commands::UnboundedReceiver<Command>,
     events: Sender<AgentEvent>,
 ) -> Result<(), Error> {
+    let is_claude_code = matches!(command, AgentCommand::ClaudeCode { .. });
+    let is_codex = matches!(command, AgentCommand::Codex { .. });
+    let process = AcpAgent::new(program_config(command, &folder).await?);
     let server = ToolServer::start(events.clone())
         .await
         .map_err(|error| Error::internal_error().data(error.to_string()))?;
@@ -148,15 +295,30 @@ async fn session(
             EnvVariable::new(ADDRESS_VARIABLE, server.address),
             EnvVariable::new(TOKEN_VARIABLE, server.token),
         ]);
-    let process = AcpAgent::new(AcpAgentConfig::new(command.program).args(command.arguments));
 
     let updates = events.clone();
     let accounts = events.clone();
     let permissions = events.clone();
+    let announced = Arc::new(Mutex::new(Announced::default()));
+    let asked = Arc::clone(&announced);
+    let session_folder = folder.clone();
+    // The mode the agent must stay in, once it is in one.
+    let held = Arc::new(OnceLock::<String>::new());
+    let held_by_agent = Arc::clone(&held);
+    let left = Arc::new(Notify::new());
+    let leaving = Arc::clone(&left);
     Client
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
+                let mut announced = announced.lock().unwrap_or_else(PoisonError::into_inner);
+                announced.remember(&notification.update);
+                if held_by_agent
+                    .get()
+                    .is_some_and(|held| is_another_mode(&notification.update, held))
+                {
+                    leaving.notify_one();
+                }
                 forward(notification.update, &updates);
                 Ok(())
             },
@@ -174,8 +336,32 @@ async fn session(
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, connection| {
                 let events = permissions.clone();
+                let describe = asked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .describe(&request.tool_call, &session_folder);
+                let project = project
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let describe = match describe {
+                    Ok(describe) => describe,
+                    Err(refused) => {
+                        let _ = events.send(AgentEvent::Refused(refused));
+                        return responder.respond(choose(request, false));
+                    }
+                };
+                let (reply, answer) = mpsc::channel();
                 // Waiting here would hold back every other message of the agent.
-                connection.spawn(async move { responder.respond(ask(request, events).await) })
+                connection.spawn(async move {
+                    let answered = tokio::task::spawn_blocking(move || {
+                        let question = describe(project.as_deref(), reply);
+                        let _ = events.send(AgentEvent::Permission(question));
+                        answer.recv().unwrap_or(false)
+                    });
+                    let is_allowed = answered.await.unwrap_or(false);
+                    responder.respond(choose(request, is_allowed))
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -190,22 +376,117 @@ async fn session(
             let request = NewSessionRequest::new(folder)
                 .mcp_servers(vec![McpServer::Stdio(tools)])
                 .meta(claude_options());
-            let session_id = connection
-                .send_request(request)
-                .block_task()
-                .await?
-                .session_id;
+            let session = connection.send_request(request).block_task().await?;
+            let session_id = session.session_id;
+            // An agent can start in a mode of the person's settings that answers for them: Claude
+            // Code and Goose start in "auto" by default. No prompt is sent before it asks.
+            let mode_setting = session.config_options.as_deref().and_then(mode_setting);
+            let asks = if is_codex {
+                // Codex says which mode it took: the one set at its start may be forbidden.
+                let current = session
+                    .modes
+                    .as_ref()
+                    .map(|modes| modes.current_mode_id.0.as_ref());
+                let chosen = mode_setting
+                    .as_ref()
+                    .map(|setting| setting.current.as_str());
+                let mut reported = current.into_iter().chain(chosen).peekable();
+                if reported.peek().is_none() || reported.any(|mode| mode != CODEX_ASKING_MODE) {
+                    return Err(Error::internal_error().data(NOT_ASKING_FAILURE));
+                }
+                let _ = held.set(CODEX_ASKING_MODE.to_owned());
+                true
+            } else if let Some(mode) = session
+                .modes
+                .iter()
+                .flat_map(|modes| &modes.available_modes)
+                .find(|mode| ASKING_MODES.contains(&mode.id.0.as_ref()))
+                .map(|mode| mode.id.clone())
+                .or_else(|| is_claude_code.then(|| ASKING_MODES[0].into()))
+            {
+                let ask = SetSessionModeRequest::new(session_id.clone(), mode.clone());
+                connection.send_request(ask).block_task().await?;
+                let _ = held.set(mode.0.to_string());
+                true
+            } else if let Some((config_id, value)) = mode_setting.and_then(ModeSetting::asking) {
+                let ask = SetSessionConfigOptionRequest::new(
+                    session_id.clone(),
+                    config_id,
+                    SessionConfigValueId::new(value.clone()),
+                );
+                connection.send_request(ask).block_task().await?;
+                let _ = held.set(value);
+                true
+            } else {
+                false
+            };
+            let mut models = session.config_options.as_deref().and_then(model_setting);
+            if session.config_options.is_some() {
+                let offered = models.as_ref().map(|setting| setting.offered.clone());
+                let _ = events.send(AgentEvent::Models(offered.unwrap_or_default()));
+            }
+            let mut chosen_model = None;
+            // Whether the person let an agent that never asks have their messages.
+            let mut is_allowed_unasked = asks;
 
             let mut waiting = VecDeque::new();
             loop {
                 let message = match waiting.pop_front() {
                     Some(message) => message,
-                    None => match queue.recv().await {
-                        Some(Command::Prompt(message)) => message,
-                        Some(Command::Cancel) => continue,
-                        None => std::future::pending().await,
+                    None => tokio::select! {
+                        command = queue.recv() => match command {
+                            Some(Command::Prompt(message)) => message,
+                            Some(Command::Model(model_id)) => {
+                                chosen_model = model_id;
+                                continue;
+                            }
+                            Some(Command::Cancel) => continue,
+                            None => std::future::pending().await,
+                        },
+                        () = left.notified() => {
+                            return Err(Error::internal_error().data(NOT_ASKING_FAILURE));
+                        }
                     },
                 };
+
+                if !is_allowed_unasked {
+                    let (reply, answer) = mpsc::channel();
+                    let question = PermissionRequest::not_asking(reply);
+                    let _ = events.send(AgentEvent::Permission(question));
+                    let answered =
+                        tokio::task::spawn_blocking(move || answer.recv().unwrap_or(false));
+                    tokio::pin!(answered);
+                    is_allowed_unasked = loop {
+                        tokio::select! {
+                            answered = &mut answered => break answered.unwrap_or(false),
+                            Some(command) = queue.recv() => match command {
+                                Command::Prompt(message) => waiting.push_back(message),
+                                Command::Model(model_id) => chosen_model = model_id,
+                                Command::Cancel => break false,
+                            },
+                        }
+                    };
+                    if !is_allowed_unasked {
+                        waiting.clear();
+                        let _ = events.send(AgentEvent::TurnEnded(TurnEnd::Cancelled));
+                        continue;
+                    }
+                }
+
+                if let Some(setting) = &mut models {
+                    let wanted = setting.value_of(chosen_model.as_deref());
+                    if wanted != setting.current {
+                        let request = SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            setting.config_id.clone(),
+                            SessionConfigValueId::new(wanted.clone()),
+                        );
+                        match connection.send_request(request).block_task().await {
+                            Ok(_) => setting.current = wanted,
+                            Err(_) => tracing::warn!("the agent refused the model"),
+                        }
+                    }
+                }
 
                 let prompt = prompt(session_id.clone(), message, takes_images);
                 let turn = connection.send_request(prompt).block_task();
@@ -213,8 +494,12 @@ async fn session(
                 let response = loop {
                     tokio::select! {
                         response = &mut turn => break response,
+                        () = left.notified() => {
+                            return Err(Error::internal_error().data(NOT_ASKING_FAILURE));
+                        }
                         Some(command) = queue.recv() => match command {
                             Command::Prompt(message) => waiting.push_back(message),
+                            Command::Model(model_id) => chosen_model = model_id,
                             Command::Cancel => {
                                 waiting.clear();
                                 let cancel = CancelNotification::new(session_id.clone());
@@ -233,6 +518,109 @@ async fn session(
             }
         })
         .await
+}
+
+struct ModeSetting {
+    config_id: SessionConfigId,
+    current: String,
+    offered: Vec<String>,
+}
+
+impl ModeSetting {
+    fn asking(self) -> Option<(SessionConfigId, String)> {
+        let value = self
+            .offered
+            .into_iter()
+            .find(|value| ASKING_MODES.contains(&value.as_str()))?;
+
+        Some((self.config_id, value))
+    }
+}
+
+fn mode_setting(options: &[SessionConfigOption]) -> Option<ModeSetting> {
+    let (option, current, values) = select_of(options, &SessionConfigOptionCategory::Mode)?;
+
+    Some(ModeSetting {
+        config_id: option.id.clone(),
+        current,
+        offered: values
+            .iter()
+            .map(|value| value.value.0.to_string())
+            .collect(),
+    })
+}
+
+fn is_another_mode(update: &SessionUpdate, held: &str) -> bool {
+    match update {
+        SessionUpdate::CurrentModeUpdate(update) => update.current_mode_id.0.as_ref() != held,
+        SessionUpdate::ConfigOptionUpdate(update) => {
+            mode_setting(&update.config_options).is_some_and(|setting| setting.current != held)
+        }
+        _ => false,
+    }
+}
+
+/// The option of one category that is a choice, its value now, and all it offers.
+fn select_of<'a>(
+    options: &'a [SessionConfigOption],
+    category: &SessionConfigOptionCategory,
+) -> Option<(
+    &'a SessionConfigOption,
+    String,
+    Vec<&'a SessionConfigSelectOption>,
+)> {
+    let option = options
+        .iter()
+        .find(|option| option.category.as_ref() == Some(category))?;
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    let values = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(values) => values.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => return None,
+    };
+
+    Some((option, select.current_value.0.to_string(), values))
+}
+
+struct ModelSetting {
+    config_id: SessionConfigId,
+    initial: String,
+    current: String,
+    offered: Vec<AgentModel>,
+}
+
+impl ModelSetting {
+    /// A model the agent no longer offers falls back to the one it starts with.
+    fn value_of(&self, chosen: Option<&str>) -> String {
+        chosen
+            .filter(|&chosen| self.offered.iter().any(|model| model.model_id == chosen))
+            .unwrap_or(&self.initial)
+            .to_owned()
+    }
+}
+
+fn model_setting(options: &[SessionConfigOption]) -> Option<ModelSetting> {
+    let (option, current, values) = select_of(options, &SessionConfigOptionCategory::Model)?;
+    let offered = values
+        .into_iter()
+        .filter(|value| value.value.0.len() <= MAX_MODEL_TEXT)
+        .take(MAX_MODELS)
+        .map(|value| AgentModel {
+            model_id: value.value.0.to_string(),
+            name: value.name.chars().take(MAX_MODEL_TEXT).collect(),
+        })
+        .collect();
+
+    Some(ModelSetting {
+        config_id: option.id.clone(),
+        initial: current.clone(),
+        current,
+        offered,
+    })
 }
 
 fn has_plan(status: &AuthStatusUpdateNotification) -> bool {
@@ -273,6 +661,7 @@ fn forward(update: SessionUpdate, events: &Sender<AgentEvent>) {
             ContentBlock::Text(content) => AgentEvent::Text(content.text),
             _ => return,
         },
+        SessionUpdate::ToolCall(_) => AgentEvent::ToolStarted,
         SessionUpdate::UsageUpdate(usage) => {
             // The shortest decimal of the number is read exactly and rounded up.
             let micro_dollars = usage
@@ -290,17 +679,7 @@ fn forward(update: SessionUpdate, events: &Sender<AgentEvent>) {
     let _ = events.send(event);
 }
 
-async fn ask(
-    request: RequestPermissionRequest,
-    events: Sender<AgentEvent>,
-) -> RequestPermissionResponse {
-    let (reply, answer) = mpsc::channel();
-    let title = request.tool_call.fields.title.unwrap_or_default();
-    let _ = events.send(AgentEvent::Permission(PermissionRequest { title, reply }));
-    let is_allowed = tokio::task::spawn_blocking(move || answer.recv().unwrap_or(false))
-        .await
-        .unwrap_or(false);
-
+fn choose(request: RequestPermissionRequest, is_allowed: bool) -> RequestPermissionResponse {
     // Once only: an "always" answer would stop the agent from asking the person again.
     let kind = if is_allowed {
         PermissionOptionKind::AllowOnce

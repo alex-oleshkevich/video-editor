@@ -1,39 +1,53 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
+use editor_agent::{CopyClipSettings, EditRequest};
 use editor_core::{
-    Author, CaptionId, Clip, ClipId, Copied, DEFAULT_GREEN_STRENGTH, DEFAULT_MUSIC_VOLUME,
-    DEFAULT_OVERLAY_SCALE_PERCENT, DEFAULT_OVERLAY_VOLUME, DEFAULT_PICTURE_MICROS, Editor,
-    FrameRate, Item, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject,
-    Operation, OperationError, Overlay, OverlayId, PlacedClip, Project, ProjectHold, SaveQueue,
-    StorageError, TimeBase, Title, TitleId, Video, VideoId, media_path,
+    Author, CaptionId, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME, DEFAULT_PICTURE_MICROS, Editor,
+    EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS, Media, MediaId, MediaKind,
+    MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay, OverlayId,
+    PlacedClip, Project, ProjectHold, SaveQueue, StorageError, Target, TimeBase, Title, TitleId,
+    TrackKind, Video, VideoId, media_path,
 };
-use editor_engine::{ExportJob, ExportStatus, free_path, has_green_screen};
-use editor_media::{ExportSettings, PEAKS_PER_SECOND};
+use editor_engine::{
+    ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
+    video_parts,
+};
+use editor_media::{ExportSettings, PEAKS_PER_SECOND, meme_volume};
 use gpui::{
-    App, AppContext, AsyncWindowContext, Context, Entity, RenderImage, SharedString, Task,
-    WeakEntity, Window,
+    App, AppContext, AsyncWindowContext, Context, Entity, EventEmitter, RenderImage, SharedString,
+    Task, WeakEntity, Window,
 };
 
-use crate::creation::{Change, arrival};
+use crate::creation::{Change, Place, arrival};
+use crate::echo::Echo;
+use crate::editor::speech_job::{installed_model, prefetch};
 use crate::editor::track_name;
 use crate::files;
 use crate::language::{Language, tr};
 use crate::playback::Playback;
+use crate::settings::Settings;
 
 mod selection;
 
 pub use selection::DropPlace;
+
+// A shot dropped over a jump lasts this long around it.
+const DROPPED_COVER_MICROS: i64 = 2_000_000;
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
 const MIN_THUMBNAIL_MICROS: i64 = 500_000;
 const QUIETEST_PEAK: u8 = 12;
 const EXPORT_POLL_MILLIS: u64 = 100;
 const IMPORT_POLL_MILLIS: u64 = 100;
+const FREEZE_MICROS: i64 = 1_000_000;
+const RECORDING_VOLUME_PERCENT: u32 = 100;
+const SPEECH_PREFETCH_POLL: Duration = Duration::from_secs(1);
 
 static SAVES: SaveQueue = SaveQueue::new();
 
@@ -41,8 +55,27 @@ pub fn open_project(folder: &Path) -> Result<OpenedProject, StorageError> {
     SAVES.open(folder)
 }
 
-pub fn add_to_closed(folder: &Path, project_id: &str, media: Media) -> Result<(), StorageError> {
-    SAVES.change(folder, project_id, |project| project.media.push(media))
+pub fn add_to_closed(
+    folder: &Path,
+    project_id: &str,
+    media: Media,
+    change: Option<&Change>,
+) -> Result<(), StorageError> {
+    let mut change = change.cloned();
+    if let Some(change) = &mut change {
+        change.is_placed = false;
+    }
+    SAVES.change_editor(folder, project_id, |editor| {
+        if editor.project().media(media.media_id).is_none() {
+            let operation = arrival(editor.project(), change.as_ref(), None, media.clone());
+            if editor.apply(operation).is_err() {
+                editor
+                    .apply(Operation::AddMedia { media })
+                    .map_err(|error| StorageError::Damaged(error.to_string()))?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub fn write_waiting() -> Vec<(PathBuf, StorageError)> {
@@ -73,6 +106,11 @@ pub struct Filmstrip {
 }
 
 impl Filmstrip {
+    /// Read to the end without one picture: the file is gone or damaged.
+    pub fn is_unreadable(&self) -> bool {
+        !self.is_loading && self.pictures.iter().all(Option::is_none)
+    }
+
     pub fn at(&self, ticks: i64) -> Option<&Arc<RenderImage>> {
         let index = self.time_base.ticks_to_micros(ticks) / self.step_micros;
         let index = (index.max(0) as usize).min(self.pictures.len().saturating_sub(1));
@@ -91,14 +129,30 @@ pub struct Export {
     target: Option<PathBuf>,
     settings: ExportSettings,
     project: Arc<Project>,
-    video_id: VideoId,
+    edit: Arc<Project>,
+    render_path: Option<PathBuf>,
+    pub video_id: VideoId,
+    message_id: Option<MessageId>,
     /// One part of the video, for a platform with a length limit.
     frames: Option<Range<i64>>,
     pub state: ExportState,
 }
 
+pub struct ExportNotice {
+    pub message_id: MessageId,
+    pub text: String,
+}
+
+impl EventEmitter<ExportNotice> for Session {}
+
 pub enum ExportState {
+    /// A video for a platform that takes parts, held until the pauses of these media are known.
+    WaitingForSound {
+        max_seconds: u32,
+        unheard: Vec<MediaId>,
+    },
     Queued,
+    Preparing(Arc<()>),
     Running(ExportJob),
     /// The video is finished in the project; its copy goes to the chosen folder.
     Copying {
@@ -112,12 +166,15 @@ pub enum ExportState {
     Done(PathBuf),
     Failed {
         missing_file: Option<String>,
+        unreadable_source: Option<ExportReadFailure>,
+        cause: Option<ExportFailure>,
     },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExportSummary {
     Percent(u32),
+    Done,
     Failed,
 }
 
@@ -148,15 +205,33 @@ pub struct Session {
     also: Vec<Item>,
     copied: Copied,
     selected_music: Option<MusicId>,
+    selected_effect: Option<EffectId>,
     /// The project before an AI change, while the preview shows it beside the current one.
     pub compare: Option<Arc<Project>>,
     pub panel: Option<Panel>,
+    /// What the open speech tab would cut, as frame ranges of the video, for the timeline to show.
+    pub hatched: Option<Arc<[(i64, i64)]>>,
     pub tab: RightTab,
     /// Set for a title that was just added: its words wait to be typed over.
     pub is_typing_requested: bool,
+    /// The change being made is typing: what only repeats the words may draw after a pause.
+    pub is_typed: bool,
+    pub echo: Entity<Echo>,
     pub playback: Entity<Playback>,
     filmstrips: HashMap<MediaId, Filmstrip>,
     peaks: HashMap<MediaId, Arc<Vec<u8>>>,
+    speech_queue: VecDeque<(MediaId, PathBuf)>,
+    speech_prefetch: Option<Task<()>>,
+    analysing: Option<MediaId>,
+    pub analysis_revision: usize,
+    pub analysis_progress: Option<(i64, i64)>,
+    pub has_speech_model: Option<bool>,
+    pub source_picture: Option<Arc<RenderImage>>,
+    /// What the person asked for when making the project, for the chat to take.
+    pub starting_idea: String,
+    /// The clip whose screen color the next click on the source picture gives.
+    pub screen_pick: Option<ClipId>,
+    source_picture_job: Option<Task<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The file being copied into the project and how much of it is there, in percent.
@@ -175,12 +250,16 @@ impl Session {
     ) -> Entity<Self> {
         let OpenedProject {
             project,
+            editor,
             hold,
             is_saved,
         } = opened;
         let video_id = project.videos[0].video_id;
-        let editor = Editor::new(project);
         let playback = cx.new(|_| playback);
+
+        let swept = folder.clone();
+        cx.background_spawn(async move { files::sweep_export_parts(&swept) })
+            .detach();
 
         cx.new(|cx| {
             let mut session = Self {
@@ -196,13 +275,30 @@ impl Session {
                 also: Vec::new(),
                 copied: Copied::default(),
                 selected_music: None,
+                selected_effect: None,
                 compare: None,
                 panel: None,
+                hatched: None,
                 tab: RightTab::Agent,
                 is_typing_requested: false,
+                is_typed: false,
+                echo: {
+                    let session = cx.entity();
+                    cx.new(|cx| Echo::new(&session, &playback, cx))
+                },
                 playback,
                 filmstrips: HashMap::new(),
                 peaks: HashMap::new(),
+                speech_queue: VecDeque::new(),
+                speech_prefetch: None,
+                analysing: None,
+                analysis_revision: 0,
+                analysis_progress: None,
+                has_speech_model: None,
+                source_picture: None,
+                starting_idea: String::new(),
+                screen_pick: None,
+                source_picture_job: None,
                 exports: Vec::new(),
                 message: None,
                 importing: None,
@@ -251,7 +347,8 @@ impl Session {
         let has_other = self.selected_title.is_some()
             || self.selected_overlay.is_some()
             || self.selected_captions.is_some()
-            || self.selected_music.is_some();
+            || self.selected_music.is_some()
+            || self.selected_effect.is_some();
         let tab = if clip_id.is_some() {
             RightTab::Properties
         } else {
@@ -262,6 +359,7 @@ impl Session {
             self.selected_title = None;
             self.selected_captions = None;
             self.selected_music = None;
+            self.selected_effect = None;
             self.selected_overlay = None;
             self.tab = tab;
             cx.notify();
@@ -287,6 +385,21 @@ impl Session {
         cx.notify();
     }
 
+    pub fn selected_effect(&self) -> Option<&EffectLayer> {
+        let effect_id = self.selected_effect?;
+        self.video()
+            .effects
+            .iter()
+            .find(|layer| layer.effect_id == effect_id)
+    }
+
+    pub fn select_effect(&mut self, effect_id: EffectId, cx: &mut Context<Self>) {
+        self.select(None, cx);
+        self.selected_effect = Some(effect_id);
+        self.panel = Some(Panel::Effects);
+        cx.notify();
+    }
+
     pub fn select_captions(&mut self, captions: CaptionSelection, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_captions = Some(captions);
@@ -309,6 +422,7 @@ impl Session {
         self.selected_title = None;
         self.selected_captions = None;
         self.selected_music = None;
+        self.selected_effect = None;
         self.tab = RightTab::Properties;
         cx.notify();
     }
@@ -328,19 +442,13 @@ impl Session {
         self.selected_overlay = None;
         self.selected_captions = None;
         self.selected_music = None;
+        self.selected_effect = None;
         self.tab = RightTab::Properties;
         cx.notify();
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
-    }
-
-    /// The file and the position of the first picture of the video.
-    pub fn cover_source(&self) -> Option<(PathBuf, i64)> {
-        let clip = self.video().clips.first()?;
-        let media = self.project().media(clip.media_id)?;
-        Some((self.media_file(media)?, clip.source_start))
     }
 
     pub fn media_file(&self, media: &Media) -> Option<PathBuf> {
@@ -373,21 +481,128 @@ impl Session {
     }
 
     /// An edit by hand: a locked track refuses it and says so.
+    /// The person left a field or pressed Enter: everything draws now.
+    pub fn draw_typed(&mut self, cx: &mut Context<Self>) {
+        self.is_typed = false;
+        cx.notify();
+    }
+
     pub fn apply(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        match self.editor.apply(operation) {
+        self.screen_pick = None;
+        self.source_picture = None;
+        self.source_picture_job = None;
+        let result = self.editor.apply(operation);
+        self.finish_operation(result, window, cx);
+    }
+
+    pub fn open_render_edit(
+        &mut self,
+        edit: &Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(video) = edit.videos.first().filter(|video| {
+            edit.project_id == self.project().project_id
+                && self.project().video(video.video_id).is_some()
+        }) else {
+            self.message = Some(tr("This edit is unavailable", "Этот монтаж недоступен").into());
+            cx.notify();
+            return false;
+        };
+        let result = self.editor.restore_video(video.clone());
+        let opened = result.is_ok();
+        if opened {
+            self.compare = None;
+            self.source_picture = None;
+            self.source_picture_job = None;
+            if self.video_id != video.video_id {
+                self.open_video(video.video_id, window, cx);
+            }
+        }
+        self.finish_operation(result, window, cx);
+        opened
+    }
+
+    fn finish_operation(
+        &mut self,
+        result: Result<(), OperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Err(OperationError::SourceTooShort) => {
+                self.message = Some(source_too_short().to_owned());
+                cx.notify();
+            }
             Err(OperationError::LockedTrack(kind, index)) => {
-                let name = track_name(self.video(), kind, index);
+                self.message = Some(self.locked_message(kind, index));
+                cx.notify();
+            }
+            Err(OperationError::InvalidProject(reason)) => {
                 self.message = Some(format!(
-                    "{} «{name}» {}",
-                    tr("The track", "Дорожка"),
-                    tr(
-                        "is locked. Unlock it to change it",
-                        "заблокирована. Чтобы изменить, снимите замок"
-                    )
+                    "{} {reason}",
+                    tr("Edit refused.", "Правка отклонена.")
                 ));
                 cx.notify();
             }
             result => self.finish_edit(result.map_err(|error| error.to_string()), window, cx),
+        }
+    }
+
+    fn locked_message(&self, kind: TrackKind, index: u32) -> String {
+        let name = track_name(self.video(), kind, index);
+        format!(
+            "{} «{name}» {}",
+            tr("The track", "Дорожка"),
+            tr(
+                "is locked. Unlock it to change it",
+                "заблокирована. Чтобы изменить, снимите замок"
+            )
+        )
+    }
+
+    /// The selected clip shows this file instead, at the same length and place.
+    pub fn replace_source(
+        &mut self,
+        media_id: MediaId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(placed) = self.selected_clip() {
+            let operation = Operation::ReplaceClipSource {
+                video_id: self.video_id(),
+                clip_id: placed.clip.clip_id,
+                media_id,
+                source_start: 0,
+            };
+            self.apply(operation, window, cx);
+        }
+    }
+
+    /// The selected clips other than the one whose properties are shown.
+    pub fn settings_targets(&self) -> Vec<ClipId> {
+        let from = self.selected_clip().map(|placed| placed.clip.clip_id);
+        self.picked()
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Clip(clip_id) if Some(clip_id) != from => Some(clip_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Colour, frame and effects of the shown clip go to the other selected clips in one step.
+    pub fn copy_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(placed) = self.selected_clip() else {
+            return;
+        };
+        let request = EditRequest::CopyClipSettings(CopyClipSettings {
+            from_clip_id: placed.clip.clip_id,
+            to_clip_ids: self.settings_targets(),
+        });
+        // Refused only when there is no clip to copy to: then nothing happens.
+        if let Ok(operation) = request.operation(self.project(), self.video_id()) {
+            self.apply(operation, window, cx);
         }
     }
 
@@ -399,10 +614,12 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         // A refused step keeps the last good one: the edge simply stops under the mouse.
-        if operation.locked_track(self.video()).is_none()
-            && self.editor.replace_last(operation).unwrap_or(false)
-        {
-            self.finish_edit(Ok(()), window, cx);
+        match self.editor.replace_last(operation) {
+            Ok(true) => self.finish_operation(Ok(()), window, cx),
+            Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
+                self.finish_operation(Err(error), window, cx);
+            }
+            _ => {}
         }
     }
 
@@ -412,8 +629,15 @@ impl Session {
         operation: Operation,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), OperationError> {
-        self.editor.apply_as(Author::Agent(message_id), operation)?;
+    ) -> Result<()> {
+        self.editor
+            .apply_as(Author::Agent(message_id), operation)
+            .map_err(|error| match error {
+                OperationError::LockedTrack(kind, index) => {
+                    anyhow::Error::msg(self.locked_message(kind, index))
+                }
+                error => error.into(),
+            })?;
         self.finish_edit(Ok(()), window, cx);
 
         Ok(())
@@ -452,7 +676,13 @@ impl Session {
         let video = Video::vertical(format!("{} {number}", tr("Video", "Видео")));
         let video_id = video.video_id;
 
-        self.apply(Operation::AddVideo { video }, window, cx);
+        self.apply(
+            Operation::AddVideo {
+                video: Box::new(video),
+            },
+            window,
+            cx,
+        );
         self.open_video(video_id, window, cx);
     }
 
@@ -463,6 +693,7 @@ impl Session {
         self.selected_captions = None;
         self.selected_music = None;
         self.selected_overlay = None;
+        self.selected_effect = None;
         self.tab = RightTab::Agent;
 
         let project = self.project().clone();
@@ -475,6 +706,33 @@ impl Session {
 
     pub fn split_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let frame = self.playback.read(cx).frame();
+        if let Some(layer) = self.selected_effect() {
+            if layer.start < frame && frame < layer.end() {
+                let video_id = self.video_id;
+                let left = layer.with_span(layer.start, frame - layer.start, 0);
+                let right = EffectLayer {
+                    effect_id: EffectId::new(),
+                    ..layer.with_span(frame, layer.end() - frame, left.duration)
+                };
+                self.apply(
+                    Operation::Batch {
+                        operations: vec![
+                            Operation::SetEffectLayer {
+                                video_id,
+                                layer: left,
+                            },
+                            Operation::AddEffectLayer {
+                                video_id,
+                                layer: right,
+                            },
+                        ],
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         if self.selected_music().is_some() {
             self.split_music(frame, window, cx);
             return;
@@ -489,6 +747,49 @@ impl Session {
             at: frame - placed.start,
         };
         self.apply(operation, window, cx);
+    }
+
+    pub fn keyframes(&self, target: Target) -> Option<(i64, i64, &[Keyframe])> {
+        let video = self.video();
+        match target {
+            Target::ClipId(clip_id) => {
+                let placed = video.placed_clip(clip_id)?;
+                Some((placed.start, placed.clip.duration, &placed.clip.keyframes))
+            }
+            Target::OverlayId(overlay_id) => {
+                let overlay = video
+                    .overlays
+                    .iter()
+                    .find(|overlay| overlay.overlay_id == overlay_id)?;
+                Some((overlay.start, overlay.duration, &overlay.keyframes))
+            }
+        }
+    }
+
+    pub fn freeze_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let frame = self.playback.read(cx).frame();
+        let Some(placed) = self.selected_clip() else {
+            return;
+        };
+        let duration = self.video().frame_rate.nearest_frame(FREEZE_MICROS).max(1);
+        match editor_agent::freeze_frame(
+            self.project(),
+            self.video(),
+            placed.clip.clip_id,
+            (frame, duration),
+        ) {
+            Ok(operation) => self.apply(operation, window, cx),
+            Err(_) => {
+                self.message = Some(
+                    tr(
+                        "Move the playhead onto the selected clip",
+                        "Поставьте бегунок на выбранный клип",
+                    )
+                    .into(),
+                );
+                cx.notify();
+            }
+        }
     }
 
     fn split_music(&mut self, frame: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -516,6 +817,7 @@ impl Session {
             duration: music.duration - head,
             source_start: music.source_start + ticks,
             fade_in: 0,
+            keyframes: music.keyframes_from(head),
             ..music.clone()
         };
         let operations = vec![
@@ -537,6 +839,7 @@ impl Session {
             || self.selected_overlay.is_some()
             || self.selected_captions.is_some()
             || self.selected_music.is_some()
+            || self.selected_effect.is_some()
     }
 
     fn finish_edit(
@@ -568,6 +871,9 @@ impl Session {
         if self.selected_music().is_none() {
             self.selected_music = None;
         }
+        if self.selected_effect().is_none() {
+            self.selected_effect = None;
+        }
         if let Some(CaptionSelection::Phrase(caption_id)) = self.selected_captions {
             let captions = &self.video().captions;
             if !captions
@@ -591,8 +897,7 @@ impl Session {
 
     /// A newer edit replaces the waiting save, so a drag writes the file once.
     fn save_soon(&mut self, cx: &mut Context<Self>) {
-        let project = self.project().clone();
-        SAVES.put(self.folder.clone(), project);
+        SAVES.put_editor(self.folder.clone(), self.editor.clone());
 
         self.saving = Some(cx.spawn(async move |session, cx| {
             let executor = cx.background_executor().clone();
@@ -636,7 +941,9 @@ impl Session {
                 _ => None,
             })
             .collect();
-        jobs.iter().for_each(|job| job.cancel());
+        for job in &jobs {
+            job.cancel();
+        }
         self.exporting = None;
         self.saving = None;
 
@@ -655,11 +962,41 @@ impl Session {
         })
     }
 
-    pub fn import(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The system picker, then an import. The files go after this clip, or to the end.
+    pub fn choose_files(
+        &mut self,
+        after: Option<ClipId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |session, cx| {
+            let Some(files) = rfd::AsyncFileDialog::new()
+                .set_title(tr("Add files", "Добавить файлы"))
+                .pick_files()
+                .await
+            else {
+                return;
+            };
+            let paths: Vec<PathBuf> = files.iter().map(|file| file.path().to_owned()).collect();
+            let _ = session.update_in(cx, |session, window, cx| {
+                session.import(paths, after, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    pub fn import(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mut after: Option<ClipId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let folder = self.folder.clone();
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
+            let mut has_source_folder_error = false;
             for path in paths {
                 let folder = folder.clone();
                 let file_name = path
@@ -671,11 +1008,15 @@ impl Session {
                 match imported {
                     Ok(media) => {
                         let _ = session.update_in(cx, |session, window, cx| {
-                            session.add_media(media, window, cx);
+                            after = session.add_media(media, after, window, cx);
                         });
                     }
                     Err(error) => {
-                        tracing::info!(error = format!("{error:#}"), "import refused");
+                        if error.is::<StorageError>() {
+                            has_source_folder_error = true;
+                            break;
+                        }
+                        tracing::info!("import refused");
                         refused.push(file_name);
                     }
                 }
@@ -683,7 +1024,16 @@ impl Session {
 
             let _ = session.update(cx, |session, cx| {
                 session.show_import(None, cx);
-                if !refused.is_empty() {
+                if has_source_folder_error {
+                    session.message = Some(
+                        tr(
+                            "Sources folder blocked. Check links and access",
+                            "Папка исходников недоступна. Проверьте ссылки и права",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                } else if !refused.is_empty() {
                     session.message = Some(refused_text(&refused));
                     cx.notify();
                 }
@@ -717,7 +1067,7 @@ impl Session {
             }
             self.add_overlay(media, window, cx);
         } else {
-            self.add_media(media, window, cx);
+            self.add_media(media, None, window, cx);
         }
     }
 
@@ -726,22 +1076,42 @@ impl Session {
         &mut self,
         media: Media,
         change: Option<&Change>,
+        place: Option<Place>,
+        asked_by: Option<MessageId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.analyse(&media, cx);
-        let operation = arrival(self.editor.project(), change, media.clone());
+        // What the agent asked for is a part of its step, also when it arrives later.
+        let author = asked_by.map_or(Author::Person, Author::Agent);
+        // The person has left that video: the sound stays in the media.
+        let place = place.filter(|place| place.video_id == self.video_id);
+        let operation = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
-        let result = match self.editor.apply(operation) {
-            Err(OperationError::LockedTrack(..)) => {
-                self.editor.apply(Operation::AddMedia { media })
+        let result = match self.editor.apply_as(author, operation) {
+            Err(_) => {
+                let mut change = change.cloned();
+                if let Some(change) = &mut change {
+                    change.is_placed = false;
+                }
+                let keep = arrival(self.editor.project(), change.as_ref(), None, media.clone());
+                self.editor
+                    .apply_as(author, keep)
+                    .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
             }
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
     }
 
-    fn add_media(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns the clip the next file of the same import goes after.
+    fn add_media(
+        &mut self,
+        media: Media,
+        after: Option<ClipId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ClipId> {
         if self.project().media(media.media_id).is_none() {
             self.analyse(&media, cx);
             self.apply(
@@ -752,8 +1122,52 @@ impl Session {
                 cx,
             );
         }
-        let end = self.video().clips.len();
-        self.add_to_timeline(&media, end, window, cx);
+        let clips = &self.video().clips;
+        let index = after
+            .and_then(|after| clips.iter().position(|clip| clip.clip_id == after))
+            .map_or(clips.len(), |before| before + 1);
+        self.add_to_timeline(&media, index, window, cx);
+
+        after.and_then(|_| self.video().clips.get(index).map(|clip| clip.clip_id))
+    }
+
+    /// A recorded voice goes on a sound track of its own, from where it was started.
+    pub fn add_recording(
+        &mut self,
+        media: Media,
+        at_frame: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let video = self.video();
+        let video_id = self.video_id;
+        let (_, length) = Self::source_range(&media, video.frame_rate, None);
+        let start = at_frame.clamp(0, (video.duration() - 1).max(0));
+        let track = (0..MAX_TRACKS)
+            .find(|track| video.music.iter().all(|music| music.track != *track))
+            .unwrap_or(MAX_TRACKS - 1);
+        let music = MusicClip {
+            music_id: MusicId::new(),
+            media_id: media.media_id,
+            start,
+            duration: length.min(video.duration() - start),
+            source_start: 0,
+            volume_percent: RECORDING_VOLUME_PERCENT,
+            fade_in: 0,
+            fade_out: 0,
+            track,
+            keyframes: Vec::new(),
+            is_ducked: false,
+            is_voice: true,
+            is_denoised: false,
+            anchor_clip_id: None,
+        };
+        self.analyse(&media, cx);
+        let operations = vec![
+            Operation::AddMedia { media },
+            Operation::AddMusic { video_id, music },
+        ];
+        self.apply(Operation::Batch { operations }, window, cx);
     }
 
     pub fn add_to_timeline(
@@ -763,9 +1177,36 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_source_range(media, index, None, window, cx);
+    }
+
+    fn source_range(media: &Media, rate: FrameRate, range: Option<&Range<i64>>) -> (i64, i64) {
+        if media.kind == MediaKind::Image {
+            return (0, media_frames(media, rate));
+        }
+        let Some(range) = range else {
+            return (0, media_frames(media, rate));
+        };
+        let start = media
+            .time_base
+            .micros_to_ticks(range.start)
+            .clamp(0, (media.duration - 1).max(0));
+        let duration = media.time_base.ticks_to_micros(media.duration - start);
+        let length = (range.end - range.start).clamp(0, duration.max(0));
+        (start, rate.nearest_frame(length).max(1))
+    }
+
+    pub fn add_source_range(
+        &mut self,
+        media: &Media,
+        index: usize,
+        range: Option<&Range<i64>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let video = self.video();
         let video_id = self.video_id;
-        let length = media_frames(media, video.frame_rate);
+        let (source_start, length) = Self::source_range(media, video.frame_rate, range);
 
         let operation = if media.kind == MediaKind::Audio {
             let playhead = self.playback.read(cx).frame();
@@ -777,18 +1218,23 @@ impl Session {
                     media_id: media.media_id,
                     start,
                     duration,
-                    source_start: 0,
+                    source_start,
                     volume_percent: DEFAULT_MUSIC_VOLUME,
                     fade_in: 0,
                     fade_out: 0,
                     track,
+                    is_ducked: true,
+                    is_voice: false,
+                    is_denoised: false,
+                    keyframes: Vec::new(),
+                    anchor_clip_id: None,
                 },
             }
         } else {
             Operation::InsertClip {
                 video_id,
                 index,
-                clip: Clip::new(media.media_id, 0, length),
+                clip: Clip::new(media.media_id, source_start, length),
             }
         };
 
@@ -798,27 +1244,37 @@ impl Session {
     /// Puts a video or a picture of the project above the video, at the playhead.
     pub fn add_overlay(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
         let playhead = self.playback.read(cx).frame();
-        self.add_overlay_at(media, playhead, window, cx);
+        self.add_overlay_at(media, playhead, false, window, cx);
     }
 
+    /// `is_dropped`: the person dragged it here, so over a jump it becomes a cover shot.
     fn add_overlay_at(
         &mut self,
         media: Media,
         playhead: i64,
+        is_dropped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(path) = self.media_file(&media) else {
             return;
         };
+        // Only a meme comes in without a drag.
+        let meme_sound = (!is_dropped && media.has_audio)
+            .then(|| media.time_base.ticks_to_micros(media.duration));
 
         cx.spawn_in(window, async move |session, cx| {
             let measured = cx
-                .background_spawn(async move { has_green_screen(&path) })
+                .background_spawn(async move {
+                    let volume = meme_sound
+                        .map(|micros| meme_volume(&path, micros))
+                        .transpose()?;
+                    anyhow::Ok((has_green_screen(&path)?, volume))
+                })
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {
-                Ok(has_screen) => {
-                    session.insert_overlay(&media, playhead, has_screen, window, cx);
+                Ok(measured) => {
+                    session.insert_overlay(&media, playhead, measured, is_dropped, window, cx);
                 }
                 Err(error) => {
                     tracing::info!(error = format!("{error:#}"), "overlay refused");
@@ -834,7 +1290,8 @@ impl Session {
         &mut self,
         media: &Media,
         playhead: i64,
-        has_screen: bool,
+        (has_screen, volume_percent): (bool, Option<u32>),
+        is_dropped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -851,23 +1308,30 @@ impl Session {
         } else {
             media_frames(media, video.frame_rate)
         };
-        let overlay = Overlay {
-            overlay_id: OverlayId::new(),
-            media_id: media.media_id,
-            start,
-            duration: length.min(end - start),
-            source_start: 0,
-            center_x: 500,
-            center_y: 500,
-            scale_percent: DEFAULT_OVERLAY_SCALE_PERCENT,
-            volume_percent: DEFAULT_OVERLAY_VOLUME,
-            green_screen: has_screen
-                .then_some(editor_core::GreenScreen::new(DEFAULT_GREEN_STRENGTH)),
-            placement: None,
-            keyframes: Vec::new(),
-            fade_in: 0,
-            fade_out: 0,
-        };
+        let mut overlay = Overlay::new(media.media_id, start, length.min(end - start), has_screen);
+        overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
+        let cover = length.min(video.frame_rate.micros_to_frames(DROPPED_COVER_MICROS));
+        let join = self
+            .project()
+            .joins(video)
+            .into_iter()
+            .find(|join| (join - start).abs() <= cover / 2);
+        if let Some(join) = join
+            && is_dropped
+            && media.is_footage()
+            && !has_screen
+        {
+            overlay.start = (join - cover / 2).max(0);
+            overlay.duration = cover.min(end - overlay.start);
+            overlay.make_cover(video, media);
+        } else {
+            let size = (media.width, media.height);
+            let platforms = &cx.global::<Settings>().platforms;
+            let place = platforms.free_place(video, size, overlay.scale_percent);
+            overlay.center_x = place.center_x;
+            overlay.center_y = place.center_y;
+            overlay.scale_percent = place.scale_percent;
+        }
         let overlay_id = overlay.overlay_id;
 
         let video_id = self.video_id;
@@ -896,9 +1360,142 @@ impl Session {
         if media.kind != MediaKind::Audio {
             self.make_filmstrip(media, path.clone(), cx);
         }
+        if media.kind == MediaKind::Video || media.has_audio {
+            self.speech_queue.push_back((media.media_id, path.clone()));
+            self.prefetch_speech(cx);
+        }
         if media.has_audio {
             self.measure_peaks(media.media_id, path, cx);
         }
+    }
+
+    fn prefetch_speech(&mut self, cx: &mut Context<Self>) {
+        if self.speech_prefetch.is_some() {
+            return;
+        }
+        let folder = self.folder.clone();
+        self.speech_prefetch = Some(cx.spawn(async move |session, cx| {
+            let model = cx.background_spawn(async { installed_model() }).await;
+            let _ = session.update(cx, |session, cx| {
+                session.has_speech_model = Some(model.is_some());
+                cx.notify();
+            });
+            while let Ok(Some((media_id, path, has_audio, duration))) =
+                session.update(cx, |session, _| {
+                    while let Some((media_id, path)) = session.speech_queue.pop_front() {
+                        if let Some(media) = session.project().media(media_id) {
+                            return Some((
+                                media_id,
+                                path,
+                                media.has_audio,
+                                media.time_base.ticks_to_micros(media.duration),
+                            ));
+                        }
+                    }
+                    None
+                })
+            {
+                let _ = session.update(cx, |session, _| session.analysing = Some(media_id));
+                let job = prefetch(
+                    folder.clone(),
+                    media_id,
+                    path.clone(),
+                    model.filter(|_| has_audio),
+                );
+                loop {
+                    cx.background_executor().timer(SPEECH_PREFETCH_POLL).await;
+                    let present = session
+                        .update(cx, |session, _| session.project().media(media_id).is_some());
+                    if !present.unwrap_or(false) {
+                        break;
+                    }
+                    if let Some(result) = job.result() {
+                        if result.is_err() && job.was_cancelled() {
+                            let _ = session.update(cx, |session, _| {
+                                session.speech_queue.push_front((media_id, path));
+                            });
+                        }
+                        if matches!(result, Ok(true)) {
+                            let _ = session.update(cx, |session, cx| {
+                                session.analysis_revision += 1;
+                                cx.notify();
+                            });
+                        }
+                        break;
+                    }
+                    let through = job.speech_progress(|progress| progress.through_micros);
+                    let _ = session.update(cx, |session, cx| {
+                        let progress = Some((through, duration));
+                        if session.analysis_progress != progress {
+                            session.analysis_progress = progress;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let _ = session.update(cx, |session, cx| {
+                session.speech_prefetch = None;
+                session.analysing = None;
+                session.analysis_progress = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The pauses of one of these media are still to come.
+    pub fn is_analysing(&self, media_ids: &[MediaId]) -> bool {
+        media_ids.iter().any(|media_id| {
+            self.analysing == Some(*media_id)
+                || self
+                    .speech_queue
+                    .iter()
+                    .any(|(queued, _)| queued == media_id)
+        })
+    }
+
+    pub fn preview_source(
+        &mut self,
+        media_id: MediaId,
+        ticks: i64,
+        height: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.screen_pick = None;
+        let Some(media) = self.project().media(media_id) else {
+            return;
+        };
+        let (folder, file) = (self.folder.clone(), media.file.clone());
+        self.source_picture = None;
+        self.source_picture_job = Some(cx.spawn(async move |session, cx| {
+            let picture = cx
+                .background_spawn(async move {
+                    let path = media_path(&folder, &file)?;
+                    files::picture(&path, ticks, height)
+                })
+                .await;
+            let _ = session.update(cx, |session, cx| {
+                if picture.is_none() {
+                    session.screen_pick = None;
+                    session.message = Some(
+                        tr(
+                            "Could not preview this moment",
+                            "Не удалось показать этот момент",
+                        )
+                        .into(),
+                    );
+                }
+                session.source_picture = picture;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn close_source_preview(&mut self, cx: &mut Context<Self>) {
+        self.screen_pick = None;
+        self.source_picture_job = None;
+        self.source_picture = None;
+        cx.notify();
     }
 
     fn make_filmstrip(&mut self, media: &Media, path: PathBuf, cx: &mut Context<Self>) {
@@ -978,20 +1575,27 @@ impl Session {
 
     pub fn start_exports(
         &mut self,
+        source: (&Project, VideoId),
         names: &[(SharedString, Option<Range<i64>>)],
         target: Option<PathBuf>,
         settings: &ExportSettings,
+        message_id: Option<MessageId>,
         cx: &mut Context<Self>,
     ) {
+        self.report_exports(cx);
+        let (project, video_id) = source;
         self.exports.retain(|export| {
-            !matches!(
-                export.state,
-                ExportState::Done(_) | ExportState::Failed { .. }
-            )
+            !matches!(export.state, ExportState::Failed { .. })
+                && !(export.video_id == video_id && matches!(export.state, ExportState::Done(_)))
         });
-        let project = self
-            .project()
-            .with_frame_rate(self.video_id, settings.frame_rate);
+        let edit = Arc::new(Project {
+            schema_version: project.schema_version,
+            project_id: project.project_id,
+            name: project.name.clone(),
+            media: project.media.clone(),
+            videos: project.video(video_id).cloned().into_iter().collect(),
+        });
+        let project = project.with_frame_rate(video_id, settings.frame_rate);
         let project = Arc::new(project);
         for (name, frames) in names {
             self.exports.push(Export {
@@ -1000,7 +1604,10 @@ impl Session {
                 target: target.clone(),
                 settings: settings.clone(),
                 project: project.clone(),
-                video_id: self.video_id,
+                edit: edit.clone(),
+                render_path: None,
+                video_id,
+                message_id,
                 state: ExportState::Queued,
             });
         }
@@ -1008,11 +1615,56 @@ impl Session {
         self.run_exports(cx);
     }
 
+    /// Holds the last queued export of this name until the pauses it is to be cut at are known.
+    pub fn wait_for_sound(&mut self, name: &str, max_seconds: u32, unheard: Vec<MediaId>) {
+        let export = self
+            .exports
+            .iter_mut()
+            .rev()
+            .find(|export| export.name == name);
+        if let Some(export) = export {
+            export.state = ExportState::WaitingForSound {
+                max_seconds,
+                unheard,
+            };
+        }
+    }
+
+    /// Replaces a held export with one for each part, cut at the pauses that are now known.
+    fn split_at_pauses(&mut self, index: usize, max_seconds: u32, cx: &mut Context<Self>) {
+        let folder = self.folder.clone();
+        let export = &self.exports[index];
+        let (project, video_id) = (export.project.clone(), export.video_id);
+        self.prepare_export(
+            index,
+            move || video_parts(&folder, &project, video_id, max_seconds),
+            |session, index, parts| {
+                let held = session.exports.remove(index);
+                for (number, frames) in parts.frames.into_iter().enumerate().rev() {
+                    let part = Export {
+                        name: format!("{} {}", held.name, number + 1).into(),
+                        frames: Some(frames),
+                        target: held.target.clone(),
+                        settings: held.settings.clone(),
+                        project: held.project.clone(),
+                        edit: held.edit.clone(),
+                        render_path: None,
+                        video_id: held.video_id,
+                        message_id: held.message_id,
+                        state: ExportState::Queued,
+                    };
+                    session.exports.insert(index, part);
+                }
+            },
+            cx,
+        );
+    }
+
     pub fn retry_copy(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(export) = self.exports.get_mut(index)
+        if let Some(export) = self.exports.get(index)
             && let ExportState::CopyFailed { rendered, .. } = &export.state
         {
-            export.state = export.deliver(rendered.clone());
+            self.prepare_delivery(index, rendered.clone(), cx);
             cx.notify();
             self.run_exports(cx);
         }
@@ -1039,29 +1691,61 @@ impl Session {
         let is_running = |export: &Export| {
             matches!(
                 export.state,
-                ExportState::Running(_) | ExportState::Copying { .. }
+                ExportState::Preparing(_) | ExportState::Running(_) | ExportState::Copying { .. }
             )
         };
         if let Some(index) = self.exports.iter().position(is_running) {
             let export = &mut self.exports[index];
             match &export.state {
                 ExportState::Running(job) => match job.status() {
-                    ExportStatus::Finished => export.state = export.deliver(job.path.clone()),
-                    ExportStatus::Failed(_) => self.fail_exports(index),
+                    ExportStatus::Finished => {
+                        let rendered = job.path.clone();
+                        export.render_path = Some(rendered.clone());
+                        self.prepare_delivery(index, rendered, cx);
+                    }
+                    ExportStatus::Failed(cause) => {
+                        self.fail_exports(index, None, Some(cause), cx);
+                    }
+                    ExportStatus::ReadFailed(reason) => {
+                        self.fail_exports(index, Some(reason), None, cx);
+                    }
                     ExportStatus::Running { .. } | ExportStatus::Cancelled => {}
                 },
                 ExportState::Copying { job, rendered } => match job.status() {
                     ExportStatus::Finished => export.state = ExportState::Done(job.path.clone()),
-                    ExportStatus::Failed(reason) => {
+                    ExportStatus::Failed(cause) => {
                         export.state = ExportState::CopyFailed {
                             rendered: rendered.clone(),
-                            reason,
+                            reason: match cause {
+                                ExportFailure::Io(kind) => Some(kind),
+                                _ => None,
+                            },
                         }
                     }
-                    ExportStatus::Running { .. } | ExportStatus::Cancelled => {}
+                    ExportStatus::Running { .. }
+                    | ExportStatus::Cancelled
+                    | ExportStatus::ReadFailed(_) => {}
                 },
                 _ => {}
             }
+        }
+        self.report_exports(cx);
+
+        // Parts are cut as soon as the sound is heard, also while another export renders.
+        let heard =
+            self.exports
+                .iter()
+                .enumerate()
+                .find_map(|(index, export)| match &export.state {
+                    ExportState::WaitingForSound {
+                        max_seconds,
+                        unheard,
+                    } if !self.is_analysing(unheard) => Some((index, *max_seconds)),
+                    _ => None,
+                });
+        if let Some((index, max_seconds)) = heard {
+            self.split_at_pauses(index, max_seconds, cx);
+            cx.notify();
         }
 
         if !self.exports.iter().any(is_running) {
@@ -1071,52 +1755,183 @@ impl Session {
                 .iter()
                 .position(|export| matches!(export.state, ExportState::Queued));
             let Some(next) = next else {
+                let is_waiting =
+                    |export: &Export| matches!(export.state, ExportState::WaitingForSound { .. });
+                if self.exports.iter().any(is_waiting) {
+                    return true;
+                }
                 self.exporting = None;
                 cx.notify();
                 return false;
             };
 
             let finished = self.exports.iter().find_map(|other| match &other.state {
-                ExportState::Done(path) if other.is_same_file(&self.exports[next]) => {
-                    Some(path.clone())
+                ExportState::Done(_) if other.is_same_file(&self.exports[next]) => {
+                    other.render_path.clone()
                 }
                 _ => None,
             });
-            let export = &mut self.exports[next];
-            export.state = match export.start(folder, finished) {
-                Ok(job) => ExportState::Running(job),
-                Err(error) => {
-                    tracing::warn!(error = format!("{error:#}"), "cannot start the export");
-                    ExportState::Failed { missing_file: None }
-                }
-            };
+            let export = &self.exports[next];
+            let name = export.render_name();
+            let extension = export.settings.file_extension();
+            let project_folder = folder.clone();
+            self.prepare_export(
+                next,
+                move || files::render_path(&project_folder, &name, extension),
+                move |session, index, path| {
+                    let result =
+                        path.and_then(|path| session.exports[index].start(folder, path, finished));
+                    session.exports[index].state = match result {
+                        Ok(job) => ExportState::Running(job),
+                        Err(error) => {
+                            let cause = ExportFailure::of(&error);
+                            tracing::warn!(?cause, "cannot start the export");
+                            if error.is::<StorageError>() {
+                                session.message = Some(
+                                    tr(
+                                        "Renders folder blocked. Check links and access",
+                                        "Папка экспорта недоступна. Проверьте ссылки и права",
+                                    )
+                                    .into(),
+                                );
+                            }
+                            ExportState::Failed {
+                                missing_file: None,
+                                unreadable_source: None,
+                                cause: Some(cause),
+                            }
+                        }
+                    };
+                },
+                cx,
+            );
         }
 
         cx.notify();
         true
     }
 
-    /// The waiting platforms of the same video would fail for the same reason.
-    fn fail_exports(&mut self, index: usize) {
-        let project = self.exports[index].project.clone();
-        let missing_file = self.exports[index].missing_file(&self.folder);
+    fn prepare_export<T: Send + 'static>(
+        &mut self,
+        index: usize,
+        prepare: impl FnOnce() -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, usize, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let token = Arc::new(());
+        self.exports[index].state = ExportState::Preparing(token.clone());
+        cx.spawn(async move |session, cx| {
+            let ready = cx.background_spawn(async move { prepare() }).await;
+            let _ = session.update(cx, |session, cx| {
+                if let Some(index) = session.exports.iter().position(|export| {
+                    matches!(&export.state, ExportState::Preparing(current) if Arc::ptr_eq(current, &token))
+                }) {
+                    finish(session, index, ready);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
 
+    fn prepare_delivery(&mut self, index: usize, rendered: PathBuf, cx: &mut Context<Self>) {
+        let export = &self.exports[index];
+        let Some(target) = export
+            .target
+            .clone()
+            .filter(|target| rendered.parent() != Some(target))
+        else {
+            self.exports[index].state = ExportState::Done(rendered);
+            return;
+        };
+        let extension = export.settings.file_extension();
+        let name = export.name.clone();
+        self.prepare_export(
+            index,
+            move || {
+                std::fs::create_dir_all(&target)?;
+                Ok(free_path(&target, &name, &format!(".{extension}")))
+            },
+            move |session, index, path: Result<PathBuf>| {
+                let export = &mut session.exports[index];
+                export.state =
+                    match path.and_then(|path| export.copy_export(rendered.clone(), path)) {
+                        Ok(job) => ExportState::Copying { job, rendered },
+                        Err(error) => ExportState::CopyFailed {
+                            rendered,
+                            reason: error.downcast_ref().map(std::io::Error::kind),
+                        },
+                    };
+            },
+            cx,
+        );
+    }
+
+    /// The waiting platforms of the same video would fail for the same reason.
+    fn fail_exports(
+        &mut self,
+        index: usize,
+        unreadable_source: Option<ExportReadFailure>,
+        cause: Option<ExportFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.exports[index].project.clone();
+        let video_id = self.exports[index].video_id;
+        let scanned = project.clone();
+        let folder = self.folder.clone();
+        self.prepare_export(
+            index,
+            move || Export::missing_file(&scanned, video_id, &folder),
+            move |session, index, missing_file| {
+                for (other, export) in session.exports.iter_mut().enumerate() {
+                    if other == index
+                        || (matches!(export.state, ExportState::Queued)
+                            && Arc::ptr_eq(&export.project, &project))
+                    {
+                        export.state = ExportState::Failed {
+                            missing_file: missing_file.clone(),
+                            unreadable_source: unreadable_source.clone(),
+                            cause: cause.clone(),
+                        };
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn report_exports(&mut self, cx: &mut Context<Self>) {
         for export in &mut self.exports {
-            let is_unfinished =
-                matches!(export.state, ExportState::Queued | ExportState::Running(_));
-            if is_unfinished && Arc::ptr_eq(&export.project, &project) {
-                export.state = ExportState::Failed {
-                    missing_file: missing_file.clone(),
-                };
+            let status = match export.state {
+                ExportState::Done(_) => tr("Export ready", "Экспорт готов"),
+                ExportState::Failed { .. } | ExportState::CopyFailed { .. } => {
+                    tr("Export failed", "Ошибка экспорта")
+                }
+                _ => continue,
+            };
+            if let Some(message_id) = export.message_id.take() {
+                cx.emit(ExportNotice {
+                    message_id,
+                    text: format!("{status} · {}", export.name),
+                });
             }
         }
     }
 
     pub fn cancel_export(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.exports.len() {
+            if let ExportState::Running(job) | ExportState::Copying { job, .. } =
+                &self.exports[index].state
+                && !job.cancel()
+            {
+                return;
+            }
             let export = self.exports.remove(index);
-            if let ExportState::Running(job) | ExportState::Copying { job, .. } = export.state {
-                job.cancel();
+            if let Some(message_id) = export.message_id {
+                let status = tr("Export cancelled", "Экспорт отменён");
+                cx.emit(ExportNotice {
+                    message_id,
+                    text: format!("{status} · {}", export.name),
+                });
             }
             cx.notify();
         }
@@ -1137,12 +1952,14 @@ impl Session {
             return Some(if has_failed {
                 ExportSummary::Failed
             } else {
-                ExportSummary::Percent(100)
+                ExportSummary::Done
             });
         }
 
         let percent = |export: &Export| match &export.state {
-            ExportState::Queued => None,
+            ExportState::WaitingForSound { .. }
+            | ExportState::Queued
+            | ExportState::Preparing(_) => None,
             ExportState::Running(job) => match job.status() {
                 ExportStatus::Running { percent } => Some(percent),
                 _ => Some(100),
@@ -1171,42 +1988,36 @@ impl Session {
 }
 
 impl Export {
+    fn copy_export(&self, source: PathBuf, target: PathBuf) -> Result<ExportJob> {
+        let content = self.settings.content;
+        if content.has_video() && !content.is_still() {
+            ExportJob::copy_video(source, target)
+        } else {
+            ExportJob::copy(source, target)
+        }
+    }
+
+    pub fn rendered_project(&self) -> Option<Arc<Project>> {
+        let content = self.settings.content;
+        (matches!(self.state, ExportState::Done(_)) && content.has_video() && !content.is_still())
+            .then(|| self.project.clone())
+    }
+
+    pub fn edit(&self) -> &Arc<Project> {
+        &self.edit
+    }
+
+    pub fn settings(&self) -> &ExportSettings {
+        &self.settings
+    }
+
     /// Exports started together differ only in the platform name.
     fn is_same_file(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.project, &other.project) && self.frames == other.frames
     }
 
-    /// Starts the copy of a finished video into the chosen folder, when it is another one.
-    fn deliver(&self, rendered: PathBuf) -> ExportState {
-        let Some(target) = self
-            .target
-            .as_deref()
-            .filter(|&target| rendered.parent() != Some(target))
-        else {
-            return ExportState::Done(rendered);
-        };
-
-        let extension = self.settings.file_extension();
-        let job = std::fs::create_dir_all(target)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| {
-                let path = free_path(target, &self.name, &format!(".{extension}"));
-                ExportJob::copy(rendered.clone(), path)
-            });
-        match job {
-            Ok(job) => ExportState::Copying { job, rendered },
-            Err(error) => {
-                tracing::warn!(error = format!("{error:#}"), "cannot start the copy");
-                ExportState::CopyFailed {
-                    rendered,
-                    reason: error.downcast_ref().map(std::io::Error::kind),
-                }
-            }
-        }
-    }
-
-    fn missing_file(&self, folder: &Path) -> Option<String> {
-        let video = self.project.video(self.video_id)?;
+    fn missing_file(project: &Project, video_id: VideoId, folder: &Path) -> Option<String> {
+        let video = project.video(video_id)?;
         let clips = video.clips.iter().map(|clip| clip.media_id);
         let music = video.music.iter().map(|music| music.media_id);
         let overlays = video.overlays.iter().map(|overlay| overlay.media_id);
@@ -1214,33 +2025,40 @@ impl Export {
         clips
             .chain(music)
             .chain(overlays)
-            .filter_map(|media_id| self.project.media(media_id))
+            .filter_map(|media_id| project.media(media_id))
             .find(|media| !folder.join(&media.file).exists())
             .map(files::source_name)
     }
 
-    fn start(&self, folder: PathBuf, finished: Option<PathBuf>) -> Result<ExportJob> {
+    fn render_name(&self) -> String {
         let video_name = self
             .project
             .video(self.video_id)
             .map_or(tr("Video", "Видео"), |video| video.name.as_str());
-        let extension = self.settings.file_extension();
-        let name = match self.target {
+        match self.target {
             Some(_) => self.name.to_string(),
             None => format!("{video_name}, {}", self.name),
-        };
-        let path = files::render_path(&folder, &name, extension)?;
+        }
+    }
 
+    fn start(
+        &self,
+        folder: PathBuf,
+        path: PathBuf,
+        finished: Option<PathBuf>,
+    ) -> Result<ExportJob> {
         if let Some(finished) = finished {
-            return ExportJob::copy(finished, path);
+            return ExportJob::copy_render(finished, path, self.settings.content.has_video());
         }
-        let (project, settings) = (self.project.clone(), self.settings.clone());
-        match self.frames.clone() {
-            Some(frames) => {
-                ExportJob::start_part(folder, project, self.video_id, settings, path, frames)
-            }
-            None => ExportJob::start(folder, project, self.video_id, settings, path),
-        }
+        ExportJob::start_render(
+            folder,
+            self.project.clone(),
+            self.video_id,
+            self.settings.clone(),
+            path,
+            self.frames.clone(),
+            self.edit.clone(),
+        )
     }
 }
 
@@ -1338,4 +2156,11 @@ pub async fn copy_into_project(
         }
     })
     .await
+}
+
+pub fn source_too_short() -> &'static str {
+    tr(
+        "The file is shorter than the clip. Trim the clip first or choose a longer file",
+        "Файл короче клипа. Сначала обрежьте клип или выберите файл длиннее",
+    )
 }

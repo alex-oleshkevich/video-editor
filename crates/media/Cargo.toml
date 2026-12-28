@@ -16,6 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 ulid.workspace = true
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+whisper-rs = { workspace = true, features = ["vulkan"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
 whisper-rs.workspace = true
 
 [lints]

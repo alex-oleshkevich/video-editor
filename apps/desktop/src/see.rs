@@ -1,6 +1,7 @@
 //! Looking at source files for the agent: frames, measurements, search and paid watching.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -8,11 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use anyhow::{Context as _, Result};
 use editor_agent::{
     ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
-    Thoroughness, Work, in_background, load_notes, notes_from_reply, read_key, save_notes, search,
-    watch_messages,
+    Submission, Thoroughness, Work, in_background, load_notes, notes_from_reply, off_runtime,
+    read_key, save_notes, search, watch_messages,
 };
-use editor_core::{Media, MediaId, MediaKind, Project, VideoId, media_path};
-use editor_media::{Analysis, Scene, analyze, thumbnails};
+use editor_core::{
+    Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
+};
+use editor_media::{Analysis, PictureMeasures, Scene, analyze, thumbnails};
 use serde_json::{Value, json};
 
 use crate::account;
@@ -22,8 +25,29 @@ const FRAME_HEIGHT: u32 = 384;
 const MAX_LISTED_SCENES: usize = 50;
 const MAX_OFFERED_MEDIA: usize = 8;
 const NOTE_TOKENS: u64 = 100;
+const MAX_NOTED_CLIPS: usize = 40;
+const MAX_CLIP_NOTES: usize = 12;
+const DARK_BRIGHTNESS_PERCENT: f32 = 18.0;
+// Under this share of the sharpest scene of its file, a shot looks soft.
+const SOFT_SHARE: f32 = 0.5;
+const SILENT_MICROS: i64 = 1_500_000;
+const QUIET_SOURCE_LUFS: f32 = -30.0;
+const UNEVEN_SOURCE_LU: f32 = 6.0;
+const LONG_STILL_MICROS: i64 = 8_000_000;
+// How close the measures of two files have to be for one to look like a copy of the other.
+const SAME_BRIGHTNESS: f32 = 2.0;
+const SAME_CONTRAST: f32 = 3.0;
+const SAME_WARMTH: f32 = 2.0;
+const SAME_COLOR: u32 = 40;
+const MICROS_PER_MILLISECOND: i64 = 1000;
 // A scene this many stops under the ones beside it looks wrong.
 const DARK_STOPS: f32 = -0.7;
+// A shorter shot over a join reads as a glitch.
+const MIN_COVER_MICROS: i64 = 1_500_000;
+const MAX_COVER_SHOTS: usize = 8;
+const SHOTS_TO_FILM: &str = "\nAsked what is missing or what to film: compare the video with \
+    what the person says it is for, and name at most three new shots to film: what, how many \
+    seconds, why. What a file of the project already shows is not to be filmed.";
 const SHAKY_PERCENT: f32 = 1.5;
 // The screen's curve: a step of light is not a step of the stored brightness.
 const GAMMA: f32 = 2.2;
@@ -34,6 +58,347 @@ pub struct Look {
     pub frames_png: Vec<Vec<u8>>,
     /// The media, when nobody has described its scenes yet.
     pub undescribed: Option<MediaId>,
+}
+
+/// What the finished analysis says is wrong with the clips on the main track. It reads the disk:
+/// not for the UI thread.
+pub fn clip_notes(folder: &Path, project: &Project, video_id: VideoId) -> String {
+    let Some(video) = project.video(video_id) else {
+        return String::new();
+    };
+    let mut analyses = BTreeMap::new();
+    let mut shown: Vec<(MediaId, Range<i64>, i64, Option<PictureMeasures>)> = Vec::new();
+    let mut notes = Vec::new();
+    let mut unread = BTreeSet::new();
+    let mut loudness: Option<(f32, f32)> = None;
+    let mut still: Option<Still> = None;
+    for placed in video.placed_clips().take(MAX_NOTED_CLIPS) {
+        let clip = placed.clip;
+        let at = video.frame_rate.frames_to_micros(placed.start) / MICROS_PER_MILLISECOND;
+        // A split that changes nothing on screen does not end a still stretch.
+        let goes_on = still.as_ref().is_some_and(|still| still.goes_on(clip));
+        if !goes_on {
+            notes.extend(still.take().and_then(Still::note));
+        }
+        let stretch = still.get_or_insert_with(|| Still::from(at, clip));
+        stretch.take_in(clip, video.frame_rate, project);
+        let Some(analysis) = analyses
+            .entry(clip.media_id)
+            .or_insert_with(|| Analysis::load(folder, clip.media_id))
+        else {
+            // A photo is never analysed.
+            if project
+                .media(clip.media_id)
+                .is_some_and(|media| media.kind != MediaKind::Image)
+            {
+                unread.insert(clip.media_id);
+            }
+            continue;
+        };
+        let source_at = |frame| clip.source_ticks_at(frame, video.frame_rate, analysis.time_base);
+        let source = source_at(0)..source_at(clip.duration);
+        let middle = source_at(clip.duration / 2);
+        let scene = analysis
+            .scenes
+            .iter()
+            .find(|scene| scene.span.start <= middle && middle < scene.span.end)
+            .or(analysis.scenes.first());
+        let picture = scene.and_then(|scene| scene.picture.clone());
+        let mut flags = Vec::new();
+        if let Some(picture) = &picture {
+            if picture.brightness_percent < DARK_BRIGHTNESS_PERCENT {
+                flags.push(format!(
+                    "dark, brightness {:.0}%",
+                    picture.brightness_percent
+                ));
+            }
+            if picture.shake_percent > SHAKY_PERCENT {
+                flags.push("shaky".into());
+            }
+            let sharpest = analysis
+                .scenes
+                .iter()
+                .filter_map(|scene| scene.picture.as_ref())
+                .fold(0.0, |most, picture| picture.sharpness_percent.max(most));
+            if picture.sharpness_percent < sharpest * SOFT_SHARE {
+                flags.push("softer than the rest of its file".into());
+            }
+        }
+
+        let silent: i64 = analysis
+            .quiet
+            .iter()
+            .map(|quiet| (quiet.end.min(source.end) - quiet.start.max(source.start)).max(0))
+            .sum();
+        let silent = analysis.time_base.ticks_to_micros(silent);
+        if silent >= SILENT_MICROS {
+            flags.push(format!("{} ms of silence", silent / MICROS_PER_MILLISECOND));
+        }
+        if let Some(lufs) = scene
+            .and_then(|scene| scene.sound.as_ref())
+            .and_then(|sound| sound.loudness_lufs)
+        {
+            let (low, high) = loudness.unwrap_or((lufs, lufs));
+            loudness = Some((low.min(lufs), high.max(lufs)));
+        }
+
+        let repeated = shown.iter().find(|(media_id, range, _, other)| {
+            if *media_id == clip.media_id {
+                range.start < source.end && source.start < range.end
+            } else {
+                picture
+                    .as_ref()
+                    .zip(other.as_ref())
+                    .is_some_and(|(ours, theirs)| looks_alike(ours, theirs))
+            }
+        });
+        if let Some((_, _, earlier, _)) = repeated {
+            flags.push(format!("may repeat the shot at {earlier} ms"));
+        }
+        shown.push((clip.media_id, source, at, picture));
+
+        if !flags.is_empty() && notes.len() < MAX_CLIP_NOTES {
+            notes.push(format!("{at} ms: {}", flags.join(", ")));
+        }
+    }
+
+    notes.extend(still.and_then(Still::note));
+    if let Some((low, high)) = loudness {
+        if low < QUIET_SOURCE_LUFS {
+            notes.push(format!(
+                "the source sound is quiet, {low:.0} to {high:.0} LUFS; a platform export evens \
+                 the whole mix to -14"
+            ));
+        }
+        if high - low > UNEVEN_SOURCE_LU {
+            notes.push(format!(
+                "clip loudness differs by {:.0} LU; even it with set_audio",
+                high - low
+            ));
+        }
+    }
+    if !unread.is_empty() {
+        notes.push(format!("{} files are not analysed yet", unread.len()));
+    }
+
+    let analysed = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nSource analysis of the clips, before edits and mixing: {}",
+            notes.join("; ")
+        )
+    };
+
+    analysed + &join_notes(folder, project, video) + SHOTS_TO_FILM
+}
+
+/// Where the video jumps, and what of the other files can cover it.
+fn join_notes(folder: &Path, project: &Project, video: &Video) -> String {
+    let joins: Vec<String> = project
+        .joins(video)
+        .into_iter()
+        .take(MAX_CLIP_NOTES)
+        .map(|frame| {
+            let micros = video.frame_rate.frames_to_micros(frame);
+            format!("{} ms", micros / MICROS_PER_MILLISECOND)
+        })
+        .collect();
+    if joins.is_empty() {
+        return String::new();
+    }
+    let shots = cover_shots(folder, project, video);
+    let shots = if shots.is_empty() {
+        "none".into()
+    } else {
+        shots.join(", ")
+    };
+
+    format!(
+        "\nJumps where something was cut out of one take: {}. Free shots of the other files \
+         that are sharp and light: {shots}. add_overlay of such a media_id over a jump fills the frame and is silent. \
+         Cover a jump only when asked or when you edit a talk: 1.5 to 3 s of such a shot around \
+         it, not where the take shows something the viewer must see, never one shot twice while \
+         there is another, and say each cover's reason in your reply.",
+        joins.join(", ")
+    )
+}
+
+/// Parts of the files that are not the take itself and that nothing on the timeline shows yet.
+fn cover_shots(folder: &Path, project: &Project, video: &Video) -> Vec<String> {
+    let take: BTreeSet<MediaId> = project
+        .joins(video)
+        .into_iter()
+        .filter_map(|join| {
+            let placed = video.placed_clips().find(|placed| placed.start == join)?;
+            Some(placed.clip.media_id)
+        })
+        .collect();
+    let shown = |media: &Media| -> Vec<Range<i64>> {
+        let ticks = |frames| {
+            media
+                .time_base
+                .ticks_of_frames(frames, video.frame_rate, 100)
+        };
+        let clips = video
+            .clips
+            .iter()
+            .filter(|clip| clip.media_id == media.media_id)
+            .map(|clip| {
+                let end = clip.source_ticks_at(clip.duration, video.frame_rate, media.time_base);
+                clip.source_start..end
+            });
+        let overlays = video
+            .overlays
+            .iter()
+            .filter(|overlay| overlay.media_id == media.media_id)
+            .map(|overlay| overlay.source_start..overlay.source_start + ticks(overlay.duration));
+        clips.chain(overlays).collect()
+    };
+
+    let mut shots = Vec::new();
+    for media in project
+        .media
+        .iter()
+        .filter(|media| media.is_footage() && !take.contains(&media.media_id))
+    {
+        let used = shown(media);
+        if media.kind == MediaKind::Image && used.is_empty() {
+            shots.push(format!("{} (picture)", media.media_id));
+        }
+        if media.kind != MediaKind::Video {
+            continue;
+        }
+        let Some(analysis) = Analysis::load(folder, media.media_id) else {
+            continue;
+        };
+        let sharpest = analysis
+            .scenes
+            .iter()
+            .filter_map(|scene| scene.picture.as_ref())
+            .fold(0.0, |most, picture| picture.sharpness_percent.max(most));
+        let good = analysis.scenes.iter().filter(|scene| {
+            scene.picture.as_ref().is_some_and(|picture| {
+                picture.brightness_percent >= DARK_BRIGHTNESS_PERCENT
+                    && picture.sharpness_percent >= sharpest * SOFT_SHARE
+                    && picture.shake_percent <= SHAKY_PERCENT
+            })
+        });
+        for scene in good {
+            let free = free_parts(scene.span.start..scene.span.end, &used);
+            for part in free {
+                let micros = |ticks| analysis.time_base.ticks_to_micros(ticks);
+                if micros(part.end - part.start) >= MIN_COVER_MICROS {
+                    shots.push(format!(
+                        "{} from {} to {} ms",
+                        media.media_id,
+                        micros(part.start) / MICROS_PER_MILLISECOND,
+                        micros(part.end) / MICROS_PER_MILLISECOND
+                    ));
+                }
+            }
+        }
+    }
+    shots.truncate(MAX_COVER_SHOTS);
+
+    shots
+}
+
+/// What of `span` none of `used` overlaps.
+fn free_parts(span: Range<i64>, used: &[Range<i64>]) -> Vec<Range<i64>> {
+    let mut free = vec![span];
+    for taken in used {
+        free = free
+            .into_iter()
+            .flat_map(|part| {
+                [
+                    part.start..part.end.min(taken.start),
+                    part.start.max(taken.end)..part.end,
+                ]
+            })
+            .filter(|part| !part.is_empty())
+            .collect();
+    }
+
+    free
+}
+
+/// Clips that follow each other and show one unchanging framing of one file.
+struct Still<'a> {
+    at_ms: i64,
+    micros: i64,
+    /// Where the source of a clip that only continues this one starts, in ticks.
+    next_source: i64,
+    last: &'a Clip,
+}
+
+impl<'a> Still<'a> {
+    fn from(at_ms: i64, clip: &'a Clip) -> Self {
+        Self {
+            at_ms,
+            micros: 0,
+            next_source: 0,
+            last: clip,
+        }
+    }
+
+    fn goes_on(&self, clip: &Clip) -> bool {
+        self.last.media_id == clip.media_id
+            && self.last.placement == clip.placement
+            && self.last.camera.is_none()
+            && clip.camera.is_none()
+            && self.next_source == clip.source_start
+    }
+
+    fn take_in(&mut self, clip: &'a Clip, rate: FrameRate, project: &Project) {
+        self.micros += rate.frames_to_micros(clip.duration);
+        self.next_source = project.media(clip.media_id).map_or(0, |media| {
+            clip.source_ticks_at(clip.duration, rate, media.time_base)
+        });
+        self.last = clip;
+    }
+
+    fn note(self) -> Option<String> {
+        (self.micros > LONG_STILL_MICROS && self.last.camera.is_none()).then(|| {
+            format!(
+                "{} ms: the picture does not change for {} s; make it change every 5-8 s: split at \
+                 sentence starts and alternate the scale (set_placement, copy_clip_settings), or \
+                 add a camera push",
+                self.at_ms,
+                self.micros / 1_000_000
+            )
+        })
+    }
+}
+
+fn looks_alike(ours: &PictureMeasures, theirs: &PictureMeasures) -> bool {
+    let close = |a: f32, b: f32, limit: f32| (a - b).abs() <= limit;
+    let channels = |color: &String| {
+        let value = color
+            .strip_prefix('#')
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())?;
+        Some([value >> 16 & 255, value >> 8 & 255, value & 255])
+    };
+    // Every main color of one has a near one in the other.
+    let covered = |from: &[String], by: &[String]| {
+        from.iter().filter_map(channels).all(|color| {
+            by.iter().filter_map(channels).any(|other| {
+                (0..3).map(|at| color[at].abs_diff(other[at])).sum::<u32>() <= SAME_COLOR
+            })
+        })
+    };
+
+    close(
+        ours.brightness_percent,
+        theirs.brightness_percent,
+        SAME_BRIGHTNESS,
+    ) && close(
+        ours.contrast_percent,
+        theirs.contrast_percent,
+        SAME_CONTRAST,
+    ) && close(ours.warmth_percent, theirs.warmth_percent, SAME_WARMTH)
+        && covered(&ours.main_colors, &theirs.main_colors)
+        && covered(&theirs.main_colors, &ours.main_colors)
 }
 
 /// Decodes: call it off the UI thread.
@@ -308,6 +673,7 @@ struct ToWatch {
 
 /// A look by the watching model, made ready so that its price is exact.
 pub struct Offer {
+    catalog_fetched_at: u64,
     pub names: Vec<String>,
     pub estimate_micro_dollars: i64,
     model: Model,
@@ -324,6 +690,7 @@ impl Offer {
         let (model, estimate_micro_dollars) = self.cheaper.clone()?;
 
         Some(Self {
+            catalog_fetched_at: self.catalog_fetched_at,
             names: self.names.clone(),
             estimate_micro_dollars,
             model,
@@ -347,6 +714,7 @@ pub fn offer(
     let model = account::model_for(&catalog, chosen, Work::Watch, Thoroughness::Normal)?.clone();
 
     let mut offer = Offer {
+        catalog_fetched_at: catalog.fetched_at,
         names: Vec::new(),
         estimate_micro_dollars: 0,
         model,
@@ -430,18 +798,24 @@ pub async fn watch(
     folder: std::path::PathBuf,
     project_id: String,
     task_id: String,
-) -> (i64, Result<(), Problem>) {
+    submission: Submission,
+) -> (i64, Option<i64>, Result<(), Problem>) {
     let paid = Arc::new(AtomicI64::new(0));
     let total = paid.clone();
+    let increased = Arc::new(AtomicI64::new(0));
+    let overage = increased.clone();
     let watched = in_background(async move {
-        let key = read_key()
-            .map_err(|_| Problem::NoKeychain)?
-            .ok_or(Problem::NoKey)?;
-        let client = account::client(Some(key)).map_err(|_| Problem::Network)?;
-        let ledger = account::ledger().map_err(|_| Problem::NoBudget)?;
+        let (client, ledger) = off_runtime(|| {
+            let key = read_key()
+                .map_err(|_| Problem::NoKeychain)?
+                .ok_or(Problem::NoKey)?;
+            let client = account::client(Some(key)).map_err(|_| Problem::Network)?;
+            let ledger = account::ledger().map_err(|_| Problem::NoBudget)?;
+            Ok::<_, Problem>((client, ledger))
+        })?;
         for to_watch in &offer.media {
             // A retry after a part was paid does not pay for that part again.
-            if load_notes(&folder, to_watch.media_id).is_some() {
+            if off_runtime(|| load_notes(&folder, to_watch.media_id)).is_some() {
                 continue;
             }
             let request = request(to_watch);
@@ -452,17 +826,21 @@ pub async fn watch(
                 .map_err(|error| problem(Halt::Budget(error, None)))?;
             let estimate = reserved.estimate_micro_dollars();
             let reply = client
-                .chat(reserved, |_| {})
+                .chat(
+                    reserved.checked(submission.clone(), offer.catalog_fetched_at),
+                    |_| {},
+                )
                 .await
                 .map_err(|error| problem(Halt::Api(error)))?;
-            total.fetch_add(
-                reply.cost_micro_dollars.unwrap_or(estimate),
-                Ordering::Relaxed,
-            );
+            let cost = reply.cost_micro_dollars.unwrap_or(estimate);
+            total.fetch_add(cost, Ordering::Relaxed);
+            if cost > estimate {
+                overage.fetch_max(cost, Ordering::Relaxed);
+            }
 
             let notes: Vec<SceneNote> =
                 notes_from_reply(&reply.text, &to_watch.spans).ok_or(Problem::Model)?;
-            if let Err(error) = save_notes(&folder, to_watch.media_id, &notes) {
+            if let Err(error) = off_runtime(|| save_notes(&folder, to_watch.media_id, &notes)) {
                 tracing::warn!(%error, "cannot keep what was seen");
                 return Err(Problem::Model);
             }
@@ -472,5 +850,67 @@ pub async fn watch(
     });
     let watched = watched.await.unwrap_or(Err(Problem::Model));
 
-    (paid.load(Ordering::Relaxed), watched)
+    let increased = increased.load(Ordering::Relaxed);
+    (
+        paid.load(Ordering::Relaxed),
+        (increased > 0).then_some(increased),
+        watched,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::{Clip, TimeBase};
+    use editor_media::Span;
+
+    #[test]
+    fn notes_name_a_dark_shot_and_a_copy_of_a_shot() {
+        // GIVEN two files that look the same and one that is nearly black
+        let folder = std::env::temp_dir().join(format!("clip-notes-{}", MediaId::new()));
+        let mut project = Project::new("Notes");
+        for brightness_percent in [50.0, 5.0, 50.5] {
+            let media_id = MediaId::new();
+            let time_base = TimeBase {
+                numerator: 1,
+                denominator: 1_000,
+            };
+            let analysis = Analysis {
+                version: 1,
+                time_base,
+                duration: 2_000,
+                scenes: vec![Scene {
+                    span: Span {
+                        start: 0,
+                        end: 2_000,
+                    },
+                    picture: Some(PictureMeasures {
+                        brightness_percent,
+                        contrast_percent: 50.0,
+                        warmth_percent: 8.0,
+                        main_colors: vec!["#d4d4d9".into()],
+                        shake_percent: 0.0,
+                        sharpness_percent: 1.0,
+                    }),
+                    sound: None,
+                }],
+                quiet: Vec::new(),
+                beats: None,
+                transcript: None,
+            };
+            analysis.save(&folder, media_id).unwrap();
+            project.videos[0].clips.push(Clip::new(media_id, 0, 60));
+        }
+
+        // WHEN the agent reads the notes
+        let notes = clip_notes(&folder, &project, project.videos[0].video_id);
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        // THEN the dark shot and the copy are named with their times
+        assert!(notes.contains("2000 ms: dark"), "{notes}");
+        assert!(
+            notes.contains("4000 ms: may repeat the shot at 0 ms"),
+            "{notes}"
+        );
+    }
 }

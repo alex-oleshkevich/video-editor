@@ -39,7 +39,17 @@ pub(crate) struct LayerParams {
     /// The tone map of the preview, which a color picked by hand is compared in.
     preview_tone: [f32; 4],
     is_picked: u32,
-    padding: [u32; 3],
+    has_mask: u32,
+    /// From a point of the box to the mask, which covers the whole picture.
+    mask_scale: [f32; 2],
+}
+
+impl LayerParams {
+    /// Shows only what the mask keeps, so the shadow follows that and not the box.
+    pub(crate) fn cut_out(&mut self) {
+        self.has_mask = 1;
+        self.is_shadow_shaped = u32::from(self.border == 0.0);
+    }
 }
 
 /// A source of this upright size put into the frame.
@@ -185,7 +195,8 @@ pub(crate) fn drawing(
         ),
         preview_tone: picture::tone(color.transfer, false),
         is_picked: u32::from(green.color.is_some()),
-        padding: [0; 3],
+        has_mask: 0,
+        mask_scale: [across, 1.0 / height],
     };
 
     Drawing {

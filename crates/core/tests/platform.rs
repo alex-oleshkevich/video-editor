@@ -1,16 +1,19 @@
-use editor_core::{Editor, FrameRate, Operation, Platform, PlatformTable, Project, parts};
+use editor_core::{
+    CaptionId, Editor, FrameRate, Measured, Operation, Platform, PlatformTable, Problem, Project,
+    ReviewText, ShownText, parts, review,
+};
 
 // Parts are cut at pauses and never inside a word.
-// GIVEN 100 frames with a pause at 40..50, a word over 70..90 and parts of at most 40 frames
+// GIVEN 100 frames with pauses at 30..38 and 90..95, a word over 60..80 and a 40-frame limit
 // WHEN the video is split
 // THEN the first cut is inside the pause
 // AND the second moves back to the start of the word, so no cut falls inside it
 #[test]
 fn parts_are_cut_at_pauses_and_never_inside_a_word() {
-    let pause = 30..38;
+    let pauses = [30..38, 90..95];
     let word = 60..80;
 
-    let parts = parts(100, 40, &[word], &[pause], &[]);
+    let parts = parts(100, 40, &[word], &pauses, &[]);
 
     assert_eq!(parts, [0..34, 34..60, 60..100]);
 }
@@ -62,4 +65,111 @@ fn only_the_changed_zone_values_are_kept() {
     assert_eq!(stories.max_seconds, 45);
     assert_eq!(stories.top_percent, built_in.top_percent);
     assert_eq!(serde_json::to_string(&table).expect("write"), written);
+}
+
+// A meme put in without a place covers neither the captions nor the platform's buttons.
+// GIVEN a vertical video for Reels with captions at 720 thousandths
+// WHEN a free place is asked for a square meme at 60 % and for a tall one
+// THEN each sits between the top of the safe area and the captions
+// AND the tall one is made smaller to fit
+#[test]
+fn a_free_place_is_clear_of_captions_and_platform() {
+    let mut project = Project::new("film");
+    let video = &mut project.videos[0];
+    video.platform = Some(Platform::Reels);
+    video.caption_center_y = Some(720);
+    let platforms = PlatformTable::default();
+
+    for (size, scale) in [((500, 500), 60), ((500, 1000), 50)] {
+        let place = platforms.free_place(video, size, 60);
+        let fit = (1080.0 / size.0 as f32).min(1920.0 / size.1 as f32);
+        let half = size.1 as f32 * fit * place.scale_percent as f32 / 100.0 / 1920.0 * 500.0;
+
+        assert_eq!((place.center_x, place.scale_percent), (500, scale));
+        assert!(place.center_y as f32 - half >= 120.0);
+        assert!(place.center_y as f32 + half <= 620.0);
+    }
+}
+
+// Every platform is vertical, so a wide frame is not checked for any of them.
+// GIVEN a video for Reels with a caption near the bottom
+// WHEN it is checked in a vertical frame and in a wide one
+// THEN the caption is under the buttons only in the vertical frame, not in a feed post either
+// AND the wide frame has no platform, with the choice still kept
+#[test]
+fn a_wide_frame_takes_no_vertical_platform() {
+    let mut project = Project::new("film");
+    let video = &mut project.videos[0];
+    video.platform = Some(Platform::Reels);
+    let is_covered = |video: &editor_core::Video| {
+        let measured = Measured {
+            first_word: Some(0),
+            unknown_speech_at: None,
+            texts: vec![ShownText {
+                id: ReviewText::Caption(CaptionId::new()),
+                at: 0,
+                left: 0,
+                top: i64::from(video.height) - 100,
+                right: i64::from(video.width),
+                bottom: i64::from(video.height),
+            }],
+            loudness: None,
+        };
+        review(video, &measured, &PlatformTable::default())
+            .iter()
+            .any(|finding| matches!(finding.problem, Problem::CaptionsCovered { .. }))
+    };
+
+    let in_vertical = is_covered(video);
+    for feed_post in [(1080, 1350), (1080, 1080)] {
+        (video.width, video.height) = feed_post;
+        assert!(!is_covered(video));
+    }
+    (video.width, video.height) = (1920, 1080);
+
+    assert!(in_vertical);
+    assert!(!is_covered(video));
+    assert_eq!(video.active_platform(), None);
+    assert_eq!(video.platform, Some(Platform::Reels));
+}
+
+// A Stories viewer gets a poll or a link, so its place stays free.
+// GIVEN a vertical video for Stories with a title in the sticker place
+// WHEN it is checked and a free place is asked for a meme
+// THEN the title gets a remark and the meme goes below the place
+#[test]
+fn stories_keep_a_place_for_a_poll_or_a_link() {
+    let mut project = Project::new("film");
+    let video = &mut project.videos[0];
+    video.platform = Some(Platform::Stories);
+    let platforms = PlatformTable::default();
+    let (_, end) = platforms
+        .rules(Platform::Stories)
+        .sticker_place
+        .expect("a place");
+    let end = i64::from(end) * i64::from(video.height) / 100;
+    let measured = Measured {
+        first_word: Some(0),
+        unknown_speech_at: None,
+        texts: vec![ShownText {
+            id: ReviewText::Caption(CaptionId::new()),
+            at: 0,
+            left: 100,
+            top: end - 100,
+            right: 900,
+            bottom: end - 20,
+        }],
+        loudness: None,
+    };
+
+    let findings = review(video, &measured, &platforms);
+    let meme = platforms.free_place(video, (500, 500), 40);
+
+    assert!(
+        findings
+            .iter()
+            .any(|finding| { matches!(finding.problem, Problem::StickerPlaceTaken { .. }) })
+    );
+    let half = 500.0 * meme.scale_percent as f32 / 100.0 * 1080.0 / 1920.0;
+    assert!(meme.center_y as f32 - half >= (end * 1000 / i64::from(video.height)) as f32);
 }

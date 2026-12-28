@@ -2,8 +2,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use editor_core::{Clip, ClipId, Effect, EffectKind, Operation, media_path};
-use editor_engine::{ClipPicture, PreviewFrame, look_samples};
+use editor_core::{
+    Clip, ClipId, Effect, EffectId, EffectKind, EffectLayer, Keyframe, Operation, Project,
+    Property, VideoId, VideoStyle, media_path,
+};
+use editor_engine::{ClipPicture, FrameMaker, PreviewFrame, look_samples};
 use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, RenderImage,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
@@ -12,7 +15,7 @@ use gpui::{
 use super::panel::{labelled_slider, panel_shell, sample_tile, slide};
 use crate::files::render_image;
 use crate::language::{Label, tr};
-use crate::parts::Slider;
+use crate::parts::{Segmented, Slider, revealed, wide_button};
 use crate::session::{Panel, Session};
 use crate::theme;
 
@@ -21,6 +24,15 @@ const TILE_HEIGHT: f32 = 80.0;
 const SAMPLE_WIDTH: u32 = 252;
 const SAMPLE_HEIGHT: u32 = 160;
 const DEFAULT_STRENGTH: u32 = 70;
+const LAYER_MICROS: i64 = 3_000_000;
+const STYLE_TILE_HEIGHT: f32 = 184.0;
+const STYLE_SAMPLE_SIDE: u32 = 320;
+const STYLES: [(VideoStyle, Label); 4] = [
+    (VideoStyle::Calm, Label("Calm", "Спокойный")),
+    (VideoStyle::Upbeat, Label("Upbeat", "Бодрый")),
+    (VideoStyle::Film, Label("Film", "Плёнка")),
+    (VideoStyle::Clean, Label("Clean", "Чистый")),
+];
 
 const EFFECTS: [(EffectKind, Label); 16] = [
     (EffectKind::Film, Label("Film", "Плёнка")),
@@ -44,10 +56,23 @@ const EFFECTS: [(EffectKind, Label); 16] = [
     (EffectKind::Duotone, Label("Duotone", "Дуотон")),
 ];
 
+pub(super) fn effect_name(kind: EffectKind) -> &'static str {
+    EFFECTS
+        .iter()
+        .find(|(effect, _)| *effect == kind)
+        .map_or_else(|| tr("Effect", "Эффект"), |(_, name)| name.text())
+}
+
 pub struct EffectsPanel {
+    scroll: gpui::ScrollHandle,
     session: Entity<Session>,
     samples: Vec<Option<Arc<RenderImage>>>,
     subject: Option<ClipPicture>,
+    is_style: bool,
+    chosen_style: Option<(VideoId, Option<VideoStyle>, VideoStyle)>,
+    style_subject: Option<(Arc<Project>, VideoId, i64)>,
+    style_samples: [Option<Arc<RenderImage>>; STYLES.len()],
+    is_sampling_style: bool,
     _changed: [Subscription; 2],
 }
 
@@ -56,12 +81,15 @@ impl EffectsPanel {
         let playback = session.read(cx).playback.clone();
 
         Self {
+            scroll: gpui::ScrollHandle::new(),
             _changed: [
                 cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&playback, |panel, playback, cx| {
                     if panel.session.read(cx).panel == Some(Panel::Effects)
                         && !playback.read(cx).is_playing()
-                        && panel.subject_now(cx) != panel.subject
+                        && (panel.is_style
+                            || panel.session.read(cx).selected_effect().is_some()
+                            || panel.subject_now(cx) != panel.subject)
                     {
                         cx.notify();
                     }
@@ -70,6 +98,11 @@ impl EffectsPanel {
             session,
             samples: Vec::new(),
             subject: None,
+            is_style: true,
+            chosen_style: None,
+            style_subject: None,
+            style_samples: [None, None, None, None],
+            is_sampling_style: false,
         }
     }
 
@@ -136,9 +169,150 @@ impl EffectsPanel {
         sample_tile(name.text(), sample, is_current, TILE_WIDTH, TILE_HEIGHT)
     }
 
-    fn effects(&self, clip: &Clip, cx: &mut Context<Self>) -> AnyElement {
+    fn make_style_samples(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let playback = session.playback.read(cx);
+        let video = session.video();
+        if self.is_sampling_style || playback.is_playing() || video.clips.is_empty() {
+            return;
+        }
+        let project = session.project().clone();
+        let video_id = video.video_id;
+        let frame = playback.frame();
+        if self
+            .style_subject
+            .as_ref()
+            .is_some_and(|(previous, id, at)| {
+                Arc::ptr_eq(previous, &project) && *id == video_id && *at == frame
+            })
+        {
+            return;
+        }
+        let folder = session.folder().to_owned();
+        let scale = video.width.max(video.height);
+        let width = (video.width * STYLE_SAMPLE_SIDE / scale).max(1);
+        let height = (video.height * STYLE_SAMPLE_SIDE / scale).max(1);
+        self.style_subject = Some((project.clone(), video_id, frame));
+        self.style_samples.fill(None);
+        self.is_sampling_style = true;
+
+        cx.spawn(async move |panel, cx| {
+            let source = project.clone();
+            let samples = cx
+                .background_spawn(async move {
+                    let mut maker = FrameMaker::new(folder, source.clone(), video_id)?;
+                    anyhow::Ok(STYLES.map(|(style, _)| {
+                        let mut styled = (*source).clone();
+                        Operation::SetLook { video_id, style }
+                            .apply(&mut styled)
+                            .ok()?;
+                        maker.set_project(Arc::new(styled), video_id);
+                        maker
+                            .pictures(&[frame], width, height)
+                            .ok()?
+                            .pop()
+                            .map(|sample| sample.bgra)
+                    }))
+                })
+                .await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.is_sampling_style = false;
+                if let Ok(samples) = samples
+                    && panel
+                        .style_subject
+                        .as_ref()
+                        .is_some_and(|(previous, id, at)| {
+                            Arc::ptr_eq(previous, &project) && *id == video_id && *at == frame
+                        })
+                {
+                    panel.style_samples = samples
+                        .map(|sample| sample.and_then(|bytes| render_image(width, height, bytes)));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn styles(&self, cx: &mut Context<Self>) -> AnyElement {
+        let video = self.session.read(cx).video();
+        if video.clips.is_empty() {
+            return hint(tr("Add a video first", "Сначала добавьте видео"));
+        }
+        let video_id = video.video_id;
+        let applied = video.style;
+        let aspect = video.width as f32 / video.height as f32;
+        let width = TILE_WIDTH.min(STYLE_TILE_HEIGHT * aspect);
+        let height = STYLE_TILE_HEIGHT.min(TILE_WIDTH / aspect);
+        let choice = self
+            .chosen_style
+            .filter(|(id, before, _)| *id == video_id && *before == applied)
+            .map(|(_, _, style)| style)
+            .or(applied)
+            .unwrap_or(VideoStyle::Calm);
+        let tiles = STYLES
+            .into_iter()
+            .enumerate()
+            .map(|(index, (style, name))| {
+                let tile = sample_tile(
+                    name.text(),
+                    self.style_samples[index].clone(),
+                    style == choice,
+                    width,
+                    height,
+                )
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    panel.chosen_style = Some((video_id, applied, style));
+                    cx.notify();
+                }));
+                div()
+                    .w(px(TILE_WIDTH))
+                    .flex()
+                    .justify_center()
+                    .child(revealed(("reveal-style", index), &self.scroll, tile))
+            });
+        let apply_name = tr("Apply to whole video", "Применить ко всему видео");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().flex().flex_wrap().gap_2().children(tiles))
+            .child(revealed(
+                "reveal-apply-style",
+                &self.scroll,
+                wide_button("apply-video-style", apply_name)
+                    .child(apply_name)
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.session.update(cx, |session, cx| {
+                            session.apply(
+                                Operation::SetLook {
+                                    video_id: session.video_id(),
+                                    style: choice,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    })),
+            ))
+            .into_any_element()
+    }
+
+    fn effects(
+        &self,
+        clip: &Clip,
+        layer: Option<&EffectLayer>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let clip_id = clip.clip_id;
-        let current = clip.effect;
+        let effect_id = layer.map(|layer| layer.effect_id);
+        let current = layer
+            .map(|layer| Effect {
+                kind: layer.kind,
+                strength_percent: layer.strength_percent,
+            })
+            .or(clip.effect);
         let tiles = (0..).zip(EFFECTS).map(|(index, (kind, name))| {
             let is_current = current.is_some_and(|effect| effect.kind == kind);
             let effect = (!is_current).then_some(Effect {
@@ -147,18 +321,33 @@ impl EffectsPanel {
                     .map_or(DEFAULT_STRENGTH, |effect| effect.strength_percent),
             });
 
-            self.tile(index, name, is_current)
-                .on_click(cx.listener(move |panel, _, window, cx| {
+            let tile = self.tile(index, name, is_current).on_click(cx.listener(
+                move |panel, _, window, cx| {
                     panel.session.update(cx, |session, cx| {
                         let video_id = session.video_id();
-                        let operation = Operation::SetClipEffect {
-                            video_id,
-                            clip_id,
-                            effect,
+                        let operation = match session
+                            .selected_effect()
+                            .filter(|layer| Some(layer.effect_id) == effect_id)
+                        {
+                            Some(layer) => Operation::SetEffectLayer {
+                                video_id,
+                                layer: EffectLayer {
+                                    kind,
+                                    ..layer.clone()
+                                },
+                            },
+                            None if effect_id.is_some() => return,
+                            None => Operation::SetClipEffect {
+                                video_id,
+                                clip_id,
+                                effect,
+                            },
                         };
                         session.apply(operation, window, cx);
                     });
-                }))
+                },
+            ));
+            revealed(("reveal-effect", index), &self.scroll, tile)
         });
         div()
             .flex()
@@ -194,29 +383,206 @@ impl EffectsPanel {
 
         labelled_slider(label, format!("{strength}%"), slider)
     }
+
+    fn add_layer(&self, kind: EffectKind, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = tr("Add effect layer", "Добавить слой эффекта");
+        wide_button("add-effect-layer", label)
+            .child(label)
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.session.update(cx, |session, cx| {
+                    let video = session.video();
+                    let effect_id = EffectId::new();
+                    let start = session.playback.read(cx).frame();
+                    let duration = (video.duration() - start)
+                        .min(video.frame_rate.nearest_frame(LAYER_MICROS));
+                    if duration <= 0 {
+                        return;
+                    }
+                    session.apply(
+                        Operation::AddEffectLayer {
+                            video_id: video.video_id,
+                            layer: EffectLayer {
+                                effect_id,
+                                start,
+                                duration,
+                                kind,
+                                strength_percent: DEFAULT_STRENGTH,
+                                keyframes: Vec::new(),
+                            },
+                        },
+                        window,
+                        cx,
+                    );
+                    if session
+                        .video()
+                        .effects
+                        .iter()
+                        .any(|layer| layer.effect_id == effect_id)
+                    {
+                        session.select_effect(effect_id, cx);
+                    }
+                });
+            }))
+    }
+
+    fn layer_strength(
+        &self,
+        layer: &EffectLayer,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let session = self.session.clone();
+        let frame = session.read(cx).playback.read(cx).frame();
+        let at = frame - layer.start;
+        let strength = layer.effect_at(frame).strength_percent;
+        let key = layer.keyframes.iter().position(|key| key.at == at);
+        let is_inside = (0..layer.duration).contains(&at);
+        let label = tr("Strength", "Сила");
+        let initial = layer.clone();
+        let slider = Slider::new(
+            "layer-strength",
+            label,
+            strength as f32 / 100.0,
+            move |position, phase, window, cx| {
+                session.update(cx, |session, cx| {
+                    let mut layer = initial.clone();
+                    let value = (position * 100.0).round() as i32;
+                    if let Some(key) = key {
+                        layer.keyframes[key].value = value;
+                    } else if is_inside && !layer.keyframes.is_empty() {
+                        layer.keyframes.push(Keyframe {
+                            at,
+                            property: Property::EffectStrengthPercent,
+                            value,
+                        });
+                    } else {
+                        layer.strength_percent = value as u32;
+                    }
+                    let operation = Operation::SetEffectLayer {
+                        video_id: session.video_id(),
+                        layer,
+                    };
+                    slide(session, operation, phase, window, cx);
+                })
+            },
+        );
+        let mut layer = layer.clone();
+        let key_button = is_inside.then(|| {
+            let label = if key.is_some() {
+                tr("Remove strength keyframe", "Удалить ключ силы")
+            } else {
+                tr("Add strength keyframe", "Добавить ключ силы")
+            };
+            if let Some(key) = key {
+                layer.keyframes.remove(key);
+            } else {
+                layer.keyframes.push(Keyframe {
+                    at,
+                    property: Property::EffectStrengthPercent,
+                    value: strength as i32,
+                });
+            }
+            wide_button("layer-strength-keyframe", label)
+                .child(label)
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.session.update(cx, |session, cx| {
+                        session.apply(
+                            Operation::SetEffectLayer {
+                                video_id: session.video_id(),
+                                layer: layer.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(labelled_slider(label, format!("{strength}%"), slider))
+            .children(key_button)
+    }
 }
 
 impl Render for EffectsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.make_samples(cx);
+        let panel = cx.weak_entity();
+        let has_layer = self.session.read(cx).selected_effect().is_some();
+        let tabs = Segmented::new(
+            "effects-tab",
+            [tr("Style", "Стиль"), tr("Effects", "Эффекты")],
+            usize::from(!self.is_style || has_layer),
+            move |index, _, cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.is_style = index == 0;
+                    if panel.is_style && panel.session.read(cx).selected_effect().is_some() {
+                        panel
+                            .session
+                            .update(cx, |session, cx| session.select(None, cx));
+                    }
+                    cx.notify();
+                });
+            },
+        );
 
+        if self.is_style && !has_layer {
+            self.make_style_samples(cx);
+            return panel_shell(
+                tr("Effects", "Эффекты"),
+                &self.session,
+                &self.scroll,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(tabs)
+                    .child(self.styles(cx)),
+            );
+        }
+        self.make_samples(cx);
         let session = self.session.read(cx);
         let clip = session.current_clip(cx).map(|placed| placed.clip.clone());
+        let layer = session.selected_effect().cloned();
         // Under the tiles, not inside them: it stays in sight while they scroll. A mirror is
         // either there or not.
-        let strength = clip.as_ref().and_then(|clip| {
-            let effect = clip
-                .effect
-                .filter(|effect| effect.kind != EffectKind::Mirror)?;
-            Some(self.strength_slider(clip.clip_id, effect))
-        });
+        let strength = layer
+            .as_ref()
+            .map(|layer| self.layer_strength(layer, cx).into_any_element())
+            .or_else(|| {
+                clip.as_ref().and_then(|clip| {
+                    let effect = clip
+                        .effect
+                        .filter(|effect| effect.kind != EffectKind::Mirror)?;
+                    Some(
+                        self.strength_slider(clip.clip_id, effect)
+                            .into_any_element(),
+                    )
+                })
+            });
         let content = match clip {
-            Some(clip) => self.effects(&clip, cx),
+            Some(clip) => {
+                let kind = clip.effect.map_or(EffectKind::Film, |effect| effect.kind);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(layer.is_none(), |panel| {
+                        panel.child(self.add_layer(kind, cx))
+                    })
+                    .child(self.effects(&clip, layer.as_ref(), cx))
+                    .into_any_element()
+            }
             None => hint(tr("Add a video first", "Сначала добавьте видео")),
         };
 
-        panel_shell(tr("Effects", "Эффекты"), &self.session, content)
-            .children(strength.map(|strength| div().px(px(20.0)).py(px(12.0)).child(strength)))
+        panel_shell(
+            tr("Effects", "Эффекты"),
+            &self.session,
+            &self.scroll,
+            div().flex().flex_col().gap_3().child(tabs).child(content),
+        )
+        .children(strength.map(|strength| div().px(px(20.0)).py(px(12.0)).child(strength)))
     }
 }
 

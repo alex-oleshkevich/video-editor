@@ -9,12 +9,12 @@
 | Десктоп | Rust, `gpui` 0.3.0 | Официальные бэкенды: Metal на macOS, DirectX 11 на Windows, wgpu на Linux |
 | Готовые компоненты | `gpui-component` 1.1.0 | Больше 60 компонентов, закреплён ровно на `gpui` 0.3.0 |
 | Рендер видео | свой композитор на `wgpu` 31.0.1 | Один код для превью, кадров агента и экспорта. На Linux GPUI использует ту же версию |
-| Android | Kotlin, Compose, свой рендер на OpenGL ES | Отдельное приложение, без общего UI |
-| Общее между ними | формат проекта и исходники шейдеров | Один проект выглядит одинаково на обоих |
+| Android | Kotlin Multiplatform: экраны на Compose, проект, правки, отмена, агент и бюджет. Картинка, текст, звук и речь из Rust через JNI | Картинка и звук не пишутся дважды. Видео под Android берёт система |
+| Общее между ними | формат проекта, исходники шейдеров, код картинки, текста, звука и речи | Один проект выглядит и звучит одинаково на обоих |
 | Декодирование и экспорт | FFmpeg 9 в процессе, аппаратные кодеки | Точная перемотка и скорость |
 | Агент | ACP и встроенный цикл через OpenRouter | Одни и те же инструменты для обоих |
 
-Композитор считает цвет в 16-битных числах с плавающей точкой: этого требует экспорт в HDR. Превью в окне показывает тот же кадр, приведённый к обычному цвету, пока GPUI не умеет выводить HDR. Умеет ли, проверяет нулевой этап.
+Композитор считает цвет в 16-битных числах с плавающей точкой: этого требует экспорт в HDR. Превью в окне показывает тот же кадр, приведённый к обычному цвету: GPUI выводить HDR не умеет (см. «Кодеки»).
 
 ## Главный риск: видео внутри GPUI
 
@@ -45,7 +45,6 @@
 | Крейт | Версия | Для чего | Лицензия |
 |---|---|---|---|
 | `wgpu` | 31.0.1 | композитор, эффекты, хромакей, цвет | MIT / Apache-2.0 |
-| `naga` | 31.0.1 | перевод WGSL в GLSL ES для Android при сборке | MIT / Apache-2.0 |
 | `cosmic-text` | 0.19.0 | раскладка текста, кириллица | MIT / Apache-2.0 |
 | `tiny-skia` | 0.12.0 | обводка, тень, градиент букв | BSD-3 |
 | `resvg` | 0.51.0 | стикеры в SVG | MIT / Apache-2.0 |
@@ -78,6 +77,8 @@
 | `fastembed` | 8.1.2 | поиск мемов и сцен по смыслу | Apache-2.0 |
 | `keyring` | 4.2.0 | ключи в системной связке | MIT / Apache-2.0 |
 
+На Linux и Windows Whisper распознаёт речь через Vulkan, если у физической видеокарты хватает памяти для модели. Если такой карты нет или распознавание на ней прерывается, тот же кусок обрабатывает процессор, а готовые куски сохраняются. Для сборки нужны заголовки Vulkan и `glslc` в среде сборки.
+
 **Данные**
 
 | Крейт | Версия | Для чего | Лицензия |
@@ -107,7 +108,7 @@ crates/engine    плеер превью, кадры и звук из проек
 crates/agent     инструменты, ACP, OpenRouter, бюджет
 crates/library   мемы, музыка, звуки, созданное, поиск
 apps/desktop     GPUI
-android/         Kotlin
+android/         Kotlin Multiplatform: общий модуль и нативный Android
 shaders/         WGSL, общий источник
 schema/          схема файла проекта, общая
 ```
@@ -151,14 +152,29 @@ schema/          схема файла проекта, общая
 
 | Что | Решение |
 |---|---|
-| UI | Jetpack Compose |
-| Декодирование и кодирование | MediaCodec |
-| Рендер | OpenGL ES 3, шейдеры из общего WGSL |
-| Чтение и запись файлов | Media3 1.11.2 |
+| Экраны, проект, правки, отмена, агент, бюджет | Kotlin Multiplatform, Jetpack Compose |
+| Картинка, текст, расчёты звука, речь | Rust из общего кода, подключается через JNI, собирается NDK |
+| Чтение и запись видео | MediaCodec, MediaExtractor, MediaMuxer |
+| Минимальная версия | Android 10 (API 29) |
 | Долгий экспорт | foreground service |
 | Ключ OpenRouter | Android Keystore |
 
-`CompositionPlayer` из Media3 помечен `@ExperimentalApi`, Google предупреждает об ограничениях и смене API. Поэтому превью с переходами делаем сами.
+| Библиотека | Версия | Для чего | Лицензия |
+|---|---|---|---|
+| Jetpack Compose, BOM | 2026.12.00 (ui и foundation 1.13.1, material3 1.5.0) | экраны | Apache-2.0 |
+| `androidx.activity:activity-compose` | 1.13.1 | запуск экрана, выбор фото и видео | Apache-2.0 |
+| `androidx.lifecycle:lifecycle-viewmodel-compose` | 2.11.1 | состояние экрана при повороте | Apache-2.0 |
+| `kotlinx-serialization-json` | 1.13.0 | файл проекта | Apache-2.0 |
+| `kotlinx-coroutines-core` | 1.11.0 | работа в фоне | Apache-2.0 |
+| `okhttp`, `okio` | 5.5.1, 3.19.0 | связь с OpenRouter | Apache-2.0 |
+| `androidx.sqlite:sqlite-bundled` | 2.7.1 | журнал затрат, поиск | Apache-2.0 |
+| `jni` (Rust) | 0.22.5 | мост между Kotlin и Rust | MIT / Apache-2.0 |
+| `gif` (Rust) | 0.14.2 | гифки | MIT / Apache-2.0 |
+| `whisper-rs` (Rust) | 0.16.0 | речь в текст на телефоне | Unlicense, whisper.cpp MIT |
+| Модель `ggml-small-q5_1` | — | речь, 190 МБ, скачивается при первом использовании | MIT |
+| Шрифты из `assets/fonts` | как в проекте | тот же текст, что на компьютере | OFL |
+
+Для проверок: `kotlin-test` 2.5.0 (Apache-2.0), `junit` 4.13.2 (EPL-1.0), `androidx.test:runner` 1.7.0 (Apache-2.0).
 
 ## Кодеки
 
@@ -174,6 +190,18 @@ schema/          схема файла проекта, общая
 Аппаратные кодеры: VideoToolbox, NVENC, Quick Sync, AMF, VA-API. AV1 читаем через dav1d или видеокарту. Список площадок взят из их документации 25.12.2026. Для Reels и TikTok это требования API.
 
 HDR для YouTube можно закодировать в AV1 на процессоре. Для Reels и TikTok нужен 10-битный HEVC на видеокарте.
+
+Кто даёт 10 бит, по исходникам и документации FFmpeg 9.1:
+
+| Система | HEVC | AV1 |
+|---|---|---|
+| Linux | VA-API, NVENC, Quick Sync | VA-API, NVENC, Quick Sync, SVT-AV1 на процессоре |
+| Windows | NVENC, Quick Sync, AMF | NVENC, Quick Sync, AMF, SVT-AV1 на процессоре |
+| macOS | VideoToolbox | только SVT-AV1: кодера AV1 для VideoToolbox в FFmpeg нет |
+
+Это прочитано, на этих кодерах не проверено: сборка и проверка пока только на Linux. 10 бит на видеокарте есть не у каждой модели, поэтому приложение пробует кодер перед экспортом. Оговорка про AMF: по комментарию в исходниках, его преобразование цвета в 10 бит рассчитано на PQ, а мы пишем HLG.
+
+GPUI 0.3.0 вывести HDR не может, это тоже прочитано в исходниках: на Linux и Windows поверхность окна 8-битная, на macOS тоже, самое большее с палитрой Display P3 без расширенной яркости.
 
 ## Лицензии и патенты
 
@@ -207,4 +235,4 @@ Cisco оплачивает патенты за OpenH264, только если �
 
 ## Источники
 
-[GPUI](https://github.com/zed-industries/gpui), [gpui_interop](https://github.com/bite-gpui/gpui_interop), [релизы Media3](https://github.com/androidx/media/blob/release/RELEASENOTES.md), [лицензия FFmpeg](https://www.ffmpeg.org/legal.html), [лицензия H.264](https://www.via-la.com/licensing-programs/avc-h-264/), [HEVC, VCL Advance](https://www.via-la.com/licensing-programs/hevc-vvc/), [HEVC Advance](https://accessadvance.com/topic-what-do-we-license/), [AAC](https://www.via-la.com/aac-license-fees-structures/), [OpenH264](https://www.openh264.org/BINARY_LICENSE.txt), [Reels](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/), [TikTok](https://developers.tiktok.com/doc/content-posting-api-media-requirements), [YouTube HDR](https://support.google.com/youtube/answer/7126552), [KLIPY](https://docs.klipy.com/), [Tenor](https://developers.google.com/tenor/guides/quickstart), [Freesound](https://freesound.org/docs/api/terms_of_use.html), [BiRefNet](https://github.com/ZhengPeng7/BiRefNet), [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting).
+[GPUI](https://github.com/zed-industries/gpui), [gpui_interop](https://github.com/bite-gpui/gpui_interop), [лицензия FFmpeg](https://www.ffmpeg.org/legal.html), [лицензия H.264](https://www.via-la.com/licensing-programs/avc-h-264/), [HEVC, VCL Advance](https://www.via-la.com/licensing-programs/hevc-vvc/), [HEVC Advance](https://accessadvance.com/topic-what-do-we-license/), [AAC](https://www.via-la.com/aac-license-fees-structures/), [OpenH264](https://www.openh264.org/BINARY_LICENSE.txt), [Reels](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/), [TikTok](https://developers.tiktok.com/doc/content-posting-api-media-requirements), [YouTube HDR](https://support.google.com/youtube/answer/7126552), [KLIPY](https://docs.klipy.com/), [Tenor](https://developers.google.com/tenor/guides/quickstart), [Freesound](https://freesound.org/docs/api/terms_of_use.html), [BiRefNet](https://github.com/ZhengPeng7/BiRefNet), [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting).

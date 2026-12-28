@@ -47,6 +47,7 @@ pub(crate) fn open_input(path: &Path) -> Result<Input> {
 
     // The prefix keeps a name with a colon from being read as a protocol.
     format::input_with_dictionary(&format!("file:{path}"), options)
+        .map_err(|error| raw::SourceReadError::new(name.clone(), error))
         .with_context(|| format!("cannot open {name}"))
 }
 

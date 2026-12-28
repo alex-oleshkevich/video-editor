@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString};
+use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::Range;
 use std::ptr;
 use std::sync::{Once, OnceLock};
@@ -20,6 +21,43 @@ const EXTRA_SURFACES: i32 = 4;
 const ENCODER_SURFACES: i32 = 20;
 // Linux numbers render nodes from 128; eight is more cards than a computer has.
 const RENDER_NODES: Range<u32> = 128..136;
+
+pub struct SourceReadError {
+    pub name: String,
+    error: ffmpeg::Error,
+}
+
+impl SourceReadError {
+    pub(crate) fn new(name: String, error: ffmpeg::Error) -> Self {
+        Self { name, error }
+    }
+}
+
+impl Debug for SourceReadError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(self, formatter)
+    }
+}
+
+impl Display for SourceReadError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "cannot read the source media: {}", self.error)
+    }
+}
+
+impl std::error::Error for SourceReadError {}
+
+pub(crate) fn read_packet(
+    input: &mut Input,
+    packet: &mut ffmpeg::Packet,
+    name: &str,
+) -> Result<bool> {
+    match packet.read(input) {
+        Ok(()) => Ok(true),
+        Err(ffmpeg::Error::Eof) => Ok(false),
+        Err(error) => Err(SourceReadError::new(name.into(), error).into()),
+    }
+}
 
 pub(crate) fn init() {
     static INIT: Once = Once::new();
@@ -327,14 +365,12 @@ pub(crate) struct Resampler {
 unsafe impl Send for Resampler {}
 
 impl Resampler {
-    /// A speed other than 100 percent is resampled too, so the pitch follows it.
-    pub(crate) fn new(audio: &frame::Audio, output_rate: u32, speed_percent: u32) -> Result<Self> {
+    pub(crate) fn new(audio: &frame::Audio, output_rate: u32) -> Result<Self> {
         let channels = unsafe { (*audio.as_ptr()).ch_layout.nb_channels };
         if channels <= 0 || audio.rate() == 0 {
             bail!("the sound has no channels or no sample rate");
         }
 
-        let input_rate = u64::from(audio.rate()) * u64::from(speed_percent) / 100;
         let mut context = ptr::null_mut();
 
         unsafe {
@@ -352,7 +388,7 @@ impl Resampler {
                 output_rate as i32,
                 &input_layout,
                 audio.format().into(),
-                i32::try_from(input_rate)?,
+                i32::try_from(audio.rate())?,
                 0,
                 ptr::null_mut(),
             ))?;

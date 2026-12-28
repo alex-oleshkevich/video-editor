@@ -1,4 +1,5 @@
-use crate::project::{Caption, Clip, ClipId, Media, MediaKind, Project, Video};
+use crate::project::{Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Project, Video};
+use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
 struct Cuts(Vec<(i64, i64)>);
@@ -38,6 +39,89 @@ fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     (!merged.is_empty()).then_some(Cuts(merged))
 }
 
+/// A sound that travels with a clip and comes from the same media is that clip's detached sound,
+/// so it is cut where the clip is cut.
+pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip) -> bool {
+    music.anchor_clip_id == Some(clip.clip_id) && music.media_id == clip.media_id
+}
+
+/// The part of the sound between two frames counted from its start.
+pub(crate) fn sound_piece(
+    music: &MusicClip,
+    (from, to): (i64, i64),
+    time_base: TimeBase,
+    frame_rate: FrameRate,
+) -> MusicClip {
+    let mut piece = MusicClip {
+        start: music.start + from,
+        duration: to - from,
+        source_start: music.source_start + time_base.ticks_of_frames(from, frame_rate, 100),
+        keyframes: music.keyframes_from(from),
+        ..music.clone()
+    };
+    if from > 0 {
+        piece.fade_in = 0;
+    }
+    if to < music.duration {
+        piece.fade_out = 0;
+    }
+    piece.fade_in = piece.fade_in.min(piece.duration);
+    piece.fade_out = piece.fade_out.min(piece.duration);
+
+    piece
+}
+
+/// Takes what is cut from a clip out of its detached sound too, so the two stay together.
+fn cut_own_sounds(project: &Project, video: &mut Video, cuts: &Cuts) {
+    let mut pieces = Vec::new();
+    let mut cut = Vec::new();
+    for music in &video.music {
+        let Some(placed) = music.anchor_clip_id.and_then(|id| video.placed_clip(id)) else {
+            continue;
+        };
+        let Some(media) = project.media(music.media_id) else {
+            continue;
+        };
+        if !is_own_sound(placed.clip, music) {
+            continue;
+        }
+
+        // Where the clip loses frames under the sound, counted from the start of the sound.
+        let clip_end = placed.start + placed.clip.duration;
+        let gone = cuts.0.iter().filter_map(|&(start, stop)| {
+            let start = start.max(placed.start) - music.start;
+            let stop = stop.min(clip_end) - music.start;
+            (start.max(0) < stop.min(music.duration)).then_some((start, stop))
+        });
+        let mut kept = Vec::new();
+        let mut from = 0;
+        for (start, stop) in gone {
+            if start > from {
+                kept.push((from, start));
+            }
+            from = stop;
+        }
+        if from < music.duration {
+            kept.push((from, music.duration));
+        }
+        if kept == [(0, music.duration)] {
+            continue;
+        }
+
+        cut.push(music.music_id);
+        for (index, span) in kept.into_iter().enumerate() {
+            let mut piece = sound_piece(music, span, media.time_base, video.frame_rate);
+            if index > 0 {
+                piece.music_id = MusicId::new();
+            }
+            pieces.push(piece);
+        }
+    }
+
+    video.music.retain(|music| !cut.contains(&music.music_id));
+    video.music.extend(pieces);
+}
+
 /// Takes the ranges out of the video. Clips are trimmed or split, captions lose the words that are
 /// gone, and everything else stays on the picture it starts on with its own length.
 pub(crate) fn cut_ranges(
@@ -50,6 +134,7 @@ pub(crate) fn cut_ranges(
         return false;
     };
 
+    cut_own_sounds(project, video, &cuts);
     video.clips = kept_clips(project, video, &cuts, move_keyframes);
     let end = video.duration();
 
@@ -146,6 +231,11 @@ fn kept_clips(
             }
             if let Some(time_base) = time_base {
                 piece.source_start = clip.source_ticks_at(offset, video.frame_rate, time_base);
+            }
+            if let Some(camera) = &mut piece.camera
+                && stop - start < clip.duration
+            {
+                camera.keep_timing(clip.duration);
             }
             piece.duration = stop - start;
             move_keyframes(&mut piece, offset);

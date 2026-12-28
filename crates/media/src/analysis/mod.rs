@@ -19,7 +19,10 @@ pub use beats::Beats;
 pub use matching::{auto_color, matched_color};
 pub use measure::{PictureMeasures, SoundMeasures, measure_picture};
 pub use models::{LOCAL_MODELS, Model, download};
-pub use pauses::{fillers, pauses, repeats};
+pub(crate) use pauses::level_db;
+pub use pauses::{fillers, pauses, quiet_level, repeats};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use speech::speech_worker;
 pub use speech::{Transcript, Word, speech_runs_here};
 
 use crate::probe::probe;
@@ -88,6 +91,20 @@ impl Analysis {
     /// `None` when there is none yet, or what is there cannot be used.
     pub fn load(project: &Path, media_id: MediaId) -> Option<Self> {
         let file = File::open(analysis_path(project, media_id)?).ok()?;
+        Self::read(file)
+    }
+
+    pub fn load_for_source(project: &Path, media_id: MediaId, source: &Path) -> Option<Self> {
+        let file = File::open(analysis_path(project, media_id)?).ok()?;
+        let analyzed = file.metadata().ok()?.modified().ok()?;
+        let modified = fs::metadata(source).ok()?.modified().ok()?;
+        if modified > analyzed {
+            return None;
+        }
+        Self::read(file)
+    }
+
+    fn read(file: File) -> Option<Self> {
         let mut json = Vec::new();
         file.take(MAX_BYTES).read_to_end(&mut json).ok()?;
 
@@ -119,16 +136,20 @@ fn analysis_path(project: &Path, media_id: MediaId) -> Option<PathBuf> {
     (!is_link).then(|| media_path(project, &file)).flatten()
 }
 
-pub struct SpeechOptions {
+pub struct SpeechOptions<'a> {
     pub model: PathBuf,
     /// A two-letter code; `None` detects it.
     pub language: Option<String>,
+    pub cache_folder: Option<PathBuf>,
+    /// The source position and the piece's word times are in microseconds.
+    pub on_piece: Option<&'a dyn Fn(i64, Vec<Word>)>,
+    pub is_background: bool,
 }
 
 /// Slow: call it on a background thread. `progress` goes from 0 to 1.
 pub fn analyze(
     path: &Path,
-    speech: Option<&SpeechOptions>,
+    speech: Option<&SpeechOptions<'_>>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Analysis> {

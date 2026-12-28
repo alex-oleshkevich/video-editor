@@ -10,6 +10,8 @@ const SDR_TOP: f32 = 1.0;
 // In multiples of SDR white, 203 nits.
 const HLG_TOP: f32 = 1000.0 / 203.0;
 const PQ_PEAK: f32 = 4000.0 / 203.0;
+// The light of Apple Log's brightest code, in SDR whites.
+const APPLE_LOG_PEAK: f32 = 12.03;
 const COLOR_LIMIT: i32 = 100;
 
 /// The uniform of `picture.wgsl`.
@@ -222,6 +224,7 @@ pub(crate) fn params(
             Transfer::Sdr => 0,
             Transfer::Hlg => 1,
             Transfer::Pq => 2,
+            Transfer::AppleLog => 3,
         },
         is_bt2020: u32::from(frame.color.matrix == Matrix::Bt2020),
         luma_range,
@@ -243,8 +246,10 @@ pub(crate) fn params(
 pub(crate) fn tone(transfer: Transfer, is_hdr_output: bool) -> [f32; 4] {
     match (transfer, is_hdr_output) {
         (Transfer::Sdr, _) | (Transfer::Hlg, true) => [0.0; 4],
+        (Transfer::AppleLog, true) => [HDR_SHOULDER_KNEE, HLG_TOP, APPLE_LOG_PEAK, 0.0],
         (_, true) => [HDR_SHOULDER_KNEE, HLG_TOP, PQ_PEAK, 0.0],
         (Transfer::Pq, false) => [SHOULDER_KNEE, SDR_TOP, PQ_PEAK, 0.0],
+        (Transfer::AppleLog, false) => [SHOULDER_KNEE, SDR_TOP, APPLE_LOG_PEAK, 0.0],
         (_, false) => [SHOULDER_KNEE, SDR_TOP, HLG_TOP, 0.0],
     }
 }

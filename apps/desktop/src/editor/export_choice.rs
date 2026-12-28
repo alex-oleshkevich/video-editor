@@ -1,7 +1,9 @@
+use std::ops::Range;
 use std::path::PathBuf;
 
-use editor_core::{FrameRate, Video};
+use editor_core::{FrameRate, Platform, Video};
 use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec};
+use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
 pub const SHORT_SIDES: [u32; 5] = [540, 720, 1080, 1440, 2160];
@@ -67,7 +69,6 @@ impl ExportChoice {
     pub fn for_platforms() -> Self {
         Self {
             audio_kilobits: PLATFORM_AUDIO_KILOBITS,
-            is_loudness_even: false,
             ..Self::default()
         }
     }
@@ -108,7 +109,28 @@ impl ExportChoice {
     }
 }
 
+/// The one file of a wide video.
+pub const YOUTUBE: &str = "YouTube";
+
 /// The size with this short side in the shape of the video. Encoders want even sides.
+pub fn platform_files(
+    platforms: impl IntoIterator<Item = Platform>,
+    stories: &[Range<i64>],
+) -> Vec<(SharedString, Option<Range<i64>>)> {
+    let mut files = Vec::new();
+    for platform in platforms {
+        let name = platform.name();
+        if platform == Platform::Stories && !stories.is_empty() {
+            files.extend(stories.iter().enumerate().map(|(index, frames)| {
+                (format!("{name} {}", index + 1).into(), Some(frames.clone()))
+            }));
+        } else {
+            files.push((name.into(), None));
+        }
+    }
+    files
+}
+
 pub fn size(video: &Video, short_side: u32) -> (u32, u32) {
     let short_side = if SHORT_SIDES.contains(&short_side) {
         short_side

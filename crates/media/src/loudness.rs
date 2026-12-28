@@ -1,21 +1,63 @@
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use ebur128::{EbuR128, Mode};
+use editor_core::{Clip, ClipId, Operation, Project, Property, Tracks, VideoId};
 
 use crate::audio::SAMPLE_RATE;
 use crate::mixer::AudioMixer;
 
 const TARGET_LUFS: f64 = -14.0;
+const MAX_VOLUME_PERCENT: u32 = 200;
+// A smaller difference between two clips is not heard.
+const HEARD_DIFFERENCE_DB: f64 = 1.0;
 // Under -1 dBTP with room for what a lossy encoder adds.
 const CEILING_DB: f64 = -1.5;
 // Silence with a little noise must not turn into a roar.
 const MAX_GAIN_DB: f64 = 30.0;
+// A voice is at about -16 LUFS, so a meme this loud sits under it.
+const MEME_LUFS: f64 = -23.0;
+// For a sound too short or too quiet to measure.
+const MEME_PERCENT: u32 = 50;
+const MEASURED_PAIRS: i64 = SAMPLE_RATE as i64 * 30;
 // Five milliseconds of sample pairs share one limiter step.
 const BLOCK_PAIRS: usize = SAMPLE_RATE as usize / 200;
 // Gain change per block: a fall takes 10 ms, a recovery 100 ms.
 const ATTACK_STEP: f32 = 0.5;
 const RELEASE_STEP: f32 = 0.05;
+
+/// Integrated loudness of the first `pairs` sample pairs of the mix, in LUFS. `None` for silence.
+pub fn loudness(
+    mixer: &mut AudioMixer,
+    pairs: i64,
+    is_cancelled: &AtomicBool,
+) -> Result<Option<f64>> {
+    let mut meter = meter(Mode::I)?;
+    for_each_block(mixer, pairs, is_cancelled, |block| {
+        Ok(meter.add_frames_f32(block)?)
+    })?;
+    let loudness = meter.loudness_global()?;
+
+    Ok(loudness.is_finite().then_some(loudness))
+}
+
+/// The volume at which a meme of this file is heard under a voice. A quiet one is not made louder.
+pub fn meme_volume(path: &Path, duration_micros: i64) -> Result<u32> {
+    let pairs = duration_micros.saturating_mul(i64::from(SAMPLE_RATE)) / 1_000_000;
+    let mut mixer = AudioMixer::of_file(path.to_path_buf());
+    let measured = loudness(
+        &mut mixer,
+        pairs.clamp(0, MEASURED_PAIRS),
+        &AtomicBool::new(false),
+    )?;
+
+    Ok(measured.map_or(MEME_PERCENT, |lufs| {
+        let gain = 10_f64.powf((MEME_LUFS - lufs) / 20.0);
+        (gain * 100.0).round().clamp(1.0, 100.0) as u32
+    }))
+}
 
 /// One gain for the whole mix, and a limiter that knows every peak in advance.
 pub struct Leveler {
@@ -141,4 +183,99 @@ fn for_each_block(
         left -= count;
     }
     mixer.seek(0)
+}
+
+/// What brings the quiet clips up to the loudest of them.
+pub struct Evened {
+    /// `None` when they are even already.
+    pub operation: Option<Operation>,
+    /// The clips that stay quieter at the highest volume, and by how many decibels.
+    pub short: Vec<(ClipId, f64)>,
+}
+
+/// Slow: it decodes the clips. Muted clips, silent ones and clips with volume keyframes stay
+/// as they are.
+pub fn even_loudness(
+    project_dir: &Path,
+    project: &Project,
+    video_id: VideoId,
+    clip_ids: &[ClipId],
+    is_cancelled: &AtomicBool,
+) -> Result<Evened> {
+    let video = project
+        .video(video_id)
+        .context("the video does not exist")?;
+    let mut heard = Vec::new();
+    for placed in video.placed_clips() {
+        let clip = placed.clip;
+        let has_points = clip
+            .keyframes
+            .iter()
+            .any(|keyframe| keyframe.property == Property::VolumePercent);
+        if !clip_ids.contains(&clip.clip_id)
+            || has_points
+            || clip.is_muted
+            || clip.volume_percent == 0
+        {
+            continue;
+        }
+
+        // The clip alone, as it was recorded.
+        let mut alone = project.clone();
+        let only = alone
+            .videos
+            .iter_mut()
+            .find(|video| video.video_id == video_id)
+            .context("the video is gone")?;
+        only.clips = vec![Clip {
+            volume_percent: 100,
+            fade_in: 0,
+            fade_out: 0,
+            transition: None,
+            ..clip.clone()
+        }];
+        only.music.clear();
+        only.overlays.clear();
+        only.tracks = Tracks::default();
+        let mut mixer = AudioMixer::new(project_dir, Arc::new(alone), video_id)?;
+        let pairs = video
+            .frame_rate
+            .frames_to_micros(clip.duration)
+            .saturating_mul(i64::from(SAMPLE_RATE))
+            / 1_000_000;
+        if let Some(lufs) = loudness(&mut mixer, pairs, is_cancelled)? {
+            heard.push((clip.clip_id, clip.volume_percent, lufs));
+        }
+    }
+    if heard.len() < 2 {
+        bail!("give at least two clips with sound");
+    }
+
+    let at_volume = |lufs: f64, volume: u32| lufs + 20.0 * (f64::from(volume) / 100.0).log10();
+    let target = heard
+        .iter()
+        .map(|&(_, volume, lufs)| at_volume(lufs, volume))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut operations = Vec::new();
+    let mut short = Vec::new();
+    for (clip_id, volume, lufs) in heard {
+        let wanted = 100.0 * 10f64.powf((target - lufs) / 20.0);
+        let volume_percent = (wanted.round() as u32).min(MAX_VOLUME_PERCENT);
+        if volume_percent != volume {
+            operations.push(Operation::SetClipVolume {
+                video_id,
+                clip_id,
+                volume_percent,
+            });
+        }
+        let left = target - at_volume(lufs, volume_percent);
+        if left > HEARD_DIFFERENCE_DB {
+            short.push((clip_id, left));
+        }
+    }
+
+    Ok(Evened {
+        operation: (!operations.is_empty()).then_some(Operation::Batch { operations }),
+        short,
+    })
 }

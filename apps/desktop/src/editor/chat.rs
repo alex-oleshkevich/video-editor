@@ -1,30 +1,41 @@
+mod permission_card;
+mod review_panel;
+mod shot_card;
+
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use editor_agent::{AgentFailure, Scope, dollars};
+use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::MediaId;
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext, Context, Div, Entity, FontWeight,
+    Animation, AnimationExt, AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
     Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Transformation,
     WeakEntity, Window, div, img, percentage, prelude::FluentBuilder as _, px,
 };
+use gpui_component::Size;
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
+use gpui_component::text::{MarkdownExtensions, TextView};
 
 use super::created::{
-    act_button, aside_note, question, show_clip, show_version, use_variant, variant_picture,
+    act_button, aside_note, cost_increased, question, show_clip, show_version, use_variant,
+    variant_picture,
 };
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Change, Exchange, PlanState, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS,
-    TurnState, Watching,
+    Assistant, Change, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState,
+    Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
-use crate::parts::{Segmented, icon, plain_button, primary_button, quiet_button};
+use crate::parts::{
+    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, switch,
+};
 use crate::session::Session;
-use crate::settings::{AgentKind, Page, Settings};
+use crate::settings::{AgentKind, Page, Settings, model_picker};
 use crate::theme;
 
 const INPUT_LINES: usize = 6;
@@ -55,6 +66,8 @@ pub struct ChatView {
     jobs: Entity<Jobs>,
     /// The variant the person marked in the row under a reply.
     chosen: Option<MediaId>,
+    /// The long blocks of the permission questions that the person opened.
+    unfolded: HashSet<(usize, usize)>,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
     _subscriptions: [Subscription; 4],
@@ -71,12 +84,17 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let assistant = cx.new(|_| Assistant::new(session.clone()));
+        let assistant = cx.new(|cx| Assistant::new(session.clone(), cx));
+        let idea = session.update(cx, |session, _| std::mem::take(&mut session.starting_idea));
         let message = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut input = TextareaState::new(window, cx)
                 .auto_grow(1, INPUT_LINES)
                 .submit_on_enter(true)
-                .placeholder(tr("What should change?", "Что изменить?"))
+                .placeholder(tr("What should change?", "Что изменить?"));
+            if !idea.is_empty() {
+                input.set_value(idea, window, cx);
+            }
+            input
         });
         let jobs = creation::jobs(cx);
         let subscriptions = [
@@ -101,6 +119,7 @@ impl ChatView {
             scroll: ScrollHandle::new(),
             jobs,
             chosen: None,
+            unfolded: HashSet::new(),
             compared: None,
             _subscriptions: subscriptions,
         }
@@ -175,8 +194,11 @@ impl ChatView {
             .list
             .iter()
             .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter(|job| matches!(job.state, State::Done { is_aside: true, .. }))
-            .map(|job| aside_note(&job.order.prompt).mt(px(20.0)))
+            .filter_map(|job| match job.state {
+                State::Done { aside, .. } => aside.map(|aside| (job, aside)),
+                _ => None,
+            })
+            .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
             .collect()
     }
 
@@ -300,7 +322,61 @@ impl ChatView {
             div()
                 .id(("reply", index))
                 .mt(px(20.0))
-                .child(selectable(exchange.reply.clone().into()))
+                .line_height(px(22.0))
+                .child(formatted(index, exchange.reply.clone().into()))
+        });
+        let assistant = self.assistant.read(cx);
+        let advises_only = cx.global::<Settings>().advises_only;
+        let suggestions = (index + 1 == assistant.exchanges.len()
+            && exchange.state == TurnState::Done
+            && reply.is_some()
+            && !exchange.suggestions.is_empty())
+        .then(|| {
+            div().mt(px(12.0)).flex().flex_col().gap(px(4.0)).children(
+                exchange
+                    .suggestions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, suggestion)| {
+                        let text: SharedString = suggestion.text.clone().into();
+                        let reason: SharedString = suggestion.reason.clone().into();
+                        let apply = advises_only.then(|| tr("Apply", "Применить"));
+                        let label = match apply {
+                            Some(apply) => format!("{apply}: {text}. {reason}"),
+                            None => format!("{text}. {reason}"),
+                        };
+                        plain_button(("suggestion", index), label)
+                            .flex_col()
+                            .items_start()
+                            .bg(theme::raised())
+                            .hover(|style| style.bg(theme::track()))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(text.clone()),
+                            )
+                            .child(div().w_full().text_color(theme::muted()).child(reason))
+                            .children(apply.map(|apply| {
+                                div()
+                                    .mt(px(4.0))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(apply)
+                            }))
+                            .on_click(cx.listener(move |chat, _, window, cx| {
+                                chat.scroll.scroll_to_bottom();
+                                chat.assistant.update(cx, |assistant, cx| {
+                                    if !assistant.is_busy() {
+                                        let text = text.to_string();
+                                        assistant.apply_suggestion(text.clone(), text, window, cx);
+                                    }
+                                });
+                            }))
+                    }),
+            )
         });
 
         div()
@@ -309,11 +385,33 @@ impl ChatView {
             .flex_none()
             .child(question)
             .children(reply)
+            .children(
+                exchange
+                    .price_increased
+                    .map(|cost| div().child(cost_increased(cost))),
+            )
             .children(self.variants(index, cx))
             .children(steps)
             .children(questions)
             .children(self.aside_notes(exchange, cx))
             .children(self.change_row(index, exchange, cx))
+            .children(exchange.export_notices.iter().map(|text| {
+                div()
+                    .mt(px(12.0))
+                    .text_color(theme::muted())
+                    .child(text.clone())
+            }))
+            .children(self.review_panel(exchange, cx))
+            .children(self.shots(exchange, cx))
+            .children(suggestions)
+            .children(exchange.refused.map(|why| {
+                div()
+                    .mt(px(20.0))
+                    .flex()
+                    .gap(px(12.0))
+                    .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
+                    .child(div().flex_1().min_w_0().child(refusal_text(why)))
+            }))
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
             .children(problem(exchange))
@@ -354,8 +452,7 @@ impl ChatView {
             .flex_col()
             .gap(px(8.0))
             .children(steps);
-        let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
-        if plan.state != PlanState::Shown || !is_last || exchange.is_busy() {
+        if self.assistant.read(cx).shown_plan(cx) != Some(index) {
             return Some(card);
         }
 
@@ -369,28 +466,39 @@ impl ChatView {
             tr("Thorough", "Тщательно"),
         ];
         let assistant = self.assistant.downgrade();
-        let thoroughness = plan.price().map(|price| {
-            let choose = Segmented::new("thoroughness", names, chosen, move |choice, _, cx| {
-                let _ = assistant.update(cx, |assistant, cx| {
-                    assistant.set_thoroughness(index, choice, cx);
-                });
+        let choose = Segmented::new("thoroughness", names, chosen, move |choice, _, cx| {
+            let _ = assistant.update(cx, |assistant, cx| {
+                assistant.set_thoroughness(index, choice, cx);
             });
-            let price = price_up(price);
-            let text = match Language::current() {
-                Language::English => format!("It will cost about {price}"),
-                Language::Russian => format!("Обойдётся примерно в {price}"),
-            };
-
-            div()
-                .mt(px(8.0))
-                .child(choose)
-                .child(div().mt(px(12.0)).text_size(px(15.0)).child(text))
         });
+        let price = match plan.price() {
+            Some(price) => {
+                let price = price_up(price);
+                match Language::current() {
+                    Language::English => format!("It will cost about {price}"),
+                    Language::Russian => format!("Обойдётся примерно в {price}"),
+                }
+            }
+            None if exchange.agent != AgentKind::BuiltIn => tr(
+                "It runs on your agent's account: the price is not known in advance",
+                "Работа идёт по учётной записи вашего агента: цена заранее неизвестна",
+            )
+            .to_owned(),
+            None => tr(
+                "The price is not known in advance",
+                "Цена заранее неизвестна",
+            )
+            .to_owned(),
+        };
+        let thoroughness = div()
+            .mt(px(8.0))
+            .child(choose)
+            .child(div().mt(px(12.0)).text_size(px(15.0)).child(price));
         let build = tr("Build", "Собрать");
         let change = tr("Change", "Изменить");
 
         Some(
-            card.children(thoroughness).child(
+            card.child(thoroughness).child(
                 div()
                     .mt(px(8.0))
                     .flex()
@@ -462,9 +570,9 @@ impl ChatView {
                         ),
                 )
             }
-            Watching::Looking => Some(card.child(step_row(
+            Watching::Looking(_) => Some(card.child(step_row(
                 index,
-                tr("Describing your videos", "Описываю ваши видео"),
+                tr("Describing your videos", "Описываю ваши видео").into(),
                 true,
             ))),
             Watching::Seen {
@@ -480,11 +588,15 @@ impl ChatView {
             }
             Watching::Declined => None,
             Watching::Short { offer, problem } => {
-                let add = format!(
-                    "{} {}",
-                    tr("Add", "Добавить"),
-                    dollars(RAISE_MICRO_DOLLARS).trim_end_matches(".00")
-                );
+                let add = if matches!(problem, Problem::CostIncreased { .. }) {
+                    tr("Continue", "Продолжить").to_owned()
+                } else {
+                    format!(
+                        "{} {}",
+                        tr("Add", "Добавить"),
+                        dollars(RAISE_MICRO_DOLLARS).trim_end_matches(".00")
+                    )
+                };
                 let finish = tr("Finish without this", "Закончить без этого");
                 let cheaper = offer.cheaper_micro_dollars().map(|price| {
                     let label = tr("Cheaper model", "Модель дешевле");
@@ -577,7 +689,12 @@ impl ChatView {
         let has_failed = matches!(exchange.state, TurnState::Failed | TurnState::Stopped(_));
         let is_question = matches!(
             exchange.problem,
-            Some(Problem::OverLimit { .. } | Problem::Ask { .. } | Problem::TooManySteps)
+            Some(
+                Problem::OverLimit { .. }
+                    | Problem::CostIncreased { .. }
+                    | Problem::Ask { .. }
+                    | Problem::TooManySteps
+            )
         );
         if !is_last || !has_failed || is_question {
             return None;
@@ -599,38 +716,6 @@ impl ChatView {
                 .child(label)
                 .into_any_element(),
         )
-    }
-
-    fn permissions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let answers = [
-            (true, tr("Allow once", "Разрешить один раз")),
-            (false, tr("Don't allow", "Не разрешать")),
-        ];
-
-        exchange
-            .permissions
-            .iter()
-            .enumerate()
-            .map(|(index, request)| {
-                let buttons = answers.map(|(is_allowed, label)| {
-                    choice(("permission", index * 2 + usize::from(is_allowed)), label)
-                        .on_click(cx.listener(move |chat, _, _, cx| {
-                            chat.assistant.update(cx, |assistant, cx| {
-                                assistant.answer_permission(index, is_allowed, cx);
-                            });
-                        }))
-                        .child(label)
-                });
-
-                div()
-                    .mt(px(20.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().mb(px(8.0)).child(request.title.clone()))
-                    .children(buttons)
-            })
-            .collect()
     }
 
     /// What the built-in agent stopped on, and the next step the person can take.
@@ -660,6 +745,13 @@ impl ChatView {
                 .flatten()
                 .collect()
             }
+            Problem::CostIncreased { .. } => vec![
+                (Answer::Raise, tr("Continue", "Продолжить").to_owned()),
+                (
+                    Answer::Finish,
+                    tr("Finish without this", "Закончить без этого").to_owned(),
+                ),
+            ],
             Problem::Ask { .. } => vec![
                 (Answer::Allow, tr("Allow", "Разрешить").to_owned()),
                 (Answer::Refuse, tr("Do not", "Не разрешать").to_owned()),
@@ -688,6 +780,8 @@ impl ChatView {
                         .filter(|_| is_last)
                         .map(|(answer, label)| {
                             choice(("answer", answer as usize), label.clone())
+                                .border_1()
+                                .border_color(theme::track())
                                 .on_click(cx.listener(move |chat, _, window, cx| {
                                     chat.answer(answer, window, cx);
                                 }))
@@ -762,7 +856,43 @@ impl ChatView {
                 ),
             )
             .child(action)
+            .relative()
+            .child(field_ring(&self.message, 12.0))
     }
+}
+
+fn advice_switch(cx: &Context<ChatView>) -> Div {
+    let is_on = cx.global::<Settings>().advises_only;
+    let label = tr("Advice only", "Только советует");
+    let unread = cx.global::<Settings>().was_unreadable.then(|| {
+        tr(
+            "The settings could not be read, so this is on. Check your settings",
+            "Настройки не удалось прочитать, поэтому этот режим включён. Проверьте настройки",
+        )
+    });
+
+    let row = div()
+        .mt(px(12.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_size(px(13.0))
+        .child(label)
+        .child(
+            switch("advises-only", label, is_on).on_click(cx.listener(move |_, _, _, cx| {
+                Settings::change(|settings| settings.advises_only = !is_on, cx);
+                cx.notify();
+            })),
+        );
+
+    div().flex_none().child(row).children(unread.map(|unread| {
+        div()
+            .mt(px(4.0))
+            .text_size(px(12.0))
+            .text_color(theme::muted())
+            .child(unread)
+    }))
 }
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -783,6 +913,7 @@ pub(super) fn price_up(micro_dollars: i64) -> String {
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
+        Problem::CostIncreased { cost, .. } => return cost_increased(*cost),
         Problem::OverLimit {
             scope,
             left_micro_dollars,
@@ -862,8 +993,16 @@ fn problem_text(problem: &Problem) -> String {
             "Агент сделал 40 шагов и остановился. Продолжать?",
         ),
         Problem::NoBudget => tr(
-            "The budget could not be checked, so nothing was sent",
-            "Не удалось проверить бюджет, поэтому ничего не отправлено",
+            "The budget could not be checked or saved. If a request was already sent, see OpenRouter Activity",
+            "Не удалось проверить или сохранить бюджет. Если запрос уже ушёл, посмотрите OpenRouter Activity",
+        ),
+        Problem::StopNotSaved => tr(
+            "The app could not save the stop for this creation.",
+            "Не удалось сохранить остановку этого создания.",
+        ),
+        Problem::UnconfirmedPayment => tr(
+            "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",
+            "Предыдущий платёж не подтверждён. Расходы приостановлены. Проверьте историю OpenRouter",
         ),
     };
 
@@ -874,6 +1013,15 @@ fn selectable(text: SharedString) -> Label {
     Label::new(text).selectable(true).line_height(px(22.0))
 }
 
+// The text of an agent is not trusted: it is formatted, but opens and loads nothing.
+fn formatted(index: usize, text: SharedString) -> TextView {
+    TextView::markdown(("reply-text", index), text)
+        .selectable(true)
+        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+        .link(|_, _| None)
+        .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+}
+
 fn steps(exchange: &Exchange) -> Div {
     let mut rows: Vec<AnyElement> = exchange
         .steps
@@ -881,7 +1029,12 @@ fn steps(exchange: &Exchange) -> Div {
         .enumerate()
         .map(|(index, step)| {
             let is_running = step.running > 0;
-            step_row(index, step_text(step.kind, is_running), is_running)
+            let label = step_text(step.kind, is_running);
+            let text = match step.percent.filter(|_| is_running) {
+                Some(percent) => format!("{label} · {percent}%").into(),
+                None => SharedString::from(label),
+            };
+            step_row(index, text, is_running)
         })
         .collect();
 
@@ -895,13 +1048,13 @@ fn steps(exchange: &Exchange) -> Div {
         } else {
             tr("Thinking", "Думаю")
         };
-        rows.push(step_row(rows.len(), text, true));
+        rows.push(step_row(rows.len(), text.into(), true));
     }
 
     div().mt(px(16.0)).flex().flex_col().children(rows)
 }
 
-fn step_row(index: usize, text: &'static str, is_running: bool) -> AnyElement {
+fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {
     let mark = if is_running {
         div()
             .relative()
@@ -950,6 +1103,10 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
         StepKind::Frames => (
             tr("Looking at the frames", "Смотрю кадры"),
             tr("Looked at the frames", "Посмотрел кадры"),
+        ),
+        StepKind::Speech => (
+            tr("Checking speech", "Проверяю речь"),
+            tr("Speech check ended", "Проверка речи завершена"),
         ),
         StepKind::Create => (
             tr("Starting to create", "Начинаю создавать"),
@@ -1024,6 +1181,18 @@ fn problem(exchange: &Exchange) -> Option<Div> {
         TurnState::Stopped(AgentFailure::Crashed) => {
             tr("The assistant stopped", "Помощник остановился")
         }
+        TurnState::Stopped(AgentFailure::UnsafeConfiguration) => tr(
+            "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP and try again.",
+            "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP и попробуйте ещё раз.",
+        ),
+        TurnState::Stopped(AgentFailure::SlowConfiguration) => tr(
+            "Checking the limits of Codex took too long, so it was not started. Try again.",
+            "Проверка ограничений Codex заняла слишком много времени, поэтому он не запущен. Попробуйте ещё раз.",
+        ),
+        TurnState::Stopped(AgentFailure::NotAsking) => tr(
+            "The agent is not in the mode in which it asks before it acts, so it was stopped. Check its own settings and the rules of your organization, or choose another agent in Settings",
+            "Агент не в том режиме, в котором он спрашивает перед действиями, поэтому он остановлен. Проверьте его настройки и правила вашей организации или выберите другого агента в настройках",
+        ),
         TurnState::Stopped(AgentFailure::ProgramNotFound) if is_claude => tr(
             "Claude Code needs Node.js. Install it, or choose another agent in Settings",
             "Claude Code нужен Node.js. Установите его или выберите другого агента в настройках",
@@ -1093,6 +1262,7 @@ impl Render for ChatView {
         } else {
             agent_kind.name().into()
         };
+        let model = model_picker(agent_kind, Size::XSmall, cx);
 
         let exchanges: Vec<Div> = assistant
             .exchanges
@@ -1129,17 +1299,51 @@ impl Render for ChatView {
                     .gap(px(20.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(exchanges),
+                    .children(exchanges)
+                    .children(super::created::unanswered_payment(cx)),
             )
             .child(self.input(is_busy, cx))
+            .child(advice_switch(cx))
             .child(
                 div()
                     .mt(px(8.0))
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(theme::muted())
-                    .child(below),
+                    .child(below)
+                    .children(model),
             )
     }
+}
+
+fn refusal_text(why: Refused) -> String {
+    let refused = tr(
+        "The editor refused a request of the agent",
+        "Редактор отклонил просьбу агента",
+    );
+    let reason = match why {
+        Refused::TooManyFiles => format!(
+            "{} {MAX_REQUEST_FILES}",
+            tr(
+                "it named too many files at once. The limit is",
+                "в ней слишком много файлов сразу. Предел —",
+            )
+        ),
+        Refused::TooLong => tr(
+            "it was too long to show in full",
+            "она слишком длинная, чтобы показать её целиком",
+        )
+        .to_owned(),
+        Refused::Nothing => tr(
+            "it did not say what it is for",
+            "в ней не сказано, что нужно сделать",
+        )
+        .to_owned(),
+    };
+
+    format!("{refused}: {reason}.")
 }

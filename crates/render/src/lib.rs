@@ -5,6 +5,7 @@ mod look;
 mod picture;
 mod raster;
 mod recent;
+mod scene;
 mod text;
 
 use std::ops::Range;
@@ -13,19 +14,26 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use editor_core::{
-    CaptionStyle, Clip, ColorAdjustment, Effect, Filter, FrameRate, GreenScreen, Overlay,
-    PixelLayout, Placement, Pose, Rgb, TextLook, TextPose, Title, TransitionKind, VideoFrame,
+    CaptionStyle, Clip, ColorAdjustment, Effect, Filter, FrameRate, GreenScreen,
+    MAX_ACTIVE_EFFECT_LAYERS, Mask, Overlay, PixelLayout, Placement, Pose, ProgressBar, Rgb,
+    TextLook, TextPose, Title, TransitionKind, VideoFrame,
 };
 
 pub use crate::gpu::MAX_SHOWN_OVERLAYS;
 pub use crate::green_screen::{ScreenColor, screen_color};
+pub use crate::scene::{
+    ClipFrame, ClipSurround, OverlayFrame, SceneFrames, caption_layer, clip_ticks, frame_scene,
+    needs_surround, overlay_ticks, shown_clip, shown_overlays,
+};
 pub use crate::text::FONTS as FONT_FILES;
 
 use crate::gpu::{Gpu, MAX_SIDE, MAX_TEXTS, Placed, TextKey, TextKind};
 use crate::layer::Spot;
-use crate::raster::Painter;
+use crate::raster::{Painter, Raster};
 use crate::recent::Recent;
-use crate::text::{CAPTION_BOTTOM_MARGIN, CaptionLines, Fonts, REFERENCE_SHORT_SIDE};
+use crate::text::{
+    CAPTION_BOTTOM_MARGIN, CaptionLines, CaptionSetting, Fonts, REFERENCE_SHORT_SIDE,
+};
 
 const CACHED_CAPTIONS: usize = 16;
 const CENTER_UNITS: f32 = 1000.0;
@@ -42,6 +50,8 @@ pub struct FrameScene<'a> {
     pub overlays: Vec<OverlayPicture<'a>>,
     pub caption: Option<CaptionLayer<'a>>,
     pub titles: Vec<(&'a Title, TextPose)>,
+    pub progress_bar: Option<(ProgressBar, u32)>,
+    pub effect_layers: Vec<Effect>,
 }
 
 pub struct Picture<'a> {
@@ -60,6 +70,8 @@ pub struct ClipLayout<'a> {
     pub pose: Pose,
     pub green_screen: Option<GreenScreen>,
     pub screen: ScreenColor,
+    /// What a cut-out keeps of this frame.
+    pub mask: Option<&'a Mask>,
     pub backdrop: Backdrop<'a>,
 }
 
@@ -79,6 +91,7 @@ pub struct OverlayPicture<'a> {
     pub frame: &'a VideoFrame,
     /// What the green screen removal of the overlay takes out.
     pub screen: ScreenColor,
+    pub mask: Option<&'a Mask>,
 }
 
 /// The box of an overlay on the output at its start, for a source of this upright size, before it
@@ -131,7 +144,13 @@ pub fn clip_corners(
 ) -> [(f32, f32); 4] {
     let source = (source_width.max(1) as f32, source_height.max(1) as f32);
     let pose = clip.pose_at(frames_in, frame_rate);
-    let spot = clip_spot(&pose, source, width, height);
+    let spot = clip_spot(
+        &pose,
+        &clip.placement.unwrap_or_default(),
+        source,
+        width,
+        height,
+    );
 
     layer::corners(&spot, placement, pose.rotation_degrees)
 }
@@ -147,7 +166,7 @@ pub fn clip_covers(
 ) -> bool {
     let source = (source_width.max(1) as f32, source_height.max(1) as f32);
     let placement = clip.placement.unwrap_or_default();
-    if clip.green_screen.is_some() || placement.corner_percent > 0 {
+    if clip.green_screen.is_some() || clip.is_cut_out || placement.corner_percent > 0 {
         return false;
     }
 
@@ -160,7 +179,7 @@ pub fn clip_covers(
     ];
     times.all(|at| {
         let pose = clip.pose_at(at, frame_rate);
-        let spot = clip_spot(&pose, source, width, height);
+        let spot = clip_spot(&pose, &placement, source, width, height);
         let picture = layer::corners(&spot, &placement, pose.rotation_degrees);
         // The corners go clockwise on the screen, so inside is to the right of every side.
         pose.opacity_percent >= 100.0
@@ -183,8 +202,25 @@ fn overlay_spot(pose: &Pose, source: (f32, f32), width: u32, height: u32) -> Spo
     spot(pose, source, fit, width, height)
 }
 
-/// At 100 percent the source fills the output.
-fn clip_spot(pose: &Pose, source: (f32, f32), width: u32, height: u32) -> Spot {
+fn clip_spot(
+    pose: &Pose,
+    placement: &Placement,
+    source: (f32, f32),
+    width: u32,
+    height: u32,
+) -> Spot {
+    if placement.is_fitted {
+        let ([x, y], [half_width, half_height]) = layer::cropped(placement, source.0, source.1);
+        let (sin, cos) = pose.rotation_degrees.to_radians().sin_cos();
+        let across = 2.0 * (half_width * cos.abs() + half_height * sin.abs());
+        let down = 2.0 * (half_width * sin.abs() + half_height * cos.abs());
+        let fit = (width as f32 / across).min(height as f32 / down);
+        let mut spot = spot(pose, source, fit, width, height);
+        spot.center.0 -= (cos * x - sin * y) * spot.zoom;
+        spot.center.1 -= (sin * x + cos * y) * spot.zoom;
+        return spot;
+    }
+
     let cover = (width as f32 / source.0).max(height as f32 / source.1);
 
     spot(pose, source, cover, width, height)
@@ -222,7 +258,14 @@ pub struct CaptionLayer<'a> {
     pub progress_percent: u32,
     /// How many words have started to sound; `None` when their times are not known.
     pub words_said: Option<usize>,
+    /// How much of the last of those words has sounded.
+    pub word_percent: u32,
+    /// The numbers of the key words of `text`.
+    pub keys: Vec<usize>,
+    pub key_look: TextLook,
     pub words_per_line: Option<u32>,
+    /// The center in thousandths of the height; `None` sits above the bottom margin.
+    pub center_y: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,48 +357,136 @@ impl TitleRuler {
         height: u32,
     ) -> Vec<Letter> {
         let zoom = zoom(width, height);
-        let lines = text::caption_lines(
-            &mut self.fonts,
-            caption.text,
-            caption.style,
-            &caption.look,
-            caption.words_per_line,
-        );
+        let lines = shaped(&mut self.fonts, caption, width, height);
         let said = said(caption, &lines);
-        let block = lines.block(lines.page(said), said);
-        let corner = caption_corner(block.width * zoom, block.height * zoom, width, height);
+        let block = lines.block(lines.page(said), said, &marks(caption));
+        let corner = caption_corner(
+            caption.center_y,
+            block.width * zoom,
+            block.height * zoom,
+            width,
+            height,
+        );
 
         letters(&block, &lines.text, caption.text, corner, zoom)
     }
 
+    /// Bounds at the first displayed frame of each caption page.
+    pub fn caption_pages<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = (i64, CaptionLayer<'a>)>,
+        width: u32,
+        height: u32,
+    ) -> Vec<(i64, Bounds)> {
+        let mut lines: Option<((&str, Vec<usize>), CaptionLines)> = None;
+        let mut previous = None;
+        frames
+            .into_iter()
+            .filter_map(|(at, caption)| {
+                let text = shown_text(&caption);
+                let set = (text, shown_keys(&caption));
+                if lines.as_ref().is_none_or(|(shown, _)| *shown != set) {
+                    lines = Some((set, shaped(&mut self.fonts, &caption, width, height)));
+                }
+                let (_, lines) = lines.as_ref()?;
+                let page = lines.page(said(&caption, lines));
+                (previous.replace((text, page)) != Some((text, page))).then(|| {
+                    let bounds = caption_page_bounds(lines, page, caption.center_y, width, height);
+                    (at, bounds)
+                })
+            })
+            .collect()
+    }
+
     /// The box of a caption in the output.
     pub fn caption_bounds(&mut self, caption: &CaptionLayer, width: u32, height: u32) -> Bounds {
-        let zoom = zoom(width, height);
-        let lines = text::caption_lines(
-            &mut self.fonts,
-            caption.text,
-            caption.style,
-            &caption.look,
-            caption.words_per_line,
-        );
+        let lines = shaped(&mut self.fonts, caption, width, height);
         let said = said(caption, &lines);
-        let block = lines.block(lines.page(said), said);
-        let (box_width, box_height) = (block.width * zoom, block.height * zoom);
-        let (x, y) = caption_corner(box_width, box_height, width, height);
+        caption_page_bounds(&lines, lines.page(said), caption.center_y, width, height)
+    }
+}
 
-        Bounds {
-            x,
-            y,
-            width: box_width.ceil() as u32,
-            height: box_height.ceil() as u32,
-        }
+fn shaped(fonts: &mut Fonts, caption: &CaptionLayer, width: u32, height: u32) -> CaptionLines {
+    text::caption_lines(fonts, &setting(caption, width, height))
+}
+
+fn setting(caption: &CaptionLayer, width: u32, height: u32) -> CaptionSetting {
+    CaptionSetting {
+        text: shown_text(caption).to_owned(),
+        style: caption.style,
+        look: caption.look.clone(),
+        words_per_line: caption.words_per_line,
+        is_inset: is_inset(caption, width, height),
+        keys: shown_keys(caption),
+        key_look: caption.key_look.clone(),
+    }
+}
+
+/// The key words, counted in the text that is set.
+fn shown_keys(caption: &CaptionLayer) -> Vec<usize> {
+    if caption.style != CaptionStyle::OneWord {
+        return caption.keys.clone();
+    }
+    let is_key = caption.keys.contains(&current_word(caption));
+    Vec::from_iter(is_key.then_some(0))
+}
+
+/// What of the caption is set in type: all of it, or the one word being said.
+fn shown_text<'a>(caption: &CaptionLayer<'a>) -> &'a str {
+    if caption.style != CaptionStyle::OneWord {
+        return caption.text;
+    }
+    let word = caption.text.split_whitespace().nth(current_word(caption));
+    word.unwrap_or_default()
+}
+
+/// The number of the word being said; the first one before any is.
+fn current_word(caption: &CaptionLayer) -> usize {
+    let said = caption.words_said.unwrap_or_else(|| {
+        let bytes = text::said_bytes(caption.text, caption.progress_percent);
+        caption.text[..bytes].split_whitespace().count()
+    });
+    let last = caption.text.split_whitespace().count().saturating_sub(1);
+
+    said.saturating_sub(1).min(last)
+}
+
+/// The words set apart from the others: the key words, and without any, in the styles that mark,
+/// the one being said.
+fn marks(caption: &CaptionLayer) -> Vec<usize> {
+    let keys = shown_keys(caption);
+    match caption.style {
+        _ if !keys.is_empty() => keys,
+        CaptionStyle::OneWord => Vec::new(),
+        CaptionStyle::Accent | CaptionStyle::Marker => vec![current_word(caption)],
+        _ => Vec::new(),
+    }
+}
+
+fn caption_page_bounds(
+    lines: &CaptionLines,
+    page: usize,
+    center_y: Option<i32>,
+    width: u32,
+    height: u32,
+) -> Bounds {
+    let zoom = zoom(width, height);
+    let block = lines.block(page, 0, &[]);
+    let (box_width, box_height) = (block.width * zoom, block.height * zoom);
+    let (x, y) = caption_corner(center_y, box_width, box_height, width, height);
+
+    Bounds {
+        x,
+        y,
+        width: box_width.ceil() as u32,
+        height: box_height.ceil() as u32,
     }
 }
 
 pub struct Compositor {
     fonts: Fonts,
     painter: Painter,
-    captions: Recent<(String, CaptionStyle, TextLook, Option<u32>), Arc<CaptionLines>>,
+    captions: Recent<CaptionSetting, Arc<CaptionLines>>,
     /// Empty after a failure, so that the next frame starts on a new device.
     gpu: Option<Gpu>,
 }
@@ -368,6 +499,16 @@ impl Compositor {
             captions: Recent::new(CACHED_CAPTIONS),
             gpu: Some(Gpu::new()?),
         })
+    }
+
+    /// For the preview, where any effect can come next.
+    pub fn new_for_preview() -> Result<Self> {
+        let compositor = Self::new()?;
+        if let Some(gpu) = &compositor.gpu {
+            gpu.build_ahead();
+        }
+
+        Ok(compositor)
     }
 
     /// Makes later frames tell their time on the GPU, for benchmarks.
@@ -416,50 +557,49 @@ impl Compositor {
 
         if let Some(caption) = &scene.caption {
             let style = caption.style;
+            let is_inset = is_inset(caption, width, height);
             let lines = self
                 .captions
-                .get_or_insert_with(
-                    (
-                        caption.text.to_owned(),
-                        style,
-                        caption.look.clone(),
-                        caption.words_per_line,
-                    ),
-                    || {
-                        Arc::new(text::caption_lines(
-                            fonts,
-                            caption.text,
-                            style,
-                            &caption.look,
-                            caption.words_per_line,
-                        ))
-                    },
-                )
+                .get_or_insert_with(setting(caption, width, height), || {
+                    Arc::new(shaped(fonts, caption, width, height))
+                })
                 .clone();
             let said = said(caption, &lines);
             let page = lines.page(said);
+            let marks = marks(caption);
             let key = TextKey {
                 text: lines.text.clone(),
                 look: caption.look.clone(),
                 kind: TextKind::Caption {
                     style,
                     page,
-                    said_bytes: if style == CaptionStyle::CurrentWord {
+                    said_bytes: if matches!(
+                        style,
+                        CaptionStyle::CurrentWord | CaptionStyle::Typewriter
+                    ) {
                         said
                     } else {
                         0
                     },
                 },
                 zoom_bits: zoom.to_bits(),
-                height_bits: 0,
+                height_bits: u32::from(is_inset),
+                marks: marks.clone(),
+                key_look: caption.key_look.clone(),
             };
 
             let image = gpu.text(key, || {
-                let block = lines.block(page, said);
+                let block = lines.block(page, said, &marks);
                 let raster = painter.paint(fonts, &block, zoom, MAX_SIDE);
                 (raster, block.width * zoom, block.height * zoom)
             });
-            let (x, y) = caption_corner(image.box_width, image.box_height, width, height);
+            let (x, y) = caption_corner(
+                caption.center_y,
+                image.box_width,
+                image.box_height,
+                width,
+                height,
+            );
             placed.push(Placed { image, x, y });
         }
 
@@ -467,6 +607,7 @@ impl Compositor {
             .titles
             .iter()
             .filter(|(_, pose)| pose.opacity_percent > 0 && pose.scale_percent > 0);
+        let bar = scene.progress_bar.filter(|(_, filled)| *filled > 0);
         for &(title, pose) in shown.take(MAX_TEXTS - placed.len()) {
             let grown = zoom * pose.scale_percent as f32 / 100.0;
             let key = TextKey {
@@ -483,6 +624,8 @@ impl Compositor {
                 },
                 zoom_bits: zoom.to_bits(),
                 height_bits: max_height.to_bits(),
+                marks: Vec::new(),
+                key_look: TextLook::default(),
             };
 
             let image = gpu.text(key, || {
@@ -501,6 +644,36 @@ impl Compositor {
                 image,
                 x: x + shift(pose.shift_x, width),
                 y: y + shift(pose.shift_y, height),
+            });
+        }
+
+        if let Some((bar, filled)) = bar {
+            let key = TextKey {
+                text: String::new(),
+                look: TextLook::default(),
+                kind: TextKind::Solid(bar.color),
+                zoom_bits: 0,
+                height_bits: 0,
+                marks: Vec::new(),
+                key_look: TextLook::default(),
+            };
+            let mut image = gpu.text(key, || {
+                let [_, red, green, blue] = bar.color.to_be_bytes();
+                let raster = Raster {
+                    width: 1,
+                    height: 1,
+                    padding: 0,
+                    rgba: vec![red, green, blue, u8::MAX],
+                };
+                (raster, 1.0, 1.0)
+            });
+            image.width = filled.min(width);
+            let (y, thick) = bar.vertical_bounds(height);
+            image.height = thick;
+            placed.push(Placed {
+                image,
+                x: 0,
+                y: y as i32,
             });
         }
 
@@ -534,21 +707,45 @@ fn zoom(width: u32, height: u32) -> f32 {
     width.min(height).clamp(1, MAX_SIDE) as f32 / REFERENCE_SHORT_SIDE
 }
 
-/// How many bytes of the caption have been said.
+/// How many bytes of the set caption have been said.
 fn said(caption: &CaptionLayer, lines: &CaptionLines) -> usize {
-    match caption.words_said {
-        Some(count) => text::word_bytes(&lines.text, count),
-        None => text::said_bytes(&lines.text, caption.progress_percent),
+    match (caption.style, caption.words_said) {
+        (CaptionStyle::OneWord, _) => lines.text.len(),
+        (CaptionStyle::Typewriter, words_said) => text::typed_bytes(
+            &lines.text,
+            words_said,
+            caption.word_percent,
+            caption.progress_percent,
+        ),
+        (_, Some(count)) => text::word_bytes(&lines.text, count),
+        (_, None) => text::said_bytes(&lines.text, caption.progress_percent),
     }
 }
 
-/// In the middle, above the bottom margin.
-fn caption_corner(box_width: f32, box_height: f32, width: u32, height: u32) -> (i32, i32) {
-    let bottom = height as f32 - CAPTION_BOTTOM_MARGIN * zoom(width, height);
+/// Whether a caption placed by hand or by default has to stay clear of the platform's buttons.
+fn is_inset(caption: &CaptionLayer, width: u32, height: u32) -> bool {
+    caption.center_y.is_some() && height > width
+}
+
+/// In the middle of the width.
+fn caption_corner(
+    center_y: Option<i32>,
+    box_width: f32,
+    box_height: f32,
+    width: u32,
+    height: u32,
+) -> (i32, i32) {
+    let lowest = height as f32 - box_height;
+    let top = match center_y {
+        Some(center) => {
+            (thousandths(center, height) - box_height / 2.0).clamp(0.0, lowest.max(0.0))
+        }
+        None => lowest - CAPTION_BOTTOM_MARGIN * zoom(width, height),
+    };
 
     (
         ((width as f32 - box_width) / 2.0).round() as i32,
-        (bottom - box_height).round() as i32,
+        top.round() as i32,
     )
 }
 
@@ -569,6 +766,14 @@ fn title_corner(
 
 /// Frames and sizes come from media and project files: check them before they reach the GPU.
 fn validate(scene: &FrameScene, width: u32, height: u32) -> Result<()> {
+    ensure!(
+        scene.effect_layers.len() <= MAX_ACTIVE_EFFECT_LAYERS,
+        "too many effect layers"
+    );
+    ensure!(
+        scene.progress_bar.is_none_or(|(bar, _)| bar.is_valid()),
+        "invalid progress bar"
+    );
     let sides = 1..=MAX_SIDE;
     ensure!(
         sides.contains(&width) && sides.contains(&height),

@@ -1,30 +1,57 @@
 use anyhow::{Context, Result, bail, ensure};
 use editor_core::{
     Border, Camera, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Crop, Edge, Effect,
-    EffectKind, FONT_FAMILIES, Filter, FilterKind, GreenScreen, Keyframe, MediaId, MediaKind,
-    Motion, MusicId, Operation, Overlay, OverlayId, PlacedClip, Placement, Project, Property,
-    SoundItem, Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind,
-    Transition, TransitionKind, TransitionSound, Video, VideoId, value_at,
+    EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing, GreenScreen,
+    Item, Keyframe, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation, Overlay, OverlayId,
+    PORTRAIT_FRAME, PlacedClip, Placement, Project, Property, SQUARE_FRAME, SoundItem, TALL_FRAME,
+    Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind, Transition,
+    TransitionKind, TransitionSound, Video, VideoId, WIDE_FRAME, framed, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 
 pub(crate) const MAX_TIME_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DELETED: usize = 100;
+const MAX_SET_MARKERS: usize = 1000;
 const MICROS_PER_MS: i64 = 1000;
 const TITLE_SCALE_PERCENT: u32 = 100;
+/// Letters of a title of this size, in the units of `TextLook`, are read at a glance on a phone.
+const READABLE_TITLE_SIZE: u32 = 24;
 
 /// An edit in the units of the tools. `operation` turns it into the units of the project.
+const CAPTION_STYLES: [&str; 9] = [
+    "plain",
+    "outline",
+    "plate",
+    "current_word",
+    "accent",
+    "marker",
+    "one_word",
+    "typewriter",
+    "handwriting",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditRequest {
+    SetLook(SetLook),
+    SetProgressBar(SetProgressBar),
     AddClip(AddClip),
     SplitClip(SplitClip),
     TrimClip(TrimClip),
     MoveClip(MoveClip),
     DeleteClips(DeleteClips),
+    DuplicateClips(DuplicateClips),
+    SetMarkers(SetMarkers),
+    SetTrack(SetTrack),
+    ReplaceClipSource(ReplaceClipSource),
+    CopyClipSettings(CopyClipSettings),
+    DetachAudio(DetachAudio),
     SetSpeed(SetSpeed),
     SetColor(SetColor),
     SetEffect(SetEffect),
+    AddEffectLayer(AddEffectLayer),
+    SetEffectLayer(SetEffectLayer),
+    DeleteEffectLayer(DeleteEffectLayer),
     SetTransition(SetTransition),
     AddText(AddText),
     SetText(SetText),
@@ -35,11 +62,87 @@ pub enum EditRequest {
     SetAudio(SetAudio),
     SetPlacement(SetPlacement),
     SetBackground(SetBackground),
+    SetFormat(SetFormat),
+    SetCover(SetCover),
+    WritePost(WritePost),
     SetOverlay(SetOverlay),
     DeleteOverlay(DeleteOverlay),
     DeleteSound(DeleteSound),
     Animate(Animate),
     FreezeFrame(FreezeFrame),
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceClipSource {
+    #[schemars(with = "String")]
+    pub clip_id: ClipId,
+    #[schemars(with = "String")]
+    pub media_id: MediaId,
+    #[schemars(description = "Start in the new source, in ms")]
+    pub from_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyClipSettings {
+    #[schemars(with = "String")]
+    pub from_clip_id: ClipId,
+    #[schemars(with = "Vec<String>")]
+    pub to_clip_ids: Vec<ClipId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DuplicateClips {
+    #[schemars(with = "Vec<String>")]
+    pub clip_ids: Vec<ClipId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetMarkers {
+    pub at_ms: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetTrack {
+    kind: TrackKindArgument,
+    pub index: u32,
+    pub name: Option<String>,
+    pub is_hidden: Option<bool>,
+    pub is_muted: Option<bool>,
+    pub volume_percent: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum TrackKindArgument {
+    Main,
+    Overlays,
+    Music,
+    Text,
+    Captions,
+    Effects,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetProgressBar {
+    pub is_enabled: bool,
+    #[schemars(range(min = 0, max = 1000))]
+    pub center_y: Option<i32>,
+    #[schemars(range(min = 1, max = 100))]
+    pub height_percent: Option<u32>,
+    #[schemars(range(min = 0, max = 16777215))]
+    pub color: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLook {
+    pub style: editor_core::VideoStyle,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -89,6 +192,60 @@ pub struct MoveClip {
 pub struct DeleteClips {
     #[schemars(with = "Vec<String>", length(min = 1, max = 100))]
     pub clip_ids: Vec<ClipId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DetachAudio {
+    #[schemars(with = "String")]
+    pub clip_id: ClipId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+pub enum FrameFormat {
+    #[serde(rename = "9:16")]
+    Tall,
+    #[serde(rename = "4:5")]
+    Portrait,
+    #[serde(rename = "1:1")]
+    Square,
+    #[serde(rename = "16:9")]
+    Wide,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetFormat {
+    pub format: FrameFormat,
+    pub fit: Option<FormatFit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatFit {
+    Fill,
+    Fit,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetCover {
+    #[schemars(range(min = 0, max = 86400000))]
+    pub at_ms: Option<i64>,
+    #[schemars(
+        with = "Option<String>",
+        description = "Id of a picture from the project sources"
+    )]
+    pub media_id: Option<MediaId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WritePost {
+    #[schemars(length(max = 2200))]
+    pub text: String,
+    #[schemars(length(max = 30))]
+    pub hashtags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -235,7 +392,10 @@ pub struct AddText {
     pub center_x: i32,
     #[schemars(
         range(min = 0, max = 1000),
-        description = "Center of the text in thousandths of the frame height: 0 top, 500 middle"
+        description = "Center of the text in thousandths of the frame height: 0 top, 500 middle. \
+                       Keep a title off faces and the thing the shot shows, often 150-250. \
+                       In a Stories video put it below the place for a poll or a link that \
+                       the view names"
     )]
     pub center_y: i32,
     #[serde(flatten)]
@@ -313,6 +473,19 @@ pub struct SetCaption {
     pub from_ms: Option<i64>,
     #[schemars(description = "Disappears at, ms, not after the end of the video")]
     pub to_ms: Option<i64>,
+    #[schemars(
+        length(max = 20),
+        description = "The key words: numbers of the words of the text from 0; [] is none"
+    )]
+    pub key_word_indices: Option<Vec<usize>>,
+    #[schemars(
+        with = "Option<String>",
+        extend("enum" = CAPTION_STYLES),
+        description = "For this phrase only; drops its own look. The track's style returns it"
+    )]
+    pub style: Option<CaptionStyle>,
+    #[schemars(description = "Look of this phrase only, over the track's")]
+    pub look: Option<TextLook>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -325,8 +498,22 @@ pub struct DeleteCaptions {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetCaptions {
-    #[schemars(with = "String", extend("enum" = ["plain", "outline", "plate", "current_word"]))]
+    #[schemars(with = "String", extend("enum" = CAPTION_STYLES))]
     pub style: CaptionStyle,
+    #[schemars(
+        range(min = 0, max = 20),
+        description = "Words in a line; 0 lets the line fill"
+    )]
+    pub words_per_line: Option<u32>,
+    #[schemars(
+        range(min = 0, max = 1000),
+        description = "Center, thousandths of the height; 720 clears the platforms' buttons"
+    )]
+    pub center_y: Option<i32>,
+    #[schemars(
+        description = "How key words stand out: color, background or size; {} is the style's own"
+    )]
+    pub key_look: Option<TextLook>,
     #[serde(flatten)]
     pub look: TextLook,
 }
@@ -355,6 +542,14 @@ pub struct SetAudio {
     pub fade_in_ms: Option<i64>,
     #[schemars(description = "The sound dies away over this long, ms; 0 is at once")]
     pub fade_out_ms: Option<i64>,
+    #[schemars(description = "Music only: quieter while somebody speaks")]
+    pub is_ducked: Option<bool>,
+    #[schemars(
+        description = "Music only: somebody speaks in it, so ducked music gets quieter under it"
+    )]
+    pub is_voice: Option<bool>,
+    #[schemars(description = "Steady noise is taken out of its sound")]
+    pub is_denoised: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -371,18 +566,18 @@ pub struct SetPlacement {
     )]
     pub overlay_id: Option<OverlayId>,
     #[schemars(
-        range(min = 0, max = 1000),
-        description = "Center in thousandths of the frame width: 0 left, 500 middle"
+        range(min = -2000, max = 3000),
+        description = "Center in thousandths of the frame width: 0 left, 500 middle. Overlays allow 0 to 1000."
     )]
     pub center_x: Option<i32>,
     #[schemars(
-        range(min = 0, max = 1000),
-        description = "Center in thousandths of the frame height: 0 top, 500 middle"
+        range(min = -2000, max = 3000),
+        description = "Center in thousandths of the frame height: 0 top, 500 middle. Overlays allow 0 to 1000."
     )]
     pub center_y: Option<i32>,
     #[schemars(
         range(min = 10, max = 400),
-        description = "At 100 a clip fills the frame and an overlay fits into it"
+        description = "100 uses the clip's fill or fit mode. An overlay fits at 100."
     )]
     pub scale_percent: Option<u32>,
     #[schemars(range(min = -360, max = 360), description = "Clockwise")]
@@ -479,16 +674,20 @@ pub struct ToolKeyframe {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Animate {
+    #[schemars(with = "Option<String>", description = "Effect layer to animate")]
+    pub effect_id: Option<EffectId>,
     #[schemars(
         with = "Option<String>",
-        description = "Give this or overlay_id, not both"
+        description = "Give one of clip_id, overlay_id and music_id"
     )]
     pub clip_id: Option<ClipId>,
+    #[schemars(with = "Option<String>")]
+    pub overlay_id: Option<OverlayId>,
     #[schemars(
         with = "Option<String>",
-        description = "Give this or clip_id, not both"
+        description = "For points of its volume only; they take the place of volume_percent"
     )]
-    pub overlay_id: Option<OverlayId>,
+    pub music_id: Option<MusicId>,
     #[schemars(description = "All keyframes, in place of the old ones; an empty list stops them")]
     pub keyframes: Option<Vec<ToolKeyframe>>,
     #[serde(default, deserialize_with = "given")]
@@ -526,6 +725,174 @@ impl EditRequest {
         };
 
         let operation = match *self {
+            Self::ReplaceClipSource(ref request) => {
+                let media = project
+                    .media(request.media_id)
+                    .context("media is not in the project")?;
+                Operation::ReplaceClipSource {
+                    video_id,
+                    clip_id: request.clip_id,
+                    media_id: request.media_id,
+                    source_start: media
+                        .time_base
+                        .micros_to_ticks(checked_micros(request.from_ms)?),
+                }
+            }
+            Self::CopyClipSettings(ref request) => {
+                ensure!(
+                    (1..=MAX_DELETED).contains(&request.to_clip_ids.len()),
+                    "give from 1 to {MAX_DELETED} destination clips"
+                );
+                let source = placed(video, request.from_clip_id)?.clip;
+                let mut operations = Vec::new();
+                for &clip_id in &request.to_clip_ids {
+                    placed(video, clip_id)?;
+                    ensure!(
+                        clip_id != source.clip_id,
+                        "choose other clips as destinations"
+                    );
+                    operations.extend([
+                        Operation::SetClipColor {
+                            video_id,
+                            clip_id,
+                            color: source.color,
+                        },
+                        Operation::SetClipFilter {
+                            video_id,
+                            clip_id,
+                            filter: source.filter,
+                        },
+                        Operation::SetClipEffect {
+                            video_id,
+                            clip_id,
+                            effect: source.effect,
+                        },
+                        Operation::SetPlacement {
+                            video_id,
+                            target: Target::ClipId(clip_id),
+                            placement: source.placement.unwrap_or_default(),
+                        },
+                    ]);
+                }
+                Operation::Batch { operations }
+            }
+            Self::DuplicateClips(ref request) => {
+                ensure!(
+                    (1..=MAX_DELETED).contains(&request.clip_ids.len()),
+                    "give from 1 to {MAX_DELETED} clip ids"
+                );
+                let items = request
+                    .clip_ids
+                    .iter()
+                    .map(|&id| {
+                        placed(video, id)?;
+                        Ok(Item::Clip(id))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                video.duplicate(&items).context("no clips to duplicate")?.0
+            }
+            Self::SetMarkers(ref request) => {
+                ensure!(request.at_ms.len() <= MAX_SET_MARKERS, "too many markers");
+                let markers = request
+                    .at_ms
+                    .iter()
+                    .map(|&ms| {
+                        let at = frame(ms)?;
+                        ensure!(at <= video.duration(), "marker is outside the video");
+                        Ok(at)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Operation::SetMarkers { video_id, markers }
+            }
+            Self::SetTrack(ref request) => {
+                let SetTrack {
+                    kind,
+                    index,
+                    name,
+                    is_hidden,
+                    is_muted,
+                    volume_percent,
+                } = request;
+                let kind = match kind {
+                    TrackKindArgument::Main => TrackKind::Main,
+                    TrackKindArgument::Overlays => TrackKind::Overlays,
+                    TrackKindArgument::Music => TrackKind::Music,
+                    TrackKindArgument::Text => TrackKind::Text,
+                    TrackKindArgument::Captions => TrackKind::Captions,
+                    TrackKindArgument::Effects => TrackKind::Effects,
+                };
+                ensure!(
+                    *index < video.track_count(kind),
+                    "the video has no such track"
+                );
+                let mut track = video.tracks.get(kind, *index);
+                ensure!(!track.is_locked, "the track is locked");
+                if let Some(name) = name {
+                    track.name.clone_from(name);
+                }
+                track.is_hidden = is_hidden.unwrap_or(track.is_hidden);
+                track.is_muted = is_muted.unwrap_or(track.is_muted);
+                track.volume_percent = volume_percent.unwrap_or(track.volume_percent);
+                Operation::SetTrack {
+                    video_id,
+                    kind,
+                    index: *index,
+                    track,
+                }
+            }
+            Self::SetLook(SetLook { style }) => Operation::SetLook { video_id, style },
+            Self::AddEffectLayer(AddEffectLayer {
+                kind,
+                strength_percent,
+                from_ms,
+                to_ms,
+            }) => {
+                let (start, duration) = retimed(0, video.duration(), Some(from_ms), Some(to_ms))?;
+                ensure!(
+                    start >= 0 && start + duration <= video.duration(),
+                    "the effect range is outside the video"
+                );
+                Operation::AddEffectLayer {
+                    video_id,
+                    layer: EffectLayer {
+                        effect_id: EffectId::new(),
+                        start,
+                        duration,
+                        kind,
+                        strength_percent: strength_percent.unwrap_or(100),
+                        keyframes: Vec::new(),
+                    },
+                }
+            }
+            Self::SetEffectLayer(SetEffectLayer {
+                effect_id,
+                kind,
+                strength_percent,
+                from_ms,
+                to_ms,
+            }) => {
+                let layer = effect_layer(video, effect_id)?;
+                let (start, duration) = retimed(layer.start, layer.duration, from_ms, to_ms)?;
+                ensure!(
+                    start >= 0 && start + duration <= video.duration(),
+                    "the effect range is outside the video"
+                );
+                let head = if to_ms.is_none() {
+                    start - layer.start
+                } else {
+                    0
+                };
+                let mut layer = layer.with_span(start, duration, head);
+                layer.kind = kind.unwrap_or(layer.kind);
+                layer.strength_percent = strength_percent.unwrap_or(layer.strength_percent);
+                Operation::SetEffectLayer { video_id, layer }
+            }
+            Self::DeleteEffectLayer(DeleteEffectLayer { effect_id }) => {
+                Operation::DeleteEffectLayer {
+                    video_id,
+                    effect_id,
+                }
+            }
             Self::AddClip(ref request) => add_clip(project, video, request)?,
             Self::SplitClip(SplitClip { clip_id, at_ms }) => Operation::SplitClip {
                 video_id,
@@ -547,6 +914,19 @@ impl EditRequest {
                 clip_id,
                 to_index,
             },
+            Self::DetachAudio(DetachAudio { clip_id }) => {
+                let clip = placed(video, clip_id)?.clip;
+                ensure!(
+                    clip.speed_percent == 100,
+                    "set the speed of the clip to 100 before its sound is detached"
+                );
+                ensure!(!clip.is_muted, "the clip has no sound to detach");
+                Operation::DetachSound {
+                    video_id,
+                    clip_id,
+                    music_id: MusicId::new(),
+                }
+            }
             Self::DeleteClips(DeleteClips { ref clip_ids }) => {
                 ensure!(
                     (1..=MAX_DELETED).contains(&clip_ids.len()),
@@ -558,6 +938,61 @@ impl EditRequest {
                     .collect();
                 Operation::Batch { operations }
             }
+            Self::SetFormat(SetFormat { format, fit }) => {
+                ensure!(!video.tracks.main.is_locked, "the main track is locked");
+                let (width, height) = match format {
+                    FrameFormat::Tall => TALL_FRAME,
+                    FrameFormat::Portrait => PORTRAIT_FRAME,
+                    FrameFormat::Square => SQUARE_FRAME,
+                    FrameFormat::Wide => WIDE_FRAME,
+                };
+                let format = Operation::SetVideoFormat {
+                    video_id,
+                    width,
+                    height,
+                    platform: video.platform,
+                };
+                let Some(fit) = fit else {
+                    return Ok(format);
+                };
+                let mut operations = vec![format];
+                let framing = match fit {
+                    FormatFit::Fill => Framing::Fill,
+                    FormatFit::Fit => Framing::Fit,
+                };
+                for clip in &video.clips {
+                    let media = project
+                        .media(clip.media_id)
+                        .context("clip media is missing")?;
+                    let placement = framed(
+                        framing,
+                        clip.placement.unwrap_or_default(),
+                        (media.width, media.height),
+                        (width, height),
+                    )
+                    .context("the crop cannot fill the frame within the placement limits")?;
+                    operations.push(Operation::SetPlacement {
+                        video_id,
+                        target: Target::ClipId(clip.clip_id),
+                        placement,
+                    });
+                }
+                Operation::Batch { operations }
+            }
+            Self::SetCover(SetCover {
+                at_ms: Some(at_ms),
+                media_id: None,
+            }) => Operation::SetCover { video_id, at_ms },
+            Self::SetCover(SetCover {
+                at_ms: None,
+                media_id: Some(media_id),
+            }) => Operation::SetCoverImage { video_id, media_id },
+            Self::SetCover(_) => bail!("supply either at_ms or media_id"),
+            Self::WritePost(ref request) => Operation::WritePost {
+                video_id,
+                text: request.text.clone(),
+                hashtags: request.hashtags.clone(),
+            },
             Self::SetSpeed(SetSpeed {
                 clip_id,
                 speed_percent,
@@ -658,7 +1093,7 @@ impl EditRequest {
                     style: request.style,
                     center_x: request.center_x,
                     center_y: request.center_y,
-                    scale_percent: TITLE_SCALE_PERCENT,
+                    scale_percent: title_scale(request.style, &request.look),
                     look: checked_look(&request.look)?.clone(),
                     track: video.free_track(TrackKind::Text, 0, (start, duration), &[]),
                     animation: Default::default(),
@@ -695,7 +1130,7 @@ impl EditRequest {
                 // A new style starts afresh: nothing of the old look stays.
                 if is_restyled {
                     title.look = TextLook::default();
-                    title.scale_percent = TITLE_SCALE_PERCENT;
+                    title.scale_percent = title_scale(request.style.unwrap_or(title.style), &look);
                 }
                 title.style = request.style.unwrap_or(title.style);
                 title.look = title.look.merged(checked_look(&look)?);
@@ -730,7 +1165,12 @@ impl EditRequest {
             }
             Self::SetCaption(ref request) => {
                 ensure!(
-                    request.text.is_some() || request.from_ms.is_some() || request.to_ms.is_some(),
+                    request.text.is_some()
+                        || request.from_ms.is_some()
+                        || request.to_ms.is_some()
+                        || request.key_word_indices.is_some()
+                        || request.style.is_some()
+                        || request.look.is_some(),
                     "give at least one value to change"
                 );
                 let mut caption = video
@@ -745,7 +1185,26 @@ impl EditRequest {
                     request.from_ms,
                     request.to_ms,
                 )?;
-                caption.text = request.text.clone().unwrap_or(caption.text);
+                if let Some(text) = &request.text {
+                    caption = caption.with_text(text);
+                }
+                if let Some(style) = request.style {
+                    caption.style = (style != video.caption_style).then_some(style);
+                    caption.look = None;
+                }
+                if let Some(look) = &request.look {
+                    let own = caption.look.unwrap_or_default();
+                    let own = own.merged(checked_look(look)?);
+                    caption.look = (!own.is_empty()).then_some(own);
+                }
+                if let Some(keys) = &request.key_word_indices {
+                    let count = caption.text.split_whitespace().count();
+                    ensure!(
+                        keys.iter().all(|&key| key < count),
+                        "the caption has {count} words, numbered from 0"
+                    );
+                    caption = caption.with_key_words(keys);
+                }
                 Operation::UpdateCaption { video_id, caption }
             }
             Self::DeleteCaptions(DeleteCaptions { ref caption_ids }) => {
@@ -762,16 +1221,59 @@ impl EditRequest {
                     .collect();
                 Operation::Batch { operations }
             }
-            Self::SetCaptions(SetCaptions { style, ref look }) => {
+            Self::SetCaptions(SetCaptions {
+                style,
+                words_per_line,
+                center_y,
+                ref key_look,
+                ref look,
+            }) => {
                 let old = if style == video.caption_style {
                     video.caption_look.clone()
                 } else {
                     TextLook::default()
                 };
-                Operation::SetCaptionStyle {
+                let styled = Operation::SetCaptionStyle {
                     video_id,
                     style,
                     look: old.merged(checked_look(look)?),
+                };
+                if words_per_line.is_none() && center_y.is_none() && key_look.is_none() {
+                    styled
+                } else {
+                    let settings = Operation::SetCaptionSettings {
+                        video_id,
+                        words_per_line: words_per_line
+                            .map_or(video.words_per_line, |count| (count > 0).then_some(count)),
+                        center_y: center_y.or(video.caption_center_y),
+                        key_look: match key_look {
+                            Some(key_look) => checked_look(key_look)?.clone(),
+                            // A new style has just dropped the old one.
+                            None if style != video.caption_style => TextLook::default(),
+                            None => video.caption_key_look.clone(),
+                        },
+                    };
+                    Operation::Batch {
+                        operations: vec![styled, settings],
+                    }
+                }
+            }
+            Self::SetProgressBar(SetProgressBar {
+                is_enabled,
+                center_y,
+                height_percent,
+                color,
+            }) => {
+                let old = video
+                    .progress_bar
+                    .unwrap_or_else(|| video.default_progress_bar());
+                Operation::SetProgressBar {
+                    video_id,
+                    bar: is_enabled.then_some(editor_core::ProgressBar {
+                        center_y: center_y.unwrap_or(old.center_y),
+                        height_percent: height_percent.unwrap_or(old.height_percent),
+                        color: color.unwrap_or(old.color),
+                    }),
                 }
             }
             Self::SetAudio(ref request) => set_audio(video, request, &frame)?,
@@ -837,6 +1339,7 @@ fn set_placement(video: &Video, request: &SetPlacement) -> Result<Operation> {
         center_x: request.center_x.or(current.center_x),
         center_y: request.center_y.or(current.center_y),
         scale_percent: request.scale_percent.or(current.scale_percent),
+        is_fitted: current.is_fitted,
         rotation_degrees: request.rotation_degrees.unwrap_or(current.rotation_degrees),
         is_mirrored: request.is_mirrored.unwrap_or(current.is_mirrored),
         crop: request
@@ -913,6 +1416,29 @@ fn set_audio(
     };
     let mut operations = Vec::new();
 
+    // The whole item goes first: the volume and the fades below change it after.
+    if request.is_ducked.is_some() || request.is_voice.is_some() {
+        let SoundItem::MusicId(music_id) = item else {
+            bail!("is_ducked and is_voice belong to music");
+        };
+        let music = video.music.iter().find(|music| music.music_id == music_id);
+        let music = music.context("there is no such music")?;
+        operations.push(Operation::UpdateMusic {
+            video_id,
+            music: MusicClip {
+                is_ducked: request.is_ducked.unwrap_or(music.is_ducked),
+                is_voice: request.is_voice.unwrap_or(music.is_voice),
+                ..music.clone()
+            },
+        });
+    }
+    if let Some(is_denoised) = request.is_denoised {
+        operations.push(Operation::SetDenoised {
+            video_id,
+            item,
+            is_denoised,
+        });
+    }
     if let Some(volume_percent) = request.volume_percent {
         operations.push(match item {
             SoundItem::ClipId(clip_id) => Operation::SetClipVolume {
@@ -945,7 +1471,10 @@ fn set_audio(
         });
     }
 
-    one_step(operations, "give volume_percent, fade_in_ms or fade_out_ms")
+    one_step(
+        operations,
+        "give volume_percent, a fade, is_ducked, is_voice or is_denoised",
+    )
 }
 
 fn one_step(mut operations: Vec<Operation>, or_else: &'static str) -> Result<Operation> {
@@ -956,17 +1485,51 @@ fn one_step(mut operations: Vec<Operation>, or_else: &'static str) -> Result<Ope
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddEffectLayer {
+    pub kind: EffectKind,
+    #[schemars(range(min = 0, max = 100))]
+    pub strength_percent: Option<u32>,
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetEffectLayer {
+    #[schemars(with = "String")]
+    pub effect_id: EffectId,
+    pub kind: Option<EffectKind>,
+    #[schemars(range(min = 0, max = 100))]
+    pub strength_percent: Option<u32>,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteEffectLayer {
+    #[schemars(with = "String")]
+    pub effect_id: EffectId,
+}
+
+fn effect_layer(video: &Video, effect_id: EffectId) -> Result<&EffectLayer> {
+    video
+        .effects
+        .iter()
+        .find(|layer| layer.effect_id == effect_id)
+        .context("effect layer is not in the video")
+}
+
 fn animate(
     video: &Video,
     request: &Animate,
     frame: &impl Fn(i64) -> Result<i64>,
 ) -> Result<Operation> {
     let video_id = video.video_id;
-    let target = target(request.clip_id, request.overlay_id)?;
-    let mut operations = Vec::new();
-
-    if let Some(keyframes) = &request.keyframes {
-        let keyframes = keyframes
+    let points = |keyframes: &[ToolKeyframe]| {
+        keyframes
             .iter()
             .map(|keyframe| {
                 Ok(Keyframe {
@@ -975,21 +1538,56 @@ fn animate(
                     value: keyframe.value,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()
+    };
+    if let Some(effect_id) = request.effect_id {
+        ensure!(
+            request.clip_id.is_none()
+                && request.overlay_id.is_none()
+                && request.music_id.is_none()
+                && request.camera.is_none(),
+            "give only effect_id and keyframes for an effect layer"
+        );
+        let keyframes = request.keyframes.as_deref();
+        let mut layer = effect_layer(video, effect_id)?.clone();
+        layer.keyframes = points(keyframes.context("give keyframes for the effect layer")?)?;
+        return Ok(Operation::SetEffectLayer { video_id, layer });
+    }
+    if let Some(music_id) = request.music_id {
+        ensure!(
+            request.clip_id.is_none() && request.overlay_id.is_none() && request.camera.is_none(),
+            "music has keyframes of its volume only"
+        );
+        let keyframes = request.keyframes.as_deref().context("give keyframes")?;
+        let music = video.music.iter().find(|music| music.music_id == music_id);
+        let music = music.context("there is no such music")?;
+
+        return Ok(Operation::UpdateMusic {
+            video_id,
+            music: MusicClip {
+                keyframes: points(keyframes)?,
+                ..music.clone()
+            },
+        });
+    }
+    let target = target(request.clip_id, request.overlay_id)?;
+    let mut operations = Vec::new();
+
+    if let Some(keyframes) = &request.keyframes {
         operations.push(Operation::SetKeyframes {
             video_id,
             target,
-            keyframes,
+            keyframes: points(keyframes)?,
         });
     }
-    if let Some(camera) = request.camera {
+    if let Some(camera) = &request.camera {
         let Target::ClipId(clip_id) = target else {
             bail!("only a clip has a camera");
         };
         operations.push(Operation::SetClipCamera {
             video_id,
             clip_id,
-            camera,
+            camera: camera.clone(),
         });
     }
 
@@ -997,7 +1595,7 @@ fn animate(
 }
 
 /// Splits the clip at the picture and puts a still of it in between.
-fn freeze_frame(
+pub fn freeze_frame(
     project: &Project,
     video: &Video,
     clip_id: ClipId,
@@ -1037,7 +1635,7 @@ fn freeze_frame(
             (Property::CenterX, pose.center_x),
             (Property::CenterY, pose.center_y),
         ] {
-            let range = property.range();
+            let range = property.range_for(Target::ClipId(clip_id));
             keyframes.retain(|held| held.property != property);
             keyframes.push(Keyframe {
                 at: 0,
@@ -1117,6 +1715,15 @@ fn placed(video: &Video, clip_id: ClipId) -> Result<PlacedClip<'_>> {
 }
 
 /// The operation checks every value; an unknown font also gets the list to choose from.
+/// How much a title with no size of its own is grown so that a phone can show it.
+fn title_scale(style: TitleStyle, look: &TextLook) -> u32 {
+    let base = style.base_look().size.filter(|_| look.size.is_none());
+
+    base.map_or(TITLE_SCALE_PERCENT, |size| {
+        (READABLE_TITLE_SIZE * 100 / size).max(TITLE_SCALE_PERCENT)
+    })
+}
+
 fn checked_look(look: &TextLook) -> Result<&TextLook> {
     if look.bad_value() == Some("font") {
         let names: Vec<&str> = FONT_FAMILIES.iter().map(|family| family.name).collect();

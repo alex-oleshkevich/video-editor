@@ -1,11 +1,12 @@
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use editor_core::{
-    CaptionStyle, ColorInfo, Effect, EffectKind, Matrix, PixelLayout, Rotation, TextLook, TextPose,
-    TitleStyle, Transfer, TransitionKind, VideoFrame,
+    CaptionStyle, ColorInfo, Effect, EffectKind, Mask, Matrix, PixelLayout, Rotation, TextLook,
+    TextPose, TitleStyle, Transfer, TransitionKind, VideoFrame,
 };
 use pollster::block_on;
 
@@ -21,6 +22,7 @@ use crate::{
 
 pub(crate) const MAX_SIDE: u32 = 8192;
 pub(crate) const MAX_TEXTS: usize = 33;
+const MAX_GRAPHICS: usize = MAX_TEXTS + 1;
 /// Overlays on the screen at once; the ones below the top ones are left out.
 pub const MAX_SHOWN_OVERLAYS: usize = 6;
 /// The clip on the screen and the one a transition brings, and the image behind each.
@@ -30,7 +32,8 @@ const CLIP_LAYERS: usize = 2;
 const CACHED_TEXTS: usize = 48;
 const CACHED_TARGETS: usize = 3;
 /// Two clips with a blurred backdrop of three draws and an effect of two, and a transition of two.
-const MAX_LOOKS: usize = 14;
+const LAYER_LOOK: usize = 14;
+const MAX_LOOKS: usize = LAYER_LOOK + 2 * editor_core::MAX_ACTIVE_EFFECT_LAYERS;
 const SCRATCH_PICTURES: usize = 4;
 /// A blurred backdrop has no detail to lose, so it is made at a part of the size.
 const BACKDROP_PART: u32 = 4;
@@ -41,6 +44,9 @@ const BACKDROP_BLUR: Effect = Effect {
     strength_percent: 100,
 };
 const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+// Without a graphics card the processors draw and compile the shaders, and on a busy computer a
+// sound frame takes far longer than a card would before it counts as hung.
+const SOFTWARE_READBACK_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[derive(Clone, PartialEq)]
@@ -50,10 +56,14 @@ pub(crate) struct TextKey {
     pub kind: TextKind,
     pub zoom_bits: u32,
     pub height_bits: u32,
+    /// The words of a caption that are set apart.
+    pub marks: Vec<usize>,
+    pub key_look: TextLook,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TextKind {
+    Solid(u32),
     Caption {
         style: CaptionStyle,
         page: usize,
@@ -70,8 +80,8 @@ pub(crate) enum TextKind {
 #[derive(Clone)]
 pub(crate) struct TextImage {
     bind_group: wgpu::BindGroup,
-    width: u32,
-    height: u32,
+    pub width: u32,
+    pub height: u32,
     padding: u32,
     pub box_width: f32,
     pub box_height: f32,
@@ -87,6 +97,9 @@ pub(crate) struct Placed {
 #[derive(Clone)]
 struct Source {
     size: (u32, u32, PixelLayout),
+    /// The side of the mask of a cut-out; 1 without one.
+    mask_side: u32,
+    mask: wgpu::Texture,
     luma: wgpu::Texture,
     chroma: wgpu::Texture,
     /// Each pipeline has its own, so that one source can be drawn by both in a frame.
@@ -94,7 +107,8 @@ struct Source {
     layer_params: wgpu::Buffer,
     layer: wgpu::Buffer,
     picture_bind: wgpu::BindGroup,
-    layer_bind: wgpu::BindGroup,
+    /// Made when the source is first drawn as a layer.
+    layer_bind: Arc<OnceLock<wgpu::BindGroup>>,
 }
 
 #[derive(Clone)]
@@ -132,14 +146,17 @@ struct Draw {
     area: Option<u32>,
 }
 
+/// Built at its first use: a driver that has not seen a shader takes seconds for it.
+type Pipeline = LazyLock<wgpu::RenderPipeline, Box<dyn FnOnce() -> wgpu::RenderPipeline + Send>>;
+
 struct Pipelines {
-    look: wgpu::RenderPipeline,
-    picture: wgpu::RenderPipeline,
-    overlay: wgpu::RenderPipeline,
-    layer: wgpu::RenderPipeline,
-    bgra: wgpu::RenderPipeline,
-    nv12: [wgpu::RenderPipeline; 2],
-    p010: [wgpu::RenderPipeline; 2],
+    look: Pipeline,
+    picture: Pipeline,
+    overlay: Pipeline,
+    layer: Pipeline,
+    bgra: Pipeline,
+    nv12: [Pipeline; 2],
+    p010: [Pipeline; 2],
 }
 
 pub(crate) struct Gpu {
@@ -148,7 +165,8 @@ pub(crate) struct Gpu {
     /// The first error of the device, which then is not used again.
     failure: Arc<OnceLock<String>>,
     can_read_ten_bit: bool,
-    pipelines: Pipelines,
+    readback_timeout: Duration,
+    pipelines: Arc<Pipelines>,
     sampler: wgpu::Sampler,
     looks: [wgpu::Buffer; MAX_LOOKS],
     encoding: wgpu::Buffer,
@@ -169,6 +187,25 @@ pub(crate) struct Timer {
 }
 
 impl Gpu {
+    /// Builds all that the preview draws with on other threads. A frame waits only for the ones it
+    /// needs, and playback does not stop at the first effect.
+    pub(crate) fn build_ahead(&self) {
+        let needed: [fn(&Pipelines) -> &Pipeline; 5] = [
+            |pipelines| &pipelines.picture,
+            |pipelines| &pipelines.bgra,
+            |pipelines| &pipelines.layer,
+            |pipelines| &pipelines.look,
+            |pipelines| &pipelines.overlay,
+        ];
+        for pipeline in needed {
+            let pipelines = self.pipelines.clone();
+            // Without a thread it is built at its first use.
+            let _ = thread::Builder::new().name("shader".into()).spawn(move || {
+                LazyLock::force(pipeline(&pipelines));
+            });
+        }
+    }
+
     pub(crate) fn new() -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -199,7 +236,7 @@ impl Gpu {
             let _ = first.set(format!("the device was lost: {reason:?}"));
         });
 
-        let pipelines = Pipelines::new(&device);
+        let pipelines = Arc::new(Pipelines::new(&device));
         let buffer = |size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -213,7 +250,7 @@ impl Gpu {
         });
         let encoding = buffer(ENCODING_BYTES, wgpu::BufferUsages::UNIFORM);
         let areas = buffer(
-            AREA_BYTES * (MAX_TEXTS + MAX_SHOWN_OVERLAYS + CLIP_LAYERS) as u64,
+            AREA_BYTES * (MAX_GRAPHICS + MAX_SHOWN_OVERLAYS + CLIP_LAYERS) as u64,
             wgpu::BufferUsages::VERTEX,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -227,6 +264,11 @@ impl Gpu {
             queue,
             failure,
             can_read_ten_bit: !ten_bit.is_empty(),
+            readback_timeout: if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                SOFTWARE_READBACK_TIMEOUT
+            } else {
+                READBACK_TIMEOUT
+            },
             pipelines,
             sampler,
             looks,
@@ -277,7 +319,7 @@ impl Gpu {
         timer.readback.map_async(wgpu::MapMode::Read, .., |_| {});
         self.device.poll(wgpu::PollType::Wait {
             submission_index: submission,
-            timeout: Some(READBACK_TIMEOUT),
+            timeout: Some(self.readback_timeout),
         })?;
         let ticks: [u64; 2] = *bytemuck::from_bytes(&timer.readback.get_mapped_range(..)?);
         timer.readback.unmap();
@@ -330,6 +372,31 @@ impl Gpu {
     ) -> Result<RenderedFrame> {
         let targets = self.targets(width, height, output);
         let steps = self.steps(scene, &targets, width, height, output)?;
+        let effect_steps = (!scene.effect_layers.is_empty()).then(|| {
+            let [first_target, second_target, spare, _] = self.scratch(&targets, width, height);
+            let mut frame = StepWriter {
+                targets: &targets,
+                size: (width, height),
+                seconds: scene.seconds,
+                is_hdr: output == Output::P010Hlg,
+                steps: Vec::new(),
+                looks: LAYER_LOOK,
+            };
+            let mut input = &targets.working;
+            let targets = [first_target, second_target];
+            for (index, &effect) in scene.effect_layers.iter().enumerate() {
+                let result = targets[index % targets.len()];
+                let (first, second) = look::effect(effect);
+                if let Some(second) = second {
+                    self.add_look(&mut frame, (width, height), first, [input, input], spare);
+                    self.add_look(&mut frame, (width, height), second, [input, spare], result);
+                } else {
+                    self.add_look(&mut frame, (width, height), first, [input, input], result);
+                }
+                input = result;
+            }
+            (frame.steps, input)
+        });
         let is_hdr = output == Output::P010Hlg;
         let layers = self.layers(&scene.overlays, width, height, is_hdr)?;
         self.write_areas(overlays, width, height);
@@ -354,22 +421,39 @@ impl Gpu {
                 last.draw(&mut pass, &self.areas);
             }
             pass.set_vertex_buffer(0, self.areas.slice(..));
-            pass.set_pipeline(&self.pipelines.layer);
-            for (index, layer) in (MAX_TEXTS as u32..).zip(&layers) {
+            // Naming the pipeline builds it, so a frame without layers must not.
+            if !layers.is_empty() {
+                pass.set_pipeline(&self.pipelines.layer);
+            }
+            for (index, layer) in (MAX_GRAPHICS as u32..).zip(&layers) {
                 pass.set_bind_group(0, layer, &[]);
                 pass.draw(0..4, index..index + 1);
             }
-            pass.set_pipeline(&self.pipelines.overlay);
-            for (index, placed) in (0..).zip(overlays) {
-                pass.set_bind_group(0, &placed.image.bind_group, &[]);
-                pass.draw(0..4, index..index + 1);
+            if effect_steps.is_none() {
+                self.draw_text(&mut pass, overlays);
             }
+        }
+        if let Some((steps, result)) = &effect_steps {
+            for step in steps {
+                let mut pass = begin_pass(&mut encoder, &step.target, step.clear);
+                step.draw(&mut pass, &self.areas);
+            }
+            let mut pass = begin_pass(&mut encoder, result, None);
+            pass.set_vertex_buffer(0, self.areas.slice(..));
+            self.draw_text(&mut pass, overlays);
         }
         for plane in &targets.planes {
             let black = Some(wgpu::Color::BLACK);
             let mut pass = begin_pass(&mut encoder, &view(&plane.texture), black);
             pass.set_pipeline(&plane.pipeline);
-            pass.set_bind_group(0, &plane.bind_group, &[]);
+            let effected = effect_steps.as_ref().map(|(_, result)| {
+                bind(
+                    &self.device,
+                    &plane.pipeline,
+                    &[view_resource(result), self.encoding.as_entire_binding()],
+                )
+            });
+            pass.set_bind_group(0, effected.as_ref().unwrap_or(&plane.bind_group), &[]);
             pass.draw(0..3, 0..1);
         }
         for plane in &targets.planes {
@@ -430,6 +514,14 @@ impl Gpu {
             luma: first,
             chroma: planes.next().context("no chroma plane")?,
         }))
+    }
+
+    fn draw_text(&self, pass: &mut wgpu::RenderPass, overlays: &[Placed]) {
+        pass.set_pipeline(&self.pipelines.overlay);
+        for (index, placed) in (0..).zip(overlays) {
+            pass.set_bind_group(0, &placed.image.bind_group, &[]);
+            pass.draw(0..4, index..index + 1);
+        }
     }
 
     fn steps(
@@ -516,7 +608,7 @@ impl Gpu {
                 let overlay = picture.overlay;
                 let frame = picture.frame;
                 let spot = overlay_spot(&picture.pose, picture::upright_size(frame), width, height);
-                let drawing = layer::drawing(
+                let mut drawing = layer::drawing(
                     spot,
                     &overlay.placement.unwrap_or_default(),
                     &picture.pose,
@@ -525,11 +617,14 @@ impl Gpu {
                     frame,
                     (width, height),
                 );
-                let source = self.readable(CLIP_SOURCES + index, frame)?;
+                if picture.mask.is_some() {
+                    drawing.params.cut_out();
+                }
+                let source = self.readable(CLIP_SOURCES + index, frame, picture.mask)?;
                 self.write_layer(&source, frame, Grade::default(), &drawing, is_hdr);
-                self.write_area(MAX_TEXTS + index, drawing.corners, width, height);
+                self.write_area(MAX_GRAPHICS + index, drawing.corners, width, height);
 
-                Ok(source.layer_bind)
+                Ok(self.layer_bind(&source))
             })
             .collect()
     }
@@ -549,13 +644,20 @@ impl Gpu {
             .write_buffer(&source.layer, 0, bytemuck::bytes_of(&drawing.params));
     }
 
-    fn readable(&mut self, slot: usize, frame: &VideoFrame) -> Result<Source> {
+    fn readable(&mut self, slot: usize, frame: &VideoFrame, mask: Option<&Mask>) -> Result<Source> {
+        ensure!(
+            mask.is_none_or(|mask| {
+                (1..=MAX_SIDE).contains(&mask.side)
+                    && mask.values.len() == mask.side as usize * mask.side as usize
+            }),
+            "the mask of a cut-out is damaged"
+        );
         ensure!(
             frame.layout != PixelLayout::P010 || self.can_read_ten_bit,
             "this GPU cannot read 10-bit video"
         );
 
-        Ok(self.upload(slot, frame))
+        Ok(self.upload(slot, frame, mask))
     }
 
     /// The draw that fills the target with the middle of a picture.
@@ -593,7 +695,8 @@ impl Gpu {
         target: &wgpu::TextureView,
     ) -> Result<()> {
         let (width, height) = frame.size;
-        let source = self.readable(slot, picture.frame)?;
+        let mask = picture.layout.as_ref().and_then(|layout| layout.mask);
+        let source = self.readable(slot, picture.frame, mask)?;
         let effect = picture.effect.map(look::effect);
         let plain = match effect {
             Some(_) => self.scratch(frame.targets, width, height)[2].clone(),
@@ -655,7 +758,7 @@ impl Gpu {
                 frame.steps.push(clear(wgpu::Color { r, g, b, a: 1.0 }));
             }
             Backdrop::Image(image) => {
-                let behind = self.readable(BACKDROP_SOURCE + slot, image)?;
+                let behind = self.readable(BACKDROP_SOURCE + slot, image, None)?;
                 let grade = Grade::default();
                 let step = self.cover(frame.size, frame.is_hdr, &behind, image, grade, target);
                 frame.steps.push(step);
@@ -685,8 +788,8 @@ impl Gpu {
         }
 
         let upright = picture::upright_size(picture.frame);
-        let drawing = layer::drawing(
-            clip_spot(&layout.pose, upright, width, height),
+        let mut drawing = layer::drawing(
+            clip_spot(&layout.pose, &layout.placement, upright, width, height),
             &layout.placement,
             &layout.pose,
             layout.green_screen,
@@ -694,18 +797,21 @@ impl Gpu {
             picture.frame,
             frame.size,
         );
+        if layout.mask.is_some() {
+            drawing.params.cut_out();
+        }
         let grade = Grade {
             color: picture.color,
             filter: picture.filter,
         };
         self.write_layer(source, picture.frame, grade, &drawing, frame.is_hdr);
-        let area = MAX_TEXTS + MAX_SHOWN_OVERLAYS + slot;
+        let area = MAX_GRAPHICS + MAX_SHOWN_OVERLAYS + slot;
         self.write_area(area, drawing.corners, width, height);
         frame.steps.push(Step {
             clear: None,
             draw: Some(Draw {
                 pipeline: self.pipelines.layer.clone(),
-                bind_group: source.layer_bind.clone(),
+                bind_group: self.layer_bind(source),
                 area: Some(area as u32),
             }),
             target: target.clone(),
@@ -795,7 +901,7 @@ impl Gpu {
             });
         self.device.poll(wgpu::PollType::Wait {
             submission_index: submission,
-            timeout: Some(READBACK_TIMEOUT),
+            timeout: Some(self.readback_timeout),
         })?;
         receiver
             .try_recv()
@@ -827,12 +933,16 @@ impl Gpu {
         Ok(planes)
     }
 
-    fn upload(&mut self, slot: usize, frame: &VideoFrame) -> Source {
+    fn upload(&mut self, slot: usize, frame: &VideoFrame, mask: Option<&Mask>) -> Source {
         let size = (frame.width, frame.height, frame.layout);
+        let mask_side = mask.map_or(1, |mask| mask.side);
         let source = match self.sources[slot].take() {
-            Some(source) if source.size == size => source,
-            _ => self.create_source(size),
+            Some(source) if source.size == size && source.mask_side == mask_side => source,
+            _ => self.create_source(size, mask_side),
         };
+        if let Some(mask) = mask {
+            write(&self.queue, &source.mask, &mask.values, mask.side);
+        }
 
         let sample_bytes = match frame.layout {
             PixelLayout::Nv12 => 1,
@@ -858,7 +968,7 @@ impl Gpu {
         source
     }
 
-    fn create_source(&self, size: (u32, u32, PixelLayout)) -> Source {
+    fn create_source(&self, size: (u32, u32, PixelLayout), mask_side: u32) -> Source {
         let (width, height, layout) = size;
         let (luma_format, chroma_format) = match layout {
             PixelLayout::Nv12 => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
@@ -888,38 +998,55 @@ impl Gpu {
                 mapped_at_creation: false,
             })
         };
+        let format = wgpu::TextureFormat::R8Unorm;
+        let mask = texture(&self.device, mask_side, mask_side, format, usage);
         let picture_params = uniform(size_of::<PictureParams>());
         let layer_params = uniform(size_of::<PictureParams>());
         let layer = uniform(size_of::<LayerParams>());
         let (luma_view, chroma_view) = (view(&luma), view(&chroma));
-        let resources = |params| {
-            [
-                view_resource(&luma_view),
-                view_resource(&chroma_view),
-                wgpu::BindingResource::Sampler(&self.sampler),
-                params,
-            ]
-        };
         let picture_bind = bind(
             &self.device,
             &self.pipelines.picture,
-            &resources(picture_params.as_entire_binding()),
+            &[
+                view_resource(&luma_view),
+                view_resource(&chroma_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+                picture_params.as_entire_binding(),
+            ],
         );
-        let mut layered = resources(layer_params.as_entire_binding()).to_vec();
-        layered.push(layer.as_entire_binding());
-        let layer_bind = bind(&self.device, &self.pipelines.layer, &layered);
-        drop(layered);
 
         Source {
             size,
+            mask_side,
+            mask,
             luma,
             chroma,
             picture_params,
             layer_params,
             layer,
             picture_bind,
-            layer_bind,
+            layer_bind: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn layer_bind(&self, source: &Source) -> wgpu::BindGroup {
+        source
+            .layer_bind
+            .get_or_init(|| {
+                bind(
+                    &self.device,
+                    &self.pipelines.layer,
+                    &[
+                        view_resource(&view(&source.luma)),
+                        view_resource(&view(&source.chroma)),
+                        wgpu::BindingResource::Sampler(&self.sampler),
+                        source.layer_params.as_entire_binding(),
+                        source.layer.as_entire_binding(),
+                        view_resource(&view(&source.mask)),
+                    ],
+                )
+            })
+            .clone()
     }
 
     fn targets(&mut self, width: u32, height: u32, output: Output) -> Targets {
@@ -967,7 +1094,7 @@ impl Gpu {
                     let padded_row_bytes =
                         row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
                     let plane = Plane {
-                        pipeline: pipeline.clone(),
+                        pipeline: (**pipeline).clone(),
                         bind_group: bind(
                             device,
                             pipeline,
@@ -1091,52 +1218,18 @@ impl Step {
 
 impl Pipelines {
     fn new(device: &wgpu::Device) -> Self {
-        let shader = |source: &str| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        };
-        let picture = shader(concat!(
-            include_str!("../../../shaders/color.wgsl"),
-            include_str!("../../../shaders/picture.wgsl"),
-        ));
-        let output = shader(concat!(
-            include_str!("../../../shaders/color.wgsl"),
-            include_str!("../../../shaders/output.wgsl"),
-        ));
-        let overlay = shader(include_str!("../../../shaders/overlay.wgsl"));
-        let layer = shader(concat!(
-            include_str!("../../../shaders/color.wgsl"),
-            include_str!("../../../shaders/picture.wgsl"),
-            include_str!("../../../shaders/layer.wgsl"),
-        ));
-
-        let look = shader(concat!(
-            include_str!("../../../shaders/color.wgsl"),
-            include_str!("../../../shaders/look.wgsl"),
-        ));
-
-        let output_pipeline = |entry, format: wgpu::TextureFormat| {
-            pipeline(
+        let output = |entry, format: wgpu::TextureFormat| {
+            lazy_pipeline(
                 device,
-                &output,
+                concat!(
+                    include_str!("../../../shaders/color.wgsl"),
+                    include_str!("../../../shaders/output.wgsl"),
+                ),
                 ("vs_fullscreen", entry),
                 format.into(),
-                &[],
+                false,
             )
         };
-        let area_attributes = [wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x4,
-            offset: 0,
-            shader_location: 0,
-        }];
-        let areas = wgpu::VertexBufferLayout {
-            array_stride: AREA_BYTES,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &area_attributes,
-        };
-
         let premultiplied = wgpu::ColorTargetState {
             format: WORKING_FORMAT,
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -1144,58 +1237,95 @@ impl Pipelines {
         };
 
         Self {
-            layer: pipeline(
+            layer: lazy_pipeline(
                 device,
-                &layer,
+                concat!(
+                    include_str!("../../../shaders/color.wgsl"),
+                    include_str!("../../../shaders/picture.wgsl"),
+                    include_str!("../../../shaders/layer.wgsl"),
+                ),
                 ("vs_layer", "fs_layer"),
                 premultiplied.clone(),
-                &[Some(areas.clone())],
+                true,
             ),
-            picture: pipeline(
+            picture: lazy_pipeline(
                 device,
-                &picture,
+                concat!(
+                    include_str!("../../../shaders/color.wgsl"),
+                    include_str!("../../../shaders/picture.wgsl"),
+                ),
                 ("vs_fullscreen", "fs_picture"),
                 WORKING_FORMAT.into(),
-                &[],
+                false,
             ),
-            look: pipeline(
+            look: lazy_pipeline(
                 device,
-                &look,
+                concat!(
+                    include_str!("../../../shaders/color.wgsl"),
+                    include_str!("../../../shaders/look.wgsl"),
+                ),
                 ("vs_fullscreen", "fs_look"),
                 WORKING_FORMAT.into(),
-                &[],
+                false,
             ),
-            overlay: pipeline(
+            overlay: lazy_pipeline(
                 device,
-                &overlay,
+                include_str!("../../../shaders/overlay.wgsl"),
                 ("vs_overlay", "fs_overlay"),
                 premultiplied,
-                &[Some(areas)],
+                true,
             ),
-            bgra: output_pipeline("fs_rgb", wgpu::TextureFormat::Bgra8Unorm),
+            bgra: output("fs_rgb", wgpu::TextureFormat::Bgra8Unorm),
             nv12: [
-                output_pipeline("fs_luma", wgpu::TextureFormat::R8Unorm),
-                output_pipeline("fs_chroma", wgpu::TextureFormat::Rg8Unorm),
+                output("fs_luma", wgpu::TextureFormat::R8Unorm),
+                output("fs_chroma", wgpu::TextureFormat::Rg8Unorm),
             ],
             p010: [
-                output_pipeline("fs_luma_10", wgpu::TextureFormat::R16Uint),
-                output_pipeline("fs_chroma_10", wgpu::TextureFormat::Rg16Uint),
+                output("fs_luma_10", wgpu::TextureFormat::R16Uint),
+                output("fs_chroma_10", wgpu::TextureFormat::Rg16Uint),
             ],
         }
     }
 }
 
+fn lazy_pipeline(
+    device: &wgpu::Device,
+    shader: &'static str,
+    entries: (&'static str, &'static str),
+    target: wgpu::ColorTargetState,
+    has_areas: bool,
+) -> Pipeline {
+    let device = device.clone();
+    LazyLock::new(Box::new(move || {
+        pipeline(&device, shader, entries, target, has_areas)
+    }))
+}
+
 fn pipeline(
     device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
+    shader: &str,
     entries: (&str, &str),
     target: wgpu::ColorTargetState,
-    buffers: &[Option<wgpu::VertexBufferLayout>],
+    has_areas: bool,
 ) -> wgpu::RenderPipeline {
-    let topology = if buffers.is_empty() {
-        wgpu::PrimitiveTopology::TriangleList
+    let module = &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(shader.into()),
+    });
+    let area_attributes = [wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 0,
+        shader_location: 0,
+    }];
+    let areas = [Some(wgpu::VertexBufferLayout {
+        array_stride: AREA_BYTES,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &area_attributes,
+    })];
+    let (topology, buffers) = if has_areas {
+        (wgpu::PrimitiveTopology::TriangleStrip, &areas[..])
     } else {
-        wgpu::PrimitiveTopology::TriangleStrip
+        (wgpu::PrimitiveTopology::TriangleList, &[][..])
     };
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

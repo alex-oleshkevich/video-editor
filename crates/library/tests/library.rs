@@ -39,6 +39,28 @@ fn names(library: &Library, query: &str) -> Vec<String> {
     found.into_iter().map(|item| item.name).collect()
 }
 
+// GIVEN a sound and an image tagged "bright"
+// WHEN the search asks for one audio result
+// THEN the sound still matches with the image present
+#[test]
+fn library_kind_filters_before_limiting_results() {
+    let folder = folder("kind");
+    let mut library = Library::open(&folder.join("library")).unwrap();
+    let file = source(&folder);
+    let sound = NewItem {
+        kind: MediaKind::Audio,
+        has_audio: true,
+        ..item("Jingle", "bright")
+    };
+    let added = library.add(&file, sound).unwrap();
+    library.add(&file, item("Illustration", "bright")).unwrap();
+
+    let found = library
+        .list_kind(Filter::All, Some(MediaKind::Audio), "bright", 1)
+        .unwrap();
+    assert_eq!(found[0].library_id, added.library_id);
+}
+
 // A person finds an item by a part of a word, in any case, also in Russian.
 // GIVEN a library with "Кот зевает" described as 'слишком "мелко" * AND' and "Coffee"
 // WHEN the person searches "ЗЕВА", "ко", "мелко", a query with quotes, "*" and "%"
@@ -54,10 +76,10 @@ fn search_finds_a_part_of_a_word_and_treats_the_query_as_data() {
         .unwrap();
     library.add(&file, item("Coffee", "")).unwrap();
 
-    for query in ["ЗЕВА", "ко", "мелко", "\"мелко\"", "* and", "*"] {
+    for query in ["ЗЕВА", "ко", "мелко", "\"мелко\"", "* and", "*", "\"кот"] {
         assert_eq!(names(&library, query), ["Кот зевает"], "{query}");
     }
-    for query in ["\"кот", "кот OR coffee", "%", "_", "пёс"] {
+    for query in ["%", "_", "пёс"] {
         assert!(names(&library, query).is_empty(), "{query}");
     }
     assert_eq!(names(&library, "").len(), 2);
@@ -132,4 +154,29 @@ fn a_newer_schema_is_refused() {
     let opened = Library::open(&folder);
 
     assert!(matches!(opened, Err(LibraryError::Newer)));
+}
+
+// GIVEN a library of memes described in Russian and English
+// WHEN the person or the agent searches by words in another order and with other endings
+// THEN the items with all the words come, and without one, those with some of them
+#[test]
+fn words_are_found_in_any_order_and_with_any_ending() {
+    let folder = folder("words");
+    let mut library = Library::open(&folder.join("library")).unwrap();
+    let file = source(&folder);
+    for (name, description) in [
+        ("squint", "Кот щурится: шрифт слишком мелкий"),
+        ("loupe", "мелкая надпись под лупой"),
+        ("laugh", "Они смеются, people laughing"),
+    ] {
+        library.add(&file, item(name, description)).unwrap();
+    }
+
+    assert_eq!(names(&library, "слишком мелко"), ["squint"]);
+    assert_eq!(names(&library, "мелкий шрифт"), ["squint"]);
+    assert_eq!(names(&library, "надписи мелкие"), ["loupe"]);
+    assert_eq!(names(&library, "смеётся"), ["laugh"]);
+    assert_eq!(names(&library, "laughs people"), ["laugh"]);
+    assert_eq!(names(&library, "мелко и крупно"), ["loupe", "squint"]);
+    assert!(names(&library, "дождь").is_empty());
 }

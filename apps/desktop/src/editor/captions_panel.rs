@@ -1,24 +1,34 @@
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io;
+use std::rc::Rc;
 use std::time::Duration;
 
 use editor_core::{
-    Caption, CaptionId, CaptionStyle, Media, Operation, TextLook, VideoId, captions_from_speech,
+    Caption, CaptionId, CaptionStyle, Operation, SubtitleError, SubtitleFormat, TextLook, VideoId,
+    captions_from_speech, read_subtitles, write_subtitles,
 };
 use editor_media::{LOCAL_MODELS, Model, speech_runs_here};
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FocusHandle, FontWeight, IntoElement,
-    ListAlignment, ListState, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, accesskit::Role, div, list, prelude::*, px, relative, rgb,
+    AnyElement, AppContext, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    ListAlignment, ListState, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
+    Styled, Subscription, Task, Window, accesskit::Role, div, list, prelude::*, px, relative, rgb,
 };
+use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use gpui_component::{Sizable, Size};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_component::{Sizable, Size, WindowExt};
 
 use super::panel::panel_header;
-use super::speech_job::{Heard, Job, fetch_model, installed_model, recognise};
+use super::speech_job::{
+    Heard, Job, audible, fetch_model, installed_model, recognise, replace_captions,
+};
+use super::speech_tab::SpeechTab;
 use crate::language::{Label, Language, tr};
 use crate::parts::{
-    Segmented, clock_text, icon, icon_button, plain_button, primary_button, quiet_button,
-    wide_button,
+    Segmented, clock_text, field_ring, icon, icon_button, plain_button, primary_button,
+    quiet_button, raised_button, revealed, wide_button,
 };
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
@@ -26,7 +36,10 @@ use crate::theme;
 const CAPTION_SECONDS: i64 = 3;
 const POLL_MILLIS: u64 = 100;
 const OVERDRAW: f32 = 200.0;
-/// The list starts with the styles and ends with the buttons, so that all of it scrolls.
+const STYLE_TAB: usize = 0;
+const TEXT_TAB: usize = 1;
+const SPEECH_TAB: usize = 2;
+/// The list starts with the file buttons and ends with "add", so that all of it scrolls.
 const ROWS_AROUND_PHRASES: usize = 2;
 const BYTES_PER_MB: u64 = 1_000_000;
 /// The codes Whisper knows, with names short enough for one row.
@@ -37,30 +50,41 @@ const LANGUAGES: [(Option<&str>, Label); 5] = [
     (Some("be"), Label("Бел", "Бел")),
     (Some("en"), Label("Eng", "Eng")),
 ];
-pub(super) const STYLES: [(CaptionStyle, Label); 4] = [
-    (CaptionStyle::Plain, Label("Plain white", "Простой белый")),
-    (
-        CaptionStyle::Outline,
-        Label("White with a black outline", "Белый с чёрной обводкой"),
-    ),
-    (
-        CaptionStyle::Plate,
-        Label("Black on a white plate", "Чёрный на белой плашке"),
-    ),
-    (
-        CaptionStyle::CurrentWord,
-        Label("Highlights the current word", "Подсветка текущего слова"),
-    ),
+/// In the order of the grid. The last one is offered only while the video has it.
+const STYLES: [(CaptionStyle, Label); 9] = [
+    (CaptionStyle::Marker, Label("Marker", "Маркер")),
+    (CaptionStyle::Accent, Label("Accent", "Акцент")),
+    (CaptionStyle::CurrentWord, Label("Karaoke", "Караоке")),
+    (CaptionStyle::OneWord, Label("Word by word", "По слову")),
+    (CaptionStyle::Plate, Label("Plate", "Плашка")),
+    (CaptionStyle::Typewriter, Label("Typing", "Печать")),
+    (CaptionStyle::Handwriting, Label("Handwriting", "Рукопись")),
+    (CaptionStyle::Plain, Label("Quiet", "Тихие")),
+    (CaptionStyle::Outline, Label("Outline", "Обводка")),
 ];
+const STYLE_COLUMNS: u16 = 2;
+const STYLE_HEIGHT: f32 = 56.0;
+const SAMPLE_TEXT: f32 = 14.0;
+
+pub(super) fn offered_styles(current: CaptionStyle) -> impl Iterator<Item = (CaptionStyle, Label)> {
+    STYLES
+        .into_iter()
+        .filter(move |&(style, _)| style != CaptionStyle::Outline || current == style)
+}
 
 pub struct CaptionsPanel {
     session: Entity<Session>,
     words: Entity<TextareaState>,
+    tab: usize,
+    speech_tab: Entity<SpeechTab>,
+    /// The work under way is for editing by text: it adds no captions.
+    only_listens: bool,
     edited: Option<CaptionId>,
     /// The letters typed in a row are one step of the history.
     is_typing: bool,
     current: Option<CaptionId>,
     list: ListState,
+    styles_scroll: ScrollHandle,
     focus: HashMap<CaptionId, (FocusHandle, Subscription)>,
     speech: Speech,
     /// The video the speech work was started for.
@@ -83,14 +107,28 @@ enum Speech {
 }
 
 impl CaptionsPanel {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<Session>,
+        speech_tab: Entity<SpeechTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let words = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4));
         let playback = session.read(cx).playback.clone();
         let speech_video = session.read(cx).video_id();
 
         Self {
             _changed: [
-                cx.observe(&session, |_, _, cx| cx.notify()),
+                cx.observe_in(
+                    &session.read(cx).echo.clone(),
+                    window,
+                    |panel, echo, window, cx| {
+                        let is_holder = panel.words.focus_handle(cx).is_focused(window);
+                        if !(echo.read(cx).is_late && is_holder) {
+                            cx.notify();
+                        }
+                    },
+                ),
                 // Playing moves the marked phrase, so only a new phrase redraws the panel.
                 cx.observe(&playback, |panel, _, cx| {
                     let current = panel.phrase_on_screen(cx);
@@ -101,16 +139,25 @@ impl CaptionsPanel {
                 cx.subscribe_in(&words, window, |panel, _, event, window, cx| match event {
                     InputEvent::Change => panel.type_words(window, cx),
                     InputEvent::Focus => panel.is_typing = false,
-                    InputEvent::Blur => panel.edited = None,
-                    InputEvent::PressEnter { .. } => {}
+                    InputEvent::Blur => {
+                        panel.edited = None;
+                        panel.session.update(cx, Session::draw_typed);
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        panel.session.update(cx, Session::draw_typed);
+                    }
                 }),
             ],
             session,
             words,
+            tab: STYLE_TAB,
+            speech_tab,
+            only_listens: false,
             edited: None,
             is_typing: false,
             current: None,
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            styles_scroll: ScrollHandle::new(),
             focus: HashMap::new(),
             speech: Speech::Idle,
             speech_video,
@@ -181,10 +228,19 @@ impl CaptionsPanel {
             } else {
                 session.apply_drag(operation, window, cx);
             }
+            session.is_typed = true;
         });
     }
 
-    fn edit(&mut self, caption: &Caption, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit(&mut self, caption_id: CaptionId, window: &mut Window, cx: &mut Context<Self>) {
+        let captions = &self.session.read(cx).video().captions;
+        let Some(caption) = captions
+            .iter()
+            .find(|caption| caption.caption_id == caption_id)
+            .cloned()
+        else {
+            return;
+        };
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| {
             playback.seek(caption.start, window, cx);
@@ -218,7 +274,7 @@ impl CaptionsPanel {
         let video = session.video();
         let start = session.playback.read(cx).frame();
         if let Some(caption) = video.caption_at(start).cloned() {
-            self.edit(&caption, window, cx);
+            self.edit(caption.caption_id, window, cx);
             return;
         }
 
@@ -237,19 +293,34 @@ impl CaptionsPanel {
             duration: longest.min(next - start),
             text: tr("New phrase", "Новая фраза").into(),
             look: None,
+            style: None,
             words: Vec::new(),
         };
         if caption.duration < 1 {
             return;
         }
 
-        let operation = Operation::AddCaption {
-            video_id: session.video_id(),
+        let video_id = session.video_id();
+        let mut operation = Operation::AddCaption {
+            video_id,
             caption: caption.clone(),
         };
+        if video.captions.is_empty()
+            && let Some(center_y) = video.default_caption_center_y()
+        {
+            let place = Operation::SetCaptionSettings {
+                video_id,
+                words_per_line: video.words_per_line,
+                center_y: Some(center_y),
+                key_look: video.caption_key_look.clone(),
+            };
+            operation = Operation::Batch {
+                operations: vec![operation, place],
+            };
+        }
         self.session
             .update(cx, |session, cx| session.apply(operation, window, cx));
-        self.edit(&caption, window, cx);
+        self.edit(caption.caption_id, window, cx);
     }
 
     fn delete(&mut self, caption_id: CaptionId, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,34 +334,19 @@ impl CaptionsPanel {
         });
     }
 
-    /// The media on the timeline that can be heard, each once.
-    fn audible<'a>(&self, video_id: VideoId, cx: &'a gpui::App) -> Vec<&'a Media> {
-        let project = self.session.read(cx).project();
-        let mut seen = HashSet::new();
-
-        project
-            .video(video_id)
-            .into_iter()
-            .flat_map(|video| &video.clips)
-            .filter(|clip| clip.volume_percent > 0 && seen.insert(clip.media_id))
-            .filter_map(|clip| project.media(clip.media_id))
-            .filter(|media| media.has_audio)
-            .collect()
-    }
-
     fn recognise(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.model else {
             return;
         };
         self.speech_video = self.session.read(cx).video_id();
         let session = self.session.read(cx);
-        let sources = self
-            .audible(self.speech_video, cx)
+        let sources = audible(session.project(), self.speech_video)
             .into_iter()
             .filter_map(|media| Some((media.media_id, session.media_file(media)?)))
             .collect();
         let project = self.session.read(cx).folder().to_owned();
         let language = LANGUAGES[self.language].0;
+        self.only_listens = self.tab == SPEECH_TAB;
         self.speech = Speech::Recognising(recognise(project, sources, model, language));
         self.poll(window, cx);
     }
@@ -363,6 +419,11 @@ impl CaptionsPanel {
     }
 
     fn finish(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+        if self.only_listens {
+            self.speech = Speech::Idle;
+            self.speech_tab.update(cx, |tab, cx| tab.reread(cx));
+            return;
+        }
         let captions = self.captions_of(&heard, cx);
         let project = self.session.read(cx).project();
         let has_captions = project
@@ -384,19 +445,200 @@ impl CaptionsPanel {
         self.speech = Speech::Idle;
         self.edited = None;
         self.session.update(cx, |session, cx| {
-            let old = session.project().video(video_id).into_iter();
-            let deleted =
-                old.flat_map(|video| &video.captions)
-                    .map(|caption| Operation::DeleteCaption {
-                        video_id,
-                        caption_id: caption.caption_id,
-                    });
-            let added = captions
-                .into_iter()
-                .map(|caption| Operation::AddCaption { video_id, caption });
-            let operations = deleted.chain(added).collect();
-            session.apply(Operation::Batch { operations }, window, cx);
+            let operation = replace_captions(session.project(), video_id, captions);
+            session.apply(operation, window, cx);
         });
+    }
+
+    fn import_subtitles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let video = session.read(cx).video();
+        let (video_id, rate, duration) = (video.video_id, video.frame_rate, video.duration());
+        cx.spawn_in(window, async move |panel, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title(tr("Import subtitles", "Импорт субтитров"))
+                .add_filter(
+                    tr("Subtitle files", "Файлы субтитров"),
+                    &["srt", "vtt", "ass"],
+                )
+                .pick_file()
+                .await
+            else {
+                return;
+            };
+            let path = file.path().to_owned();
+            let imported = cx
+                .background_spawn(async move {
+                    let extension = path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .ok_or(SubtitleError::Invalid)?
+                        .to_ascii_lowercase();
+                    let format = match extension.as_str() {
+                        "srt" => SubtitleFormat::Srt,
+                        "vtt" => SubtitleFormat::Vtt,
+                        "ass" => SubtitleFormat::Ass,
+                        _ => return Err(SubtitleError::Invalid),
+                    };
+                    if !path.is_file() {
+                        return Err(SubtitleError::Invalid);
+                    }
+                    let file = File::open(path).map_err(|_| SubtitleError::Invalid)?;
+                    read_subtitles(file, format, rate, duration)
+                })
+                .await;
+            let (captions, was_cut) = match imported {
+                Ok((captions, was_cut)) if !captions.is_empty() => (captions, was_cut),
+                result => {
+                    let message = match result {
+                        Ok((_, true)) => tr(
+                            "All subtitles are past the end of the video.",
+                            "Ни один субтитр не попадает в видео.",
+                        ),
+                        Ok((_, false)) => tr(
+                            "The file has no usable subtitles.",
+                            "В файле нет подходящих субтитров.",
+                        ),
+                        Err(SubtitleError::Encoding) => tr(
+                            "Save the subtitle file as UTF-8 and try again.",
+                            "Сохраните файл субтитров в UTF-8 и повторите импорт.",
+                        ),
+                        Err(SubtitleError::Invalid) => tr(
+                            "Choose a readable SRT or VTT file.",
+                            "Выберите исправный файл SRT или VTT.",
+                        ),
+                    };
+                    subtitle_notice(&session, message, cx);
+                    return;
+                }
+            };
+            let apply = move |panel: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                let video = panel.session.read(cx).video();
+                if (video.video_id, video.frame_rate, video.duration())
+                    != (video_id, rate, duration)
+                {
+                    subtitle_notice(
+                        &panel.session,
+                        tr(
+                            "The video changed. Try importing again.",
+                            "Видео изменилось. Повторите импорт.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                let first_caption_id = captions[0].caption_id;
+                panel.edited = None;
+                panel.session.update(cx, |session, cx| {
+                    let operation = replace_captions(session.project(), video_id, captions);
+                    session.apply(operation, window, cx);
+                });
+                if was_cut
+                    && panel
+                        .session
+                        .read(cx)
+                        .video()
+                        .captions
+                        .iter()
+                        .any(|caption| caption.caption_id == first_caption_id)
+                {
+                    subtitle_notice(
+                        &panel.session,
+                        tr(
+                            "Subtitles beyond the video were cut or skipped.",
+                            "Лишние субтитры обрезаны или пропущены.",
+                        ),
+                        cx,
+                    );
+                }
+            };
+            let _ = panel.update_in(cx, |panel, window, cx| {
+                if panel.session.read(cx).video().captions.is_empty() {
+                    apply(panel, window, cx);
+                    return;
+                }
+                let panel = cx.entity().downgrade();
+                let apply = Rc::new(Cell::new(Some(apply)));
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (panel, apply) = (panel.clone(), apply.clone());
+                    alert
+                        .centered()
+                        .confirm()
+                        .title(tr(
+                            "Replace the captions in this video?",
+                            "Заменить субтитры в этом видео?",
+                        ))
+                        .button_props(
+                            DialogButtonProps::default()
+                                .ok_text(tr("Replace", "Заменить"))
+                                .cancel_text(tr("Cancel", "Отмена")),
+                        )
+                        .on_ok(move |_, window, cx| {
+                            if let Some(apply) = apply.take() {
+                                let _ = panel.update(cx, |panel, cx| apply(panel, window, cx));
+                            }
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn export_subtitles(&self, is_vtt: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let current = session.read(cx);
+        let video = current.video();
+        let project_folder = current.folder().to_owned();
+        let (captions, rate) = (video.captions.clone(), video.frame_rate);
+        let (filter, extension, name) = if is_vtt {
+            (tr("VTT subtitles", "Субтитры VTT"), "vtt", "captions.vtt")
+        } else {
+            (tr("SRT subtitles", "Субтитры SRT"), "srt", "captions.srt")
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title(tr("Save subtitles", "Сохранить субтитры"))
+                .add_filter(filter, &[extension])
+                .set_file_name(name)
+                .save_file()
+                .await
+            else {
+                return;
+            };
+            let path = file.path().to_owned();
+            let result = cx
+                .background_spawn(async move {
+                    if path.starts_with(&project_folder) {
+                        let is_link =
+                            fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_symlink());
+                        let stays_in_project = path
+                            .parent()
+                            .and_then(|parent| parent.canonicalize().ok())
+                            .is_some_and(|parent| parent.starts_with(&project_folder));
+                        if is_link || !stays_in_project {
+                            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                        }
+                    }
+                    fs::write(path, write_subtitles(&captions, rate, is_vtt))
+                })
+                .await;
+            if let Err(error) = result {
+                let message = if error.kind() == io::ErrorKind::PermissionDenied {
+                    tr(
+                        "Cannot write subtitles. Check links and access",
+                        "Не удалось записать субтитры. Проверьте ссылки и права",
+                    )
+                } else {
+                    tr(
+                        "Could not save subtitles. Choose another folder.",
+                        "Субтитры не сохранены. Выберите другую папку.",
+                    )
+                };
+                subtitle_notice(&session, message, cx);
+            }
+        })
+        .detach();
     }
 
     fn speech_box(&self, has_phrases: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -499,6 +741,10 @@ impl CaptionsPanel {
             }
         };
 
+        let content = (0_usize..)
+            .zip(content)
+            .map(|(index, child)| revealed(("reveal-speech", index), &self.styles_scroll, child));
+
         div().mt(px(12.0)).children(content).into_any_element()
     }
 
@@ -510,10 +756,8 @@ impl CaptionsPanel {
                 .child(text)
                 .into_any_element()
         };
-        if self
-            .audible(self.session.read(cx).video_id(), cx)
-            .is_empty()
-        {
+        let session = self.session.read(cx);
+        if audible(session.project(), session.video_id()).is_empty() {
             return vec![muted(tr(
                 "Nothing in the video has sound to recognise",
                 "В видео нет звука, из которого можно сделать субтитры",
@@ -538,7 +782,11 @@ impl CaptionsPanel {
         ];
 
         if self.model.is_some() {
-            let label = tr("Captions from speech", "Субтитры из речи");
+            let label = if self.tab == SPEECH_TAB {
+                tr("Recognise speech", "Распознать речь")
+            } else {
+                tr("Captions from speech", "Субтитры из речи")
+            };
             let button = if has_phrases {
                 wide_button("recognise", label).child(label)
             } else {
@@ -640,16 +888,7 @@ impl CaptionsPanel {
         let count = video.captions.len();
 
         if index == 0 {
-            let style = video.caption_style;
-            let styles: Vec<AnyElement> = (0..STYLES.len())
-                .map(|index| self.style_tile(index, style, cx))
-                .collect();
-            return div()
-                .px(px(20.0))
-                .pt(px(16.0))
-                .pb(px(20.0))
-                .child(div().flex().gap(px(8.0)).children(styles))
-                .into_any_element();
+            return self.file_buttons(count > 0, cx);
         }
         if let Some(caption) = video.captions.get(index - 1) {
             let seconds = video.frame_rate.frames_to_micros(caption.start) / 1_000_000;
@@ -668,9 +907,6 @@ impl CaptionsPanel {
         div()
             .px(px(20.0))
             .pb(px(20.0))
-            .when(has_clips, |footer| {
-                footer.child(self.speech_box(count > 0, cx))
-            })
             .children(hint.map(|hint| div().mt(px(16.0)).text_color(theme::muted()).child(hint)))
             .child(
                 wide_button("add-phrase", tr("Add a phrase", "Добавить фразу"))
@@ -683,28 +919,130 @@ impl CaptionsPanel {
             .into_any_element()
     }
 
+    fn file_buttons(&self, has_phrases: bool, cx: &mut Context<Self>) -> AnyElement {
+        let button =
+            |id: &'static str, label: &'static str| raised_button(id, label).whitespace_nowrap();
+
+        div()
+            .flex()
+            .flex_wrap()
+            .px(px(20.0))
+            .pb(px(8.0))
+            .gap(px(8.0))
+            .child(
+                button("import-subtitles", tr("Import", "Импорт"))
+                    .aria_label(tr("Import subtitles", "Импорт субтитров"))
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.import_subtitles(window, cx);
+                    })),
+            )
+            .when(has_phrases, |row| {
+                row.child(
+                    button("export-srt", tr("Save SRT", "Сохранить SRT")).on_click(cx.listener(
+                        |panel, _, window, cx| panel.export_subtitles(false, window, cx),
+                    )),
+                )
+                .child(
+                    button("export-vtt", tr("Save VTT", "Сохранить VTT")).on_click(
+                        cx.listener(|panel, _, window, cx| {
+                            panel.export_subtitles(true, window, cx)
+                        }),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The words of the video, under the recognition controls while a source has none.
+    fn speech_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let is_missing = self.speech_tab.read(cx).needs_recognition();
+        let has_phrases = !self.session.read(cx).video().captions.is_empty();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(is_missing, |body| {
+                body.child(div().px(px(20.0)).child(self.speech_box(has_phrases, cx)))
+            })
+            .child(div().flex_1().min_h_0().child(self.speech_tab.clone()))
+            .into_any_element()
+    }
+
+    fn styles_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let video = self.session.read(cx).video();
+        let (style, key) = (video.caption_style, video.shown_key_look());
+        let has_clips = !video.clips.is_empty();
+        let has_phrases = !video.captions.is_empty();
+        let styles: Vec<AnyElement> = offered_styles(style)
+            .enumerate()
+            .map(|(index, offered)| {
+                // The chosen tile shows the key words as the video does.
+                let key = if offered.0 == style {
+                    key.clone()
+                } else {
+                    offered.0.key_look()
+                };
+                let tile = self.style_tile(index, offered, offered.0 == style, &key, cx);
+                revealed(("reveal-caption-style", index), &self.styles_scroll, tile)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("caption-styles")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.styles_scroll)
+            .px(px(20.0))
+            .pb(px(20.0))
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(STYLE_COLUMNS)
+                    .gap(px(8.0))
+                    .children(styles),
+            )
+            .when(has_clips, |tab| tab.child(self.speech_box(has_phrases, cx)))
+            .into_any_element()
+    }
+
     fn style_tile(
         &self,
         index: usize,
-        current: CaptionStyle,
+        (style, name): (CaptionStyle, Label),
+        is_current: bool,
+        key: &TextLook,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (style, name) = STYLES[index];
-        let is_current = style == current;
-
-        plain_button(("caption-style", index), name.text())
-            .aria_selected(is_current)
-            .w(px(59.0))
-            .h(px(56.0))
+        let color = if is_current {
+            theme::text()
+        } else {
+            theme::muted()
+        };
+        let sample = div()
+            .h(px(STYLE_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
             .justify_center()
+            .overflow_hidden()
+            .rounded(px(8.0))
             .bg(theme::raised())
-            .hover(|tile| tile.bg(theme::track()))
             .border_2()
             .border_color(if is_current {
                 theme::white()
             } else {
                 gpui::transparent_black()
             })
+            .child(style_sample(style, key));
+
+        plain_button(("caption-style", index), name.text())
+            .aria_selected(is_current)
+            .flex_col()
+            .items_start()
+            .gap(px(4.0))
+            .hover(|tile| tile.opacity(0.9))
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {
                     let operation = Operation::SetCaptionStyle {
@@ -716,7 +1054,13 @@ impl CaptionsPanel {
                     session.select_captions(CaptionSelection::Track, cx);
                 });
             }))
-            .child(style_sample(style))
+            .child(sample)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(color)
+                    .child(name.text()),
+            )
             .into_any_element()
     }
 
@@ -731,7 +1075,6 @@ impl CaptionsPanel {
         let caption_id = caption.caption_id;
         let is_current = self.current == Some(caption_id);
         let is_edited = self.edited == Some(caption_id);
-        let edited = caption.clone();
 
         let (focus, _) = self.focus.entry(caption_id).or_insert_with(|| {
             let focus = cx.focus_handle().tab_index(0).tab_stop(true);
@@ -765,15 +1108,21 @@ impl CaptionsPanel {
         if is_edited {
             return row
                 .child(
-                    Textarea::new(&self.words)
-                        .aria_label(tr("Phrase text", "Слова фразы"))
-                        .appearance(false)
-                        .with_size(Size::XSmall)
+                    div()
+                        .relative()
                         .flex_1()
-                        .p_0()
+                        .min_w_0()
                         .mx(px(-4.0))
-                        .text_size(px(15.0))
-                        .line_height(px(20.0)),
+                        .child(
+                            Textarea::new(&self.words)
+                                .aria_label(tr("Phrase text", "Слова фразы"))
+                                .appearance(false)
+                                .with_size(Size::XSmall)
+                                .p_0()
+                                .text_size(px(15.0))
+                                .line_height(px(20.0)),
+                        )
+                        .child(field_ring(&self.words, 4.0)),
                 )
                 .child(
                     icon_button(
@@ -791,79 +1140,144 @@ impl CaptionsPanel {
                 .into_any_element();
         }
 
-        row.on_click(cx.listener(move |panel, _, window, cx| panel.edit(&edited, window, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(15.0))
-                    .line_height(px(20.0))
-                    .child(caption.text.clone()),
-            )
-            .into_any_element()
+        row.on_click(cx.listener(move |panel, _, window, cx| {
+            panel.edit(caption_id, window, cx);
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(15.0))
+                .line_height(px(20.0))
+                .child(caption.text.clone()),
+        )
+        .into_any_element()
     }
 }
 
-fn style_sample(style: CaptionStyle) -> Div {
-    let word = div()
-        .text_size(px(15.0))
-        .line_height(px(20.0))
+/// Two words as each style shows them.
+fn style_sample(style: CaptionStyle, key: &TextLook) -> Div {
+    let line = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .whitespace_nowrap()
+        .text_size(px(SAMPLE_TEXT))
+        .line_height(px(22.0))
         .font_weight(FontWeight::SEMIBOLD);
+    let (first, second) = (tr("Pour", "Льём"), tr("milk", "молоко"));
+    let marked = || {
+        let base = style.base_look().size.unwrap_or_default().max(1);
+        div()
+            .when_some(key.background, |word, background| {
+                word.px(px(4.0)).rounded(px(4.0)).bg(rgb(background.color))
+            })
+            .when_some(key.color, |word, color| word.text_color(rgb(color)))
+            .when_some(key.size, |word, size| {
+                word.text_size(px(SAMPLE_TEXT * size as f32 / base as f32))
+            })
+            .child(second)
+    };
+    let both = format!("{first} {second}");
 
     match style {
-        CaptionStyle::Plain => word.child(tr("Coffee", "Кофе")),
-        CaptionStyle::Outline => word
-            .relative()
-            .children(
-                [
-                    (-1.5, 0.0),
-                    (1.5, 0.0),
-                    (0.0, -1.5),
-                    (0.0, 1.5),
-                    (-1.0, -1.0),
-                    (1.0, 1.0),
-                    (-1.0, 1.0),
-                    (1.0, -1.0),
-                ]
-                .map(|(left, top)| {
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .whitespace_nowrap()
-                        .text_color(theme::black())
-                        .child(tr("Coffee", "Кофе"))
-                }),
-            )
-            .child(div().relative().child(tr("Coffee", "Кофе"))),
-        CaptionStyle::Plate => word
-            .px(px(4.0))
-            .rounded(px(4.0))
-            .bg(theme::white())
-            .text_color(theme::black())
-            .child(tr("Coffee", "Кофе")),
-        CaptionStyle::CurrentWord => word
-            .flex()
-            .child(tr("Cof", "Ко"))
-            .child(div().text_color(rgb(0x8E8E93)).child(tr("fee", "фе"))),
+        CaptionStyle::Plain => line.font_weight(FontWeight::NORMAL).child(both),
+        CaptionStyle::Outline => {
+            // GPUI has no text outline: black copies around the words.
+            let around = [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)].map(|(left, top)| {
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .text_color(theme::black())
+                    .child(both.clone())
+            });
+            line.relative()
+                .children(around)
+                .child(div().relative().child(both))
+        }
+        CaptionStyle::Plate => line.child(
+            div()
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .bg(theme::white())
+                .text_color(theme::black())
+                .child(both),
+        ),
+        CaptionStyle::Marker | CaptionStyle::Accent => line.child(first).child(marked()),
+        CaptionStyle::CurrentWord => line
+            .child(first)
+            .child(div().text_color(rgb(0x8E8E93)).child(second)),
+        CaptionStyle::OneWord => line.text_size(px(19.0)).child(second),
+        CaptionStyle::Typewriter => line
+            .font_family("JetBrains Mono")
+            .text_size(px(13.0))
+            .gap(px(2.0))
+            .child(tr("Pour mi", "Льём мол"))
+            .child(div().w(px(2.0)).h(px(15.0)).bg(theme::white())),
+        CaptionStyle::Handwriting => line.font_family("Caveat").text_size(px(20.0)).child(both),
     }
+}
+
+fn subtitle_notice(session: &Entity<Session>, message: &str, cx: &mut impl AppContext) {
+    session.update(cx, |session, cx| {
+        session.message = Some(message.to_owned());
+        cx.notify();
+    });
 }
 
 impl Render for CaptionsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.current = self.phrase_on_screen(cx);
         self.sync_list(cx);
-        let rows = list(
-            self.list.clone(),
-            cx.processor(|panel, index, window, cx| panel.row(index, window, cx)),
-        )
-        .size_full();
+        let panel = cx.weak_entity();
+        let tabs = Segmented::new(
+            "captions-tabs",
+            [
+                tr("Style", "Стиль"),
+                tr("Text", "Текст"),
+                tr("Speech", "Речь"),
+            ],
+            self.tab,
+            move |tab, _, cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.tab = tab;
+                    panel
+                        .speech_tab
+                        .update(cx, |speech, cx| speech.set_open(tab == SPEECH_TAB, cx));
+                    cx.notify();
+                });
+            },
+        );
+        let body = match self.tab {
+            TEXT_TAB => {
+                let rows = list(
+                    self.list.clone(),
+                    cx.processor(|panel, index, window, cx| panel.row(index, window, cx)),
+                )
+                .size_full();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(rows)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(Scrollbar::vertical(&self.list).mode(ScrollbarMode::Always)),
+                    )
+                    .into_any_element()
+            }
+            SPEECH_TAB => self.speech_body(cx),
+            _ => self.styles_tab(cx),
+        };
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(panel_header(tr("Captions", "Субтитры"), &self.session))
-            .child(div().flex_1().min_h_0().child(rows))
+            .child(div().px(px(20.0)).pt(px(12.0)).pb(px(12.0)).child(tabs))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }

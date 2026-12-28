@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video};
@@ -7,6 +8,8 @@ const HOLD_MICROS: i64 = 300_000;
 /// Two lines of the usual caption size.
 const MAX_CAPTION_CHARS: usize = 40;
 const MAX_LINES: usize = 2;
+const LONG_WORD_LETTERS: usize = 7;
+const SHORT_PHRASE_WORDS: usize = 4;
 
 /// A word heard in a source, with times in microseconds of that source.
 #[derive(Clone, Debug)]
@@ -25,6 +28,117 @@ struct Heard<'a> {
     text: &'a str,
 }
 
+impl Caption {
+    /// The words with their times; in a phrase written by hand each one takes time by its length.
+    pub fn timed_words(&self) -> Vec<CaptionWord> {
+        if !self.words.is_empty() {
+            return self.words.clone();
+        }
+        let whole = CaptionWord {
+            start: 0,
+            duration: self.duration,
+            text: String::new(),
+            is_key: false,
+        };
+        let texts: Vec<&str> = self.text.split_whitespace().collect();
+        let mut words = Vec::with_capacity(texts.len());
+        shared(&[whole], &texts, &mut words);
+
+        words
+    }
+
+    /// The numbers of the key words, counted as the words of `text` are.
+    pub fn key_words(&self) -> Vec<usize> {
+        let words = self.words.iter().enumerate();
+
+        words
+            .filter(|(_, word)| word.is_key)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The phrase with other words: the ones that stay keep their times and marks.
+    pub fn with_text(&self, text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            words: retimed_words(&self.words, text),
+            ..self.clone()
+        }
+    }
+
+    pub fn with_key_words(&self, keys: &[usize]) -> Self {
+        let mut words = self.timed_words();
+        for (index, word) in words.iter_mut().enumerate() {
+            word.is_key = keys.contains(&index);
+        }
+
+        Self {
+            words,
+            ..self.clone()
+        }
+    }
+}
+
+/// The captions whose key words change when a plain rule picks them: numbers, names inside a
+/// sentence and long words said once; one in a short phrase, two in a longer one.
+pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
+    let bare = |word: &str| {
+        word.trim_matches(|letter: char| !letter.is_alphanumeric())
+            .to_owned()
+    };
+    let mut uses: HashMap<String, u32> = HashMap::new();
+    for word in captions
+        .iter()
+        .flat_map(|caption| caption.text.split_whitespace())
+    {
+        *uses.entry(bare(word).to_lowercase()).or_default() += 1;
+    }
+
+    captions
+        .iter()
+        .filter_map(|caption| {
+            let words: Vec<&str> = caption.text.split_whitespace().collect();
+            let mut ranked: Vec<(u8, usize, Reverse<usize>)> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(index, word)| {
+                    let word = bare(word);
+                    let letters = word.chars().count();
+                    let is_name = index > 0
+                        && letters > 1
+                        && word.starts_with(char::is_uppercase)
+                        && !words[index - 1].ends_with(['.', '!', '?', '…']);
+                    let rank = if word.contains(char::is_numeric) {
+                        3
+                    } else if is_name {
+                        2
+                    } else if letters >= LONG_WORD_LETTERS && uses[&word.to_lowercase()] == 1 {
+                        1
+                    } else {
+                        return None;
+                    };
+
+                    Some((rank, letters, Reverse(index)))
+                })
+                .collect();
+            ranked.sort_unstable_by(|first, second| second.cmp(first));
+            let count = if words.len() > SHORT_PHRASE_WORDS {
+                2
+            } else {
+                1
+            };
+            let mut keys: Vec<usize> = ranked
+                .into_iter()
+                .take(count)
+                .map(|(_, _, Reverse(index))| index)
+                .collect();
+            keys.sort_unstable();
+
+            (keys != caption.key_words()).then(|| caption.with_key_words(&keys))
+        })
+        .collect()
+}
+
 /// Captions for what the clips of the video play, in the order of the timeline.
 pub fn captions_from_speech(
     project: &Project,
@@ -39,7 +153,7 @@ pub fn captions_from_speech(
         let (Some(spoken), Some(media)) = (speech.get(&clip.media_id), media) else {
             continue;
         };
-        if clip.volume_percent == 0 {
+        if !media.has_audio || !video.is_clip_audible(clip) {
             continue;
         }
 
@@ -109,6 +223,7 @@ fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
                 .collect::<Vec<_>>()
                 .join(" "),
             look: None,
+            style: None,
             words: group
                 .iter()
                 .map(|word| CaptionWord {

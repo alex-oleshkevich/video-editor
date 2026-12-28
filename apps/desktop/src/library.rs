@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::MediaKind;
-use editor_library::{Filter, Item, Library, LibraryError, LibraryId, Origin};
+use editor_library::{Filter, Item, Library, LibraryError, LibraryId, Origin, source_host};
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyboardButton, ListAlignment, ListState, ObjectFit,
@@ -16,8 +16,8 @@ use crate::editor::{DragGhost, DraggedFile};
 use crate::files;
 use crate::language::tr;
 use crate::parts::{
-    TILE_HEIGHT, TILE_WIDTH, button, clock_text, icon, length_badge, plain_button, primary_button,
-    quiet_button,
+    TILE_HEIGHT, TILE_WIDTH, button, clock_text, field_ring, icon, length_badge, plain_button,
+    primary_button, quiet_button,
 };
 use crate::playback::Listening;
 use crate::session::{Session, refused_text};
@@ -233,6 +233,7 @@ impl LibraryView {
         let project = self.session.read(cx).project().clone();
         let name = entry.item.name.clone();
         let is_meme = entry.item.is_meme;
+        let is_generated = matches!(entry.item.origin, Origin::Created { .. });
         self.is_inserting = true;
         cx.notify();
 
@@ -240,7 +241,8 @@ impl LibraryView {
             let copied = name.clone();
             let imported = cx
                 .background_spawn(async move {
-                    let taken = files::take_from_library(&folder, &project, &path, copied);
+                    let taken =
+                        files::take_from_library(&folder, &project, &path, copied, is_generated);
                     taken.map(|(media, _)| media)
                 })
                 .await;
@@ -288,7 +290,7 @@ impl LibraryView {
                             .file_stem()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        if files::save_to_library(&path, name.clone(), is_meme).is_err() {
+                        if files::save_to_library(&path, name.clone(), is_meme, false).is_err() {
                             refused.push(name);
                         }
                     }
@@ -452,6 +454,7 @@ impl LibraryView {
             Some(DraggedFile {
                 path: entry.path.clone()?,
                 name: entry.item.name.clone(),
+                is_generated: matches!(entry.item.origin, Origin::Created { .. }),
             })
         });
 
@@ -686,6 +689,7 @@ impl LibraryView {
         input_box()
             .child(icon("search", px(16.0), theme::muted()))
             .child(Input::new(&self.search).appearance(false).px_0())
+            .child(field_ring(&self.search, 12.0))
     }
 
     fn filters(&self, cx: &mut Context<Self>) -> Div {
@@ -831,10 +835,18 @@ impl LibraryView {
                     }),
                 );
 
+                let description = (!item.description.is_empty()).then(|| {
+                    div()
+                        .line_clamp(3)
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .child(item.description.clone())
+                });
+
                 footer
+                    .children(description)
                     .child(
                         div()
-                            .truncate()
                             .text_size(px(12.0))
                             .line_height(px(16.0))
                             .text_color(theme::muted())
@@ -856,9 +868,15 @@ impl LibraryView {
                     .on_click(cx.listener(|view, _, _, cx| view.save_changes(cx)));
 
                 footer
-                    .child(input_box().child(Input::new(&self.name).appearance(false).px_0()))
                     .child(
-                        input_box().child(Input::new(&self.description).appearance(false).px_0()),
+                        input_box()
+                            .child(Input::new(&self.name).appearance(false).px_0())
+                            .child(field_ring(&self.name, 12.0)),
+                    )
+                    .child(
+                        input_box()
+                            .child(Input::new(&self.description).appearance(false).px_0())
+                            .child(field_ring(&self.description, 12.0)),
                     )
                     .child(save)
                     .child(self.cancel(cx))
@@ -946,6 +964,7 @@ fn input_box() -> Div {
         .gap(px(8.0))
         .rounded(px(12.0))
         .bg(theme::raised())
+        .relative()
 }
 
 fn note(text: &'static str) -> Div {
@@ -966,6 +985,9 @@ fn model_page(origin: &Origin) -> Option<impl IntoElement + use<>> {
     let Origin::Created { model, .. } = origin else {
         return None;
     };
+    if model.is_empty() {
+        return None;
+    }
     let address = format!("https://openrouter.ai/{model}");
     let label = tr("Model page and terms", "Страница модели и условия");
 
@@ -977,7 +999,12 @@ fn model_page(origin: &Origin) -> Option<impl IntoElement + use<>> {
 
 fn source_text(origin: &Origin) -> String {
     match origin {
-        Origin::Own => tr("Your file", "Свой файл").into(),
+        Origin::Own => tr(
+            "Your file. The rights are yours to check",
+            "Свой файл. Права проверяете вы",
+        )
+        .into(),
+        Origin::Created { model, .. } if model.is_empty() => tr("Made by AI", "Создано ИИ").into(),
         Origin::Created {
             model,
             cost_micro_dollars,
@@ -987,17 +1014,21 @@ fn source_text(origin: &Origin) -> String {
             format!("{model}, ${}.{:02}", cents / 100, cents % 100)
         }
         Origin::Found {
-            author, license, ..
+            source_url,
+            author,
+            license,
         } => {
-            let known: Vec<&str> = [author.as_str(), license.as_str()]
+            let rights = if license.is_empty() {
+                tr("rights unknown", "права неизвестны")
+            } else {
+                license
+            };
+            let site = source_host(source_url).unwrap_or(tr("Found online", "Из сети"));
+            [site, author, rights]
                 .into_iter()
                 .filter(|part| !part.is_empty())
-                .collect();
-            if known.is_empty() {
-                tr("Found online, rights unknown", "Из сети, права неизвестны").into()
-            } else {
-                known.join(", ")
-            }
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     }
 }

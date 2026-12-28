@@ -14,10 +14,31 @@ set positional-arguments
 install-skills *args:
     uvx --from apm-cli==0.40.2 apm install {{args}}
 
+[group("setup")]
+[doc("Build the Linux FFmpeg libraries and their dependencies")]
+ffmpeg-linux directory:
+    bash scripts/ffmpeg-linux.sh "$1"
+
+[group("setup")]
+[doc("Build the Linux desktop archive with its FFmpeg libraries")]
+package-linux directory:
+    bash scripts/package-linux-container.sh "$1"
+
+package-linux-in-container directory:
+    bash scripts/package-linux.sh "$1"
+
+build-linux-release:
+    cargo rustc --locked --release -p editor-desktop --bin video-editor -- -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib'
+
 [group("dev")]
 [doc("Run the desktop app: just run, or just run path/to/project")]
 run *args:
     cargo run --profile live -p editor-desktop -- "$@"
+
+[group("dev")]
+[doc("Build the desktop app without starting it: just build, or just build dev")]
+build profile="live":
+    cargo build --profile "$1" -p editor-desktop
 
 [group("check")]
 [doc("Format the code")]
@@ -47,3 +68,18 @@ fmt-check:
 [group("check")]
 [doc("What CI runs: formatting, lints and tests")]
 verify: fmt-check lint test
+
+[group("android")]
+[doc("Install the NDK, CMake, the Rust targets and cargo-ndk")]
+android-setup:
+    bash scripts/android-setup.sh
+
+[group("android")]
+[doc("Build the native library for both Android targets")]
+android-native *args:
+    bash scripts/android-native.sh "$@"
+
+[group("android")]
+[doc("Build the debug APK; extra arguments go to Gradle")]
+android-build *args:
+    bash scripts/android-build.sh "$@"

@@ -1,7 +1,7 @@
 //! A plan the person agrees to before a big edit.
 
 use anyhow::{Result, ensure};
-use editor_core::MediaId;
+use editor_core::{MediaId, VideoId};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -44,7 +44,7 @@ impl ProposePlan {
             self.steps
                 .iter()
                 .all(|step| (1..=MAX_STEP_CHARS).contains(&step.text.chars().count())),
-            "a step is a short line of text"
+            "Give each step 1 to {MAX_STEP_CHARS} characters"
         );
         ensure!(
             self.estimated_cost.unwrap_or(0) <= MAX_STATED_CENTS,
@@ -60,6 +60,72 @@ impl ProposePlan {
 pub struct Changes {
     pub length_at_start: i64,
     pub clips_added: u32,
+}
+
+/// The switch "advice only", and the yeses of the person that let changes through it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Advice {
+    is_on: bool,
+    turned_on: u64,
+}
+
+/// Holds until the switch is turned on after it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Yes(u64);
+
+impl Advice {
+    pub const fn new() -> Self {
+        Self {
+            is_on: false,
+            turned_on: 0,
+        }
+    }
+
+    pub fn set(&mut self, is_on: bool) {
+        if is_on && !self.is_on {
+            self.turned_on += 1;
+        }
+        self.is_on = is_on;
+    }
+
+    /// The person pressed a button that asks for a change.
+    pub fn yes(self) -> Yes {
+        Yes(self.turned_on)
+    }
+
+    pub fn refuses(self, yes: Option<Yes>) -> bool {
+        self.is_on && yes != Some(self.yes())
+    }
+}
+
+/// The counts of each video for one message: looking at another video starts none of them again.
+#[derive(Clone, Debug, Default)]
+pub struct ChangesByVideo(Vec<(VideoId, Changes)>);
+
+impl ChangesByVideo {
+    /// `videos` with their length before the agent touched them.
+    pub fn new(videos: impl IntoIterator<Item = (VideoId, i64)>) -> Self {
+        let start = |(video_id, length_at_start)| {
+            let changes = Changes {
+                length_at_start,
+                clips_added: 0,
+            };
+            (video_id, changes)
+        };
+
+        Self(videos.into_iter().map(start).collect())
+    }
+
+    pub fn of(&self, video_id: VideoId) -> Changes {
+        let counted = self.0.iter().find(|(counted, _)| *counted == video_id);
+        counted.map_or_else(Changes::default, |(_, changes)| *changes)
+    }
+
+    pub fn add_clips(&mut self, video_id: VideoId, count: u32) {
+        if let Some((_, changes)) = self.0.iter_mut().find(|(counted, _)| *counted == video_id) {
+            changes.clips_added = changes.clips_added.saturating_add(count);
+        }
+    }
 }
 
 impl Changes {

@@ -97,6 +97,8 @@ fn main() -> Result<()> {
         Ok(fs::write(folder.join(format!("{name}.ppm")), ppm)?)
     };
     let scene = |frame, color| FrameScene {
+        effect_layers: Vec::new(),
+        progress_bar: None,
         picture: Some(Picture {
             frame,
             color,
@@ -133,7 +135,11 @@ fn main() -> Result<()> {
             look: Default::default(),
             progress_percent,
             words_said: None,
+            word_percent: 0,
+            keys: Vec::new(),
+            key_look: Default::default(),
             words_per_line: None,
+            center_y: None,
         });
         save(name, shown)?;
     }
@@ -179,7 +185,11 @@ fn main() -> Result<()> {
             look: Default::default(),
             progress_percent,
             words_said: None,
+            word_percent: 0,
+            keys: Vec::new(),
+            key_look: Default::default(),
             words_per_line: None,
+            center_y: None,
         });
         save(&format!("long-caption-{progress_percent}"), shown)?;
 
@@ -190,7 +200,11 @@ fn main() -> Result<()> {
             look: Default::default(),
             progress_percent,
             words_said: None,
+            word_percent: 0,
+            keys: Vec::new(),
+            key_look: Default::default(),
             words_per_line: None,
+            center_y: None,
         });
         save(&format!("long-plate-{progress_percent}"), shown)?;
     }
@@ -229,7 +243,11 @@ fn main() -> Result<()> {
         look: Default::default(),
         progress_percent: 0,
         words_said: None,
+        word_percent: 0,
+        keys: Vec::new(),
+        key_look: Default::default(),
         words_per_line: None,
+        center_y: None,
     };
     let mut shown = scene(&photo, neutral);
     shown.caption = Some(caption);

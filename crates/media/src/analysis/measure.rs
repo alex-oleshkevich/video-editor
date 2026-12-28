@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context as _, Result};
 use ebur128::{EbuR128, Mode};
-use editor_core::{PixelLayout, TimeBase, VideoFrame};
+use editor_core::{PixelLayout, TimeBase, Transfer, VideoFrame, apple_log_to_srgb};
 use serde::{Deserialize, Serialize};
 
 use super::beats::{Beats, Onsets};
@@ -94,9 +94,19 @@ impl Sample {
                 (f32::from(value) - offset) * 255.0 / range
             }
         };
-        let luma_at = |x: usize, y: usize| {
+        // Log pictures are measured as they are shown, so nobody repairs the grey twice.
+        let is_log = picture.color.transfer == Transfer::AppleLog;
+        let shown = |rgb: [f32; 3]| {
+            if is_log {
+                apple_log_to_srgb(rgb.map(|code| code / 255.0)).map(|value| value * 255.0)
+            } else {
+                rgb
+            }
+        };
+        let coded_luma_at = |x: usize, y: usize| {
             full(picture.luma[y * luma_row + x * size + high], 16.0, 219.0).clamp(0.0, 255.0)
         };
+        let luma_at = |x: usize, y: usize| shown([coded_luma_at(x, y); 3])[0];
 
         let mut grid = vec![0.0; GRID_WIDTH * GRID_HEIGHT];
         let mut detail = 0.0;
@@ -137,8 +147,11 @@ impl Sample {
             for cell_x in 0..cells_wide {
                 let mut luma = 0.0;
                 for y in 0..CELL {
-                    let start = (cell_y * CELL + y) * GRID_WIDTH + cell_x * CELL;
-                    luma += grid[start..start + CELL].iter().sum::<f32>();
+                    for x in 0..CELL {
+                        let column = (cell_x * CELL + x) * width / GRID_WIDTH;
+                        let row = (cell_y * CELL + y) * height / GRID_HEIGHT;
+                        luma += coded_luma_at(column, row);
+                    }
                 }
                 luma /= (CELL * CELL) as f32;
 
@@ -154,7 +167,8 @@ impl Sample {
                     luma - 0.187 * u - 0.468 * v,
                     luma + 1.856 * u,
                 ]
-                .map(|channel| channel.clamp(0.0, 255.0) as u8);
+                .map(|channel| channel.clamp(0.0, 255.0));
+                let rgb = shown(rgb).map(|channel| channel as u8);
                 warmth += f32::from(rgb[0]) - f32::from(rgb[2]);
                 colors.push(rgb);
             }
@@ -301,7 +315,7 @@ pub(super) fn listen(
     path: &Path,
     time_base: TimeBase,
     scenes: &mut Vec<Scene>,
-    speech: Option<&SpeechOptions>,
+    speech: Option<&SpeechOptions<'_>>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(i64),
 ) -> Result<Heard> {
@@ -317,7 +331,7 @@ pub(super) fn listen(
     let mut meter = Meter::new()?;
     let mut scene = 0;
 
-    if let Some(mut reader) = AudioReader::open(path, 100)? {
+    if let Some(mut reader) = AudioReader::open(path)? {
         while levels.len() < MAX_BLOCKS {
             check_cancel(cancel)?;
             let count = reader.read(&mut block)?;

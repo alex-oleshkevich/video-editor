@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, ensure};
-use editor_core::{Clip, ClipId, FrameRate, MediaId, MusicId, Operation, Project, Video, VideoId};
+use editor_core::{
+    Clip, ClipId, FrameRate, MediaId, MusicClip, MusicId, Operation, Project, TimeBase, Video,
+    VideoId,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -13,6 +16,17 @@ const MAX_WORD_IDS: usize = 500;
 const WORD_ID_CHARS: usize = 6;
 const MAX_CLIP_IDS: usize = 500;
 const MIN_BEAT_CLIP_MICROS: i64 = 500_000;
+const MIN_PIECE_MICROS: i64 = 500_000;
+/// Shorter video between two joins jumps: a pause beside it stays.
+const MIN_BETWEEN_JOINS_MICROS: i64 = 1_000_000;
+/// The length of one level of `sounded`.
+const LEVEL_MICROS: i64 = 10_000;
+/// How far past its recognised time a quiet place is looked for.
+const REACH_MICROS: i64 = 300_000;
+/// Where nothing is quiet, a word grows at most this far: a little more stays, not less.
+const NUDGE_MICROS: i64 = 100_000;
+/// Without a quiet place, levels this close to the lowest one are as good as it.
+const NEAR_LOWEST_DB: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 pub struct CutSilence {
@@ -64,6 +78,7 @@ impl CutRequest {
 }
 
 /// The speech of one source file, in microseconds of it.
+#[derive(Clone)]
 pub struct Heard {
     pub words: Vec<(i64, i64)>,
     /// Quiet stretches that hold no whole word, already shorter by the margin at both ends.
@@ -78,11 +93,65 @@ pub fn word_id(media_id: MediaId, index: usize) -> String {
     format!("{}-{index}", &media[media.len() - WORD_ID_CHARS..])
 }
 
+/// Each word grown to where its sound goes quiet, so that a cut beside it keeps all of it.
+/// `levels` holds the sound in dB, one for each 10 ms, and `quiet_db` is quiet for this sound.
+/// A word grows no further than the middle of the word next to it, and never shrinks.
+pub fn sounded(words: &[(i64, i64)], levels: &[f32], quiet_db: f32) -> Vec<(i64, i64)> {
+    let level = |micros: i64| levels.get(usize::try_from(micros / LEVEL_MICROS).ok()?);
+    // `times` go away from the word. The first quiet one wins, else the furthest of the lowest ones
+    // near the word.
+    let settle = |times: Vec<i64>| {
+        let heard = |&at: &i64| Some((at, *level(at)?));
+        let near = &times[..times.len().min((NUDGE_MICROS / LEVEL_MICROS) as usize + 1)];
+        let lowest = near
+            .iter()
+            .filter_map(heard)
+            .map(|(_, level)| level)
+            .min_by(f32::total_cmp)?;
+        let quiet = times
+            .iter()
+            .filter_map(heard)
+            .find(|&(_, level)| level < quiet_db);
+        let furthest = near
+            .iter()
+            .filter_map(heard)
+            .rfind(|&(_, level)| level <= lowest + NEAR_LOWEST_DB);
+
+        quiet.or(furthest).map(|(at, _)| at)
+    };
+    let steps = |reach: i64| {
+        (0..=reach.clamp(0, REACH_MICROS) / LEVEL_MICROS).map(|step| step * LEVEL_MICROS)
+    };
+
+    words
+        .iter()
+        .enumerate()
+        .map(|(index, &(start, end))| {
+            let before = index.checked_sub(1).map(|before| words[before]);
+            let reach_back = before.map_or(REACH_MICROS, |(from, to)| {
+                start - to.min(start) + (to - from) / 2
+            });
+            let reach_on = words.get(index + 1).map_or(REACH_MICROS, |&(from, to)| {
+                from.max(end) - end + (to - from) / 2
+            });
+            let first = settle(
+                steps(reach_back)
+                    .map(|step| (start - step).max(0))
+                    .collect(),
+            );
+            let last = settle(steps(reach_on).map(|step| end + step).collect());
+
+            (first.unwrap_or(start), last.unwrap_or(end))
+        })
+        .collect()
+}
+
 /// `heard` holds the media of the video that have a transcript.
 pub fn silence_cut(
     project: &Project,
     video_id: VideoId,
     heard: &HashMap<MediaId, Heard>,
+    margin_micros: i64,
 ) -> Result<(Operation, Option<String>)> {
     let video = project.video(video_id).context("the video is gone")?;
     let mut ranges = Vec::new();
@@ -104,7 +173,7 @@ pub fn silence_cut(
 
         let source = Source::of(project, clip, video.frame_rate)?;
         for &pause in &said.pauses {
-            for (from, to) in without_words(pause, &said.words) {
+            for (from, to) in without_words(pause, &said.words, margin_micros) {
                 if let Some((start, end)) = source.frames(from, to) {
                     ranges.push((placed.start + start, placed.start + end));
                 }
@@ -112,7 +181,7 @@ pub fn silence_cut(
         }
     }
     // The video needs no pause before its first word or after its last: no sliver stays.
-    let margin = video.frame_rate.micros_to_frames(CUT_MARGIN_MICROS) + 1;
+    let margin = video.frame_rate.micros_to_frames(margin_micros) + 1;
     for (start, end) in &mut ranges {
         if *start <= margin {
             *start = 0;
@@ -124,9 +193,10 @@ pub fn silence_cut(
 
     ensure!(
         has_transcript,
-        "there is no transcript of these clips. The person can make one: Captions, \
-         then captions from speech"
+        "there is no transcript of these clips. Call get_transcript for the speech sources, \
+         then try again"
     );
+    let ranges = without_jumps(project, video, heard, ranges, &[])?;
     ensure!(!ranges.is_empty(), "there is no pause that long to cut");
 
     let note = (skipped > 0)
@@ -135,10 +205,10 @@ pub fn silence_cut(
 }
 
 /// The pause less each word it still touches, with the margin around the word.
-fn without_words(pause: (i64, i64), words: &[(i64, i64)]) -> Vec<(i64, i64)> {
+fn without_words(pause: (i64, i64), words: &[(i64, i64)], margin: i64) -> Vec<(i64, i64)> {
     let mut parts = vec![pause];
     for &(start, end) in words {
-        let (start, end) = (start - CUT_MARGIN_MICROS, end + CUT_MARGIN_MICROS);
+        let (start, end) = (start - margin, end + margin);
         parts = parts
             .into_iter()
             .flat_map(|(from, to)| [(from, to.min(start)), (from.max(end), to)])
@@ -198,6 +268,7 @@ pub fn word_cut(
         !ranges.is_empty(),
         "these words are not in the video any more"
     );
+    let ranges = without_scraps(project, video, heard, ranges)?;
     Ok((cut(video, ranges)?, None))
 }
 
@@ -284,6 +355,30 @@ pub fn beat_cut(
     Ok((cut(video, ranges)?, note))
 }
 
+/// The beats of the music that fall on the clip, in frames from its start.
+pub fn shake_times(
+    video: &Video,
+    clip_id: ClipId,
+    music: &MusicClip,
+    time_base: TimeBase,
+    beats: &[i64],
+) -> Vec<i64> {
+    let Some(placed) = video.placed_clip(clip_id) else {
+        return Vec::new();
+    };
+    let first = time_base.ticks_to_micros(music.source_start);
+    let heard = music.start..music.start + music.duration;
+
+    beats
+        .iter()
+        .filter(|&&beat| beat >= first)
+        .map(|&beat| music.start + video.frame_rate.nearest_frame(beat - first))
+        .filter(|frame| heard.contains(frame))
+        .map(|frame| frame - placed.start)
+        .filter(|at| (0..placed.clip.duration).contains(at))
+        .collect()
+}
+
 /// The words of a run and the pauses at its sides, less the margin next to each neighbour.
 fn around(said: &Heard, first: usize, last: usize) -> (i64, i64) {
     let before = first.checked_sub(1).map_or(0, |index| said.words[index].1);
@@ -300,7 +395,114 @@ fn around(said: &Heard, first: usize, last: usize) -> (i64, i64) {
     )
 }
 
-fn cut(video: &Video, ranges: Vec<(i64, i64)>) -> Result<Operation> {
+/// Everything to cut out of `pauses` and `others`, sorted and joined. Pauses that would leave less
+/// than a second between two joins stay in, the shorter side first, so that no piece jumps. No
+/// word goes for this.
+pub(crate) fn without_jumps(
+    project: &Project,
+    video: &Video,
+    heard: &HashMap<MediaId, Heard>,
+    mut pauses: Vec<(i64, i64)>,
+    others: &[(i64, i64)],
+) -> Result<Vec<(i64, i64)>> {
+    let shortest = video.frame_rate.micros_to_frames(MIN_BETWEEN_JOINS_MICROS);
+    loop {
+        let all = [pauses.as_slice(), others].concat();
+        let cuts = without_scraps(project, video, heard, all)?;
+        let Some(index) = beside_a_jump(video, &cuts, &pauses, shortest) else {
+            return Ok(cuts);
+        };
+        pauses.remove(index);
+    }
+}
+
+/// The shortest pause that bounds a piece under `shortest` which has a join on both sides.
+fn beside_a_jump(
+    video: &Video,
+    cuts: &[(i64, i64)],
+    pauses: &[(i64, i64)],
+    shortest: i64,
+) -> Option<usize> {
+    let end = video.duration();
+    video.placed_clips().find_map(|placed| {
+        let mut from = placed.start;
+        let clip_end = placed.start + placed.clip.duration;
+        let inside = cuts
+            .iter()
+            .filter(|cut| cut.1 > placed.start && cut.0 < clip_end);
+        inside
+            .chain([&(clip_end, clip_end)])
+            .find_map(|&(start, stop)| {
+                let piece = (from, start.min(clip_end));
+                from = from.max(stop);
+                let is_short = piece.1 > piece.0 && piece.1 - piece.0 < shortest;
+                if !is_short || piece.0 == 0 || piece.1 == end {
+                    return None;
+                }
+                (0..pauses.len())
+                    .filter(|&index| pauses[index].1 == piece.0 || pauses[index].0 == piece.1)
+                    .min_by_key(|&index| pauses[index].1 - pauses[index].0)
+            })
+    })
+}
+
+/// Adds to the ranges each short piece they would leave of a clip in which no word is heard: it
+/// would only twitch between two cuts.
+fn without_scraps(
+    project: &Project,
+    video: &Video,
+    heard: &HashMap<MediaId, Heard>,
+    mut ranges: Vec<(i64, i64)>,
+) -> Result<Vec<(i64, i64)>> {
+    let shortest = video.frame_rate.micros_to_frames(MIN_PIECE_MICROS);
+    let mut scraps = Vec::new();
+    for placed in video.placed_clips() {
+        let clip = placed.clip;
+        let Some(said) = heard.get(&clip.media_id) else {
+            continue;
+        };
+        let source = Source::of(project, clip, video.frame_rate)?;
+        let words: Vec<(i64, i64)> = if clip.is_muted || clip.is_frozen {
+            Vec::new()
+        } else {
+            said.words
+                .iter()
+                .filter_map(|&(from, to)| source.span(from, to))
+                .collect()
+        };
+        let whole = (placed.start, placed.start + clip.duration);
+        let mut kept = vec![whole];
+        for &(start, end) in &ranges {
+            kept = kept
+                .into_iter()
+                .flat_map(|(from, to)| [(from, to.min(start)), (from.max(end), to)])
+                .filter(|(from, to)| from < to)
+                .collect();
+            kept.dedup();
+        }
+        scraps.extend(kept.into_iter().filter(|&(from, to)| {
+            // A short clip the person placed whole stays.
+            let is_spoken = words
+                .iter()
+                .any(|&(start, end)| placed.start + start < to && from < placed.start + end);
+            (from, to) != whole && to - from < shortest && !is_spoken
+        }));
+    }
+    ranges.extend(scraps);
+    // A scrap and the cuts beside it are one cut.
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let is_joined = next.0 <= last.1;
+        if is_joined {
+            last.1 = last.1.max(next.1);
+        }
+        is_joined
+    });
+
+    Ok(ranges)
+}
+
+pub(crate) fn cut(video: &Video, ranges: Vec<(i64, i64)>) -> Result<Operation> {
     let removed: i64 = ranges.iter().map(|(start, end)| end - start).sum();
     ensure!(
         removed < video.duration(),
@@ -314,7 +516,7 @@ fn cut(video: &Video, ranges: Vec<(i64, i64)>) -> Result<Operation> {
 }
 
 /// How the times of a source file land on the frames of one clip.
-struct Source {
+pub(crate) struct Source {
     first_micros: i64,
     speed_percent: i64,
     duration: i64,
@@ -322,7 +524,7 @@ struct Source {
 }
 
 impl Source {
-    fn of(project: &Project, clip: &Clip, frame_rate: FrameRate) -> Result<Self> {
+    pub(crate) fn of(project: &Project, clip: &Clip, frame_rate: FrameRate) -> Result<Self> {
         let media = project
             .media(clip.media_id)
             .context("a clip has no media")?;
@@ -337,6 +539,11 @@ impl Source {
 
     /// The frame of the clip where this stretch stops being heard, if any of it is.
     fn touched(&self, from: i64, to: i64) -> Option<i64> {
+        self.span(from, to).map(|(_, end)| end)
+    }
+
+    /// The frames of the clip in which any of this stretch is heard.
+    fn span(&self, from: i64, to: i64) -> Option<(i64, i64)> {
         let shown =
             |micros: i64| (micros - self.first_micros).saturating_mul(100) / self.speed_percent;
         let start = self.frame_rate.micros_to_frames(shown(from));
@@ -345,7 +552,24 @@ impl Source {
             end += 1;
         }
 
-        (shown(to) > 0 && start < self.duration).then_some(end.min(self.duration))
+        (shown(to) > 0 && start < self.duration).then_some((start.max(0), end.min(self.duration)))
+    }
+
+    /// The frames of the clip that hold this stretch, if its middle is heard there.
+    pub(crate) fn spot(&self, from: i64, to: i64) -> Option<(i64, i64)> {
+        let shown =
+            |micros: i64| (micros - self.first_micros).saturating_mul(100) / self.speed_percent;
+        let middle = shown(from + (to - from) / 2);
+        if middle < 0 || self.frame_rate.micros_to_frames(middle) >= self.duration {
+            return None;
+        }
+        let start = self.frame_rate.micros_to_frames(shown(from).max(0));
+        let mut end = self.frame_rate.micros_to_frames(shown(to));
+        if self.frame_rate.frames_to_micros(end) < shown(to) {
+            end += 1;
+        }
+
+        Some((start, end.min(self.duration)))
     }
 
     /// Only whole frames inside the stretch, so that nothing next to it is touched.

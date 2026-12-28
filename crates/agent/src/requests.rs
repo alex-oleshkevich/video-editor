@@ -1,12 +1,62 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use serde_json::Value;
 
 use crate::ledger::Reservation;
 use crate::models::{Usage, Work};
 
 // The longest clip a sound model returns; the API names no length to ask for.
-const MAX_SOUND_SECONDS: u32 = 120;
+const MAX_SOUND_SECONDS: u32 = 360;
 // A guess on the high side: the model list names no price of one picture.
 const IMAGE_TOKENS: u64 = 3_000;
+
+#[derive(Clone, Default)]
+pub struct Submission(Arc<AtomicU8>);
+
+#[repr(u8)]
+enum SubmissionState {
+    Preparing,
+    Started,
+    Stopped,
+    StoppedAfterStart,
+}
+
+impl Submission {
+    pub fn stop(&self) {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                if state == SubmissionState::Preparing as u8 {
+                    Some(SubmissionState::Stopped as u8)
+                } else if state == SubmissionState::Started as u8 {
+                    Some(SubmissionState::StoppedAfterStart as u8)
+                } else {
+                    None
+                }
+            });
+    }
+
+    pub fn has_started(&self) -> bool {
+        let state = self.0.load(Ordering::Relaxed);
+        state == SubmissionState::Started as u8 || state == SubmissionState::StoppedAfterStart as u8
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        let state = self.0.load(Ordering::Relaxed);
+        state == SubmissionState::Stopped as u8 || state == SubmissionState::StoppedAfterStart as u8
+    }
+
+    pub fn start(&self) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                let can_start = state == SubmissionState::Preparing as u8
+                    || state == SubmissionState::Started as u8;
+                can_start.then_some(SubmissionState::Started as u8)
+            })
+            .is_ok()
+    }
+}
 
 /// A request that knows its own price.
 pub trait PaidRequest {
@@ -21,6 +71,17 @@ pub struct Reserved<R> {
 }
 
 impl<R> Reserved<R> {
+    /// What the provider takes: a request that Stop reaches, priced from a list of a known date.
+    pub fn checked(mut self, submission: Submission, prices_fetched_at: u64) -> Checked<R> {
+        self.reservation.submission = Some(submission);
+        self.reservation.catalog_fetched_at = Some(prices_fetched_at);
+        Checked(self)
+    }
+
+    pub fn release(self) {
+        self.reservation.release();
+    }
+
     pub fn estimate_micro_dollars(&self) -> i64 {
         self.reservation.estimate_micro_dollars()
     }
@@ -28,6 +89,15 @@ impl<R> Reserved<R> {
     /// Names the call in the ledger.
     pub fn call_id(&self) -> &str {
         self.reservation.call_id()
+    }
+}
+
+/// A paid request that may go out, from `Reserved::checked`.
+pub struct Checked<R>(pub(crate) Reserved<R>);
+
+impl<R> Checked<R> {
+    pub fn call_id(&self) -> &str {
+        self.0.call_id()
     }
 }
 

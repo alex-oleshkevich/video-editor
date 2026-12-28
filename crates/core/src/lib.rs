@@ -11,7 +11,11 @@ mod operation;
 mod placement;
 mod platform;
 mod project;
+mod review;
+mod split;
 mod storage;
+mod style;
+mod subtitle;
 mod swap;
 mod text_animation;
 mod time;
@@ -22,10 +26,12 @@ pub const DEFAULT_OVERLAY_SCALE_PERCENT: u32 = 60;
 pub const DEFAULT_GREEN_STRENGTH: u32 = 50;
 pub const DEFAULT_PICTURE_MICROS: i64 = 3_000_000;
 
-pub use animation::{Camera, CameraKind, Keyframe, Pose, Property, value_at};
-pub use caption::{SpokenWord, captions_from_speech};
+pub use animation::{Camera, CameraKind, CameraTiming, Keyframe, Pose, Property, value_at};
+pub use caption::{SpokenWord, captions_from_speech, find_key_words};
 pub use crop::{Handle, drag_crop, moved_crop, shaped_crop};
-pub use frame::{ColorInfo, Matrix, PixelLayout, Rotation, Transfer, VideoFrame};
+pub use frame::{
+    ColorInfo, Mask, Matrix, PixelLayout, Rotation, Transfer, VideoFrame, apple_log_to_srgb,
+};
 pub use framing::{Framing, framed};
 pub use group::{Copied, Item};
 pub use history::{Author, Editor, HistoryEntry};
@@ -33,20 +39,28 @@ pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,
     TextLook, Units,
 };
-pub use operation::{Edge, Operation, OperationError};
+pub use operation::{Edge, Operation, OperationError, can_replace_source, check_post};
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
-pub use platform::{Platform, PlatformChanges, PlatformRules, PlatformTable, parts};
-pub use project::{
-    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ColorAdjustment, Effect,
-    EffectKind, Filter, FilterKind, MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip,
-    MusicId, Overlay, OverlayId, PlacedClip, PlacedTransition, Project, ProjectId, SCHEMA_VERSION,
-    Title, TitleId, TitleStyle, Track, TrackKind, Tracks, Transition, TransitionKind,
-    TransitionSound, Video, VideoId,
+pub use platform::{
+    FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules, PlatformTable,
+    SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
 };
+pub use project::{
+    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ColorAdjustment, Effect, EffectId,
+    EffectKind, EffectLayer, Filter, FilterKind, GeneratedVariant, MAX_ACTIVE_EFFECT_LAYERS,
+    MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Overlay, OverlayId,
+    PlacedClip, PlacedTransition, ProgressBar, Project, ProjectId, SCHEMA_VERSION, Title, TitleId,
+    TitleStyle, Track, TrackKind, Tracks, Transition, TransitionKind, TransitionSound, Video,
+    VideoId,
+};
+pub use review::{Finding, Measured, Problem, ReviewText, ShownText, review};
+pub use split::{Split, split_screen};
 pub use storage::{
     MAX_MEDIA_MICROS, OpenedProject, ProjectHold, SaveQueue, StorageError, folder_inside,
-    load_project, media_path, save_project,
+    load_project, media_path, project_json, read_project, save_project,
 };
+pub use style::{StyleOverride, VideoStyle};
+pub use subtitle::{SubtitleError, SubtitleFormat, read_subtitles, write_subtitles};
 pub use swap::{can_replace, swap_clip};
 pub use text_animation::{MAX_MOTION_SECONDS, Motion, TextAnimation, TextEffect, TextPose};
 pub use time::{FrameRate, TimeBase};

@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::path::{Component, Path, PathBuf};
@@ -7,10 +8,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use thiserror::Error;
 
+use crate::animation::Property;
+use crate::history::Editor;
 use crate::look::TextLook;
-use crate::operation::bad_keyframes;
-use crate::operation::{MAX_SPEED_PERCENT, MAX_VOLUME_PERCENT, MIN_SPEED_PERCENT};
-use crate::placement::{ClipBackground, Target};
+use crate::operation::{
+    MAX_SPEED_PERCENT, MAX_VOLUME_PERCENT, MAX_WORDS_PER_LINE, MIN_SPEED_PERCENT,
+};
+use crate::operation::{bad_camera, bad_keyframes, bad_volume_points};
+use crate::placement::{CENTER_LIMIT, ClipBackground, Target};
+use crate::project::MAX_GENERATED_VARIANTS;
 use crate::project::{
     CaptionWord, MAX_TRACKS, MediaKind, Project, SCHEMA_VERSION, Track, TrackKind, Video,
 };
@@ -23,11 +29,13 @@ pub const MAX_MEDIA_MICROS: i64 = 1000 * 60 * 60 * 1_000_000;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_FRAME_SIDE: u32 = 8192;
 pub(crate) const MIN_FRAME_SIDE: u32 = 16;
-const MAX_FRAMES: i64 = 60 * 60 * 60 * 24;
+pub(crate) const MAX_FRAMES: i64 = 60 * 60 * 60 * 24;
 const MAX_CAPTION_WORDS: usize = 500;
 const MAX_WORD_CHARS: usize = 500;
-const MAX_WORDS_PER_LINE: u32 = 20;
 const MAX_TRACK_NAME_BYTES: usize = 160;
+const MAX_EFFECT_LAYERS: usize = 1000;
+const MAX_STYLE_OVERRIDES: usize = 100_000;
+const MAX_PROJECT_FPS: u64 = 240;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -52,8 +60,17 @@ pub fn load_project(folder: &Path) -> Result<Project, StorageError> {
         Err(error) => return Err(error.into()),
     };
 
+    read_project(file)
+}
+
+pub fn read_project(file: fs::File) -> Result<Project, StorageError> {
     let mut json = String::new();
-    file.take(MAX_PROJECT_BYTES).read_to_string(&mut json)?;
+    file.take(MAX_PROJECT_BYTES + 1).read_to_string(&mut json)?;
+    if json.len() as u64 > MAX_PROJECT_BYTES {
+        return Err(StorageError::Damaged(
+            "project file exceeds 64 MiB".to_owned(),
+        ));
+    }
     let mut project: Project =
         serde_json::from_str(&json).map_err(|error| StorageError::Damaged(error.to_string()))?;
     validate(&project)?;
@@ -75,6 +92,7 @@ pub struct SaveQueue {
 #[derive(Clone)]
 struct Waiting {
     project: Arc<Project>,
+    editor: Option<Editor>,
     _lock: Option<Arc<fs::File>>,
 }
 
@@ -91,6 +109,7 @@ pub struct ProjectHold {
 
 pub struct OpenedProject {
     pub project: Project,
+    pub editor: Editor,
     pub hold: Arc<ProjectHold>,
     /// False when the newest changes have not reached the disk yet.
     pub is_saved: bool,
@@ -115,10 +134,13 @@ impl SaveQueue {
         }
         let file = self.lock_folder(folder)?;
         let is_saved = waiting.is_none();
-        let project = match waiting {
-            Some(waiting) => Project::clone(&waiting.project),
-            None => load_project(folder)?,
+        let editor = match waiting {
+            Some(waiting) => waiting
+                .editor
+                .unwrap_or_else(|| Editor::new(Project::clone(&waiting.project))),
+            None => Editor::load_history(load_project(folder)?, folder),
         };
+        let project = Project::clone(editor.project());
 
         let mut held = lock(&self.held);
         let entry = held.entry(folder.to_owned()).or_default();
@@ -130,6 +152,7 @@ impl SaveQueue {
 
         Ok(OpenedProject {
             project,
+            editor,
             hold,
             is_saved,
         })
@@ -142,6 +165,18 @@ impl SaveQueue {
         project_id: &str,
         change: impl FnOnce(&mut Project),
     ) -> Result<(), StorageError> {
+        self.change_editor(folder, project_id, |editor| {
+            change(editor.project_mut());
+            Ok(())
+        })
+    }
+
+    pub fn change_editor(
+        &self,
+        folder: &Path,
+        project_id: &str,
+        change: impl FnOnce(&mut Editor) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         let _one_writer = lock(&self.writer);
         let is_open = lock(&self.held)
             .get(folder)
@@ -151,16 +186,19 @@ impl SaveQueue {
         }
         let file = self.lock_folder(folder)?;
         let waiting = lock(&self.waiting).get(folder).cloned();
-        let mut project = match waiting {
-            Some(waiting) => Project::clone(&waiting.project),
-            None => load_project(folder)?,
+        let mut editor = match waiting {
+            Some(waiting) => waiting
+                .editor
+                .unwrap_or_else(|| Editor::new(Project::clone(&waiting.project))),
+            None => Editor::load_history(load_project(folder)?, folder),
         };
-        if project.project_id.to_string() != project_id {
+        if editor.project().project_id.to_string() != project_id {
             return Err(StorageError::NotAProject);
         }
-        change(&mut project);
+        change(&mut editor)?;
         let waiting = Waiting {
-            project: Arc::new(project),
+            project: editor.project().clone(),
+            editor: Some(editor),
             _lock: Some(file),
         };
         lock(&self.waiting).insert(folder.to_owned(), waiting);
@@ -173,11 +211,20 @@ impl SaveQueue {
     }
 
     pub fn put(&self, folder: PathBuf, project: Arc<Project>) {
+        self.enqueue(folder, project, None);
+    }
+
+    pub fn put_editor(&self, folder: PathBuf, editor: Editor) {
+        self.enqueue(folder, editor.project().clone(), Some(editor));
+    }
+
+    fn enqueue(&self, folder: PathBuf, project: Arc<Project>, editor: Option<Editor>) {
         let file = lock(&self.held)
             .get(&folder)
             .and_then(|held| held.lock.upgrade());
         let waiting = Waiting {
             project,
+            editor,
             _lock: file,
         };
         lock(&self.waiting).insert(folder, waiting);
@@ -194,9 +241,22 @@ impl SaveQueue {
         let mut failed = Vec::new();
 
         for (folder, waiting) in taken {
+            // The sidecar can recover a matching edit if the app stops between the two renames.
+            let histories = waiting
+                .editor
+                .as_ref()
+                .map_or_else(Vec::new, |editor| editor.prepare_history(&folder));
             if let Err(error) = save_project(&folder, &waiting.project) {
                 lock(&self.waiting).entry(folder.clone()).or_insert(waiting);
                 failed.push((folder, error));
+                continue;
+            }
+            for (path, pending) in histories {
+                if let Some(pending) = pending {
+                    let _ = fs::rename(pending, path);
+                } else {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
 
@@ -258,7 +318,7 @@ pub fn folder_inside(project: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 pub fn save_project(folder: &Path, project: &Project) -> Result<(), StorageError> {
-    let json = serde_json::to_vec_pretty(project).map_err(io::Error::from)?;
+    let json = project_json(project)?;
     let temporary = folder.join("project.json.tmp");
 
     // A foreign project can hold a link under this name: writing through it would change another file.
@@ -270,8 +330,21 @@ pub fn save_project(folder: &Path, project: &Project) -> Result<(), StorageError
     file.write_all(&json)?;
     file.sync_all()?;
     fs::rename(&temporary, folder.join(PROJECT_FILE))?;
+    #[cfg(unix)]
+    fs::File::open(folder)?.sync_all()?;
 
     Ok(())
+}
+
+pub fn project_json(project: &Project) -> Result<Vec<u8>, StorageError> {
+    validate(project)?;
+    let json = serde_json::to_vec_pretty(project).map_err(io::Error::from)?;
+    if json.len() as u64 > MAX_PROJECT_BYTES {
+        return Err(StorageError::Damaged(
+            "project file exceeds 64 MiB".to_owned(),
+        ));
+    }
+    Ok(json)
 }
 
 /// A media path from a project file, or `None` when it leads out of the project folder.
@@ -295,7 +368,7 @@ fn is_plain_path(file: &Path) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
-fn validate(project: &Project) -> Result<(), StorageError> {
+pub(crate) fn validate(project: &Project) -> Result<(), StorageError> {
     let damaged = |what: &str| StorageError::Damaged(what.to_owned());
 
     if project.schema_version > SCHEMA_VERSION {
@@ -312,6 +385,7 @@ fn validate(project: &Project) -> Result<(), StorageError> {
         }
         if media.time_base.numerator == 0
             || media.time_base.denominator == 0
+            || (media.kind != MediaKind::Image && media.duration == 0)
             || !is_source_time(media.time_base, media.duration)
         {
             return Err(damaged("media timing"));
@@ -319,10 +393,49 @@ fn validate(project: &Project) -> Result<(), StorageError> {
         if media.kind != MediaKind::Audio && !is_frame_size(media.width, media.height) {
             return Err(damaged("media size"));
         }
-        media_ids.insert(media.media_id, media.time_base);
+        if media_ids.insert(media.media_id, media).is_some() {
+            return Err(damaged("duplicate media ID"));
+        }
+    }
+
+    if !unique(project.videos.iter().map(|video| video.video_id)) {
+        return Err(damaged("duplicate video ID"));
     }
 
     for video in &project.videos {
+        if video.cover_media_id.is_some_and(|media_id| {
+            video.cover_ms.is_some()
+                || !media_ids
+                    .get(&media_id)
+                    .is_some_and(|media| media.kind == MediaKind::Image)
+        }) {
+            return Err(damaged("cover image"));
+        }
+        if video.generated_variants.len() > MAX_GENERATED_VARIANTS
+            || !unique(
+                video
+                    .generated_variants
+                    .iter()
+                    .map(|variant| variant.media_id),
+            )
+            || video.generated_variants.iter().any(|variant| {
+                let clip = &variant.original;
+                !media_ids
+                    .get(&variant.media_id)
+                    .is_some_and(|media| media.kind == MediaKind::Video)
+                    || !media_ids.get(&clip.media_id).is_some_and(|media| {
+                        media.kind != MediaKind::Audio
+                            && is_source_time(media.time_base, clip.source_start)
+                    })
+                    || !(1..=MAX_FRAMES).contains(&clip.duration)
+                    || !(MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT).contains(&clip.speed_percent)
+                    || clip.volume_percent > MAX_VOLUME_PERCENT
+                    || bad_keyframes(&clip.keyframes, Target::ClipId(clip.clip_id)).is_some()
+                    || clip.camera.as_ref().is_some_and(bad_camera)
+            })
+        {
+            return Err(damaged("generated variants"));
+        }
         let uses_known_media = video
             .clips
             .iter()
@@ -355,7 +468,7 @@ fn validate(project: &Project) -> Result<(), StorageError> {
                     .iter()
                     .map(|overlay| (overlay.media_id, overlay.source_start)),
             );
-        if !sources.all(|(media_id, start)| is_source_time(media_ids[&media_id], start)) {
+        if !sources.all(|(media_id, start)| is_source_time(media_ids[&media_id].time_base, start)) {
             return Err(damaged("a position in the source"));
         }
     }
@@ -367,12 +480,41 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     if !is_frame_size(video.width, video.height) {
         return Err("video size");
     }
-    if video.frame_rate.numerator == 0 || video.frame_rate.denominator == 0 {
+    let rate = video.frame_rate;
+    let numerator = u64::from(rate.numerator);
+    let denominator = u64::from(rate.denominator);
+    if denominator == 0
+        || numerator < denominator
+        || numerator > MAX_PROJECT_FPS * denominator
+        || i32::try_from(rate.numerator).is_err()
+    {
         return Err("frame rate");
+    }
+    if !unique(video.clips.iter().map(|clip| clip.clip_id))
+        || !unique(video.music.iter().map(|music| music.music_id))
+        || !unique(video.captions.iter().map(|caption| caption.caption_id))
+        || !unique(video.titles.iter().map(|title| title.title_id))
+        || !unique(video.overlays.iter().map(|overlay| overlay.overlay_id))
+    {
+        return Err("duplicate timeline item ID");
+    }
+    if video
+        .cover_ms
+        .is_some_and(|at| !(0..=crate::operation::MAX_COVER_MS).contains(&at))
+    {
+        return Err("cover time");
+    }
+    if crate::operation::check_post(
+        video.post_text.as_deref().unwrap_or_default(),
+        video.post_hashtags.as_deref().unwrap_or_default(),
+    )
+    .is_err()
+    {
+        return Err("post");
     }
 
     let is_span = |start: i64, duration: i64| {
-        (0..=MAX_FRAMES).contains(&start) && (1..=MAX_FRAMES).contains(&duration)
+        start >= 0 && duration > 0 && start.saturating_add(duration) <= MAX_FRAMES
     };
     let is_fade = |fade: i64| (0..=MAX_FRAMES).contains(&fade);
     let clips_fit = video.clips.iter().all(|clip| {
@@ -381,7 +523,7 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
             && clip.volume_percent <= MAX_VOLUME_PERCENT
             && is_fade(clip.fade_in)
             && is_fade(clip.fade_out)
-    });
+    }) && video.duration() <= MAX_FRAMES;
     let music_fits = video.music.iter().all(|music| {
         is_span(music.start, music.duration)
             && music.volume_percent <= MAX_VOLUME_PERCENT
@@ -404,6 +546,46 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     {
         return Err("words per line");
     }
+    if video
+        .caption_center_y
+        .is_some_and(|center| !(0..=CENTER_LIMIT).contains(&center))
+    {
+        return Err("caption position");
+    }
+    if video.progress_bar.is_some_and(|bar| !bar.is_valid()) {
+        return Err("progress bar");
+    }
+    if video.style_overrides.len() > MAX_STYLE_OVERRIDES {
+        return Err("style overrides");
+    }
+    let mut effect_ids = HashSet::new();
+    if video.effects.len() > MAX_EFFECT_LAYERS
+        || !video.effects.iter().all(|layer| {
+            effect_ids.insert(layer.effect_id)
+                && is_span(layer.start, layer.duration)
+                && layer.strength_percent <= 100
+                && layer.keyframes.len() <= crate::operation::MAX_KEYFRAMES
+                && layer.keyframes.iter().all(|keyframe| {
+                    keyframe.at.unsigned_abs() <= crate::operation::MAX_KEYFRAME_AT
+                        && keyframe.property == Property::EffectStrengthPercent
+                        && keyframe.property.range().contains(&keyframe.value)
+                })
+        })
+        || video
+            .effects
+            .windows(2)
+            .any(|pair| pair[0].start > pair[1].start)
+    {
+        return Err("effect layer");
+    }
+    let mut active = Vec::new();
+    for layer in &video.effects {
+        active.retain(|end| *end > layer.start);
+        active.push(layer.end());
+        if active.len() > crate::project::MAX_ACTIVE_EFFECT_LAYERS {
+            return Err("too many overlapping effect layers");
+        }
+    }
     let titles_fit = video.titles.iter().all(|title| {
         let mut animation = title.animation;
         is_span(title.start, title.duration)
@@ -419,15 +601,15 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     let pictures_fit = video
         .clips
         .iter()
-        .map(|clip| (clip.placement, clip.green_screen))
+        .map(|clip| (clip.placement, clip.green_screen, true))
         .chain(
             video
                 .overlays
                 .iter()
-                .map(|overlay| (overlay.placement, overlay.green_screen)),
+                .map(|overlay| (overlay.placement, overlay.green_screen, false)),
         )
-        .all(|(placement, green_screen)| {
-            placement.is_none_or(|placement| placement.bad_value().is_none())
+        .all(|(placement, green_screen, is_main)| {
+            placement.is_none_or(|placement| placement.bad_value(is_main).is_none())
                 && green_screen.is_none_or(|screen| screen.bad_value().is_none())
         });
     let keyframes_fit = video
@@ -437,7 +619,26 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
         && video.overlays.iter().all(|overlay| {
             bad_keyframes(&overlay.keyframes, Target::OverlayId(overlay.overlay_id)).is_none()
         });
-    if !keyframes_fit {
+    let cameras_fit = video
+        .clips
+        .iter()
+        .all(|clip| !clip.camera.as_ref().is_some_and(bad_camera));
+    let points_fit = video
+        .music
+        .iter()
+        .all(|music| bad_volume_points(&music.keyframes).is_none());
+    let anchors_fit = video
+        .music
+        .iter()
+        .filter_map(|music| music.anchor_clip_id)
+        .all(|clip_id| video.clips.iter().any(|clip| clip.clip_id == clip_id));
+    if !anchors_fit {
+        return Err("a sound travels with a clip that is not there");
+    }
+    if !cameras_fit {
+        return Err("a camera move");
+    }
+    if !keyframes_fit || !points_fit {
         return Err("a keyframe");
     }
     if !pictures_fit {
@@ -448,14 +649,18 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     let tracks_fit = [&tracks.music, &tracks.text]
         .iter()
         .all(|list| list.len() <= MAX_TRACKS as usize)
-        && [&tracks.main, &tracks.overlays, &tracks.captions]
-            .into_iter()
-            .chain(&tracks.music)
-            .chain(&tracks.text)
-            .all(|track| {
-                track.name.len() <= MAX_TRACK_NAME_BYTES
-                    && track.volume_percent <= MAX_VOLUME_PERCENT
-            })
+        && [
+            &tracks.main,
+            &tracks.overlays,
+            &tracks.captions,
+            &tracks.effects,
+        ]
+        .into_iter()
+        .chain(&tracks.music)
+        .chain(&tracks.text)
+        .all(|track| {
+            track.name.len() <= MAX_TRACK_NAME_BYTES && track.volume_percent <= MAX_VOLUME_PERCENT
+        })
         && video.music.iter().all(|music| music.track < MAX_TRACKS)
         && video.titles.iter().all(|title| title.track < MAX_TRACKS);
     if !tracks_fit {
@@ -468,9 +673,15 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn unique<T: Eq + Hash>(mut ids: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    ids.all(|id| seen.insert(id))
+}
+
 fn clamp_looks(project: &mut Project) {
     for video in &mut project.videos {
         video.caption_look = video.caption_look.clamped();
+        video.caption_key_look = video.caption_key_look.clamped();
         for title in &mut video.titles {
             title.look = title.look.clamped();
         }

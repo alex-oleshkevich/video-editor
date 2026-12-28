@@ -4,8 +4,8 @@ use gpui_component::menu::PopupMenu;
 
 use super::{
     CopyItems, CutItems, DeleteClip, DuplicateItems, FitTimeline, MuteItems, PasteItems, SelectAll,
-    ShowShortcuts, SplitClip, ToggleFullScreen, ToggleMarker, TogglePlayback, ToggleSnapping,
-    TrimEnd, TrimStart,
+    ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, ToggleFullScreen, ToggleMarker,
+    TogglePlayback, ToggleSnapping, TrimEnd, TrimStart,
 };
 use crate::language::tr;
 use crate::session::Session;
@@ -38,6 +38,19 @@ fn about_selected(menu: PopupMenu, picked: &[Item]) -> PopupMenu {
             TrimEnd,
         );
         menu = with(menu, tr("Sound on or off", "Звук вкл/выкл"), MuteItems);
+    }
+    let clips = picked.iter().filter(|item| matches!(item, Item::Clip(_)));
+    if clips.count() == 2 {
+        menu = with(
+            menu.separator(),
+            tr("One screen: above and below", "В один кадр: сверху и снизу"),
+            SplitStacked,
+        );
+        menu = with(
+            menu,
+            tr("One screen: side by side", "В один кадр: рядом"),
+            SplitSideBySide,
+        );
     }
 
     with(menu.separator(), tr("Delete", "Удалить"), DeleteClip)

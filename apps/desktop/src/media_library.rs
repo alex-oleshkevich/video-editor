@@ -1100,7 +1100,7 @@ fn action(id: &'static str, picture: Option<&str>, label: &'static str) -> State
         .child(label)
 }
 
-fn size_text(bytes: u64) -> String {
+pub(crate) fn size_text(bytes: u64) -> String {
     format!("{} {}", bytes.div_ceil(BYTES_PER_MEGABYTE), tr("MB", "МБ"))
 }
 

@@ -3,17 +3,18 @@ use std::sync::Arc;
 
 use editor_core::{Media, MediaKind};
 use gpui::{
-    AnyElement, App, ClickEvent, Decorations, Div, ElementId, Empty, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, RenderImage,
-    RenderOnce, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, StyledImage, Svg,
-    Window,
+    AnyElement, App, ClickEvent, Decorations, Div, ElementId, Empty, Entity, Focusable, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels,
+    RenderImage, RenderOnce, ScrollHandle, SharedString, Size, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, Svg, Window,
+    WindowControlArea,
     accesskit::{Role, Toggled},
-    div, img,
+    canvas, div, img, point,
     prelude::*,
     px, size, svg,
 };
 use gpui_component::input::{Input, InputState};
-use gpui_component::{TitleBar, window_paddings};
+use gpui_component::{TITLE_BAR_HEIGHT, TitleBar, window_paddings};
 
 use crate::app::close_window;
 use crate::editor::TITLE_HEIGHT;
@@ -175,6 +176,21 @@ pub fn quiet_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .px(px(QUIET_PADDING))
         .mx(px(-QUIET_PADDING))
         .hover(|style| style.opacity(0.8))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+/// A second action of a panel, with a ground so it does not read as plain text.
+pub fn raised_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+
+    plain_button(id, label.clone())
+        .h(BUTTON_SIZE)
+        .px(px(QUIET_PADDING))
+        .justify_center()
+        .bg(theme::raised())
+        .hover(|style| style.bg(theme::track()))
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
@@ -438,6 +454,50 @@ pub fn popover_surface() -> Div {
         .bg(theme::surface())
 }
 
+/// The title bar behind a dialog: dimmed, and nothing in it works but the window itself.
+#[derive(IntoElement)]
+struct TitleShade;
+
+impl RenderOnce for TitleShade {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // The window's own buttons stay free at the right end; macOS keeps its on the left, and
+        // they are the system's.
+        let supported = window.window_controls();
+        let buttons = 1 + usize::from(supported.minimize) + usize::from(supported.maximize);
+        let controls = match window.window_decorations() {
+            _ if cfg!(target_os = "macos") => px(0.0),
+            Decorations::Server if cfg!(target_os = "linux") => CLOSE_WIDTH,
+            _ => TITLE_BAR_HEIGHT * buttons as f32,
+        };
+
+        div()
+            .absolute()
+            .top(-TITLE_HEIGHT)
+            .h(TITLE_HEIGHT)
+            .left_0()
+            .right_0()
+            .bg(theme::shade())
+            .child(
+                div()
+                    .id("title-shade")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right(controls)
+                    .occlude()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                    .on_click(|event, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count() == 2 {
+                            window.zoom_window();
+                        }
+                    }),
+            )
+    }
+}
+
 /// Covers the window behind a dialog. A click on it closes the dialog.
 pub fn dialog_shade(
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -456,6 +516,7 @@ pub fn dialog_shade(
         .justify_center()
         .bg(theme::shade())
         .on_click(on_close)
+        .child(TitleShade)
         .child(
             div()
                 .id("dialog")
@@ -463,19 +524,6 @@ pub fn dialog_shade(
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(dialog),
         )
-}
-
-/// The box of one line of text in the settings.
-pub fn field() -> Div {
-    div()
-        .h(px(48.0))
-        .px(px(16.0))
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(12.0))
-        .bg(theme::raised())
-        .text_size(px(15.0))
 }
 
 /// A full width button of a panel.
@@ -566,6 +614,133 @@ pub fn search_field(input: &Entity<InputState>, width: f32) -> Div {
         .gap(px(8.0))
         .rounded(px(12.0))
         .bg(theme::raised())
+        .relative()
         .child(icon("search", px(16.0), theme::muted()))
         .child(Input::new(input).appearance(false).px_0())
+        .child(field_ring(input, 12.0))
+}
+
+type HasFocus = Box<dyn Fn(&Window, &App) -> bool>;
+
+/// The frame of a field that has the keyboard, over a `relative` box: a plain input draws none.
+pub fn field_ring(input: &Entity<impl Focusable>, radius: f32) -> FieldRing {
+    let input = input.clone();
+
+    FieldRing {
+        is_focused: Box::new(move |window, cx| input.focus_handle(cx).is_focused(window)),
+        radius: px(radius),
+    }
+}
+
+#[derive(IntoElement)]
+pub struct FieldRing {
+    is_focused: HasFocus,
+    radius: Pixels,
+}
+
+impl RenderOnce for FieldRing {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_focused = (self.is_focused)(window, cx);
+
+        div().absolute().inset_0().when(is_focused, |ring| {
+            ring.rounded(self.radius)
+                .border_1()
+                .border_color(theme::accent())
+        })
+    }
+}
+
+/// Scrolls `scroll` to show `child` when the keyboard moves into it.
+pub fn revealed(
+    id: impl Into<ElementId>,
+    scroll: &ScrollHandle,
+    child: impl IntoElement,
+) -> Revealed {
+    Revealed {
+        id: id.into(),
+        scroll: scroll.clone(),
+        child: child.into_any_element(),
+    }
+}
+
+/// A column, or a grid, whose children are each revealed. Never one inside another: both would
+/// scroll.
+pub fn rows(name: &'static str, scroll: &ScrollHandle) -> Rows {
+    Rows {
+        name,
+        scroll: scroll.clone(),
+        column: div(),
+        children: Vec::new(),
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Rows {
+    name: &'static str,
+    scroll: ScrollHandle,
+    column: Div,
+    children: Vec<AnyElement>,
+}
+
+impl Styled for Rows {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.column.style()
+    }
+}
+
+impl ParentElement for Rows {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Rows {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let children = self.children.into_iter().enumerate();
+        let revealed =
+            children.map(|(index, child)| revealed((self.name, index), &self.scroll, child));
+
+        self.column.children(revealed)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Revealed {
+    id: ElementId,
+    scroll: ScrollHandle,
+    child: AnyElement,
+}
+
+impl RenderOnce for Revealed {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id, cx, |_, cx| (cx.focus_handle(), false));
+        let (focus, had_focus) = state.read(cx).clone();
+        let has_focus = focus.contains_focused(window, cx);
+        let scroll = self.scroll;
+        // Only on arrival, so that the wheel still scrolls away from the focused control.
+        let follow = canvas(
+            move |bounds, window, cx| {
+                if has_focus && !had_focus && window.last_input_was_keyboard() {
+                    let view = scroll.bounds();
+                    let zero = px(0.0);
+                    let shift = point(
+                        (view.left() - bounds.left()).max(zero)
+                            - (bounds.right() - view.right()).max(zero),
+                        (view.top() - bounds.top()).max(zero)
+                            - (bounds.bottom() - view.bottom()).max(zero),
+                    );
+                    scroll.set_offset(scroll.offset() + shift);
+                    window.refresh();
+                }
+                state.update(cx, |state, _| state.1 = has_focus);
+            },
+            |_, _, _, _| {},
+        );
+
+        div()
+            .track_focus(&focus)
+            .relative()
+            .child(self.child)
+            .child(follow.absolute().inset_0())
+    }
 }

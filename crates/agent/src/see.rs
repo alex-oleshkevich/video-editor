@@ -15,7 +15,11 @@ pub const MAX_WATCHED_SCENES: usize = 12;
 const NOTES_VERSION: u32 = 1;
 const MAX_NOTES_BYTES: u64 = 1 << 20;
 const MAX_NOTES: usize = 1000;
+const WATCHED: &str = "watch";
+const CORRECTED: &str = "hand";
 const MAX_NOTE_CHARS: usize = 160;
+// A correction holds the shot and the action of a note as one text.
+const MAX_CORRECTION_CHARS: usize = 2 * MAX_NOTE_CHARS + 2;
 const MAX_HITS: usize = 10;
 // Words around a found one, so the hit reads as a phrase.
 const WORDS_AROUND: usize = 4;
@@ -45,15 +49,67 @@ pub struct SceneNote {
     pub action: String,
 }
 
+impl SceneNote {
+    /// The shot and the action as one text.
+    pub fn text(&self) -> String {
+        let parts = [self.shot.as_str(), self.action.as_str()];
+        let written: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+
+        written.join(". ")
+    }
+
+    fn overlaps(&self, other: &SceneNote) -> bool {
+        self.from_ms < other.to_ms && other.from_ms < self.to_ms
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Notes {
     version: u32,
     scenes: Vec<SceneNote>,
 }
 
-/// `None` when nobody has looked yet; an empty list means the model saw nothing to tell.
+/// `None` when nobody has looked yet; an empty list means the model saw nothing to tell. What the
+/// person wrote takes the place of what the model said about the same time.
 pub fn load_notes(folder: &Path, media_id: MediaId) -> Option<Vec<SceneNote>> {
-    let file = File::open(notes_path(folder, media_id)?).ok()?;
+    let mut notes = read_notes(&notes_path(folder, media_id, WATCHED)?)?;
+    let corrections = corrections(folder, media_id);
+    notes.retain(|note| !corrections.iter().any(|corrected| corrected.overlaps(note)));
+    notes.extend(corrections);
+    notes.sort_by_key(|note| note.from_ms);
+
+    Some(notes)
+}
+
+/// Keeps the person's words for one scene. They are stored apart, so a new watch does not lose them.
+pub fn correct_note(
+    folder: &Path,
+    media_id: MediaId,
+    from_ms: i64,
+    to_ms: i64,
+    text: &str,
+) -> io::Result<()> {
+    let corrected = SceneNote {
+        from_ms,
+        to_ms,
+        shot: String::new(),
+        action: one_line(text.trim(), MAX_CORRECTION_CHARS),
+    };
+    let mut notes = corrections(folder, media_id);
+    notes.retain(|note| !note.overlaps(&corrected));
+    notes.push(corrected);
+
+    write_notes(folder, media_id, CORRECTED, &notes)
+}
+
+fn corrections(folder: &Path, media_id: MediaId) -> Vec<SceneNote> {
+    notes_path(folder, media_id, CORRECTED)
+        .and_then(|path| read_notes(&path))
+        .unwrap_or_default()
+}
+
+fn read_notes(path: &Path) -> Option<Vec<SceneNote>> {
+    let file = File::open(path).ok()?;
     let mut json = Vec::new();
     file.take(MAX_NOTES_BYTES).read_to_end(&mut json).ok()?;
     let notes: Notes = serde_json::from_slice(&json).ok()?;
@@ -62,7 +118,11 @@ pub fn load_notes(folder: &Path, media_id: MediaId) -> Option<Vec<SceneNote>> {
 }
 
 pub fn save_notes(folder: &Path, media_id: MediaId, scenes: &[SceneNote]) -> io::Result<()> {
-    let path = notes_path(folder, media_id).ok_or(io::ErrorKind::PermissionDenied)?;
+    write_notes(folder, media_id, WATCHED, scenes)
+}
+
+fn write_notes(folder: &Path, media_id: MediaId, by: &str, scenes: &[SceneNote]) -> io::Result<()> {
+    let path = notes_path(folder, media_id, by).ok_or(io::ErrorKind::PermissionDenied)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -81,10 +141,10 @@ pub fn save_notes(folder: &Path, media_id: MediaId, scenes: &[SceneNote]) -> io:
     fs::rename(temporary, path)
 }
 
-fn notes_path(folder: &Path, media_id: MediaId) -> Option<PathBuf> {
+fn notes_path(folder: &Path, media_id: MediaId, by: &str) -> Option<PathBuf> {
     let analysis = folder.join("analysis");
     let is_link = fs::symlink_metadata(analysis).is_ok_and(|found| found.is_symlink());
-    let file = PathBuf::from(format!("analysis/{media_id}.watch.json"));
+    let file = PathBuf::from(format!("analysis/{media_id}.{by}.json"));
 
     (!is_link).then(|| media_path(folder, &file)).flatten()
 }
@@ -128,8 +188,8 @@ pub fn notes_from_reply(reply: &str, spans: &[(i64, i64)]) -> Option<Vec<SceneNo
             notes[index] = Some(SceneNote {
                 from_ms,
                 to_ms,
-                shot: one_line(&said.shot),
-                action: one_line(&said.action),
+                shot: one_line(&said.shot, MAX_NOTE_CHARS),
+                action: one_line(&said.action, MAX_NOTE_CHARS),
             });
         }
     }
@@ -137,10 +197,10 @@ pub fn notes_from_reply(reply: &str, spans: &[(i64, i64)]) -> Option<Vec<SceneNo
     Some(notes.into_iter().flatten().collect())
 }
 
-fn one_line(text: &str) -> String {
+fn one_line(text: &str, max_chars: usize) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_NOTE_CHARS)
+        .take(max_chars)
         .collect()
 }
 
@@ -179,7 +239,7 @@ pub fn search(query: &str, media: &[Searchable]) -> Vec<Value> {
             ));
         }
         for note in &item.notes {
-            let text = format!("{}. {}", note.shot, note.action);
+            let text = note.text();
             let seen = score(&text);
             if seen > 0 {
                 hits.push((

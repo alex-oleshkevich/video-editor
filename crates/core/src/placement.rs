@@ -5,6 +5,8 @@ use crate::look::{Percent, Rgb};
 use crate::project::{ClipId, MediaId, MusicId, OverlayId};
 
 pub(crate) const CENTER_LIMIT: i32 = 1000;
+pub(crate) const MIN_CLIP_CENTER: i32 = -2000;
+pub(crate) const MAX_CLIP_CENTER: i32 = 3000;
 pub(crate) const MIN_SCALE_PERCENT: Percent = 10;
 pub(crate) const MAX_SCALE_PERCENT: Percent = 400;
 const MAX_ROTATION_DEGREES: i32 = 360;
@@ -20,22 +22,24 @@ const MAX_COLOR: Rgb = 0xFF_FFFF;
 pub struct Placement {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        range(min = 0, max = 1000),
+        range(min = -2000, max = 3000),
         description = "Center in thousandths of the frame width: 0 left, 500 middle"
     )]
     pub center_x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        range(min = 0, max = 1000),
+        range(min = -2000, max = 3000),
         description = "Center in thousandths of the frame height: 0 top, 500 middle"
     )]
     pub center_y: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
         range(min = 10, max = 400),
-        description = "At 100 a clip fills the frame and an overlay fits into it"
+        description = "100 uses the clip's fill or fit mode. An overlay fits at 100."
     )]
     pub scale_percent: Option<Percent>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_fitted: bool,
     #[schemars(range(min = -360, max = 360), description = "Clockwise")]
     pub rotation_degrees: i32,
     pub is_mirrored: bool,
@@ -56,6 +60,7 @@ impl Default for Placement {
             center_x: None,
             center_y: None,
             scale_percent: None,
+            is_fitted: false,
             rotation_degrees: 0,
             is_mirrored: false,
             crop: None,
@@ -69,11 +74,18 @@ impl Default for Placement {
 
 impl Placement {
     /// The name of the first value outside its range.
-    pub fn bad_value(&self) -> Option<&'static str> {
-        let is_off =
-            |center: Option<i32>| center.is_some_and(|value| !(0..=CENTER_LIMIT).contains(&value));
+    pub fn bad_value(&self, is_main: bool) -> Option<&'static str> {
+        let centers = if is_main {
+            MIN_CLIP_CENTER..=MAX_CLIP_CENTER
+        } else {
+            0..=CENTER_LIMIT
+        };
+        let is_off = |center: Option<i32>| center.is_some_and(|value| !centers.contains(&value));
         if is_off(self.center_x) || is_off(self.center_y) {
             return Some("position");
+        }
+        if self.is_fitted && !is_main {
+            return Some("fit");
         }
         if self
             .scale_percent

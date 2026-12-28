@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use editor_agent::{
-    ApiError, Catalog, Client, Confirmation, CreateRequest, Creation, ImageRequest, Ledger,
-    LedgerError, Model, MusicRequest, PaidRequest, Scope, SoundRequest, SourceVideo, Thoroughness,
-    VideoRequest, Work, dollars, in_background, read_key,
+    AllowanceOffer, ApiError, Catalog, Checked, Client, Confirmation, CreateRequest, Creation,
+    Hold, ImageRequest, Ledger, LedgerError, Model, MusicRequest, PaidRequest, Reserved, Scope,
+    SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes, dollars,
+    in_background, off_runtime, read_key,
 };
 use editor_core::{
-    Clip, Media, MediaId, MediaKind, MessageId, Operation, Project, StorageError, VideoId,
-    can_replace, swap_clip,
+    Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
+    Project, StorageError, Track, VideoId, can_replace, load_project, swap_clip,
 };
 use editor_engine::{ExportJob, ExportStatus, clean_video_pictures};
 use editor_library::{Library, NewItem, Origin};
@@ -24,10 +24,12 @@ use crate::account;
 use crate::assistant::{frames_png, raise};
 use crate::files;
 use crate::session::Session;
-use crate::settings::{Settings, settings_folder};
+use crate::settings::{self, Settings, settings_folder};
 
 const DOWNLOADS: &str = "creations";
 const RECORDS: &str = "creations.json";
+const CALL_ID_LENGTH: usize = 26;
+const FULL_VOLUME_PERCENT: u32 = 100;
 const DEFAULT_RESOLUTION: &str = "720p";
 const MAX_NAME_CHARS: usize = 40;
 const STALE_PART_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -48,8 +50,6 @@ const SAME_CLIP_MS: i64 = 40;
 const EXTENSION_FROM_MS: i64 = 500;
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o600;
-
-static RECORDS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -93,6 +93,16 @@ pub struct Order {
     /// Set when the video changes a range that exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<Change>,
+    /// Where a sound effect goes: the playhead when it was ordered. A job that outlives the app
+    /// only adds its sound to the media.
+    #[serde(skip)]
+    pub place: Option<Place>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub video_id: VideoId,
+    pub frame: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -114,6 +124,24 @@ pub struct Change {
 }
 
 impl Change {
+    /// Only after the person said yes to it: nothing an agent or a model writes gets here.
+    pub fn allow_face_change(&mut self, prompt: &str) {
+        self.told = format!("{prompt}. Keep speech unchanged.");
+    }
+
+    pub fn from_variant(video_id: VideoId, variant: &GeneratedVariant) -> Self {
+        Self {
+            video_id,
+            clip: variant.original.clone(),
+            source_seconds: 0,
+            is_extension: variant.is_extension,
+            is_placed: true,
+            told: String::new(),
+            before: None,
+            source: None,
+        }
+    }
+
     pub fn new(
         project: Arc<Project>,
         video_id: VideoId,
@@ -152,6 +180,7 @@ impl Order {
             first_frame: None,
             last_frame: None,
             change: None,
+            place: None,
         }
     }
 
@@ -211,22 +240,44 @@ impl Order {
         }
     }
 
+    fn image_reference(&self) -> Option<&[u8]> {
+        self.first_frame.as_deref().map(Vec::as_slice)
+    }
+
+    fn image_request<'a>(&'a self, references_png: &'a [&'a [u8]]) -> ImageRequest<'a> {
+        ImageRequest {
+            prompt: &self.prompt,
+            references_png,
+            aspect_ratio: Some(&self.aspect_ratio),
+        }
+    }
+
     /// The price on the button; `None` when the model names no price for this.
     pub fn estimate(&self, model: &Model) -> Option<i64> {
         let prompt = &self.prompt;
         match self.kind {
             Kind::Video => model.estimate(self.video_request(model).usage()),
             Kind::Image => model.estimate(
-                ImageRequest {
-                    prompt,
-                    references_png: &[],
-                    aspect_ratio: None,
-                }
-                .usage(),
+                self.image_request(self.image_reference().as_slice())
+                    .usage(),
             ),
             Kind::Music => model.estimate(MusicRequest { prompt }.usage()),
             Kind::Effect => model.estimate(SoundRequest { prompt }.usage()),
         }
+    }
+
+    fn fits_frames(&self, model: &Model) -> bool {
+        // A picture request starts from a reference, not from the frames of a video.
+        self.kind != Kind::Video
+            || model.accepts_frames(self.first_frame.is_some(), self.last_frame.is_some())
+    }
+
+    pub fn quote(&self, model: &Model) -> Option<Quote> {
+        Some(Quote {
+            estimate: self.estimate(model)?,
+            model_id: model.model_id.clone(),
+            model_name: model.name.clone(),
+        })
     }
 }
 
@@ -242,8 +293,17 @@ pub enum Problem {
     Refused,
     NoPrice,
     NoBudget,
+    UnconfirmedPayment,
     BadFile,
-    /// Money went out for a result that cannot be fetched.
+    Busy,
+    RecoveryUnreadable,
+    SaveFailed,
+    RemoveFailed,
+    /// The person switched to advice only before the money was held.
+    AdviceOnly,
+    /// The model cannot be given the frames the request starts from.
+    NoFrames,
+    /// A result that cannot be fetched and may have been charged.
     Lost,
 }
 
@@ -252,7 +312,14 @@ impl Problem {
         match self {
             Self::NoKey | Self::NoKeychain => "The person has not set up an OpenRouter key".into(),
             Self::Offline => "There is no network".into(),
-            Self::Lost => "The paid result is lost".into(),
+            Self::AdviceOnly => {
+                "The person wants advice only: nothing was bought. Do not try another way.".into()
+            }
+            Self::Lost => "The result is unavailable and may have been charged".into(),
+            Self::NoFrames => {
+                "The video model does not take these frames: nothing was bought. Tell the person."
+                    .into()
+            }
             _ => "This cannot be done now".into(),
         }
     }
@@ -266,6 +333,8 @@ impl From<ApiError> for Problem {
             ApiError::Timeout => Self::Timeout,
             ApiError::RateLimit => Self::RateLimit,
             ApiError::NoMoney => Self::NoMoney,
+            ApiError::PriceExpired => Self::NoPrice,
+            ApiError::Receipt => Self::NoBudget,
             _ => Self::Refused,
         }
     }
@@ -273,13 +342,19 @@ impl From<ApiError> for Problem {
 
 pub enum State {
     Running,
-    /// Above "ask above": nothing was sent.
+    CostIncreased {
+        call_id: String,
+        cost: i64,
+    },
+    /// Waiting for the person's approval before sending.
     Ask {
         estimate_micro_dollars: i64,
+        new_model: Option<String>,
     },
     /// Over a limit: nothing was sent.
     OverLimit {
         scope: Scope,
+        offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
     },
@@ -291,12 +366,35 @@ pub enum State {
     },
     Done {
         media_id: MediaId,
-        /// Its clip changed meanwhile, so the result did not take its place.
-        is_aside: bool,
+        library_failed: bool,
+        price_increased: Option<i64>,
+        /// Why the result did not take its place and is only kept with the media.
+        aside: Option<Aside>,
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aside {
+    ClipChanged,
+    AdviceOnly,
+}
+
+/// Whether "advice only" keeps what the agent asked for off the timeline and out of the budget.
+fn is_held_by_advice(asked_by: Option<AskedBy>) -> bool {
+    asked_by.is_some_and(|asked| settings::advice().refuses(asked.yes))
+}
+
+/// The message of the agent that a job is for.
+#[derive(Clone, Copy)]
+pub struct AskedBy {
+    pub message_id: MessageId,
+    /// The person's last yes to what this job does, for advice only.
+    pub yes: Option<Yes>,
+}
+
 pub struct Job {
+    /// None for what the person started.
+    asked_by: Option<AskedBy>,
     pub job_id: u64,
     pub order: Order,
     pub folder: PathBuf,
@@ -306,11 +404,43 @@ pub struct Job {
     pub thoroughness: Thoroughness,
     /// The call of the newest attempt, once money is reserved for a video.
     call_id: CallId,
-    /// Set once money is reserved, so the request is on its way.
-    is_sent: Arc<AtomicBool>,
-    /// The person stopped the request.
-    is_stopped: Arc<AtomicBool>,
+    submission: Submission,
     task: Option<Task<()>>,
+    quote: Option<Quote>,
+    /// Videos this job is still to buy; above one, their money is held as a whole first.
+    variants: u32,
+    held: Option<Hold>,
+}
+
+#[derive(Clone)]
+pub struct Quote {
+    pub model_id: String,
+    pub model_name: String,
+    pub estimate: i64,
+}
+
+impl Job {
+    /// The person pressed a button of this job, which is their yes to what it does.
+    fn say_yes(&mut self) {
+        if let Some(asked) = &mut self.asked_by {
+            asked.yes = Some(settings::advice().yes());
+        }
+    }
+}
+
+impl Quote {
+    fn covers(&self, model_id: &str, estimate: i64) -> bool {
+        self.model_id == model_id && estimate <= self.estimate
+    }
+
+    fn ask(&self, previous: Option<&Self>) -> State {
+        State::Ask {
+            estimate_micro_dollars: self.estimate,
+            new_model: previous
+                .filter(|previous| previous.model_id != self.model_id)
+                .map(|_| self.model_name.clone()),
+        }
+    }
 }
 
 type CallId = Arc<Mutex<Option<String>>>;
@@ -335,6 +465,22 @@ struct Record {
     project_id: String,
     task_id: String,
     model_id: String,
+    #[serde(default)]
+    imported: Option<Imported>,
+    #[serde(default)]
+    dismissed: bool,
+    /// The message of the agent that ordered the job; none for what the person ordered.
+    #[serde(default)]
+    asked_by: Option<MessageId>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Imported {
+    media: Media,
+    cost: i64,
+    library_failed: bool,
+    #[serde(default)]
+    price_increased: Option<i64>,
 }
 
 /// Whether a paid call can be made at all.
@@ -354,6 +500,10 @@ pub struct Jobs {
     pub access: Access,
     open: Option<(WeakEntity<Session>, AnyWindowHandle)>,
     next_job_id: u64,
+    pub unanswered: Option<(String, i64)>,
+    pub unanswered_failed: bool,
+    pub payment_claimed: bool,
+    checking_payment: bool,
 }
 
 pub fn init(cx: &mut App) {
@@ -363,8 +513,13 @@ pub fn init(cx: &mut App) {
             access: Access::Checking,
             open: None,
             next_job_id: 0,
+            unanswered: None,
+            unanswered_failed: false,
+            payment_claimed: false,
+            checking_payment: false,
         };
         jobs.take_up_unfinished(cx);
+        jobs.refresh_payment(cx);
         jobs
     });
     cx.set_global(Creations(jobs));
@@ -404,8 +559,26 @@ pub struct Asked {
     pub chosen: BTreeMap<String, String>,
 }
 
+/// What the card of a suggested shot can say about buying it.
+#[derive(Clone)]
+pub enum Price {
+    Loading,
+    NoKey,
+    Unknown,
+    Known(Quote),
+}
+
+/// Not for the UI thread.
+pub fn price_of(asked: Asked) -> Price {
+    if let Err(Problem::NoKey | Problem::NoKeychain) = prepare() {
+        return Price::NoKey;
+    }
+
+    order_of(asked).map_or(Price::Unknown, |(_, quote)| Price::Known(quote))
+}
+
 /// The order of an agent and its price. It renders and reads the disk: not for the UI thread.
-pub fn order_of(asked: Asked) -> Result<(Order, i64), String> {
+pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
     let Asked {
         folder,
         project,
@@ -514,7 +687,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, i64), String> {
         );
     }
 
-    let catalog = prepare().map_err(|problem| problem.told())?.catalog;
+    let catalog = prepare_catalog().map_err(|problem| problem.told())?;
     let model = model_for(&catalog, &chosen, &order, Thoroughness::Normal)
         .ok_or("No model can make this")?;
     let is_listed_length = order.change.as_ref().is_none_or(|c| c.is_extension);
@@ -527,11 +700,14 @@ pub fn order_of(asked: Asked) -> Result<(Order, i64), String> {
             .min_by_key(|seconds| seconds.abs_diff(wanted));
         order.seconds = nearest.unwrap_or(wanted);
     }
-    let estimate = order
-        .estimate(model)
+    if !order.fits_frames(model) {
+        return Err(Problem::NoFrames.told());
+    }
+    let quote = order
+        .quote(model)
         .ok_or("No price is known for this, or the clip is too long for the model")?;
 
-    Ok((order, estimate))
+    Ok((order, quote))
 }
 
 fn seconds_of(duration_ms: i64) -> u32 {
@@ -580,7 +756,10 @@ fn cut(folder: &Path, change: &Change, to: &Path) -> Result<Vec<u8>> {
         .iter_mut()
         .find(|video| video.video_id == change.video_id)
         .context("the video is gone")?;
+    // The result takes the mutes of the timeline, so the range itself is sent with its sound.
+    video.tracks.main = Track::default();
     video.clips = vec![Clip {
+        is_muted: false,
         volume_percent: 100,
         fade_in: 0,
         fade_out: 0,
@@ -667,17 +846,72 @@ pub fn version_clip(project: &Project, change: &Change, media: &Media) -> Option
     Some(clip)
 }
 
-/// What a finished file does to the project: it is added, and a change takes its place.
-pub fn arrival(project: &Project, change: Option<&Change>, media: Media) -> Operation {
+/// A sound effect on the timeline where it was asked for. It does not get quieter under a voice.
+fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
+    let video = project
+        .video(place.video_id)
+        .filter(|video| video.duration() > 0)?;
+    let micros = media.time_base.ticks_to_micros(media.duration);
+    let length = video.frame_rate.micros_to_frames(micros).max(1);
+    let (start, duration, track) = video.place_for_music(place.frame, length);
+
+    Some(Operation::AddMusic {
+        video_id: place.video_id,
+        music: MusicClip {
+            music_id: MusicId::new(),
+            media_id: media.media_id,
+            start,
+            duration,
+            source_start: 0,
+            volume_percent: FULL_VOLUME_PERCENT,
+            fade_in: 0,
+            fade_out: 0,
+            track,
+            keyframes: Vec::new(),
+            anchor_clip_id: None,
+            is_ducked: false,
+            is_voice: false,
+            is_denoised: false,
+        },
+    })
+}
+
+/// What a finished file does to the project: it is added, a change takes its place and a sound
+/// effect goes to the timeline.
+pub fn arrival(
+    project: &Project,
+    change: Option<&Change>,
+    place: Option<Place>,
+    media: Media,
+) -> Operation {
     let added = Operation::AddMedia {
         media: media.clone(),
     };
-    // A newer trim or a lock of the person wins: the result is only added.
-    let may_replace =
-        |change: &&Change| change.is_placed && can_replace(project, change.video_id, &change.clip);
-    let Some(change) = change.filter(may_replace) else {
-        return added;
+    let Some(change) = change.filter(|change| project.video(change.video_id).is_some()) else {
+        return match place.and_then(|place| sound_at(project, place, &media)) {
+            Some(sound) => Operation::Batch {
+                operations: vec![added, sound],
+            },
+            None => added,
+        };
     };
+    let added = Operation::Batch {
+        operations: vec![
+            added,
+            Operation::RememberVariant {
+                video_id: change.video_id,
+                variant: Box::new(GeneratedVariant {
+                    media_id: media.media_id,
+                    original: change.clip.clone(),
+                    is_extension: change.is_extension,
+                }),
+            },
+        ],
+    };
+    // A newer trim or a lock of the person wins: the result is only added.
+    if !change.is_placed || !can_replace(project, change.video_id, &change.clip) {
+        return added;
+    }
 
     let mut after = project.clone();
     let placed = added.apply(&mut after).ok().and_then(|()| {
@@ -716,33 +950,95 @@ pub fn arrival(project: &Project, change: Option<&Change>, media: Media) -> Oper
 struct Prepared {
     client: Client,
     ledger: Ledger,
-    catalog: Arc<Catalog>,
 }
 
-// It reads the keychain and the disk and may fetch the model list: never on the UI thread.
+// It reads the keychain and the disk: never on the UI thread.
 fn prepare() -> Result<Prepared, Problem> {
     let key = read_key()
         .map_err(|_| Problem::NoKeychain)?
         .ok_or(Problem::NoKey)?;
     let client = account::client(Some(key)).map_err(|_| Problem::Offline)?;
     let ledger = account::ledger().map_err(|_| Problem::NoBudget)?;
-    let catalog = Arc::new(account::catalog(&client).ok_or(Problem::Offline)?);
+    Ok(Prepared { client, ledger })
+}
 
-    Ok(Prepared {
-        client,
-        ledger,
-        catalog,
-    })
+fn prepare_catalog() -> Result<Arc<Catalog>, Problem> {
+    let prepared = prepare()?;
+    account::catalog(&prepared.client)
+        .map(Arc::new)
+        .ok_or(Problem::Offline)
 }
 
 impl Jobs {
+    pub fn refresh_payment(&mut self, cx: &mut Context<Self>) {
+        self.check_payment(None, cx);
+    }
+
+    pub fn count_payment(&mut self, call_id: String, cx: &mut Context<Self>) {
+        if self
+            .unanswered
+            .as_ref()
+            .is_some_and(|(id, _)| id == &call_id)
+        {
+            self.check_payment(Some(call_id), cx);
+        }
+    }
+
+    fn check_payment(&mut self, count: Option<String>, cx: &mut Context<Self>) {
+        if self.checking_payment {
+            return;
+        }
+        self.checking_payment = true;
+        cx.spawn(async move |jobs, cx| {
+            let result = in_background(async move {
+                let ledger = off_runtime(account::ledger)?;
+                if let Some(call_id) = count {
+                    ledger.count_unanswered_at_estimate(&call_id)?;
+                }
+                let mut next = ledger.unanswered_payment()?;
+                if next.is_some()
+                    && let Ok(Prepared { client, .. }) = off_runtime(prepare)
+                {
+                    while let Some((id, _)) = &next {
+                        ledger.recover_payment(&client, id).await?;
+                        let updated = ledger.unanswered_payment()?;
+                        if updated == next {
+                            break;
+                        }
+                        next = updated;
+                    }
+                }
+                Ok::<_, anyhow::Error>(next)
+            })
+            .await;
+            let _ = jobs.update(cx, |jobs, cx| {
+                jobs.checking_payment = false;
+                jobs.payment_claimed = matches!(&result, Some(Err(error))
+                    if matches!(error.downcast_ref::<LedgerError>(), Some(LedgerError::PaymentLookup)));
+                jobs.unanswered_failed = !jobs.payment_claimed && !matches!(result, Some(Ok(_)));
+                if let Some(Ok(next)) = result {
+                    jobs.unanswered = next;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submission(&self, job_id: u64) -> Option<Submission> {
+        self.list
+            .iter()
+            .find(|job| job.job_id == job_id)
+            .map(|job| job.submission.clone())
+    }
+
     /// Looks up the key and the model list again, for the prices on the buttons.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |jobs, cx| {
-            let prepared = cx.background_spawn(async { prepare() }).await;
+            let prepared = cx.background_spawn(async { prepare_catalog() }).await;
             let _ = jobs.update(cx, |jobs, cx| {
                 jobs.access = match prepared {
-                    Ok(prepared) => Access::Ready(prepared.catalog),
+                    Ok(catalog) => Access::Ready(catalog),
                     Err(Problem::NoKey | Problem::NoKeychain) => Access::NoKey,
                     Err(_) => Access::Offline,
                 };
@@ -763,11 +1059,23 @@ impl Jobs {
                     State::Running => "running".to_owned(),
                     State::Ask { .. } => "waits for the person's yes to the price".to_owned(),
                     State::OverLimit { .. } => "stopped: over the budget".to_owned(),
+                    State::CostIncreased { .. } => {
+                        "stopped: a provider charge exceeded the estimate".to_owned()
+                    }
                     State::Failed { .. } => "failed".to_owned(),
                     State::Done {
                         media_id,
-                        is_aside: false,
+                        aside: None,
+                        ..
                     } => format!("done, media_id {media_id}"),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::AdviceOnly),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. The person wants advice only, so it is only \
+                         in the media"
+                    ),
                     State::Done { media_id, .. } => format!(
                         "done, media_id {media_id}. The clip changed or its track is locked, so \
                          it was not replaced"
@@ -789,8 +1097,8 @@ impl Jobs {
             return Some(Err("The person said no. Nothing was made".into()));
         };
         match &job.state {
-            State::Ask { .. } | State::OverLimit { .. } => None,
-            State::Running => job.is_sent.load(Ordering::Relaxed).then_some(Ok(())),
+            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
+            State::Running => job.submission.has_started().then_some(Ok(())),
             State::Done { .. } => Some(Ok(())),
             State::Failed { problem, .. } => Some(Err(problem.told())),
         }
@@ -804,6 +1112,7 @@ impl Jobs {
     pub fn start(
         &mut self,
         order: Order,
+        quote: Quote,
         session: &Entity<Session>,
         cx: &mut Context<Self>,
     ) -> u64 {
@@ -811,20 +1120,54 @@ impl Jobs {
         let task_id = MessageId::new().to_string();
         let project_id = session.project().project_id.to_string();
         let folder = session.folder().to_owned();
-        self.start_for_task(order, folder, project_id, task_id, cx)
+        let order = Order {
+            place: (order.kind == Kind::Effect).then(|| Place {
+                video_id: session.video_id(),
+                frame: session.playback.read(cx).frame(),
+            }),
+            ..order
+        };
+        self.start_for_task(
+            (order, quote),
+            None,
+            folder,
+            project_id,
+            task_id,
+            1,
+            None,
+            cx,
+        )
     }
 
     /// `task_id` is what the per-task limit counts: one request of the person.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_for_task(
         &mut self,
-        order: Order,
+        (order, quote): (Order, Quote),
+        previous: Option<&Quote>,
         folder: PathBuf,
         project_id: String,
         task_id: String,
+        variants: u32,
+        asked_by: Option<AskedBy>,
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        self.run(job_id, None, cx);
+        let needs_approval =
+            previous.is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate));
+        if let Some(job) = self.job_mut(job_id) {
+            job.asked_by = asked_by;
+            job.variants = variants;
+            if needs_approval {
+                job.state = quote.ask(previous);
+            }
+            job.quote = Some(quote);
+        }
+        if needs_approval {
+            cx.notify();
+        } else {
+            self.run(job_id, None, cx);
+        }
 
         job_id
     }
@@ -832,6 +1175,7 @@ impl Jobs {
     fn add(&mut self, order: Order, folder: PathBuf, project_id: String, task_id: String) -> u64 {
         self.next_job_id += 1;
         self.list.push(Job {
+            asked_by: None,
             job_id: self.next_job_id,
             order,
             folder,
@@ -840,9 +1184,11 @@ impl Jobs {
             task_id,
             thoroughness: Thoroughness::Normal,
             call_id: Arc::default(),
-            is_sent: Arc::default(),
-            is_stopped: Arc::default(),
+            submission: Submission::default(),
             task: None,
+            quote: None,
+            variants: 1,
+            held: None,
         });
 
         self.next_job_id
@@ -858,7 +1204,14 @@ impl Jobs {
             return;
         };
         job.state = State::Running;
+        if job.variants > 1 {
+            self.hold_variants(job_id, confirmation, chosen, cx);
+            return;
+        }
+        let ownership = Ownership::default();
         let call = Call {
+            asked_by: job.asked_by,
+            ownership: ownership.clone(),
             chosen,
             job_id,
             order: job.order.clone(),
@@ -867,41 +1220,106 @@ impl Jobs {
             task_id: job.task_id.clone(),
             thoroughness: job.thoroughness,
             call_id: job.call_id.clone(),
-            is_sent: job.is_sent.clone(),
-            is_stopped: job.is_stopped.clone(),
+            submission: job.submission.clone(),
             confirmation,
+            quote: job.quote.clone(),
+            held: job.held.take(),
         };
 
         let call_id = job.call_id.clone();
+        let folder = job.folder.clone();
         job.task = Some(cx.spawn(async move |jobs, cx| {
+            let recovery_id = call_id.clone();
+            let recovery_ownership = ownership.clone();
+            let recovered = cx
+                .background_spawn(async move {
+                    let Some(call_id) = called(&recovery_id) else {
+                        return Ok(None);
+                    };
+                    let downloads = downloads_folder().ok_or(Problem::BadFile)?;
+                    let lock = claim_creation(&downloads, &call_id).ok_or(Problem::Busy)?;
+                    let _ = recovery_ownership.set(lock);
+                    record_of(&call_id).map_err(|_| Problem::RecoveryUnreadable)
+                })
+                .await;
+            match recovered {
+                Ok(Some(record)) => {
+                    if record.dismissed {
+                        let _ =
+                            jobs.update(cx, |jobs, cx| jobs.stop(job_id, Stop::Gone, false, cx));
+                        return;
+                    }
+                    let is_placed = record.order.change.is_some_and(|change| change.is_placed);
+                    let _ = jobs.update(cx, |jobs, _| {
+                        if let Some(change) = jobs
+                            .job_mut(job_id)
+                            .and_then(|job| job.order.change.as_mut())
+                        {
+                            change.is_placed &= is_placed;
+                        }
+                    });
+                    if let Some(imported) = record.imported {
+                        let _ = jobs.update(cx, |jobs, cx| {
+                            jobs.finish(job_id, folder, imported, ownership, cx)
+                        });
+                        return;
+                    }
+                }
+                Err(problem) => {
+                    let _ = jobs.update(cx, |jobs, cx| {
+                        jobs.stop(job_id, Stop::Failed(problem, 0), true, cx)
+                    });
+                    return;
+                }
+                Ok(None) => {}
+            }
             let prepared = cx
                 .background_spawn(async move {
                     let prepared = prepare()?;
                     let mut call = call;
+                    let catalog = if called(&call.call_id).is_none() {
+                        Some(account::catalog(&prepared.client).ok_or(Problem::Offline)?)
+                    } else {
+                        None
+                    };
                     call.cut_source()?;
-                    Ok((prepared, call))
+                    Ok((prepared, catalog, call))
                 })
                 .await;
             let finished = match prepared {
-                Ok((prepared, call)) => in_background(call.make(prepared))
+                Ok((prepared, catalog, call)) => in_background(call.make(prepared, catalog))
                     .await
                     .unwrap_or(Err(Stop::Failed(Problem::Refused, 0))),
                 Err(problem) => Err(Stop::Failed(problem, 0)),
             };
             let finished = match finished {
-                Ok(made) => cx.background_spawn(async move { keep(made) }).await,
+                Ok(made) => {
+                    let ownership = ownership.clone();
+                    cx.background_spawn(async move {
+                        let _ownership = ownership;
+                        keep(made)
+                    })
+                    .await
+                }
                 Err(stop) => Err(stop),
             };
 
             match finished {
-                Ok((folder, media)) => {
-                    let _ = jobs.update(cx, |jobs, cx| jobs.finish(job_id, folder, media, cx));
+                Ok((folder, imported)) => {
+                    let _ = jobs.update(cx, |jobs, cx| {
+                        jobs.finish(job_id, folder, imported, ownership, cx)
+                    });
                 }
                 Err(stop) => {
-                    // A record stays only while there is something to fetch or to import.
                     let is_kept = cx
                         .background_spawn(async move {
-                            called(&call_id).is_some_and(|call_id| record_of(&call_id).is_some())
+                            called(&call_id).is_some_and(|call_id| {
+                                !matches!(record_of(&call_id), Ok(None))
+                                    || !account::ledger()
+                                        .ok()
+                                        .and_then(|ledger| ledger.was_free(&call_id).ok())
+                                        .unwrap_or(false)
+                            })
                         })
                         .await;
                     let _ = jobs.update(cx, |jobs, cx| jobs.stop(job_id, stop, is_kept, cx));
@@ -911,20 +1329,106 @@ impl Jobs {
         cx.notify();
     }
 
+    fn hold_variants(
+        &mut self,
+        job_id: u64,
+        confirmation: Option<Confirmation>,
+        chosen: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.job_mut(job_id) else {
+            return;
+        };
+        let count = job.variants;
+        let call = Call {
+            asked_by: job.asked_by,
+            ownership: Ownership::default(),
+            chosen,
+            job_id,
+            order: job.order.clone(),
+            folder: job.folder.clone(),
+            project_id: job.project_id.clone(),
+            task_id: job.task_id.clone(),
+            thoroughness: job.thoroughness,
+            call_id: job.call_id.clone(),
+            submission: job.submission.clone(),
+            confirmation,
+            quote: job.quote.clone(),
+            held: None,
+        };
+        job.task = Some(cx.spawn(async move |jobs, cx| {
+            let holds = cx.background_spawn(async move { call.hold(count) }).await;
+            let _ = jobs.update(cx, |jobs, cx| match holds {
+                Ok(holds) => jobs.start_variants(job_id, holds, cx),
+                Err(stop) => jobs.stop(job_id, stop, false, cx),
+            });
+        }));
+        cx.notify();
+    }
+
+    // Each variant is a job of its own from here: it stops, fails and resumes alone.
+    fn start_variants(&mut self, job_id: u64, holds: Vec<Hold>, cx: &mut Context<Self>) {
+        let mut holds = holds.into_iter();
+        let Some(job) = self.job_mut(job_id) else {
+            return;
+        };
+        job.variants = 1;
+        job.held = holds.next();
+        let order = job.order.clone();
+        let folder = job.folder.clone();
+        let project_id = job.project_id.clone();
+        let task_id = job.task_id.clone();
+        let asked_by = job.asked_by;
+        let quote = job.quote.clone();
+        let thoroughness = job.thoroughness;
+
+        let mut job_ids = vec![job_id];
+        for hold in holds {
+            let sibling = self.add(
+                order.clone(),
+                folder.clone(),
+                project_id.clone(),
+                task_id.clone(),
+            );
+            if let Some(job) = self.job_mut(sibling) {
+                job.asked_by = asked_by;
+                job.quote = quote.clone();
+                job.thoroughness = thoroughness;
+                job.held = Some(hold);
+            }
+            job_ids.push(sibling);
+        }
+        for job_id in job_ids {
+            self.run(job_id, None, cx);
+        }
+    }
+
     fn stop(&mut self, job_id: u64, stop: Stop, is_kept: bool, cx: &mut Context<Self>) {
+        if matches!(stop, Stop::Failed(..)) {
+            self.refresh_payment(cx);
+        }
         if matches!(stop, Stop::Gone) {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
             job.state = match stop {
+                Stop::CostIncreased { call_id, cost } => State::CostIncreased { call_id, cost },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
+                    new_model: None,
                 },
+                Stop::QuoteChanged(quote) => {
+                    let state = quote.ask(job.quote.as_ref());
+                    job.quote = Some(quote);
+                    state
+                }
                 Stop::OverLimit {
                     scope,
+                    offer,
                     left_micro_dollars,
                     estimate_micro_dollars,
                 } => State::OverLimit {
                     scope,
+                    offer,
                     left_micro_dollars,
                     estimate_micro_dollars,
                 },
@@ -939,65 +1443,131 @@ impl Jobs {
         cx.notify();
     }
 
-    fn finish(&mut self, job_id: u64, folder: PathBuf, media: Media, cx: &mut Context<Self>) {
+    fn finish(
+        &mut self,
+        job_id: u64,
+        folder: PathBuf,
+        mut imported: Imported,
+        ownership: Ownership,
+        cx: &mut Context<Self>,
+    ) {
+        imported.media.is_generated = true;
         let open = self.open.clone().and_then(|(session, window)| {
             let session = session.upgrade()?;
             (session.read(cx).folder() == folder).then_some((session, window))
         });
-        let mut change = None;
-        let mut project_id = None;
-        if let Some(job) = self.job_mut(job_id) {
-            project_id = Some(job.project_id.clone());
-            change = job.order.change.clone();
-            let is_aside = open
-                .as_ref()
-                .zip(change.as_ref().filter(|change| change.is_placed))
-                .is_some_and(|((session, _), change)| {
-                    let project = session.read(cx).editor().project();
-                    !can_replace(project, change.video_id, &change.clip)
-                });
-            job.state = State::Done {
-                media_id: media.media_id,
-                is_aside,
-            };
-        }
-        cx.notify();
-        match open {
-            Some((session, window)) => cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    session.update(cx, |session, cx| {
-                        session.add_created(media, change.as_ref(), window, cx);
-                    });
-                });
-            }),
-            None => {
-                let Some(project_id) = project_id else {
-                    return;
-                };
-                cx.spawn(async move |jobs, cx| {
-                    let (to, added) = (folder.clone(), media.clone());
-                    let result = cx
-                        .background_spawn(async move {
-                            crate::session::add_to_closed(&to, &project_id, added)
-                        })
-                        .await;
-                    match result {
-                        Ok(()) => {}
-                        // It is being opened here, or is open in another copy of the app.
-                        Err(StorageError::AlreadyOpen) => {
-                            cx.background_executor().timer(BUSY_RETRY).await;
-                            let _ = jobs.update(cx, |jobs, cx| {
-                                jobs.finish(job_id, folder, media, cx);
-                            });
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "cannot add a created file to its project");
-                        }
-                    }
-                })
-                .detach();
+        let Some(job) = self.job_mut(job_id) else {
+            return;
+        };
+        let project_id = job.project_id.clone();
+        let mut change = job.order.change.clone();
+        let mut place = job.order.place;
+        let asked_by = job.asked_by.map(|asked| asked.message_id);
+        let is_held = is_held_by_advice(job.asked_by)
+            && (place.is_some() || change.as_ref().is_some_and(|change| change.is_placed));
+        if is_held {
+            place = None;
+            if let Some(change) = &mut change {
+                change.is_placed = false;
             }
         }
+        let is_video = job.order.kind == Kind::Video;
+        let call_id = called(&job.call_id);
+        let media_id = imported.media.media_id;
+        let is_aside = open
+            .as_ref()
+            .zip(change.as_ref().filter(|change| change.is_placed))
+            .is_some_and(|((session, _), change)| {
+                let project = session.read(cx).project();
+                project.media(media_id).is_none()
+                    && !can_replace(project, change.video_id, &change.clip)
+            });
+        let aside = if is_held {
+            Some(Aside::AdviceOnly)
+        } else {
+            is_aside.then_some(Aside::ClipChanged)
+        };
+        cx.spawn(async move |jobs, cx| {
+            let was_open = open.is_some();
+            if let Some((session, window)) = open {
+                let media = imported.media.clone();
+                let _ = window.update(cx, |_, window, cx| {
+                    session.update(cx, |session, cx| {
+                        if session.project().media(media_id).is_none() {
+                            session.add_created(
+                                media,
+                                change.as_ref(),
+                                place,
+                                asked_by,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                });
+            }
+            let to = folder.clone();
+            let media = imported.media.clone();
+            let save_ownership = ownership.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let _ownership = save_ownership;
+                    if was_open {
+                        crate::session::write_waiting();
+                    } else {
+                        crate::session::add_to_closed(&to, &project_id, media, change.as_ref())?;
+                    }
+                    if load_project(&to)?.media(media_id).is_none() {
+                        return Err(StorageError::Io(std::io::Error::other(
+                            "created media was not saved",
+                        )));
+                    }
+                    #[cfg(unix)]
+                    std::fs::File::open(&to)?.sync_all()?;
+                    if let Some(call_id) = call_id {
+                        if is_video {
+                            account::ledger()
+                                .and_then(|ledger| {
+                                    ledger.complete_video(&call_id).map_err(Into::into)
+                                })
+                                .map_err(|_| {
+                                    std::io::Error::other("cannot complete the video receipt")
+                                })?;
+                        }
+                        remove_record(&call_id)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            if matches!(result, Err(StorageError::AlreadyOpen)) {
+                cx.background_executor().timer(BUSY_RETRY).await;
+                let _ = jobs.update(cx, |jobs, cx| {
+                    jobs.finish(job_id, folder, imported, ownership, cx)
+                });
+                return;
+            }
+            let _ = jobs.update(cx, |jobs, cx| {
+                if let Some(job) = jobs.job_mut(job_id) {
+                    job.state = if result.is_ok() {
+                        State::Done {
+                            media_id,
+                            aside,
+                            library_failed: imported.library_failed,
+                            price_increased: imported.price_increased,
+                        }
+                    } else {
+                        State::Failed {
+                            problem: Problem::SaveFailed,
+                            cost_micro_dollars: imported.cost,
+                            is_kept: true,
+                        }
+                    };
+                }
+                jobs.refresh_payment(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The person's yes to the price the job stopped on.
@@ -1007,9 +1577,11 @@ impl Jobs {
         };
         if let State::Ask {
             estimate_micro_dollars,
+            ..
         } = job.state
         {
             let yes = Confirmation::given_by_the_person(&job.task_id, estimate_micro_dollars);
+            job.say_yes();
             self.run(job_id, Some(yes), cx);
         }
     }
@@ -1018,10 +1590,12 @@ impl Jobs {
         let Some(job) = self.job_mut(job_id) else {
             return;
         };
-        let State::OverLimit { scope, .. } = job.state else {
-            return;
+        let accept = match &job.state {
+            State::OverLimit { offer, .. } => Ok(offer.clone()),
+            State::CostIncreased { call_id, cost } => Err((call_id.clone(), *cost)),
+            _ => return,
         };
-        let (task_id, project_id) = (job.task_id.clone(), job.project_id.clone());
+        job.say_yes();
         job.state = State::Running;
         cx.notify();
 
@@ -1029,7 +1603,14 @@ impl Jobs {
             let raised = cx
                 .background_spawn(async move {
                     let ledger = account::ledger()?;
-                    raise(&ledger, scope, &task_id, &project_id)?;
+                    match accept {
+                        Ok(offer) => {
+                            raise(&ledger, &offer)?;
+                        }
+                        Err((call_id, cost)) => {
+                            ledger.accept_cost_chosen_by_the_person(&call_id, cost)?
+                        }
+                    }
                     anyhow::Ok(())
                 })
                 .await;
@@ -1045,42 +1626,83 @@ impl Jobs {
     }
 
     pub fn use_cheaper_model(&mut self, job_id: u64, cx: &mut Context<Self>) {
-        if let Some(job) = self.job_mut(job_id) {
+        if let Some(job) = self.job_mut(job_id)
+            && matches!(job.state, State::OverLimit { .. })
+        {
             job.thoroughness = Thoroughness::Fast;
+            job.say_yes();
             self.run(job_id, None, cx);
         }
     }
 
     /// What was paid for is only fetched and imported. With nothing kept this is a new
     /// purchase, which the button says with its price.
-    pub fn retry(&mut self, job_id: u64, cx: &mut Context<Self>) {
+    pub fn retry(&mut self, job_id: u64, quote: Option<Quote>, cx: &mut Context<Self>) {
         let Some(job) = self.job_mut(job_id) else {
             return;
         };
-        if let State::Failed { is_kept: false, .. } = job.state {
+        let State::Failed {
+            is_kept, problem, ..
+        } = job.state
+        else {
+            return;
+        };
+        if matches!(problem, Problem::Lost) {
+            return;
+        }
+        job.say_yes();
+        if !is_kept {
+            job.quote = quote;
             job.call_id = Arc::default();
-            job.is_sent = Arc::default();
+            if job.submission.has_started() {
+                job.submission = Submission::default();
+            }
         }
         self.run(job_id, None, cx);
     }
 
     /// The person stopped a request: what is not sent yet is not bought, and what is on its way
     /// does not change the video.
-    pub fn stop_request(&mut self, task_id: &str, cx: &mut Context<Self>) {
+    pub fn stop_request(
+        &mut self,
+        task_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<std::io::Result<()>>> {
+        let mut placements = Vec::new();
         self.list.retain_mut(|job| {
             let is_over = matches!(job.state, State::Done { .. } | State::Failed { .. });
             if job.task_id != task_id || is_over {
                 return true;
             }
-            let is_sent = job.is_sent.load(Ordering::Relaxed);
-            if !is_sent {
-                job.is_stopped.store(true, Ordering::Relaxed);
-            } else if let Some(change) = &mut job.order.change {
+            job.submission.stop();
+            let is_sent = job.submission.has_started();
+            if is_sent {
+                job.order.place = None;
+            }
+            if is_sent && let Some(change) = &mut job.order.change {
                 change.is_placed = false;
+                if let Some(call_id) = called(&job.call_id) {
+                    placements.push(call_id);
+                }
             }
             is_sent
         });
         cx.notify();
+        if placements.is_empty() {
+            return None;
+        }
+        Some(cx.background_spawn(async move {
+            change_records(|records| {
+                for record in records
+                    .iter_mut()
+                    .filter(|record| placements.contains(&record.call_id))
+                {
+                    if let Some(change) = &mut record.order.change {
+                        change.is_placed = false;
+                    }
+                }
+            })
+        }))
     }
 
     /// Ends a job for good. A paid video is given up: the app asks before this.
@@ -1088,16 +1710,26 @@ impl Jobs {
         let Some(index) = self.list.iter().position(|job| job.job_id == job_id) else {
             return;
         };
-        let job = self.list.remove(index);
-        // Dropping the task stops the call, and with it the claim on a video job.
-        drop(job.task);
-        cx.notify();
+        let job = &mut self.list[index];
+        job.submission.stop();
+        drop(job.task.take());
 
         let Some(call_id) = called(&job.call_id) else {
+            self.list.remove(index);
+            cx.notify();
             return;
         };
-        cx.background_spawn(async move { give_up(&call_id) })
-            .detach();
+        cx.spawn(async move |jobs, cx| {
+            let dismissed = cx.background_spawn(async move { give_up(&call_id) }).await;
+            let _ = jobs.update(cx, |jobs, cx| {
+                if dismissed {
+                    jobs.stop(job_id, Stop::Gone, false, cx);
+                } else {
+                    jobs.stop(job_id, Stop::Failed(Problem::RemoveFailed, 0), true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn take_up_unfinished(&mut self, cx: &mut Context<Self>) {
@@ -1108,8 +1740,12 @@ impl Jobs {
                     read_records()
                 })
                 .await;
+            let Ok(records) = records else {
+                tracing::warn!("cannot read creation records");
+                return;
+            };
             let _ = jobs.update(cx, |jobs, cx| {
-                for record in records {
+                for record in records.into_iter().filter(|record| !record.dismissed) {
                     let job_id = jobs.add(
                         record.order,
                         record.folder,
@@ -1117,7 +1753,13 @@ impl Jobs {
                         record.task_id,
                     );
                     if let Some(job) = jobs.job_mut(job_id) {
+                        // A yes of the last run does not outlive it.
+                        job.asked_by = record.asked_by.map(|message_id| AskedBy {
+                            message_id,
+                            yes: None,
+                        });
                         set_called(&job.call_id, &record.call_id);
+                        job.submission.start();
                     }
                     jobs.run(job_id, None, cx);
                 }
@@ -1128,9 +1770,15 @@ impl Jobs {
 }
 
 enum Stop {
+    CostIncreased {
+        call_id: String,
+        cost: i64,
+    },
     Ask(i64),
+    QuoteChanged(Quote),
     OverLimit {
         scope: Scope,
+        offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
     },
@@ -1142,27 +1790,35 @@ enum Stop {
 impl From<LedgerError> for Stop {
     fn from(error: LedgerError) -> Self {
         match error {
+            LedgerError::CostIncreased { call_id, cost } => Self::CostIncreased { call_id, cost },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
                 ..
             } => Self::Ask(estimate_micro_dollars),
             LedgerError::OverLimit {
                 scope,
+                offer,
                 left_micro_dollars,
                 estimate_micro_dollars,
             } => Self::OverLimit {
                 scope,
+                offer,
                 left_micro_dollars,
                 estimate_micro_dollars,
             },
             LedgerError::NoPrice => Self::Failed(Problem::NoPrice, 0),
+            LedgerError::UnconfirmedPayment => Self::Failed(Problem::UnconfirmedPayment, 0),
             _ => Self::Failed(Problem::NoBudget, 0),
         }
     }
 }
 
 /// One attempt of a job, with all it needs off the UI thread.
+type Ownership = Arc<OnceLock<std::fs::File>>;
+
 struct Call {
+    asked_by: Option<AskedBy>,
+    ownership: Ownership,
     chosen: BTreeMap<String, String>,
     job_id: u64,
     order: Order,
@@ -1171,9 +1827,11 @@ struct Call {
     task_id: String,
     thoroughness: Thoroughness,
     call_id: CallId,
-    is_sent: Arc<AtomicBool>,
-    is_stopped: Arc<AtomicBool>,
+    submission: Submission,
     confirmation: Option<Confirmation>,
+    quote: Option<Quote>,
+    /// Money already held for this attempt, as one of several variants.
+    held: Option<Hold>,
 }
 
 /// A paid file that is downloaded and not yet checked.
@@ -1183,6 +1841,7 @@ struct Made {
     folder: PathBuf,
     model_id: String,
     cost_micro_dollars: i64,
+    price_increased: Option<i64>,
     call_id: String,
 }
 
@@ -1207,29 +1866,26 @@ impl Call {
         Ok(())
     }
 
-    async fn make(mut self, prepared: Prepared) -> Result<Made, Stop> {
+    async fn make(mut self, prepared: Prepared, catalog: Option<Catalog>) -> Result<Made, Stop> {
         let downloads = downloads_folder().ok_or(Stop::Failed(Problem::BadFile, 0))?;
-        std::fs::create_dir_all(&downloads).map_err(|_| Stop::Failed(Problem::BadFile, 0))?;
+        off_runtime(|| std::fs::create_dir_all(&downloads))
+            .map_err(|_| Stop::Failed(Problem::BadFile, 0))?;
 
         // A job that made a call is never bought again from here: it fetches, or it stops.
         if let Some(call_id) = called(&self.call_id) {
-            let Some(record) = record_of(&call_id) else {
+            let record = off_runtime(|| record_of(&call_id))
+                .map_err(|_| Stop::Failed(Problem::RecoveryUnreadable, 0))?;
+            let Some(record) = record else {
                 let cost = prepared.ledger.cost_of(&call_id).unwrap_or_default();
                 return Err(Stop::Failed(Problem::Lost, cost));
             };
             return resume(record, prepared, &downloads).await;
         }
 
-        let Prepared {
-            client,
-            ledger,
-            catalog,
-        } = prepared;
-        let model = model_for(&catalog, &self.chosen, &self.order, self.thoroughness)
-            .ok_or(Stop::Failed(Problem::NoPrice, 0))?;
-        if self.is_stopped.load(Ordering::Relaxed) {
-            return Err(Stop::Gone);
-        }
+        let Prepared { client, ledger } = prepared;
+        let catalog = catalog.ok_or(Stop::Failed(Problem::NoPrice, 0))?;
+        let model = self.model_to_buy_from(&catalog)?;
+        let held = self.held.take();
         let (task_id, project_id) = (&self.task_id, &self.project_id);
         let confirmation = self.confirmation.as_mut();
         let prompt = &self.order.prompt;
@@ -1239,31 +1895,28 @@ impl Call {
         let sent = match self.order.kind {
             Kind::Video => {
                 let request = self.order.video_request(model);
-                let reserved =
-                    ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
+                let reserved = match held {
+                    Some(held) => held.take(model, request)?,
+                    None => {
+                        ledger.reserve_for(task_id, project_id, model, request, confirmation)?
+                    }
+                };
                 call_id = reserved.call_id().to_owned();
-                self.note(&call_id, &model.model_id);
                 download = downloads.join(&call_id);
-                // The original sound goes into the result, also after a restart.
-                if let Some(change) = self.order.change.as_ref().filter(|c| !c.is_extension) {
-                    let source = change.source.as_deref().map_or(&[][..], Vec::as_slice);
-                    write_private(&source_of(&downloads, &call_id), source)
-                        .map_err(|_| Stop::Failed(Problem::BadFile, 0))?;
-                }
+                let reserved = off_runtime(|| {
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                })?;
                 client.video(reserved, &download).await
             }
             Kind::Image => {
-                let first = self.order.first_frame.as_deref().map(Vec::as_slice);
-                let references: Vec<&[u8]> = first.into_iter().collect();
-                let request = ImageRequest {
-                    prompt,
-                    references_png: &references,
-                    aspect_ratio: Some(&self.order.aspect_ratio),
-                };
+                let reference = self.order.image_reference();
+                let request = self.order.image_request(reference.as_slice());
                 let reserved =
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
-                self.note(&call_id, &model.model_id);
+                let reserved = off_runtime(|| {
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                })?;
                 download = downloads.join(&call_id);
                 client.image(reserved, &download).await
             }
@@ -1272,7 +1925,9 @@ impl Call {
                 let reserved =
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
-                self.note(&call_id, &model.model_id);
+                let reserved = off_runtime(|| {
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                })?;
                 download = downloads.join(&call_id);
                 client.music(reserved, &download).await
             }
@@ -1281,7 +1936,9 @@ impl Call {
                 let reserved =
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
-                self.note(&call_id, &model.model_id);
+                let reserved = off_runtime(|| {
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                })?;
                 download = downloads.join(&call_id);
                 client.sound(reserved, &download).await
             }
@@ -1298,18 +1955,102 @@ impl Call {
         )
     }
 
+    /// The model to buy from now, if the job may still pay what was quoted.
+    fn model_to_buy_from<'a>(&self, catalog: &'a Catalog) -> Result<&'a Model, Stop> {
+        let model = model_for(catalog, &self.chosen, &self.order, self.thoroughness)
+            .ok_or(Stop::Failed(Problem::NoPrice, 0))?;
+        let current = self
+            .order
+            .quote(model)
+            .ok_or(Stop::Failed(Problem::NoPrice, 0))?;
+        if !self
+            .quote
+            .as_ref()
+            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate))
+        {
+            return Err(Stop::QuoteChanged(current));
+        }
+        // Another thoroughness can pick a model that was not asked at the start.
+        if !self.order.fits_frames(model) {
+            return Err(Stop::Failed(Problem::NoFrames, 0));
+        }
+        // Asked right before the money is held: preparing can take long.
+        if is_held_by_advice(self.asked_by) {
+            return Err(Stop::Failed(Problem::AdviceOnly, 0));
+        }
+
+        Ok(model)
+    }
+
+    // It reads the disk and the network, so it is not for the UI thread.
+    fn hold(mut self, count: u32) -> Result<Vec<Hold>, Stop> {
+        let prepared = prepare().map_err(|problem| Stop::Failed(problem, 0))?;
+        let catalog =
+            account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
+        let model = self.model_to_buy_from(&catalog)?;
+        let request = self.order.video_request(model);
+
+        Ok(prepared.ledger.hold(
+            &self.task_id,
+            &self.project_id,
+            model,
+            &request,
+            count,
+            self.confirmation.as_mut(),
+        )?)
+    }
+
     // Written before the request leaves, so a restart knows what was paid for.
-    fn note(&self, call_id: &str, model_id: &str) {
-        self.is_sent.store(true, Ordering::Relaxed);
+    fn note<R>(
+        &self,
+        reserved: Reserved<R>,
+        prices_fetched_at: u64,
+        model_id: &str,
+        downloads: &Path,
+    ) -> Result<Checked<R>, Stop> {
+        let call_id = reserved.call_id();
+        let Some(lock) = claim_creation(downloads, call_id) else {
+            reserved.release();
+            return Err(Stop::Failed(Problem::SaveFailed, 0));
+        };
+        let _ = self.ownership.set(lock);
+        let source_file = source_of(downloads, call_id);
+        let source = self
+            .order
+            .change
+            .as_ref()
+            .filter(|change| !change.is_extension);
+        let written = source
+            .map_or(Ok(()), |change| {
+                let source = change.source.as_deref().map_or(&[][..], Vec::as_slice);
+                write_private(&source_file, source)
+            })
+            .and_then(|()| {
+                write_record(Record {
+                    call_id: call_id.to_owned(),
+                    order: self.order.clone(),
+                    folder: self.folder.clone(),
+                    project_id: self.project_id.clone(),
+                    task_id: self.task_id.clone(),
+                    model_id: model_id.to_owned(),
+                    imported: None,
+                    dismissed: false,
+                    asked_by: self.asked_by.map(|asked| asked.message_id),
+                })
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(source_file);
+            reserved.release();
+            return Err(Stop::Failed(Problem::BadFile, 0));
+        }
+        // The switch can be turned on while the reservation waits for the budget file.
+        if is_held_by_advice(self.asked_by) {
+            let _ = remove_record(call_id);
+            reserved.release();
+            return Err(Stop::Failed(Problem::AdviceOnly, 0));
+        }
         set_called(&self.call_id, call_id);
-        write_record(Record {
-            call_id: call_id.to_owned(),
-            order: self.order.clone(),
-            folder: self.folder.clone(),
-            project_id: self.project_id.clone(),
-            task_id: self.task_id.clone(),
-            model_id: model_id.to_owned(),
-        });
+        Ok(reserved.checked(self.submission.clone(), prices_fetched_at))
     }
 }
 
@@ -1321,15 +2062,15 @@ async fn resume(record: Record, prepared: Prepared, downloads: &Path) -> Result<
     let sent = if download.is_file() {
         Ok(())
     } else {
-        let video = prepared
-            .ledger
-            .unfinished_videos()?
-            .into_iter()
-            .find(|video| video.call_id() == call_id);
+        let video = prepared.ledger.unfinished_video(&call_id)?;
         let Some(video) = video else {
             let cost = prepared.ledger.cost_of(&call_id).unwrap_or_default();
-            remove_record(&call_id);
-            return Err(Stop::Failed(Problem::Lost, cost));
+            let problem = match prepared.ledger.has_video_job(&call_id) {
+                Ok(true) => Problem::Busy,
+                Ok(false) => Problem::Lost,
+                Err(_) => Problem::NoBudget,
+            };
+            return Err(Stop::Failed(problem, cost));
         };
         prepared.client.resume_video(video, &download).await
     };
@@ -1347,9 +2088,7 @@ async fn resume(record: Record, prepared: Prepared, downloads: &Path) -> Result<
 
 fn is_unfinished(ledger: &Ledger, call_id: &str) -> bool {
     // When the ledger cannot say, the record stays.
-    ledger.unfinished_videos().map_or(true, |videos| {
-        videos.iter().any(|video| video.call_id() == call_id)
-    })
+    ledger.has_video_job(call_id).unwrap_or(true)
 }
 
 fn finished(
@@ -1361,13 +2100,26 @@ fn finished(
     download: PathBuf,
     call_id: String,
 ) -> Result<Made, Stop> {
+    if matches!(sent, Err(ApiError::Stopped)) {
+        off_runtime(|| remove_record(&call_id))
+            .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
+        return Err(Stop::Gone);
+    }
     let cost_micro_dollars = ledger.cost_of(&call_id).unwrap_or_default();
     // A job that ended leaves no prompt behind.
     let may_fetch = order.kind == Kind::Video && is_unfinished(ledger, &call_id);
-    if sent.is_err() && !may_fetch {
-        remove_record(&call_id);
+    if let Err(error) = sent {
+        let problem = if may_fetch {
+            error.into()
+        } else if ledger.was_free(&call_id).unwrap_or(false) {
+            off_runtime(|| remove_record(&call_id))
+                .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
+            error.into()
+        } else {
+            Problem::Lost
+        };
+        return Err(Stop::Failed(problem, cost_micro_dollars));
     }
-    sent.map_err(|error| Stop::Failed(error.into(), cost_micro_dollars))?;
 
     Ok(Made {
         download,
@@ -1375,18 +2127,34 @@ fn finished(
         folder,
         model_id,
         cost_micro_dollars,
+        price_increased: ledger
+            .estimate_of(&call_id)
+            .ok()
+            .filter(|&estimate| cost_micro_dollars > estimate)
+            .map(|_| cost_micro_dollars),
         call_id,
     })
 }
 
 // The file came from the network: it is probed before it enters the project or the library.
-fn keep(made: Made) -> Result<(PathBuf, Media), Stop> {
+fn keep(made: Made) -> Result<(PathBuf, Imported), Stop> {
     let cost = made.cost_micro_dollars;
+    if made.order.kind == Kind::Video
+        && !files::probe_media(&made.download).is_ok_and(|media| media.kind == MediaKind::Video)
+    {
+        std::fs::remove_file(&made.download)
+            .map_err(|_| Stop::Failed(Problem::SaveFailed, cost))?;
+        return Err(Stop::Failed(Problem::BadFile, cost));
+    }
+
     // The paid file and its record stay until the import works: a retry only imports.
     match keep_sound(&made).and_then(|()| import(&made)) {
-        Ok(media) => {
-            remove_record(&made.call_id);
-            Ok((made.folder, media))
+        Ok(imported) => {
+            update_record(&made.call_id, |record| {
+                record.imported = Some(imported.clone())
+            })
+            .map_err(|_| Stop::Failed(Problem::SaveFailed, cost))?;
+            Ok((made.folder, imported))
         }
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), "created file refused");
@@ -1415,7 +2183,7 @@ fn keep_sound(made: &Made) -> Result<()> {
     done.context("cannot keep the original sound")
 }
 
-fn import(made: &Made) -> Result<Media> {
+fn import(made: &Made) -> Result<Imported> {
     let mut start = [0; 12];
     let mut file = std::fs::File::open(&made.download)?;
     std::io::Read::read(&mut file, &mut start)?;
@@ -1430,10 +2198,13 @@ fn import(made: &Made) -> Result<Media> {
             let _ = std::fs::remove_file(made.folder.join(&media.file));
             bail!("the model returned another kind of file");
         }
-        if let Err(error) = add_to_library(&named, &media, made) {
-            tracing::warn!(error = format!("{error:#}"), "cannot save to the library");
-        }
-        Ok(media)
+        let library_failed = add_to_library(&named, &media, made).is_err();
+        Ok(Imported {
+            media,
+            cost: made.cost_micro_dollars,
+            library_failed,
+            price_increased: made.price_increased,
+        })
     });
     let _ = std::fs::remove_file(&named);
 
@@ -1473,22 +2244,46 @@ fn add_to_library(file: &Path, media: &Media, made: &Made) -> Result<()> {
 }
 
 // The claim of the stopped call ends a moment after the task is dropped.
-fn give_up(call_id: &str) {
-    remove_record(call_id);
+fn give_up(call_id: &str) -> bool {
+    let Some(downloads) = downloads_folder() else {
+        return false;
+    };
     let Ok(ledger) = account::ledger() else {
-        return;
+        return false;
     };
     for _ in 0..RELEASE_ATTEMPTS {
-        let video = ledger
-            .unfinished_videos()
-            .ok()
-            .and_then(|videos| videos.into_iter().find(|video| video.call_id() == call_id));
+        let Some(_lock) = claim_creation(&downloads, call_id) else {
+            std::thread::sleep(RELEASE_DELAY);
+            continue;
+        };
+        let video = ledger.unfinished_video(call_id).ok().flatten();
         if let Some(video) = video {
             video.discard();
-            return;
+            if matches!(ledger.has_video_job(call_id), Ok(false)) {
+                return remove_record(call_id).is_ok();
+            }
+            return false;
+        }
+        if matches!(ledger.has_video_job(call_id), Ok(false)) {
+            if matches!(ledger.was_settled(call_id), Ok(true)) {
+                return remove_record(call_id).is_ok();
+            }
+            return update_record(call_id, |record| record.dismissed = true).is_ok();
         }
         std::thread::sleep(RELEASE_DELAY);
     }
+    false
+}
+
+fn claim_creation(downloads: &Path, call_id: &str) -> Option<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(downloads.join(call_id).with_extension("import.lock"))
+        .ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
 }
 
 fn downloads_folder() -> Option<PathBuf> {
@@ -1523,51 +2318,136 @@ fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
 
-    std::io::Write::write_all(&mut options.open(path)?, content)
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, content)?;
+    file.sync_all()
 }
 
-fn record_of(call_id: &str) -> Option<Record> {
-    read_records()
+fn record_of(call_id: &str) -> std::io::Result<Option<Record>> {
+    Ok(read_records()?
         .into_iter()
-        .find(|record| record.call_id == call_id)
+        .find(|record| record.call_id == call_id))
 }
 
-fn read_records() -> Vec<Record> {
-    settings_folder()
-        .and_then(|folder| std::fs::read(folder.join(RECORDS)).ok())
-        .and_then(|content| serde_json::from_slice(&content).ok())
-        .unwrap_or_default()
-}
-
-fn write_record(record: Record) {
-    change_records(|records| records.push(record));
-}
-
-fn remove_record(call_id: &str) {
-    if let Some(downloads) = downloads_folder() {
-        let _ = std::fs::remove_file(source_of(&downloads, call_id));
-        let _ = std::fs::remove_file(downloads.join(call_id));
+fn read_records() -> std::io::Result<Vec<Record>> {
+    let folder = settings_folder().ok_or_else(|| std::io::Error::other("no settings folder"))?;
+    match std::fs::read(folder.join(RECORDS)) {
+        Ok(content) => {
+            let records: Vec<Record> = serde_json::from_slice(&content)?;
+            if records.iter().any(|record| {
+                record.call_id.len() != CALL_ID_LENGTH
+                    || !record
+                        .call_id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric())
+            }) {
+                return Err(std::io::Error::other(
+                    "invalid call id in the recovery file",
+                ));
+            }
+            Ok(records)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
-    change_records(|records| records.retain(|record| record.call_id != call_id));
 }
 
-fn change_records(change: impl FnOnce(&mut Vec<Record>)) {
-    let _one_writer = RECORDS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(folder) = settings_folder() else {
-        return;
-    };
-    let mut records = read_records();
+fn write_record(record: Record) -> std::io::Result<()> {
+    change_records(|records| records.push(record))
+}
+
+fn update_record(call_id: &str, change: impl FnOnce(&mut Record)) -> std::io::Result<()> {
+    let mut found = false;
+    change_records(|records| {
+        if let Some(record) = records.iter_mut().find(|record| record.call_id == call_id) {
+            change(record);
+            found = true;
+        }
+    })?;
+    if found {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+fn remove_record(call_id: &str) -> std::io::Result<()> {
+    if let Some(downloads) = downloads_folder() {
+        for path in [source_of(&downloads, call_id), downloads.join(call_id)] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    change_records(|records| records.retain(|record| record.call_id != call_id))
+}
+
+fn change_records(change: impl FnOnce(&mut Vec<Record>)) -> std::io::Result<()> {
+    let folder = settings_folder().ok_or_else(|| std::io::Error::other("no settings folder"))?;
+    std::fs::create_dir_all(&folder)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(format!("{RECORDS}.lock")))?;
+    lock.lock()?;
+    let mut records = read_records()?;
     change(&mut records);
 
-    let written = serde_json::to_vec(&records)
+    serde_json::to_vec(&records)
         .map_err(std::io::Error::from)
         .and_then(|content| {
             let new = folder.join(format!("{RECORDS}.new"));
-            std::fs::create_dir_all(&folder)?;
             write_private(&new, &content)?;
-            std::fs::rename(new, folder.join(RECORDS))
-        });
-    if let Err(error) = written {
-        tracing::warn!(%error, "cannot note a running video");
+            std::fs::rename(new, folder.join(RECORDS))?;
+            #[cfg(unix)]
+            std::fs::File::open(&folder)?.sync_all()?;
+            Ok(())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Quote, Record, State};
+
+    #[test]
+    fn purchase_must_fit_the_model_and_price_the_person_saw() {
+        let quote = Quote {
+            model_id: "one".into(),
+            model_name: "Model One".into(),
+            estimate: 200_000,
+        };
+        assert!(quote.covers("one", 200_000));
+        assert!(quote.covers("one", 190_000));
+        assert!(!quote.covers("one", 210_000));
+        assert!(matches!(
+            quote.ask(Some(&quote)),
+            State::Ask {
+                new_model: None,
+                ..
+            }
+        ));
+        let previous = Quote {
+            model_id: "another".into(),
+            ..quote.clone()
+        };
+        assert!(
+            matches!(quote.ask(Some(&previous)), State::Ask { new_model: Some(name), .. } if name == "Model One")
+        );
+        assert!(!quote.covers("two", 190_000));
+    }
+
+    #[test]
+    fn a_record_opens_across_app_versions() {
+        let record: Record = serde_json::from_str(
+            r#"{"call_id": "one", "folder": "a", "project_id": "p", "task_id": "t",
+                "model_id": "m", "added_later": true,
+                "order": {"kind": "Video", "prompt": "sea", "seconds": 4, "aspect_ratio": "9:16"}}"#,
+        )
+        .expect("a record without who asked, with a field this version does not know");
+        assert!(record.asked_by.is_none());
     }
 }

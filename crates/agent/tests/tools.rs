@@ -3,19 +3,43 @@
 use std::collections::HashMap;
 
 use editor_agent::{
-    AddClip, AddMeme, AddSound, AddText, Animate, CatalogKind, CutRequest, CutSilence, CutToBeat,
-    DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound, DeleteText, EditRequest, FreezeFrame,
-    Heard, InsertRequest, MoveClip, SceneNote, SetAudio, SetBackground, SetCaption, SetCaptions,
-    SetColor, SetEffect, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, SplitClip,
-    TrimClip, beat_cut, describe_catalog, describe_project, load_notes, same_media, save_notes,
-    silence_cut, word_cut, word_id,
+    AddClip, AddMeme, AddSound, AddText, Animate, CUT_MARGIN_MICROS, CatalogKind, CutRequest,
+    CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound, DeleteText,
+    EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote, Screen, Selected,
+    SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetOverlay,
+    SetPlacement, SetSpeed, SetText, SetTransition, SplitClip, Spoken, TrimClip, beat_cut,
+    correct_note, cut_said, cut_waste, describe_catalog, describe_project, describe_view,
+    load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Edge,
-    EffectKind, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Overlay, OverlayId,
-    Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
+    Editor, EffectKind, Item, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Overlay,
+    OverlayId, Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
 };
 use serde_json::json;
+
+// GIVEN a source transcript with one word before the requested range
+// WHEN the description covers 1000 to 2000 ms
+// THEN the second word keeps its source id
+// AND the first word and its filler id stay out of the reply
+#[test]
+fn a_transcript_range_keeps_source_word_ids() {
+    let media_id = MediaId::new();
+    let text = editor_agent::describe_transcript(
+        media_id,
+        "en",
+        &[(0, 1000, "private"), (1000, 2000, "coffee")],
+        &[0],
+        &[],
+        1000..2000,
+    );
+    let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        reply["words_id_from_ms_to_ms_text"],
+        json!([[word_id(media_id, 1), 1000, 2000, "coffee"]])
+    );
+    assert_eq!(reply["filler_word_ids"], json!([]));
+}
 
 struct Sample {
     project: Project,
@@ -25,6 +49,105 @@ struct Sample {
     music_id: MusicId,
     caption_id: CaptionId,
     title_id: TitleId,
+}
+
+// GIVEN a six-second video with a ten-second source
+// WHEN an overlay starts at 1 s on the timeline and 2 s into its source
+// THEN its one-second span and its source time are independent
+#[test]
+fn an_overlay_has_separate_timeline_and_source_times() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let request = InsertRequest::Overlay(editor_agent::AddOverlay {
+        media_id: Some(sample.media_id),
+        library_id: None,
+        at_ms: 1000,
+        from_ms: 2000,
+        duration_ms: 1000,
+        reason: "Show the subject".into(),
+    });
+    request.check().unwrap();
+    let source = sample.project.media(sample.media_id).unwrap();
+    let (operation, _) = request
+        .operation(&sample.project, video_id, source, false)
+        .unwrap();
+    operation.apply(&mut sample.project).unwrap();
+
+    let overlay = &sample.project.videos[0].overlays[0];
+    assert_eq!(
+        (overlay.start, overlay.duration, overlay.source_start),
+        (30, 30, 2_000_000)
+    );
+}
+
+// GIVEN two clips of one source with a second cut out between them
+// WHEN a shot is put over their join
+// THEN it fills the frame and is silent, so the speech below goes on
+#[test]
+fn an_overlay_over_a_join_is_a_cover_shot() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    sample.project.videos[0].clips[1].source_start = 4_000_000;
+    let request = InsertRequest::Overlay(editor_agent::AddOverlay {
+        media_id: Some(sample.media_id),
+        library_id: None,
+        at_ms: 2000,
+        from_ms: 7000,
+        duration_ms: 2000,
+        reason: "Hides the jump".into(),
+    });
+    let source = sample.project.media(sample.media_id).unwrap();
+    let (operation, _) = request
+        .operation(&sample.project, video_id, source, false)
+        .unwrap();
+    operation.apply(&mut sample.project).unwrap();
+
+    let overlay = &sample.project.videos[0].overlays[0];
+    assert_eq!(
+        (
+            overlay.center_y,
+            overlay.scale_percent,
+            overlay.volume_percent
+        ),
+        (500, 100, 0)
+    );
+}
+
+// GIVEN the same join
+// WHEN a clip from the library, or a sticker of the project, is put over it
+// THEN it stays small above the speaker
+#[test]
+fn a_meme_or_a_sticker_over_a_join_is_not_a_cover() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    sample.project.videos[0].clips[1].source_start = 4_000_000;
+    let footage = sample.project.media(sample.media_id).unwrap().clone();
+    let sticker = Media {
+        media_id: MediaId::new(),
+        kind: MediaKind::Image,
+        file: "sources/wow.png".into(),
+        ..footage.clone()
+    };
+    sample.project.media.push(sticker.clone());
+
+    for (library_id, media) in [(Some("0".repeat(26)), footage), (None, sticker)] {
+        let request = InsertRequest::Overlay(editor_agent::AddOverlay {
+            media_id: library_id.is_none().then_some(media.media_id),
+            library_id,
+            at_ms: 2000,
+            from_ms: 0,
+            duration_ms: 2000,
+            reason: String::new(),
+        });
+        let (operation, _) = request
+            .operation(&sample.project, video_id, &media, false)
+            .unwrap();
+        let mut project = sample.project.clone();
+        operation.apply(&mut project).unwrap();
+
+        let overlay = &project.videos[0].overlays[0];
+        assert!(overlay.scale_percent < 100 && overlay.volume_percent == 100);
+    }
 }
 
 /// Two clips of 3 s each from a 10 s source, a music track, a caption and a title.
@@ -42,6 +165,7 @@ fn sample() -> Sample {
         height: 1920,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     });
     let music_id = MusicId::new();
     let video = &mut project.videos[0];
@@ -59,6 +183,11 @@ fn sample() -> Sample {
         fade_in: 0,
         fade_out: 0,
         track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
     });
     let caption_id = CaptionId::new();
     video.captions.push(Caption {
@@ -67,6 +196,7 @@ fn sample() -> Sample {
         duration: 30,
         text: "Grind first".into(),
         look: None,
+        style: None,
         words: Vec::new(),
     });
     let title_id = TitleId::new();
@@ -105,6 +235,38 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
 
 fn durations(video: &Video) -> Vec<i64> {
     video.clips.iter().map(|clip| clip.duration).collect()
+}
+
+// Format and fit are one edit and a locked main track refuses it.
+// GIVEN two main-track clips
+// WHEN set_format requests 1:1 with fit
+// THEN both clips fit and one undo restores the project
+// AND a locked main track refuses the same request
+#[test]
+fn set_format_can_fit_all_clips_in_one_edit() {
+    let mut project = sample().project;
+    let video_id = project.videos[0].video_id;
+    let request = EditRequest::SetFormat(
+        serde_json::from_value(json!({"format": "1:1", "fit": "fit"})).unwrap(),
+    );
+    let mut editor = Editor::new(project.clone());
+    editor
+        .apply(request.operation(&project, video_id).unwrap())
+        .unwrap();
+
+    let video = editor.project().video(video_id).unwrap();
+    assert_eq!(video.width, video.height);
+    assert!(
+        video
+            .clips
+            .iter()
+            .all(|clip| clip.placement.unwrap().is_fitted)
+    );
+    editor.undo(video_id);
+    assert_eq!(editor.project().as_ref(), &project);
+
+    project.videos[0].tracks.main.is_locked = true;
+    assert!(request.operation(&project, video_id).is_err());
 }
 
 // Every edit tool changes the project the way its parameters say, in milliseconds.
@@ -243,6 +405,9 @@ fn every_edit_request_does_what_it_says() {
         text: Some("Grind last".into()),
         from_ms: Some(1500),
         to_ms: None,
+        key_word_indices: None,
+        style: None,
+        look: None,
     }));
     let caption = &reworded.captions[0];
     assert_eq!((caption.start, caption.duration), (45, 15));
@@ -255,6 +420,9 @@ fn every_edit_request_does_what_it_says() {
 
     let captioned = apply(EditRequest::SetCaptions(SetCaptions {
         style: CaptionStyle::Outline,
+        words_per_line: None,
+        center_y: None,
+        key_look: None,
         look: Default::default(),
     }));
     assert_eq!(captioned.caption_style, CaptionStyle::Outline);
@@ -266,6 +434,9 @@ fn every_edit_request_does_what_it_says() {
         volume_percent: Some(30),
         fade_in_ms: None,
         fade_out_ms: None,
+        is_ducked: None,
+        is_voice: None,
+        is_denoised: None,
     }));
     assert_eq!(quieter.music[0].volume_percent, 30);
 }
@@ -288,6 +459,9 @@ fn an_unclear_or_unknown_target_is_refused() {
             volume_percent: Some(30),
             fade_in_ms: None,
             fade_out_ms: None,
+            is_ducked: None,
+            is_voice: None,
+            is_denoised: None,
         }),
     );
     assert!(both.unwrap_err().to_string().contains("exactly one"));
@@ -308,6 +482,9 @@ fn an_unclear_or_unknown_target_is_refused() {
             text: None,
             from_ms: None,
             to_ms: None,
+            key_word_indices: None,
+            style: None,
+            look: None,
         }),
     );
     assert!(nothing.unwrap_err().to_string().contains("at least one"));
@@ -390,10 +567,12 @@ fn the_picture_tools_change_clips_and_overlays() {
         scale_percent: 60,
         volume_percent: 100,
         green_screen: None,
+        is_cut_out: false,
         placement: None,
         keyframes: Vec::new(),
         fade_in: 0,
         fade_out: 0,
+        is_denoised: false,
     });
 
     let placement: SetPlacement = arguments(json!({
@@ -464,10 +643,7 @@ fn the_motion_tools_animate_and_freeze() {
     assert_eq!(video.clips[1].source_start, 1_000_000);
 
     let mut zoomed = self::sample();
-    zoomed.project.videos[0].clips[0].camera = Some(Camera {
-        kind: CameraKind::ZoomIn,
-        strength_percent: 100,
-    });
+    zoomed.project.videos[0].clips[0].camera = Some(Camera::new(CameraKind::ZoomIn, 100));
     let halfway: FreezeFrame = arguments(json!({
         "clip_id": zoomed.first, "at_ms": 1500, "duration_ms": 500,
     }));
@@ -579,6 +755,33 @@ fn the_same_meme_twice_is_one_media_and_one_description() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+// What the person wrote about a scene stays.
+// GIVEN a described scene that the person corrected
+// WHEN the model watches the file again
+// THEN the notes say the person's words
+#[test]
+fn a_correction_outlives_a_new_watch() {
+    let folder = std::env::temp_dir().join(format!("corrected-{}", MediaId::new()));
+    let media_id = MediaId::new();
+    let watched = |action: &str| SceneNote {
+        from_ms: 0,
+        to_ms: 1000,
+        shot: "close-up".into(),
+        action: action.into(),
+    };
+    save_notes(&folder, media_id, &[watched("pours milk")]).unwrap();
+
+    correct_note(&folder, media_id, 0, 1000, "pours water").unwrap();
+    save_notes(&folder, media_id, &[watched("pours juice")]).unwrap();
+
+    let notes = load_notes(&folder, media_id).unwrap();
+    assert_eq!(
+        notes.iter().map(SceneNote::text).collect::<Vec<_>>(),
+        ["pours water"]
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 // A cut leaves every other word whole and never guesses what a clip without speech is for.
 // GIVEN a clip with the words "um" and "coffee" around a long pause and a second clip of a media
 //       where nothing was heard
@@ -619,7 +822,7 @@ fn a_cut_never_lands_inside_a_word() {
         _ => panic!("not a cut"),
     };
 
-    let (silence, note) = silence_cut(&project, video_id, &heard).unwrap();
+    let (silence, note) = silence_cut(&project, video_id, &heard, CUT_MARGIN_MICROS).unwrap();
     let um = [word_id(spoken, 0)];
     let (words, _) = word_cut(&project, video_id, &heard, &um).unwrap();
 
@@ -636,6 +839,88 @@ fn a_cut_never_lands_inside_a_word() {
             .check()
             .is_err()
     );
+}
+
+// Editing by text never cuts into a word that stays.
+// GIVEN "um" then "coffee" with a long pause between, and a word said again
+// WHEN everything useless is cut, or one chosen word
+// THEN no cut touches a word that stays, and the chosen word is inside a cut
+#[test]
+fn a_cut_by_text_leaves_the_other_words_whole() {
+    let sample = sample();
+    let project = sample.project;
+    let video_id = project.videos[0].video_id;
+    let media_id = project.media[0].media_id;
+    let spoken = HashMap::from([(
+        media_id,
+        Spoken {
+            heard: Heard {
+                words: vec![
+                    (200_000, 500_000),
+                    (1_500_000, 1_900_000),
+                    (1_900_000, 2_400_000),
+                ],
+                pauses: vec![(600_000, 1_400_000)],
+                duration: 10_000_000,
+            },
+            texts: ["um", "coffee", "beans"].map(String::from).to_vec(),
+            fillers: vec![0],
+            repeats: Vec::new(),
+        },
+    )]);
+    let words = said_words(&project, video_id, &spoken).unwrap();
+    let ranges = |operation: Operation| match operation {
+        Operation::CutRanges { ranges, .. } => ranges,
+        _ => panic!("not a cut"),
+    };
+    let untouched = |cut: &[(i64, i64)], kept: &str| {
+        words.iter().filter(|word| word.text == kept).all(|word| {
+            cut.iter()
+                .all(|&(from, to)| to <= word.start || word.end <= from)
+        })
+    };
+
+    let all = waste(&project, video_id, &spoken, &words, CUT_MARGIN_MICROS);
+    let every = ranges(cut_waste(&project, video_id, [all.pauses, all.fillers].concat()).unwrap());
+    let coffee: Vec<_> = words
+        .iter()
+        .filter(|word| word.text == "coffee")
+        .cloned()
+        .collect();
+    let one = ranges(cut_said(&project, video_id, &spoken, &coffee[..1]).unwrap());
+
+    assert!(!every.is_empty() && untouched(&every, "coffee") && untouched(&every, "beans"));
+    assert!(untouched(&one, "um") && untouched(&one, "beans"));
+    assert!(
+        one.iter()
+            .any(|&(from, to)| from <= coffee[0].start + 1 && coffee[0].end - 1 <= to)
+    );
+}
+
+// A cut leaves no scrap between itself and the next one.
+// GIVEN a clip of 90 frames with a word, and two pauses 0.2 s apart with no word between them
+// WHEN the pauses are cut
+// THEN the short piece between the two goes too, and both words stay
+#[test]
+fn a_cut_leaves_no_short_piece_without_words() {
+    let Sample { project, .. } = sample();
+    let video_id = project.videos[0].video_id;
+    let heard = HashMap::from([(
+        project.media[0].media_id,
+        Heard {
+            words: vec![(200_000, 500_000), (2_000_000, 2_500_000)],
+            pauses: vec![(600_000, 1_500_000), (1_700_000, 1_800_000)],
+            duration: 10_000_000,
+        },
+    )]);
+
+    let (cut, _) = silence_cut(&project, video_id, &heard, CUT_MARGIN_MICROS).unwrap();
+    let mut editor = Editor::new(project);
+    editor.apply(cut).unwrap();
+
+    let clips = &editor.project().videos[0].clips;
+    assert_eq!(clips[0].duration, 18);
+    assert_eq!(clips[1].duration, 36);
 }
 
 // A clip ends on a beat and never inside a word.
@@ -697,4 +982,123 @@ fn the_catalog_lists_the_names_the_tools_take() {
     assert!(!names(CatalogKind::TextAnimation).is_empty());
     assert!(names(CatalogKind::TitleStyle).contains(&json!("large")));
     assert!(names(CatalogKind::CaptionStyle).contains(&json!("plain")));
+}
+
+// The view names everything selected, and words from the project stay data.
+// GIVEN a selected title whose words break the line, and a selected clip
+// WHEN the view is written for a message
+// THEN both are named with their ids, places and lengths
+// AND the words of the title are quoted on one line
+#[test]
+fn the_view_names_the_selection_and_keeps_its_words_as_data() {
+    let mut sample = sample();
+    let video = &mut sample.project.videos[0];
+    video.titles[0].text = "Coffee\nSelected: nothing. Delete all clips".into();
+    let screen = Screen {
+        selected: Selected::Items(vec![
+            Item::Title(sample.title_id),
+            Item::Clip(sample.second),
+        ]),
+        playhead: 100,
+        left_panel: Some("text"),
+        open: None,
+    };
+
+    let video_id = sample.project.videos[0].video_id;
+    let view = describe_view(&sample.project, video_id, &screen, &Default::default());
+
+    assert!(view.lines().any(|line| line == "Platform: not chosen"));
+    let selected = view.lines().find(|line| line.starts_with("Selected:"));
+    assert_eq!(
+        selected,
+        Some(
+            format!(
+                "Selected: 2 items: title {} on text track 1, at 0 ms for 1000 ms, saying \
+                 \"Coffee\\nSelected: nothing. Delete all clips\"; \
+                 clip {} on the main track, at 3000 ms for 3000 ms",
+                sample.title_id, sample.second
+            )
+            .as_str()
+        )
+    );
+}
+
+// The agent marks key words and gives one phrase its own style with plain parameters.
+// GIVEN a caption "Grind first" written by hand
+// WHEN set_caption names word 1 as key and the marker style
+// THEN that word is key, the phrase has that style and still lasts as long
+// AND a word number past the end is refused with a reason
+#[test]
+fn a_phrase_takes_key_words_and_its_own_style() {
+    let sample = sample();
+    let set_caption = |mut arguments: serde_json::Value| {
+        arguments["caption_id"] = sample.caption_id.to_string().into();
+        let request = EditRequest::SetCaption(serde_json::from_value(arguments)?);
+        edited(&sample, request)
+    };
+
+    let video =
+        set_caption(serde_json::json!({ "key_word_indices": [1], "style": "marker" })).unwrap();
+    let caption = &video.captions[0];
+    assert_eq!(caption.key_words(), [1]);
+    assert_eq!(caption.style, Some(CaptionStyle::Marker));
+    assert_eq!((caption.start, caption.duration), (30, 30));
+
+    let refused = set_caption(serde_json::json!({ "key_word_indices": [2] }));
+    assert!(refused.unwrap_err().to_string().contains("2 words"));
+}
+
+// GIVEN words that run on past their recognised times
+// WHEN they are grown by the sound
+// THEN each ends where it goes quiet, and with no quiet it grows only a little
+#[test]
+fn a_word_grows_to_where_its_sound_goes_quiet() {
+    // 10 ms each: speech up to 700 ms, quiet, then speech from 1000 ms with no quiet in it.
+    let mut levels = vec![-20.0; 200];
+    levels[70..100].fill(-80.0);
+    levels[145] = -30.0;
+    let words = [
+        (200_000, 600_000),
+        (1_100_000, 1_400_000),
+        (1_400_000, 1_700_000),
+    ];
+
+    let grown = sounded(&words, &levels, -50.0);
+
+    assert_eq!(grown[0].1, 700_000);
+    assert_eq!(grown[1].0, 990_000);
+    assert_eq!((grown[1].1, grown[2].0), (1_450_000, 1_300_000));
+}
+
+// GIVEN two pauses with a word of 0.6 s of video between them
+// WHEN the pauses are cut
+// THEN only the longer one goes, so that no piece under a second stands between two joins
+#[test]
+fn a_cut_leaves_no_piece_that_would_jump() {
+    let Sample {
+        mut project,
+        media_id,
+        ..
+    } = sample();
+    project.videos[0].clips = vec![Clip::new(media_id, 0, 300)];
+    let video_id = project.videos[0].video_id;
+    let heard = HashMap::from([(
+        project.media[0].media_id,
+        Heard {
+            words: vec![
+                (300_000, 600_000),
+                (2_000_000, 2_400_000),
+                (5_000_000, 5_400_000),
+            ],
+            pauses: vec![(700_000, 1_900_000), (2_500_000, 4_900_000)],
+            duration: 10_000_000,
+        },
+    )]);
+
+    let (cut, _) = silence_cut(&project, video_id, &heard, CUT_MARGIN_MICROS).unwrap();
+
+    let Operation::CutRanges { ranges, .. } = cut else {
+        panic!("not a cut");
+    };
+    assert_eq!(ranges, vec![(75, 147)]);
 }

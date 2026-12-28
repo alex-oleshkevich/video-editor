@@ -1,8 +1,8 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use editor_core::{
@@ -10,12 +10,12 @@ use editor_core::{
     MusicClip, MusicId, Project, Property, TimeBase, Track, VideoFrame,
 };
 use editor_engine::{
-    ExportJob, ExportStatus, FrameMaker, PreviewFrame, clean_video_pictures, free_path,
-    video_parts, video_pictures,
+    ExportFailure, ExportJob, ExportStatus, FrameMaker, PreviewFrame, clean_video_pictures,
+    free_path, video_parts, video_pictures,
 };
 use editor_media::{
-    Analysis, AudioCodec, AudioMixer, Content, Decoder, ExportSettings, SAMPLE_RATE, Transcript,
-    VideoCodec, Word, probe,
+    Analysis, AudioCodec, AudioMixer, Content, Decoder, ExportSettings, MASK_SIDE, MaskCache,
+    SAMPLE_RATE, Transcript, VideoCodec, Word, can_encode_video, probe,
 };
 use editor_render::{Output, RenderedFrame};
 
@@ -77,12 +77,33 @@ fn project(dir: &Path) -> Arc<Project> {
         height: 960,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     });
     project.videos[0]
         .clips
         .push(Clip::new(media_id, 0, SECONDS * 30));
 
     Arc::new(project)
+}
+
+/// Written past the capture of the test harness, so a run that passes still shows it.
+fn say(message: &str) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+/// H.264 where this computer can write it. Without a video card that takes an FFmpeg with OpenH264,
+/// as the release has; a computer without it still tests the export itself with VP9.
+fn video_codec() -> VideoCodec {
+    static CODEC: OnceLock<VideoCodec> = OnceLock::new();
+
+    *CODEC.get_or_init(|| {
+        if can_encode_video(VideoCodec::H264, 540, 960, false) {
+            return VideoCodec::H264;
+        }
+
+        say("no H.264 encoder here (no video card and no libopenh264): testing with VP9");
+        VideoCodec::Vp9
+    })
 }
 
 fn settings(content: Content, frames_per_second: u32) -> ExportSettings {
@@ -94,7 +115,7 @@ fn settings(content: Content, frames_per_second: u32) -> ExportSettings {
             numerator: frames_per_second,
             denominator: 1,
         },
-        video_codec: VideoCodec::H264,
+        video_codec: video_codec(),
         audio_codec: AudioCodec::Aac,
         quality_percent: 75,
         video_bit_rate: None,
@@ -148,13 +169,15 @@ fn seconds(path: &Path) -> f64 {
 fn each_thing_to_save_has_its_streams_length_and_rate() {
     let dir = TempDir::new("contents");
     let project = project(&dir.0);
+    let video = format!("{:?}", video_codec()).to_lowercase();
+    let (at_24, at_60) = (format!("{video},video,24/1"), format!("{video},video,60/1"));
     let cases = [
         (
             Content::VideoWithSound,
             24,
-            vec!["h264,video,24/1", "aac,audio,0/0"],
+            vec![at_24.as_str(), "aac,audio,0/0"],
         ),
-        (Content::VideoOnly, 60, vec!["h264,video,60/1"]),
+        (Content::VideoOnly, 60, vec![at_60.as_str()]),
         (Content::SoundOnly, 30, vec!["aac,audio,0/0"]),
         (Content::Png, 30, vec!["png,video,25/1"]),
     ];
@@ -196,7 +219,7 @@ fn a_chosen_bit_rate_is_held() {
 
     let path = export(&dir.0, &project, "rate", chosen);
 
-    let bit_rate: f64 = ffprobe(&path, "stream=bit_rate")[0]
+    let bit_rate: f64 = ffprobe(&path, "format=bit_rate")[0]
         .parse()
         .expect("bit rate");
     assert!(
@@ -265,18 +288,20 @@ fn a_taken_name_gets_a_number() {
 }
 
 // A copy into the chosen folder never replaces a file, and says why it failed.
-// GIVEN a finished file
+// GIVEN a finished video and its JPG cover
 // WHEN it is copied to a free path, to a taken one and into a folder that is gone
-// THEN the free path gets the same bytes and the taken one keeps its own
+// THEN the free paths get the same bytes and the taken video keeps its own
+// AND a failed copy leaves no new cover behind
 // AND the missing folder is reported as not found
 #[test]
 fn a_finished_video_is_copied_without_replacing() {
     let dir = TempDir::new("copy");
     let finished = dir.0.join("film.mp4");
     fs::write(&finished, "video").expect("write");
+    fs::write(finished.with_extension("cover.jpg"), "cover").expect("write cover");
     fs::write(dir.0.join("taken.mp4"), "mine").expect("write");
     let copy = |path: PathBuf| {
-        let job = ExportJob::copy(finished.clone(), path).expect("start");
+        let job = ExportJob::copy_video(finished.clone(), path).expect("start");
         loop {
             match job.status() {
                 ExportStatus::Running { .. } => std::thread::sleep(Duration::from_millis(5)),
@@ -290,8 +315,16 @@ fn a_finished_video_is_copied_without_replacing() {
     let gone = copy(dir.0.join("gone").join("film.mp4"));
 
     assert_eq!(fs::read(dir.0.join("copy.mp4")).expect("copy"), b"video");
+    assert_eq!(
+        fs::read(dir.0.join("copy.cover.jpg")).expect("copy cover"),
+        b"cover"
+    );
     assert_eq!(fs::read(dir.0.join("taken.mp4")).expect("taken"), b"mine");
-    assert_eq!(gone, ExportStatus::Failed(Some(io::ErrorKind::NotFound)));
+    assert!(!dir.0.join("taken.cover.jpg").exists());
+    assert_eq!(
+        gone,
+        ExportStatus::Failed(ExportFailure::Io(io::ErrorKind::NotFound))
+    );
 }
 
 /// How far the luma of an exported frame is from the preview picture, on average.
@@ -322,10 +355,7 @@ fn a_moving_clip_exports_as_it_is_previewed() {
     let still = project(&dir.0);
     let mut moving = Project::clone(&still);
     let clip = &mut moving.videos[0].clips[0];
-    clip.camera = Some(Camera {
-        kind: CameraKind::ZoomIn,
-        strength_percent: 100,
-    });
+    clip.camera = Some(Camera::new(CameraKind::ZoomIn, 100));
     let turn = |at, value| Keyframe {
         at,
         property: Property::RotationDegrees,
@@ -396,6 +426,69 @@ fn a_hidden_main_track_leaves_the_frame_black() {
     );
 }
 
+// GIVEN a cut-out clip of one second
+// WHEN it is exported without its masks, and again with masks that keep the left half
+// THEN the first export fails, and the second shows the left half as the preview does
+#[test]
+fn a_cut_out_clip_is_never_exported_without_its_masks() {
+    let dir = TempDir::new("cut-out");
+    let mut cut = Project::clone(&project(&dir.0));
+    cut.videos[0].clips[0].is_cut_out = true;
+    cut.videos[0].clips[0].duration = 30;
+    let media_id = cut.media[0].media_id;
+    let video_id = cut.videos[0].video_id;
+    let cut = Arc::new(cut);
+    let path = dir.0.join("cut.mp4");
+    let chosen = settings(Content::VideoWithSound, 30);
+
+    let job = ExportJob::start(
+        dir.0.clone(),
+        cut.clone(),
+        video_id,
+        chosen.clone(),
+        path.clone(),
+    )
+    .expect("start");
+    while matches!(job.status(), ExportStatus::Running { .. }) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(job.status(), ExportStatus::Failed(_)));
+    assert!(!path.exists());
+
+    let masks = MaskCache::of_project(&dir.0);
+    let left_half: Vec<u8> = (0..MASK_SIDE * MASK_SIDE)
+        .map(|at| u8::from(at % MASK_SIDE < MASK_SIDE / 2) * u8::MAX)
+        .collect();
+    let mut source = Decoder::open(&dir.0.join("clip.mp4")).expect("source");
+    for frame in 0..30 {
+        let ticks = source
+            .frame_at(decoder_ticks(&dir.0.join("clip.mp4"), frame))
+            .expect("frame")
+            .ticks;
+        masks.save(media_id, ticks, &left_half).expect("mask");
+    }
+
+    let shown = video_pictures(dir.0.clone(), cut.clone(), video_id, &[15], 540, 960)
+        .expect("preview")
+        .remove(0)
+        .bgra;
+    let row = &shown[540 * 4 * 480..][..540 * 4];
+    let is_black = |pixel: &[u8; 4]| pixel[..3] == [0, 0, 0];
+    let (pixels, _) = row.as_chunks::<4>();
+    assert!(!pixels[..260].iter().all(is_black));
+    assert!(pixels[280..].iter().all(is_black));
+
+    let path = export(&dir.0, &cut, "cut", chosen);
+    let exported = Decoder::open(&path)
+        .and_then(|mut decoder| decoder.frame_at(decoder_ticks(&path, 15)))
+        .expect("the exported frame");
+    let gap = luma_gap(&shown, &exported);
+    let mut uncut = Project::clone(&cut);
+    uncut.videos[0].clips[0].is_cut_out = false;
+    let whole = video_pictures(dir.0.clone(), Arc::new(uncut), video_id, &[15], 540, 960);
+    assert!(gap * 3.0 < luma_gap(&whole.expect("preview")[0].bgra, &exported));
+}
+
 /// How strong the sound is in each of the first two seconds.
 fn loudness_of_seconds(samples: &[f32]) -> [f64; 2] {
     let second = SAMPLE_RATE as usize * 2;
@@ -439,6 +532,11 @@ fn a_track_volume_is_heard_the_same_in_preview_and_export() {
             fade_in: 0,
             fade_out: 0,
             track,
+            is_ducked: false,
+            is_voice: false,
+            is_denoised: false,
+            keyframes: Vec::new(),
+            anchor_clip_id: None,
         })
         .into();
     let video_id = video.video_id;
@@ -495,6 +593,7 @@ fn a_clean_picture_leaves_the_caption_out() {
         duration: 30,
         text: "HELLO".to_owned(),
         look: None,
+        style: None,
         words: Vec::new(),
     });
     let captioned = Arc::new(captioned);
@@ -567,5 +666,6 @@ fn a_long_video_is_cut_outside_words() {
 
     let parts = video_parts(&dir.0, &project, project.videos[0].video_id, 2);
 
-    assert_eq!(parts, [0..54, 54..114, 114..120]);
+    assert_eq!(parts.frames, [0..54, 54..114, 114..120]);
+    assert!(parts.unheard.is_empty());
 }

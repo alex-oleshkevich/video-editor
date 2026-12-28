@@ -1,0 +1,28 @@
+[package]
+name = "editor-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+editor-core.workspace = true
+editor-render.workspace = true
+serde.workspace = true
+
+# On a computer the crate has no Java side, so `just verify` needs no NDK.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.5"
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+editor-engine.workspace = true
+editor-media.workspace = true
+
+[lints]
+workspace = true

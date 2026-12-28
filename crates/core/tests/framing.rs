@@ -53,8 +53,8 @@ fn fill_follows_the_crop_and_the_turn() {
         (TALL, WIDE, 0, WHOLE, (100, 500, 500)),
         (TALL, WIDE, 10, WHOLE, (109, 500, 500)),
         (TALL, WIDE, 90, WHOLE, (57, 500, 500)),
-        (TALL, WIDE, 0, UNEVEN, (167, 667, 1000)),
-        (TALL, WIDE, 10, UNEVEN, (185, 625, 1000)),
+        (TALL, WIDE, 0, UNEVEN, (167, 667, 1028)),
+        (TALL, WIDE, 10, UNEVEN, (181, 622, 1119)),
         (TALL, WIDE, 90, UNEVEN, (94, 333, 667)),
     ] {
         assert_eq!(
@@ -66,12 +66,12 @@ fn fill_follows_the_crop_and_the_turn() {
 }
 
 // A crop that no scale and position can fill is refused, not filled with a gap.
-// GIVEN a square clip in a square frame with 70% cut off its left side
+// GIVEN a square clip in a square frame with 80% cut off its left side
 // WHEN it is filled
-// THEN there is no placement, because the position cannot go past the edge of the frame
+// THEN there is no placement, because the allowed zoom cannot cover the frame
 #[test]
 fn a_crop_too_far_to_one_side_cannot_fill() {
-    let far = Crop { left: 700, ..WHOLE };
+    let far = Crop { left: 800, ..WHOLE };
 
     assert_eq!(filled((1000, 1000), (1000, 1000), 0, far), None);
 }

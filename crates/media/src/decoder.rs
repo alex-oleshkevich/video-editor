@@ -11,9 +11,12 @@ use ffmpeg::{codec, color, decoder, frame};
 use ffmpeg_next as ffmpeg;
 use tracing::warn;
 
+use crate::apple_log;
 use crate::probe::{self, MAX_SIDE};
 use crate::raw::{self, HwDevice, Scaler, Shape};
 
+const SD_LONG_SIDE: u32 = 720;
+const SD_SHORT_SIDE: u32 = 576;
 // Past this distance ahead it seeks, for files whose keyframe index is not complete.
 const MAX_FORWARD_MICROS: i64 = 10_000_000;
 // A keyframe closer than this is reached as fast by decoding on.
@@ -37,6 +40,8 @@ pub struct Decoder {
     rotation: Rotation,
     scaler: Option<Scaler>,
     keeps_alpha: bool,
+    /// FFmpeg reads no mark of Apple Log, so the file is asked once.
+    is_apple_log: bool,
     /// The time of the first picture: position 0.
     first_ticks: i64,
     held: Picture,
@@ -89,6 +94,7 @@ impl Decoder {
             input,
             scaler: None,
             keeps_alpha: false,
+            is_apple_log: apple_log::is_marked(path),
             first_ticks: 0,
             held: Picture {
                 ticks: 0,
@@ -111,8 +117,8 @@ impl Decoder {
     pub fn frame_at(&mut self, ticks: i64) -> Result<Arc<VideoFrame>> {
         match self.picture_at(ticks) {
             // Some drivers fail on streams they say they support, open-GOP HEVC for one.
-            Err(error) if self.is_hardware() => {
-                warn!(error = %format_args!("{error:#}"), "hardware decode failed");
+            Err(_) if self.is_hardware() => {
+                warn!("hardware decode failed");
                 *self = Self {
                     keeps_alpha: self.keeps_alpha,
                     ..Self::start(&self.path, None)?
@@ -243,8 +249,7 @@ impl Decoder {
         let mut packet = ffmpeg::Packet::empty();
 
         loop {
-            // A read error ends the file the same way its end does.
-            if packet.read(&mut self.input).is_err() {
+            if !raw::read_packet(&mut self.input, &mut packet, &self.name)? {
                 self.codec.send_eof()?;
                 return Ok(());
             }
@@ -290,7 +295,11 @@ impl Decoder {
         } else {
             (Pixel::NV12, PixelLayout::Nv12)
         };
-        let mut color = color_info(decoded, height);
+        let mut color = color_info(decoded, (width, height));
+        if self.is_apple_log {
+            color.transfer = Transfer::AppleLog;
+            color.matrix = Matrix::Bt2020;
+        }
         let is_source_full_range = is_rgb || color.is_full_range;
         color.is_full_range &= !is_rgb;
         color.is_full_range |= layout == PixelLayout::Rgba;
@@ -364,13 +373,16 @@ fn open_codec(stream: &Stream, device: Option<&HwDevice>) -> Result<decoder::Vid
     Ok(context.decoder().open_as(codec)?.video()?)
 }
 
-fn color_info(picture: &frame::Video, height: u32) -> ColorInfo {
+fn color_info(picture: &frame::Video, (width, height): (u32, u32)) -> ColorInfo {
     let matrix = match picture.color_space() {
         color::Space::BT709 => Matrix::Bt709,
         color::Space::BT470BG | color::Space::SMPTE170M => Matrix::Bt601,
         color::Space::BT2020NCL | color::Space::BT2020CL => Matrix::Bt2020,
-        _ if height > 576 => Matrix::Bt709,
-        _ => Matrix::Bt601,
+        // Unmarked video is read as Android reads it, so both apps show the same colors.
+        _ if width.max(height) <= SD_LONG_SIDE && width.min(height) <= SD_SHORT_SIDE => {
+            Matrix::Bt601
+        }
+        _ => Matrix::Bt709,
     };
     let transfer = match picture.color_transfer_characteristic() {
         color::TransferCharacteristic::SMPTE2084 => Transfer::Pq,

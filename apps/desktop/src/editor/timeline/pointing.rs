@@ -8,7 +8,7 @@ use super::{Drag, ROWS_TOP, Scale, TimelineView};
 use crate::session::{DropPlace, Session};
 
 /// How close an edge has to come to a cut to stick to it.
-const SNAP_REACH: f32 = 8.0;
+pub(super) const SNAP_REACH: f32 = 8.0;
 
 impl TimelineView {
     /// What is drawn under the pointer.
@@ -22,6 +22,12 @@ impl TimelineView {
         let is_on = |start: i64, duration: i64| (start..start + duration).contains(&frame);
 
         match row.kind {
+            TrackKind::Effects => video
+                .effects
+                .iter()
+                .rev()
+                .find(|layer| is_on(layer.start, layer.duration))
+                .map(|layer| Item::Effect(layer.effect_id)),
             TrackKind::Main => video
                 .clip_at(frame)
                 .map(|placed| Item::Clip(placed.clip.clip_id)),
@@ -141,7 +147,7 @@ impl TimelineView {
                         has_started: false,
                     })
             }
-            Item::Title(_) | Item::Music(_) => {
+            Item::Title(_) | Item::Music(_) | Item::Effect(_) => {
                 let video = self.session.read(cx).video();
                 let others = picked
                     .iter()
@@ -213,6 +219,7 @@ impl TimelineView {
         &self,
         edges: &[i64],
         by: i64,
+        moved: &[Item],
         video: &Video,
         scale: &Scale,
         cx: &App,
@@ -220,7 +227,8 @@ impl TimelineView {
         if !self.is_snapping {
             return by;
         }
-        let playhead = self.session.read(cx).playback.read(cx).frame();
+        let session = self.session.read(cx);
+        let playhead = session.playback.read(cx).frame();
         let targets = video
             .placed_clips()
             .map(|placed| placed.start)
@@ -228,8 +236,12 @@ impl TimelineView {
             .chain(video.markers.iter().copied());
         let reach = scale.frames_in(SNAP_REACH);
 
+        let beat_offsets = edges
+            .iter()
+            .flat_map(|edge| self.beats_near(session, *edge + by, reach, moved));
         targets
             .flat_map(|target| edges.iter().map(move |edge| target - (edge + by)))
+            .chain(beat_offsets)
             .filter(|off| off.abs() <= reach)
             .min_by_key(|off| off.abs())
             .map_or(by, |off| by + off)
@@ -296,10 +308,11 @@ impl TimelineView {
         cx: &mut Context<Self>,
     ) {
         let place = self.drop_place(window.mouse_position(), cx);
+        let moment = media.1.clone();
         let media = media.0.clone();
         self.dropping = None;
         self.session.update(cx, |session, cx| {
-            session.drop_media(media, place, window, cx)
+            session.drop_media(media, moment, place, window, cx)
         });
     }
 
@@ -309,13 +322,16 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let files = vec![(file.path.clone(), Some(file.name.clone()))];
+        let files = vec![(
+            file.path.clone(),
+            Some((file.name.clone(), file.is_generated)),
+        )];
         self.drop_paths(files, window, cx);
     }
 
     pub(super) fn drop_paths(
         &mut self,
-        files: Vec<(std::path::PathBuf, Option<String>)>,
+        files: Vec<(std::path::PathBuf, Option<(String, bool)>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

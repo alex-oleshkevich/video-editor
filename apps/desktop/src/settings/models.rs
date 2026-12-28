@@ -13,7 +13,7 @@ use gpui_component::input::{
 use super::Settings;
 use crate::account;
 use crate::language::{Label, Language, tr};
-use crate::parts::{icon, plain_button, popover_surface};
+use crate::parts::{field_ring, icon, plain_button, popover_surface};
 use crate::theme;
 
 const TRIGGER_WIDTH: f32 = 220.0;
@@ -366,7 +366,9 @@ impl ModelsPage {
                             .appearance(false)
                             .px_0()
                             .aria_label(tr("Find a model", "Найти модель")),
-                    ),
+                    )
+                    .relative()
+                    .child(field_ring(&self.search, 12.0)),
             )
             .child(options)
             .children(nothing)
@@ -507,7 +509,7 @@ fn price_text(model: &Model, work: Work) -> Option<String> {
             money(i64::try_from(*output).ok()?)
         )),
         (_, Work::CreateVideo | Work::EditVideo) => {
-            let clip = model.estimate(Usage::Video {
+            let clip = model.price_of(Usage::Video {
                 seconds: PRICE_SECONDS,
                 resolution: "720p",
                 input_video_seconds: 0,

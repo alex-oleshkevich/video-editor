@@ -7,15 +7,26 @@ use gpui::{
 use super::chat::ChatView;
 use super::clip_properties::ClipProperties;
 use super::crop::{self, CropPanel};
+use super::speech_tab::{SpeechProperties, SpeechTab};
 use super::text_properties::TextProperties;
 use super::transition_properties::TransitionProperties;
 use crate::assistant::{Assistant, Problem};
 use crate::language::tr;
-use crate::parts::{icon, plain_button};
+use crate::parts::{icon, is_news, plain_button};
 use crate::session::{Panel, RightTab, Session};
 use crate::theme;
 
 const TABS_HEIGHT: f32 = 32.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Content {
+    Crop,
+    Transition,
+    Clip,
+    Speech,
+    Text,
+    Chat,
+}
 
 pub struct RightPanel {
     session: Entity<Session>,
@@ -24,6 +35,7 @@ pub struct RightPanel {
     clip: Entity<ClipProperties>,
     transition: Entity<TransitionProperties>,
     crop: Entity<CropPanel>,
+    speech: Entity<SpeechProperties>,
     _changed: [Subscription; 2],
 }
 
@@ -31,20 +43,31 @@ impl RightPanel {
     pub fn new(
         session: Entity<Session>,
         chat: Entity<ChatView>,
+        speech: Entity<SpeechTab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let assistant = chat.read(cx).assistant().clone();
+        let mut shown = None;
 
         Self {
             _changed: [
-                cx.observe(&session, |_, _, cx| cx.notify()),
+                // Drawing this panel draws what it holds again. The text properties follow the
+                // session themselves, so they are left alone until something else takes their place.
+                cx.observe(&session, move |_, session, cx| {
+                    let session = session.read(cx);
+                    let now = (session.tab, content(session, cx));
+                    if is_news(&mut shown, now) || now.1 != Content::Text {
+                        cx.notify();
+                    }
+                }),
                 cx.observe(&assistant, |_, _, cx| cx.notify()),
             ],
             text: cx.new(|cx| TextProperties::new(session.clone(), window, cx)),
             clip: cx.new(|cx| ClipProperties::new(session.clone(), window, cx)),
             transition: cx.new(|cx| TransitionProperties::new(session.clone(), cx)),
             crop: cx.new(|cx| CropPanel::new(session.clone(), window, cx)),
+            speech: cx.new(|cx| SpeechProperties::new(speech, cx)),
             session,
             chat,
         }
@@ -108,7 +131,7 @@ fn activity(assistant: &Assistant) -> Option<Activity> {
     let is_waiting = assistant.exchanges.last().is_some_and(|exchange| {
         let asks_money = matches!(
             exchange.problem,
-            Some(Problem::Ask { .. } | Problem::OverLimit { .. })
+            Some(Problem::Ask { .. } | Problem::OverLimit { .. } | Problem::CostIncreased { .. })
         );
         asks_money || !exchange.permissions.is_empty()
     });
@@ -120,26 +143,40 @@ fn activity(assistant: &Assistant) -> Option<Activity> {
     }
 }
 
+/// What the panel holds under its tabs.
+fn content(session: &Session, cx: &App) -> Content {
+    let is_clip = session.selected_clip().is_some()
+        || session.selected_overlay().is_some()
+        || session.selected_music().is_some();
+    let is_cut = session.panel == Some(Panel::Transitions) && session.video().clips.len() > 1;
+    // The open speech tab has its own settings, unless something else is picked.
+    let is_speech = session.panel == Some(Panel::Captions)
+        && session.hatched.is_some()
+        && !is_clip
+        && session.selected_title().is_none();
+
+    match session.tab {
+        RightTab::Properties if crop::is_cropping(session, cx) => Content::Crop,
+        RightTab::Properties if is_cut => Content::Transition,
+        RightTab::Properties if is_clip => Content::Clip,
+        RightTab::Properties if is_speech => Content::Speech,
+        RightTab::Properties => Content::Text,
+        RightTab::Agent => Content::Chat,
+    }
+}
+
 impl Render for RightPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let current = session.tab;
-        let is_clip = session.selected_clip().is_some()
-            || session.selected_overlay().is_some()
-            || session.selected_music().is_some();
         let fill = StyleRefinement::default().size_full();
-        let is_cut = session.panel == Some(Panel::Transitions) && session.video().clips.len() > 1;
-        let is_cropping = crop::is_cropping(session, cx);
-        let content = match current {
-            RightTab::Properties if is_cropping => {
-                self.crop.clone().cached(fill).into_any_element()
-            }
-            RightTab::Properties if is_cut => {
-                self.transition.clone().cached(fill).into_any_element()
-            }
-            RightTab::Properties if is_clip => self.clip.clone().cached(fill).into_any_element(),
-            RightTab::Properties => self.text.clone().cached(fill).into_any_element(),
-            RightTab::Agent => self.chat.clone().cached(fill).into_any_element(),
+        let content = match content(session, cx) {
+            Content::Crop => self.crop.clone().cached(fill).into_any_element(),
+            Content::Transition => self.transition.clone().cached(fill).into_any_element(),
+            Content::Clip => self.clip.clone().cached(fill).into_any_element(),
+            Content::Speech => self.speech.clone().cached(fill).into_any_element(),
+            Content::Text => self.text.clone().cached(fill).into_any_element(),
+            Content::Chat => self.chat.clone().cached(fill).into_any_element(),
         };
 
         div()

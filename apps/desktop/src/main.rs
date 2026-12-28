@@ -7,6 +7,7 @@ mod assistant;
 mod color_match;
 mod creation;
 mod cut;
+mod echo;
 mod editor;
 mod files;
 mod grid;
@@ -18,6 +19,7 @@ mod parts;
 mod playback;
 mod previews;
 mod projects;
+mod review;
 mod see;
 mod session;
 mod settings;
@@ -47,6 +49,11 @@ fn main() -> Result<()> {
         .is_some_and(|argument| argument == editor_agent::TOOLS_ARGUMENT)
     {
         return editor_agent::run_tools_bridge();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(result) = editor_media::speech_worker() {
+        return result;
     }
 
     // These libraries log whole messages, and a message can hold what the person wrote.
@@ -79,6 +86,9 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     editor::bind_keys(cx);
     creation::init(cx);
     media_library::init(cx);
+    // Its own handler: the time GPUI gives to quit must not run out on a large project first.
+    cx.on_app_quit(|cx| cx.background_spawn(async { settings::flush() }))
+        .detach();
     cx.on_app_quit(|cx| {
         cx.background_spawn(async {
             account::flush_ledger();
@@ -97,6 +107,7 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     };
     let opening = cx.open_window(options, |window, cx| {
         window.set_window_title(tr("Video Editor", "Видеоредактор"));
+        editor_engine::warm_up_preview();
         let workspace = cx.new(|cx| Workspace::new(project, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
     });

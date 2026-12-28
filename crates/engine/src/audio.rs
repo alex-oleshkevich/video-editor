@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use editor_core::{Project, VideoId};
+use editor_core::{Project, TransitionKind, VideoId};
 use editor_media::{AudioMixer, SAMPLE_RATE};
 
 const CHANNELS: u16 = 2;
@@ -101,12 +101,21 @@ pub struct FileSound {
 }
 
 impl FileSound {
-    // The stream stays on the thread that made it, and opening the device may take seconds.
     pub fn play(path: PathBuf) -> Result<Self> {
+        Self::start(AudioMixer::of_file(path))
+    }
+
+    /// The sound of a transition, to hear before it is chosen.
+    pub fn swoosh(kind: TransitionKind, micros: i64) -> Result<Self> {
+        Self::start(AudioMixer::of_swoosh(kind, micros))
+    }
+
+    // The stream stays on the thread that made it, and opening the device may take seconds.
+    fn start(mixer: AudioMixer) -> Result<Self> {
         let (stop, stopped) = channel::<()>();
         std::thread::Builder::new()
             .name("file-sound".into())
-            .spawn(move || match AudioRun::play(AudioMixer::of_file(path)) {
+            .spawn(move || match AudioRun::play(mixer) {
                 Ok(_run) => {
                     let _ = stopped.recv();
                 }

@@ -10,55 +10,95 @@ mod key;
 mod ledger;
 mod models;
 mod openrouter;
+mod permission;
 mod plan;
 mod requests;
+mod review;
 mod see;
 mod tools;
+mod transcript;
 
+use std::ops::Range;
 use std::sync::mpsc::Sender;
 
-use editor_core::MediaId;
+use editor_core::{ClipId, MediaId, MusicId, Platform, VideoId};
 
 pub use builtin::{BuiltinAgent, BuiltinSettings, Halt};
 pub use catalog::{CatalogKind, describe_catalog};
 pub use client::Agent;
 pub use create::{CreateRequest, Creation};
 pub use cut::{
-    CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut, silence_cut,
-    word_cut, word_id,
+    CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut, shake_times,
+    silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{describe_project, describe_transcript, describe_view};
+pub use describe::{Screen, Selected, describe_project, describe_transcript, describe_view};
 pub use edit::{
-    AddClip, AddText, Animate, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound, DeleteText,
-    EditRequest, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
-    SetCaptions, SetColor, SetEffect, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition,
-    SplitClip, ToolKeyframe, TrimClip,
+    AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips, DeleteEffectLayer,
+    DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit, FrameFormat,
+    FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
+    SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement, SetProgressBar,
+    SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip, freeze_frame,
 };
-pub use insert::{AddMeme, AddSound, InsertRequest, SearchMemes, same_media};
+pub use edit::{CopyClipSettings, ReplaceClipSource};
+pub use insert::{
+    AddMeme, AddOverlay, AddSound, InsertRequest, LibraryKind, SearchLibrary, SearchMemes,
+    same_media,
+};
 pub use key::{ApiKey, KeyError, delete_key, read_key, save_key};
 pub use ledger::{
-    Charge, Confirmation, Grouping, Ledger, LedgerError, Limits, Reservation, Scope, Total,
-    UnfinishedVideo,
+    AllowanceOffer, Charge, Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Reservation,
+    Scope, Total, UnfinishedVideo, off_runtime,
 };
 pub use models::{Catalog, Model, Price, Thoroughness, Usage, Work, dollars};
 pub use openrouter::{ApiError, Client, Reply, ToolUse, in_background};
-pub use plan::{Changes, PlanStep};
-pub use requests::{
-    ChatRequest, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest, SourceVideo,
-    VideoRequest,
+pub use permission::{
+    FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, PermissionFile, PermissionKind, PermissionRequest,
+    Refused,
 };
+pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes};
+pub use requests::{
+    ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
+    SourceVideo, Submission, VideoRequest,
+};
+pub use review::describe_review;
 pub use see::{
-    MAX_WATCHED_SCENES, SceneNote, Searchable, load_notes, notes_from_reply, save_notes, search,
-    watch_messages,
+    MAX_WATCHED_SCENES, SceneNote, Searchable, correct_note, load_notes, notes_from_reply,
+    save_notes, search, watch_messages,
 };
 pub use tools::CREATION_TIMEOUT;
+pub use tools::{Shot, Suggestion};
 pub use tools::{TOOLS_ARGUMENT, run_tools_bridge};
+pub use transcript::{
+    SaidWord, Spoken, Waste, cut_said, cut_waste, merged, phrase_starts, said_words, waste,
+};
 
 /// The program that speaks ACP over its standard input and output.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentCommand {
-    pub program: String,
-    pub arguments: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AgentCommand {
+    ClaudeCode {
+        program: String,
+        arguments: Vec<String>,
+    },
+    Codex {
+        program: String,
+    },
+    Outside {
+        program: String,
+        arguments: Vec<String>,
+    },
+}
+
+impl AgentCommand {
+    pub fn needs_start_warning(&self) -> bool {
+        matches!(self, Self::Codex { .. } | Self::Outside { .. })
+    }
+}
+
+/// A model an outside agent offers. Both texts come from the agent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentModel {
+    pub model_id: String,
+    pub name: String,
 }
 
 pub struct Message {
@@ -74,6 +114,8 @@ pub struct Message {
 pub enum AgentEvent {
     /// The next piece of the reply.
     Text(String),
+    /// The agent began a call of one of its tools.
+    ToolStarted,
     Tool(Box<ToolCall>),
     /// The agent wants to use a tool of its own.
     Permission(PermissionRequest),
@@ -83,10 +125,18 @@ pub enum AgentEvent {
     },
     /// All that the built-in agent's current task has cost, by the ledger.
     TaskSpent {
+        task_id: String,
         micro_dollars: i64,
     },
+    PriceIncreased {
+        micro_dollars: i64,
+    },
+    /// The app said no to a question of the agent by itself.
+    Refused(Refused),
     /// The person pays for the agent by the month, so its cost is not money spent.
     OnSubscription,
+    /// The models the agent lets the person choose from; empty when it offers none.
+    Models(Vec<AgentModel>),
     /// The built-in agent says why it stops, right before `TurnEnded(Failed)`.
     Halted(Halt),
     TurnEnded(TurnEnd),
@@ -105,12 +155,12 @@ pub enum TurnEnd {
 pub enum AgentFailure {
     ProgramNotFound,
     SignInNeeded,
+    UnsafeConfiguration,
+    /// The check of the limits did not end in time, so nothing is known about them.
+    SlowConfiguration,
+    /// It is not in the mode in which it asks before it acts, or left it.
+    NotAsking,
     Crashed,
-}
-
-pub struct PermissionRequest {
-    pub title: String,
-    pub reply: Sender<bool>,
 }
 
 pub struct ToolCall {
@@ -129,11 +179,24 @@ pub enum ToolAction {
         kind: CatalogKind,
     },
     GetProject,
+    GetView,
+    ListVideos,
+    SelectVideo {
+        video_id: VideoId,
+    },
+    GetExportStatus,
     ViewFrames {
         at_ms: Vec<i64>,
     },
     GetTranscript {
         media_id: MediaId,
+        range: Range<i64>,
+    },
+    AutoColor {
+        clip_id: ClipId,
+    },
+    GetBeats {
+        music_id: MusicId,
     },
     ViewMedia {
         media_id: MediaId,
@@ -143,6 +206,7 @@ pub enum ToolAction {
         query: String,
     },
     SearchMemes(SearchMemes),
+    SearchLibrary(SearchLibrary),
     Insert(InsertRequest),
     ProposePlan {
         steps: Vec<PlanStep>,
@@ -150,6 +214,24 @@ pub enum ToolAction {
         estimated_cost_cents: u64,
     },
     Edit(EditRequest),
+    MakeCaptions {
+        media_ids: Vec<MediaId>,
+    },
+    EvenLoudness {
+        clip_ids: Vec<ClipId>,
+    },
+    Review,
+    Export {
+        platforms: Vec<Platform>,
+        /// The file of a wide video: it has no platform limits.
+        is_youtube: bool,
+    },
+    Suggest {
+        suggestions: Vec<Suggestion>,
+    },
+    SuggestShots {
+        shots: Vec<Shot>,
+    },
     MatchColor(MatchColor),
     Undo,
     Create {
@@ -157,6 +239,42 @@ pub enum ToolAction {
         request: CreateRequest,
         is_estimate: bool,
     },
+}
+
+impl ToolAction {
+    /// What advice only refuses. Every tool is named, so a new one has to choose.
+    pub fn changes_something(&self) -> bool {
+        match self {
+            Self::Cut(_)
+            | Self::AutoColor { .. }
+            | Self::Insert(_)
+            | Self::Edit(_)
+            | Self::MakeCaptions { .. }
+            | Self::EvenLoudness { .. }
+            | Self::Export { .. }
+            | Self::MatchColor(_)
+            | Self::Undo => true,
+            Self::Create { is_estimate, .. } => !is_estimate,
+            Self::GetScenes { .. }
+            | Self::ListCatalog { .. }
+            | Self::GetProject
+            | Self::GetView
+            | Self::ListVideos
+            | Self::SelectVideo { .. }
+            | Self::GetExportStatus
+            | Self::ViewFrames { .. }
+            | Self::GetTranscript { .. }
+            | Self::GetBeats { .. }
+            | Self::ViewMedia { .. }
+            | Self::SearchMedia { .. }
+            | Self::SearchMemes(_)
+            | Self::SearchLibrary(_)
+            | Self::ProposePlan { .. }
+            | Self::Review
+            | Self::Suggest { .. }
+            | Self::SuggestShots { .. } => false,
+        }
+    }
 }
 
 pub enum ToolReply {

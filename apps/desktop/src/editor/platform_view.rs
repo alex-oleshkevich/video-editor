@@ -1,8 +1,11 @@
-use editor_core::{Operation, Platform, PlatformRules};
+use editor_core::{
+    Operation, PORTRAIT_FRAME, Platform, PlatformRules, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME,
+};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Subscription,
-    Window, accesskit::Toggled, div, fill, point, px, size,
+    App, AppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, Global,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, accesskit::Toggled, div, fill, point,
+    px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -13,9 +16,8 @@ use crate::session::Session;
 use crate::settings::Settings;
 use crate::theme;
 
-const PRESETS: [(u32, u32); 3] = [(1080, 1920), (1080, 1350), (1080, 1080)];
+const PRESETS: [(u32, u32); 3] = [TALL_FRAME, PORTRAIT_FRAME, SQUARE_FRAME];
 const AS_VIDEO_ROW: usize = 0;
-const WIDE: (u32, u32) = (1920, 1080);
 const MAX_RATIO_TERM: u32 = 32;
 const FRAME_WIDTH: f32 = 188.0;
 const LIST_WIDTH: f32 = 300.0;
@@ -35,6 +37,47 @@ pub fn shown_rules(platform: Option<Platform>, cx: &App) -> Option<PlatformRules
         .is_some_and(|shows| shows.0);
     let platform = platform.filter(|_| is_shown)?;
     Some(cx.global::<Settings>().platforms.rules(platform))
+}
+
+/// Where on the picture the viewer's poll or link goes.
+pub fn sticker_place(place: Bounds<Pixels>, rules: PlatformRules) -> Option<Bounds<Pixels>> {
+    let (from, to) = rules.sticker_place?;
+    let share = |length: Pixels, percent: u32| length * (percent as f32 / 100.0);
+    let left = share(place.size.width, rules.left_percent);
+
+    Some(Bounds::new(
+        place.origin + point(left, share(place.size.height, from)),
+        size(
+            place.size.width - left - share(place.size.width, rules.right_percent),
+            share(place.size.height, to - from),
+        ),
+    ))
+}
+
+/// The place with its name, over the preview. `origin` is where the preview lays its children.
+pub fn sticker_box(bounds: Bounds<Pixels>, origin: Point<Pixels>) -> Div {
+    let name = div()
+        .rounded(px(4.0))
+        .px_1()
+        .text_size(px(12.0))
+        .text_color(theme::white())
+        .bg(theme::background().opacity(0.8))
+        .child(tr("Poll or link", "Опрос или ссылка"));
+
+    div()
+        .absolute()
+        .left(bounds.left() - origin.x)
+        .top(bounds.top() - origin.y)
+        .w(bounds.size.width)
+        .h(bounds.size.height)
+        .flex()
+        .items_start()
+        .p(px(2.0))
+        .border_1()
+        .border_dashed()
+        .border_color(theme::white().opacity(0.6))
+        .rounded(px(6.0))
+        .child(name)
 }
 
 /// Buttons and lines where the platform puts its own. Painted by the preview only.
@@ -125,7 +168,7 @@ impl FormatBar {
     /// The frames besides the video's own shape, which has the first row.
     fn presets(&self, cx: &App) -> Vec<(u32, u32)> {
         let own = self.source_frame(cx).map(ratio_name);
-        let presets = PRESETS.into_iter().chain([WIDE]);
+        let presets = PRESETS.into_iter().chain([WIDE_FRAME]);
 
         presets
             .filter(|&frame| Some(ratio_name(frame)) != own)
@@ -233,7 +276,8 @@ impl FormatBar {
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let video = self.session.read(cx).video();
-        let (size, platform) = ((video.width, video.height), video.platform);
+        let (size, platform) = ((video.width, video.height), video.active_platform());
+        let is_wide = video.is_wide();
         let source = self.source_frame(cx);
         let presets = self.presets(cx);
         let own_size_row = 1 + presets.len();
@@ -282,12 +326,17 @@ impl FormatBar {
             ..Default::default()
         });
         choices.push(Choice {
-            label: tr("No platform", "Без площадки").into(),
+            label: if is_wide {
+                "YouTube".into()
+            } else {
+                tr("No platform", "Без площадки").into()
+            },
             starts_group: true,
             ..Default::default()
         });
         choices.extend(Platform::ALL.map(|platform| Choice {
             label: platform.name().into(),
+            unavailable: is_wide.then(|| tr("Vertical frame only", "Для вертикального").into()),
             ..Default::default()
         }));
         let platform_row = no_platform_row + platform.map_or(0, |platform| 1 + platform as usize);
@@ -298,6 +347,7 @@ impl FormatBar {
         let frame = format!("{} {}", tr("Frame", "Кадр"), ratio_name(size));
         let value = match platform {
             Some(platform) => format!("{frame} · {}", platform.name()),
+            None if is_wide => format!("{frame} · YouTube"),
             None => frame,
         };
         let bar = cx.entity();
@@ -338,7 +388,7 @@ impl FormatBar {
 /// The preset of the same shape.
 fn usual_of(frame: (u32, u32)) -> Option<(u32, u32)> {
     let shape = ratio_name(frame);
-    let mut presets = PRESETS.into_iter().chain([WIDE]);
+    let mut presets = PRESETS.into_iter().chain([WIDE_FRAME]);
 
     presets.find(|&preset| ratio_name(preset) == shape)
 }
@@ -354,7 +404,7 @@ fn at_least_usual(frame: (u32, u32)) -> (u32, u32) {
 fn hint(preset: (u32, u32)) -> &'static str {
     if preset == PRESETS[0] {
         "Reels, TikTok, Shorts"
-    } else if preset == WIDE {
+    } else if preset == WIDE_FRAME {
         "YouTube"
     } else {
         tr("Post", "Пост")
@@ -376,7 +426,10 @@ fn ratio_name((width, height): (u32, u32)) -> String {
 
 impl Render for FormatBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let platform = self.session.read(cx).video().platform;
+        let video = self.session.read(cx).video();
+        let platform = video
+            .active_platform()
+            .filter(|_| video.has_platform_buttons());
         let is_shown = cx
             .try_global::<ShowsInterface>()
             .is_some_and(|shows| shows.0);

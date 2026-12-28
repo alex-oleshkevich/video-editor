@@ -1,12 +1,14 @@
+use std::ops::Range;
 use std::path::PathBuf;
 
 use editor_core::{
-    Clip, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip, MusicId, Operation,
-    TrackKind,
+    Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip,
+    MusicId, Operation, Split, TrackKind, split_screen,
 };
 use gpui::{Context, Window};
 
 use super::{CaptionSelection, Session, copy_into_project, media_frames, refused_text};
+use crate::language::tr;
 
 /// Where a dragged file is let go on the timeline.
 #[derive(Clone, Copy)]
@@ -26,6 +28,7 @@ impl Session {
             .or(self.selected_overlay.map(Item::Overlay))
             .or(self.selected_title.map(Item::Title))
             .or(self.selected_music.map(Item::Music))
+            .or(self.selected_effect.map(Item::Effect))
             .or(match self.selected_captions {
                 Some(CaptionSelection::Phrase(caption_id)) => Some(Item::Caption(caption_id)),
                 _ => None,
@@ -46,6 +49,7 @@ impl Session {
                 self.select_captions(CaptionSelection::Phrase(caption_id), cx)
             }
             Item::Music(music_id) => self.select_music(music_id, cx),
+            Item::Effect(effect_id) => self.select_effect(effect_id, cx),
         }
     }
 
@@ -84,9 +88,61 @@ impl Session {
     }
 
     /// Turns the sound of the selected clips off, or back on when all of them are silent.
+    pub fn has_copied(&self) -> bool {
+        !self.copied.is_empty()
+    }
+
     pub fn pick_all(&mut self, cx: &mut Context<Self>) {
         let items = self.video().items();
         self.pick(items, cx);
+    }
+
+    fn split_operation(&self, split: Split) -> Option<Operation> {
+        let clip_ids: Vec<ClipId> = self
+            .picked()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Clip(clip_id) => Some(*clip_id),
+                _ => None,
+            })
+            .collect();
+        let pair = clip_ids.try_into().ok()?;
+
+        split_screen(self.project(), self.video_id, pair, split).ok()
+    }
+
+    pub fn can_split_screen(&self) -> bool {
+        self.split_operation(Split::Stacked).is_some()
+    }
+
+    pub fn split_screen(&mut self, split: Split, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(operation) = self.split_operation(split) else {
+            return;
+        };
+        // The later of the two becomes an overlay, which has no color or effects of its own.
+        let picked = self.picked();
+        let is_look_dropped = self
+            .video()
+            .clips
+            .iter()
+            .rev()
+            .find(|clip| picked.contains(&Item::Clip(clip.clip_id)))
+            .is_some_and(|clip| {
+                clip.color != ColorAdjustment::default()
+                    || clip.filter.is_some()
+                    || clip.effect.is_some()
+            });
+
+        self.apply(operation, window, cx);
+        if is_look_dropped {
+            self.message = Some(
+                tr(
+                    "The second clip’s color and effects do not carry over",
+                    "Цвет и эффекты второго клипа не переносятся",
+                )
+                .to_owned(),
+            );
+        }
     }
 
     pub fn mute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -136,28 +192,23 @@ impl Session {
     }
 
     pub fn duplicate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.picked();
-        let video = self.video();
-        let spans: Vec<(i64, i64)> = items.iter().filter_map(|item| video.span(*item)).collect();
-        let Some(end) = spans.iter().map(|(_, end)| *end).max() else {
-            return;
-        };
-        let has_clips = items.iter().any(|item| matches!(item, Item::Clip(_)));
-        // With no room after it, a copy lies over its original.
-        let at = if has_clips || end < video.duration() {
-            end
-        } else {
-            spans.iter().map(|(start, _)| *start).min().unwrap_or(0)
-        };
-
-        let copied = video.copy(&items);
-        let kept = std::mem::replace(&mut self.copied, copied);
-        self.paste_at(at, window, cx);
-        self.copied = kept;
+        if let Some((operation, added)) = self.video().duplicate(&self.picked()) {
+            self.apply_paste(operation, added, window, cx);
+        }
     }
 
     fn paste_at(&mut self, at: i64, window: &mut Window, cx: &mut Context<Self>) {
         let (operation, added) = self.video().paste(&self.copied, at);
+        self.apply_paste(operation, added, window, cx);
+    }
+
+    fn apply_paste(
+        &mut self,
+        operation: Operation,
+        added: Vec<Item>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.apply(operation, window, cx);
         let video = self.video();
         let added: Vec<Item> = added
@@ -172,6 +223,23 @@ impl Session {
     /// Cuts what is before or after the playhead off the clip under it.
     pub fn trim_to_playhead(&mut self, edge: Edge, window: &mut Window, cx: &mut Context<Self>) {
         let frame = self.playback.read(cx).frame();
+        if let Some(layer) = self.selected_effect() {
+            if layer.start < frame && frame < layer.end() {
+                let layer = match edge {
+                    Edge::Start => layer.with_span(frame, layer.end() - frame, frame - layer.start),
+                    Edge::End => layer.with_span(layer.start, frame - layer.start, 0),
+                };
+                self.apply(
+                    Operation::SetEffectLayer {
+                        video_id: self.video_id(),
+                        layer,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         let video = self.video();
         let start = video.clip_at(frame).map(|placed| placed.start);
         if let Some(operation) = video.trim_to(frame, edge) {
@@ -205,13 +273,14 @@ impl Session {
     pub fn drop_media(
         &mut self,
         media: Media,
+        range: Option<Range<i64>>,
         place: DropPlace,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let video = self.video();
         let video_id = video.video_id;
-        let length = media_frames(&media, video.frame_rate);
+        let (source_start, length) = Self::source_range(&media, video.frame_rate, range.as_ref());
 
         if media.kind == MediaKind::Audio {
             let (start, duration, track) = video.place_for_music(place.frame, length);
@@ -223,28 +292,33 @@ impl Session {
                 media_id: media.media_id,
                 start,
                 duration,
-                source_start: 0,
+                source_start,
                 volume_percent: DEFAULT_MUSIC_VOLUME,
                 fade_in: 0,
                 fade_out: 0,
                 track,
+                is_ducked: true,
+                is_voice: false,
+                is_denoised: false,
+                keyframes: Vec::new(),
+                anchor_clip_id: None,
             };
             self.apply(Operation::AddMusic { video_id, music }, window, cx);
-        } else if place.is_over_the_video && video.duration() > 0 {
-            self.add_overlay_at(media, place.frame, window, cx);
+        } else if range.is_none() && place.is_over_the_video && video.duration() > 0 {
+            self.add_overlay_at(media, place.frame, true, window, cx);
         } else {
             let index = video
                 .placed_clips()
                 .take_while(|placed| placed.start + placed.clip.duration / 2 < place.frame)
                 .count();
-            self.add_to_timeline(&media, index, window, cx);
+            self.add_source_range(&media, index, range.as_ref(), window, cx);
         }
     }
 
     /// Imports files and puts them where they were dropped. A library file keeps its name.
     pub fn drop_files(
         &mut self,
-        files_dropped: Vec<(PathBuf, Option<String>)>,
+        files_dropped: Vec<(PathBuf, Option<(String, bool)>)>,
         place: DropPlace,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -261,10 +335,15 @@ impl Session {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let is_from_library = name.is_some();
+                let (name, is_generated) = match name {
+                    Some((name, is_generated)) => (Some(name), is_generated),
+                    None => (None, false),
+                };
                 let imported = copy_into_project(&session, folder, path, name, cx).await;
 
                 match imported {
-                    Ok(media) => {
+                    Ok(mut media) => {
+                        media.is_generated |= is_generated;
                         let _ = session.update_in(cx, |session, window, cx| {
                             session.analyse(&media, cx);
                             let added = Operation::AddMedia {
@@ -277,7 +356,7 @@ impl Session {
                                 is_over_the_video: place.is_over_the_video || is_from_library,
                                 ..place
                             };
-                            session.drop_media(media, landing, window, cx);
+                            session.drop_media(media, None, landing, window, cx);
                             // The next file follows this one.
                             place.frame += length;
                         });

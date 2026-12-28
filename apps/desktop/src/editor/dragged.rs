@@ -7,13 +7,14 @@ use crate::theme;
 
 /// A source of the project dragged from its tile.
 #[derive(Clone)]
-pub struct DraggedMedia(pub Media);
+pub struct DraggedMedia(pub Media, pub Option<std::ops::Range<i64>>);
 
 /// A file of the library dragged from its tile.
 #[derive(Clone)]
 pub struct DraggedFile {
     pub path: PathBuf,
     pub name: String,
+    pub is_generated: bool,
 }
 
 /// What follows the pointer while something is dragged.

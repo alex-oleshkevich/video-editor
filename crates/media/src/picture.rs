@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use editor_core::{PixelLayout, Rotation, VideoFrame};
+use editor_core::{PixelLayout, Rotation, Transfer, VideoFrame, apple_log_to_srgb};
 use ffmpeg::format::Pixel;
 use ffmpeg::frame;
 use ffmpeg_next as ffmpeg;
@@ -86,6 +86,24 @@ fn render(scaler: &mut Option<Scaler>, picture: &VideoFrame, height: u32) -> Res
     };
     let width = (u64::from(upright_width) * u64::from(height) / u64::from(upright_height))
         .clamp(1, u64::from(MAX_SIDE)) as u32;
+    Ok(Thumbnail {
+        width,
+        height,
+        bgra: upright(scaler, picture, width, height)?,
+    })
+}
+
+/// The whole picture, turned upright and scaled to exactly this size, in BGRA.
+pub(crate) fn upright(
+    scaler: &mut Option<Scaler>,
+    picture: &VideoFrame,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    let is_sideways = matches!(
+        picture.rotation,
+        Rotation::Clockwise90 | Rotation::Clockwise270
+    );
     let (scaled_width, scaled_height) = if is_sideways {
         (height, width)
     } else {
@@ -111,11 +129,16 @@ fn render(scaler: &mut Option<Scaler>, picture: &VideoFrame, height: u32) -> Res
         picture.color.matrix,
     )?;
 
-    Ok(Thumbnail {
-        width,
-        height,
-        bgra: turn(&scaled, picture.rotation, width, height),
-    })
+    let mut bgra = turn(&scaled, picture.rotation, width, height);
+    if picture.color.transfer == Transfer::AppleLog {
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            let signal = [pixel[2], pixel[1], pixel[0]].map(|code| f32::from(code) / 255.0);
+            let shown = apple_log_to_srgb(signal).map(|value| (value * 255.0).round() as u8);
+            [pixel[2], pixel[1], pixel[0]] = shown;
+        }
+    }
+
+    Ok(bgra)
 }
 
 fn turn(picture: &frame::Video, rotation: Rotation, width: u32, height: u32) -> Vec<u8> {

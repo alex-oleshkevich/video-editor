@@ -1,12 +1,15 @@
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use editor_core::{
-    Background, CaptionStyle, Clip, ColorAdjustment, ColorInfo, Effect, EffectKind, FrameRate,
-    GreenScreen, Matrix, MediaId, Motion, Outline, Overlay, OverlayId, PixelLayout, Placement,
-    Rotation, Shade, TextEffect, TextLook, TextPose, Title, TitleId, TitleStyle, Transfer,
-    TransitionKind, VideoFrame,
+    Background, CaptionStyle, Clip, ColorAdjustment, ColorInfo, Crop, Effect, EffectKind,
+    FrameRate, Framing, GreenScreen, Matrix, MediaId, Motion, Outline, Overlay, OverlayId,
+    PixelLayout, Placement, ProgressBar, Rotation, Shade, TextEffect, TextLook, TextPose, Title,
+    TitleId, TitleStyle, Transfer, TransitionKind, VideoFrame, apple_log_to_srgb, framed,
 };
 use editor_render::{
     Backdrop, CaptionLayer, ClipLayout, Compositor, FrameScene, Incoming, Output, OverlayPicture,
-    Picture, RenderedFrame, TitleRuler, screen_color,
+    Picture, RenderedFrame, TitleRuler, clip_corners, screen_color,
 };
 
 const BARS: [[u8; 3]; 8] = [
@@ -19,6 +22,83 @@ const BARS: [[u8; 3]; 8] = [
     [0, 0, 191],
     [0, 0, 0],
 ];
+
+// Fit shows the full source at scale 100 after the output format changes.
+// GIVEN a 1920 × 1080 clip, whole or with its left half cropped and its center shifted
+// WHEN the frame is 1080 × 1920, 1080 × 1080 or 1920 × 1080
+// THEN the kept picture is centered and fits at its original aspect ratio
+#[test]
+fn fit_centers_the_kept_picture_in_three_formats() {
+    let mut clip = Clip::new(MediaId::new(), 0, 30);
+    let shifted = Placement {
+        crop: Some(Crop {
+            left: 500,
+            ..Crop::default()
+        }),
+        center_x: Some(-592),
+        scale_percent: Some(200),
+        ..Placement::default()
+    };
+
+    for (width, height) in [(1080, 1920), (1080, 1080), (1920, 1080)] {
+        for (start, kept_width) in [(Placement::default(), 1920.0), (shifted, 960.0)] {
+            let Some(placement) = framed(Framing::Fit, start, (1920, 1080), (width, height)) else {
+                panic!("fit should accept the picture");
+            };
+            clip.placement = Some(placement);
+            let corners = clip_corners(
+                &clip,
+                &placement,
+                0,
+                FrameRate::THIRTY,
+                (1920, 1080),
+                width,
+                height,
+            );
+            let zoom = (width as f32 / kept_width).min(height as f32 / 1080.0);
+            let left = (width as f32 - kept_width * zoom) / 2.0;
+            let top = (height as f32 - 1080.0 * zoom) / 2.0;
+            assert!((corners[0].0 - left).abs() < 0.001);
+            assert!((corners[0].1 - top).abs() < 0.001);
+            assert!((corners[2].0 - (width as f32 - left)).abs() < 0.001);
+            assert!((corners[2].1 - (height as f32 - top)).abs() < 0.001);
+        }
+    }
+}
+
+// A run without a graphics card draws on the processors, and there every device of every test
+// fights for the same ones until a frame outlasts its wait. So one test draws at a time.
+static DRAWING: Mutex<()> = Mutex::new(());
+
+struct Alone {
+    compositor: Compositor,
+    // After the compositor: the device is gone before the next test begins.
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Deref for Alone {
+    type Target = Compositor;
+
+    fn deref(&self) -> &Compositor {
+        &self.compositor
+    }
+}
+
+impl DerefMut for Alone {
+    fn deref_mut(&mut self) -> &mut Compositor {
+        &mut self.compositor
+    }
+}
+
+fn compositor() -> Alone {
+    // A test that failed leaves nothing behind that the next one reads.
+    let turn = DRAWING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    Alone {
+        compositor: Compositor::new().expect("a GPU"),
+        _turn: turn,
+    }
+}
 
 fn yuv([red, green, blue]: [u8; 3]) -> [u8; 3] {
     let [r, g, b] = [red, green, blue].map(|value| f32::from(value) / 255.0);
@@ -74,6 +154,8 @@ fn frame(width: u32, height: u32, color: impl Fn(u32, u32) -> [u8; 3]) -> VideoF
 
 fn scene(frame: &VideoFrame) -> FrameScene<'_> {
     FrameScene {
+        effect_layers: Vec::new(),
+        progress_bar: None,
         picture: Some(Picture {
             frame,
             color: ColorAdjustment::default(),
@@ -114,6 +196,55 @@ fn rgb_at(bytes: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
     [bytes[at + 2], bytes[at + 1], bytes[at]]
 }
 
+// The progress bar fills on the last frame.
+// GIVEN a black 64 by 64 frame and a white progress bar
+// WHEN the first, middle and last frames of a five-frame video are rendered
+// THEN the bar covers zero, 32 and 64 pixels of the row
+#[test]
+fn the_progress_bar_reaches_the_right_edge_on_the_last_frame() {
+    let mut compositor = compositor();
+    let picture = frame(64, 64, |_, _| [0; 3]);
+    let mut scene = scene(&picture);
+    let bar = ProgressBar {
+        center_y: 500,
+        height_percent: 2,
+        color: 0xff_ffff,
+    };
+
+    for (frame, width) in [(0, 0), (2, 32), (4, 64)] {
+        scene.progress_bar = Some((bar, ProgressBar::filled_width(frame, 5, 64)));
+        let image = bgra(&mut compositor, &scene, 64, 64);
+        let white = (0..64).filter(|&x| rgb_at(&image, 64, x, 32)[0] > 240);
+        assert_eq!(white.count(), width);
+    }
+}
+
+// A layer uses the clip effect shader after the clip is drawn.
+// GIVEN a gray clip and a full-strength vignette
+// WHEN the vignette is on the clip, in a layer, and then in both places
+// THEN one pass gives the same picture either way and two passes darken the corner further
+#[test]
+fn a_layer_uses_the_same_effect_and_stacks_with_the_clip_effect() {
+    let mut compositor = compositor();
+    let picture = frame(64, 64, |_, _| [180; 3]);
+    let effect = Effect {
+        kind: EffectKind::Vignette,
+        strength_percent: 100,
+    };
+    let mut scene = scene(&picture);
+    scene.picture.as_mut().expect("picture").effect = Some(effect);
+    let clipped = bgra(&mut compositor, &scene, 64, 64);
+
+    scene.picture.as_mut().expect("picture").effect = None;
+    scene.effect_layers.push(effect);
+    let layered = bgra(&mut compositor, &scene, 64, 64);
+    assert_eq!(layered, clipped);
+
+    scene.picture.as_mut().expect("picture").effect = Some(effect);
+    let stacked = bgra(&mut compositor, &scene, 64, 64);
+    assert!(rgb_at(&stacked, 64, 0, 0)[0] < rgb_at(&layered, 64, 0, 0)[0]);
+}
+
 // SDR pictures pass through unchanged.
 // GIVEN a gray ramp over color bars in SDR BT.709 and a neutral color adjustment
 // WHEN it is rendered to Bgra8 and to Nv12 at its own size
@@ -129,7 +260,7 @@ fn gray_ramp_and_color_bars_round_trip() {
         }
     };
     let source = frame(width, height, color);
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let preview = bgra(&mut compositor, &scene(&source), width, height);
     let export = planes(
@@ -185,9 +316,13 @@ fn preview_matches_export() {
         look: Default::default(),
         progress_percent: 0,
         words_said: None,
+        word_percent: 0,
+        keys: Vec::new(),
+        key_look: Default::default(),
         words_per_line: None,
+        center_y: None,
     });
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let preview = bgra(&mut compositor, &scene, width, height);
     let export = planes(&mut compositor, &scene, width, height, Output::Nv12);
@@ -224,7 +359,7 @@ fn rotation_turns_the_corners_clockwise() {
         (false, false) => blue,
         (true, false) => white,
     });
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     // Top left, top right, bottom right, bottom left.
     let cases = [
@@ -258,7 +393,7 @@ fn rotation_turns_the_corners_clockwise() {
 #[test]
 fn sdr_white_is_203_nits_in_hlg() {
     let source = frame(64, 64, |_, _| [255; 3]);
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let export = planes(&mut compositor, &scene(&source), 64, 64, Output::P010Hlg);
 
@@ -287,7 +422,7 @@ fn sdr_white_is_203_nits_in_hlg() {
 fn a_picture_with_wrong_planes_is_refused() {
     let mut broken = frame(64, 64, |_, _| [0; 3]);
     broken.luma.extend([0; 64]);
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     assert!(
         compositor
@@ -307,7 +442,7 @@ fn a_picture_with_wrong_planes_is_refused() {
 fn transitions_go_from_the_first_clip_to_the_second() {
     let gray = frame(96, 96, |_, _| [60; 3]);
     let red = frame(96, 96, |_, _| [191, 0, 0]);
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
     let first = bgra(&mut compositor, &scene(&gray), 96, 96);
     let second = bgra(&mut compositor, &scene(&red), 96, 96);
 
@@ -349,7 +484,7 @@ fn effects_change_the_picture_and_repeat() {
             [70, 60, 50]
         }
     });
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
     let plain = bgra(&mut compositor, &scene(&source), 96, 96);
 
     for kind in EffectKind::ALL {
@@ -376,7 +511,7 @@ fn effects_change_the_picture_and_repeat() {
 // THEN the picture it is made for changes that way AND black and white stay where they are
 #[test]
 fn each_color_value_moves_the_picture_its_way() {
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
     let mut shown = |source: [u8; 3], color: ColorAdjustment| {
         let source = frame(32, 32, |_, _| source);
         let mut scene = scene(&source);
@@ -483,6 +618,8 @@ fn full_frame_overlay(green_screen: Option<GreenScreen>) -> Overlay {
         keyframes: Vec::new(),
         fade_in: 0,
         fade_out: 0,
+        is_denoised: false,
+        is_cut_out: false,
     }
 }
 
@@ -494,6 +631,7 @@ fn over_red(compositor: &mut Compositor, picture: &VideoFrame, overlay: &Overlay
         pose: overlay.pose_at(0),
         frame: picture,
         screen: screen_color(picture),
+        mask: None,
     });
 
     bgra(compositor, &scene, SIDE, SIDE)
@@ -513,7 +651,7 @@ fn a_green_screen_over_a_red_clip_is_gone() {
         _ => green,
     });
     let overlay = full_frame_overlay(Some(GreenScreen::new(50)));
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let bytes = over_red(&mut compositor, &subject, &overlay);
 
@@ -556,7 +694,7 @@ fn thin_strands_survive_the_default_edge() {
         _ => [0, 177, 64],
     });
     let overlay = full_frame_overlay(Some(GreenScreen::new(50)));
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let bytes = over_red(&mut compositor, &subject, &overlay);
 
@@ -585,7 +723,7 @@ fn a_blue_screen_and_an_hdr_screen_are_removed() {
         })
     };
     let overlay = full_frame_overlay(Some(GreenScreen::new(50)));
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     for subject in [square([20, 60, 200]), hlg(square([0, 150, 50]))] {
         let bytes = over_red(&mut compositor, &subject, &overlay);
@@ -624,8 +762,9 @@ fn a_keyed_picture_casts_a_shadow_of_its_shape() {
         pose: overlay.pose_at(0),
         frame: &subject,
         screen: screen_color(&subject),
+        mask: None,
     });
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let bytes = bgra(&mut compositor, &scene, side, side);
 
@@ -642,7 +781,7 @@ fn a_keyed_picture_casts_a_shadow_of_its_shape() {
 #[test]
 fn a_color_picked_from_the_preview_keys_an_hdr_screen() {
     let screen = hlg(frame(SIDE, SIDE, |_, _| [40, 170, 60]));
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
     let [red, green, blue] = rgb_at(
         &bgra(&mut compositor, &scene(&screen), SIDE, SIDE),
         SIDE,
@@ -685,9 +824,10 @@ fn a_placed_clip_shows_its_background() {
             green_screen: None,
             screen: Default::default(),
             backdrop: Backdrop::Color(0x00_00FF),
+            mask: None,
         });
     }
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let bytes = bgra(&mut compositor, &scene, SIDE, SIDE);
 
@@ -717,7 +857,7 @@ fn transparency_shows_the_clip_below() {
         .collect();
     picture.chroma = Vec::new();
     let overlay = full_frame_overlay(None);
-    let mut compositor = Compositor::new().expect("a GPU");
+    let mut compositor = compositor();
 
     let bytes = over_red(&mut compositor, &picture, &overlay);
 
@@ -759,7 +899,7 @@ fn with_title(compositor: &mut Compositor, look: TextLook) -> Vec<u8> {
 // THEN the first two pictures are equal AND the other three differ from them
 #[test]
 fn a_look_changes_only_what_it_names() {
-    let mut compositor = Compositor::new().unwrap();
+    let mut compositor = compositor();
     let plain = with_title(&mut compositor, TextLook::default());
     let changed = [
         TextLook {
@@ -818,7 +958,7 @@ fn a_hostile_look_draws_as_the_clamped_one() {
         ..TextLook::default()
     };
 
-    let mut compositor = Compositor::new().unwrap();
+    let mut compositor = compositor();
     let clamped = with_title(&mut compositor, hostile.clamped());
 
     assert_eq!(with_title(&mut compositor, hostile), clamped);
@@ -831,7 +971,7 @@ fn a_hostile_look_draws_as_the_clamped_one() {
 fn every_text_effect_shows_between_nothing_and_the_title() {
     let (width, height) = (270, 480);
     let source = frame(width, height, |_, _| [180; 3]);
-    let mut compositor = Compositor::new().unwrap();
+    let mut compositor = compositor();
     let bare = bgra(&mut compositor, &scene(&source), width, height);
     let mut title = Title {
         title_id: TitleId::new(),
@@ -904,4 +1044,181 @@ fn title_letters_point_into_the_stored_text() {
     let starts: Vec<usize> = letters.iter().map(|letter| letter.bytes.start).collect();
     assert_eq!(starts, [2, 3, 4, 5, 6]);
     assert!(letters.windows(2).all(|pair| pair[0].x < pair[1].x));
+}
+
+// GIVEN a gray title with four emoji and a caption with a highlighted word
+// WHEN the title is drawn in full and then with only its first three letters
+// THEN each emoji keeps its colors and each joined emoji appears as one letter
+#[test]
+fn emoji_keep_their_colors_and_appear_whole() {
+    let (width, height) = (540, 960);
+    let source = frame(width, height, |_, _| [180; 3]);
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 1,
+        text: "A😀👍🏽👨‍👩‍👧‍👦🇺🇦Б1#*".into(),
+        style: TitleStyle::Outline,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 140,
+        look: TextLook {
+            gradient: Some(0xdddddd),
+            shadow: Some(Shade {
+                color: 0,
+                strength: 100,
+            }),
+            letter_spacing: Some(12),
+            ..TextLook::default()
+        },
+        track: 0,
+        animation: Default::default(),
+    };
+    let caption = CaptionLayer {
+        text: "Кофе 🇺🇦",
+        style: CaptionStyle::CurrentWord,
+        look: Default::default(),
+        progress_percent: 50,
+        words_said: Some(1),
+        word_percent: 0,
+        keys: Vec::new(),
+        key_look: Default::default(),
+        words_per_line: None,
+        center_y: None,
+    };
+    let mut ruler = TitleRuler::default();
+    let letters = ruler.title_letters(&title, width, height);
+    let shown: Vec<_> = letters
+        .iter()
+        .map(|letter| &title.text[letter.bytes.clone()])
+        .collect();
+    assert_eq!(shown, ["A", "😀", "👍🏽", "👨‍👩‍👧‍👦", "🇺🇦", "Б", "1", "#", "*"]);
+    let caption_letters = ruler.caption_letters(&caption, width, height);
+    let flag = caption_letters.last().expect("a caption flag");
+    let pixels_matching =
+        |bytes: &[u8], letter: &editor_render::Letter, matches: fn([u8; 3]) -> bool| {
+            let x = letter.x as u32..(letter.x + letter.width) as u32;
+            let y = letter.y as u32..(letter.y + letter.height) as u32;
+            y.flat_map(|y| x.clone().map(move |x| rgb_at(bytes, width, x, y)))
+                .filter(|pixel| matches(*pixel))
+                .count()
+        };
+    let is_colorful =
+        |[red, green, blue]: [u8; 3]| red.max(green).max(blue) - red.min(green).min(blue) > 65;
+    let is_black = |pixel: [u8; 3]| pixel.iter().all(|&channel| channel < 45);
+
+    let mut compositor = compositor();
+    let mut scene = scene(&source);
+    scene.caption = Some(caption);
+    scene.titles.push((&title, TextPose::default()));
+    let reference = bgra(&mut compositor, &scene, width, height);
+    for index in [1, 2, 4] {
+        assert!(
+            pixels_matching(&reference, &letters[index], is_colorful) > 30,
+            "{}",
+            shown[index]
+        );
+    }
+    assert!(pixels_matching(&reference, &letters[3], is_black) > 30);
+    for letter in &letters[5..] {
+        assert_eq!(pixels_matching(&reference, letter, is_colorful), 0);
+    }
+    assert!(pixels_matching(&reference, flag, is_colorful) > 30);
+
+    scene.titles[0].1.letters_percent = 33;
+    let animated = bgra(&mut compositor, &scene, width, height);
+    for letter in &letters[1..3] {
+        assert!(pixels_matching(&animated, letter, is_colorful) > 30);
+    }
+    assert_eq!(pixels_matching(&animated, &letters[3], is_black), 0);
+    assert_eq!(pixels_matching(&animated, &letters[4], is_colorful), 0);
+}
+
+// A caption style follows the voice, and the export shows what the preview shows.
+// GIVEN a phrase of four words without times in the accent, marker, one word, typing and
+//   handwriting styles
+// WHEN it is rendered at its start and near its end
+// THEN the export differs from the preview by less than 2 levels on average
+// AND every style but handwriting draws another picture near the end
+#[test]
+fn new_caption_styles_follow_the_voice_and_export_as_shown() {
+    let (width, height) = (540, 960);
+    let source = frame(width, height, |x, y| [(x / 3) as u8, (y / 4) as u8, 90]);
+    let mut compositor = compositor();
+
+    for style in [
+        CaptionStyle::Accent,
+        CaptionStyle::Marker,
+        CaptionStyle::OneWord,
+        CaptionStyle::Typewriter,
+        CaptionStyle::Handwriting,
+    ] {
+        let [start, end] = [0, 90].map(|progress_percent| {
+            let mut scene = scene(&source);
+            scene.caption = Some(CaptionLayer {
+                text: "Молоко вливаем тонкой струйкой",
+                style,
+                look: Default::default(),
+                progress_percent,
+                words_said: None,
+                word_percent: 0,
+                keys: Vec::new(),
+                key_look: style.key_look(),
+                words_per_line: None,
+                center_y: Some(720),
+            });
+            let preview = bgra(&mut compositor, &scene, width, height);
+            let export = planes(&mut compositor, &scene, width, height, Output::Nv12);
+
+            let mut difference = 0.0;
+            for y in 0..height {
+                for x in 0..width {
+                    let chroma = ((y / 2) * width + x / 2 * 2) as usize;
+                    let exported = rgb(
+                        export.luma[(y * width + x) as usize],
+                        export.chroma[chroma],
+                        export.chroma[chroma + 1],
+                    );
+                    let shown = rgb_at(&preview, width, x, y);
+                    for (shown, exported) in shown.iter().zip(exported) {
+                        difference += f64::from((f32::from(*shown) - exported).abs());
+                    }
+                }
+            }
+            let mean = difference / f64::from(width * height * 3);
+            assert!(mean < 2.0, "{style:?}: mean difference {mean}");
+
+            preview
+        });
+        assert_eq!(
+            start != end,
+            style != CaptionStyle::Handwriting,
+            "{style:?}"
+        );
+    }
+}
+
+// Apple Log is shown by Apple's published curve.
+// GIVEN a picture at the code Apple gives for an 18 % gray card, marked as Apple Log
+// WHEN it is rendered
+// THEN it is the gray of 18 % light, and what is read without the compositor agrees
+#[test]
+fn an_apple_log_gray_card_renders_as_18_percent_gray() {
+    // 0.4883 of the full range.
+    const CARD: u8 = 125;
+    let mut source = frame(64, 64, |_, _| [CARD; 3]);
+    source.luma.fill(CARD);
+    source.color = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::AppleLog,
+        is_full_range: true,
+    };
+    let mut compositor = compositor();
+
+    let shown = bgra(&mut compositor, &scene(&source), 64, 64);
+
+    // sRGB of 0.18 linear light.
+    assert!(shown[0].abs_diff(118) <= 2, "gray {}", shown[0]);
+    let read = apple_log_to_srgb([f32::from(CARD) / 255.0; 3]);
+    assert!((read[0] * 255.0 - f32::from(shown[0])).abs() <= 2.0);
 }

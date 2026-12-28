@@ -2,9 +2,12 @@ use std::sync::Arc;
 
 use editor_core::Operation;
 use gpui::{
-    Context, Div, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px,
+    Context, Div, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage,
+    ScrollHandle, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    prelude::*, px,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_component::tooltip::Tooltip;
 
 use crate::language::tr;
 use crate::parts::{SlidePhase, Slider, icon_button, plain_button};
@@ -49,6 +52,7 @@ pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
 pub fn panel_shell(
     title: &'static str,
     session: &Entity<Session>,
+    scroll: &ScrollHandle,
     content: impl IntoElement,
 ) -> Div {
     div()
@@ -56,13 +60,30 @@ pub fn panel_shell(
         .flex()
         .flex_col()
         .child(panel_header(title, session))
+        .child(div().flex_1().min_h_0().child(scrolled(
+            title,
+            scroll,
+            div().px(px(20.0)).pt(px(16.0)).pb(px(20.0)).child(content),
+        )))
+}
+
+pub fn scrolled(id: &'static str, scroll: &ScrollHandle, content: impl IntoElement) -> Div {
+    div()
+        .relative()
+        .size_full()
         .child(
             div()
-                .id(title)
-                .flex_1()
-                .min_h_0()
+                .id(id)
+                .size_full()
                 .overflow_y_scroll()
-                .child(div().px(px(20.0)).pt(px(16.0)).pb(px(20.0)).child(content)),
+                .track_scroll(scroll)
+                .child(content),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always)),
         )
 }
 
@@ -112,11 +133,13 @@ pub fn sample_tile(
         .gap(px(4.0))
         .text_size(px(12.0))
         .hover(|style| style.opacity(0.9))
+        .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
         .child(picture)
         .child(
             div()
+                .w_full()
                 .line_height(px(16.0))
-                .whitespace_nowrap()
+                .truncate()
                 .text_color(color)
                 .child(name),
         )

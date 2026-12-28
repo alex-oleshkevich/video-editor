@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use editor_agent::{ApiError, ApiKey, Catalog, Client, Ledger, Model, Thoroughness, Work};
@@ -10,7 +10,6 @@ use crate::settings::settings_folder;
 
 const LEDGER_FILE: &str = "budget.db";
 const CATALOG_FILE: &str = "models.json";
-const CATALOG_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Grows when the person saves or removes the key, so a running agent is started again.
@@ -60,10 +59,7 @@ pub fn saved_catalog() -> Option<Catalog> {
 }
 
 pub fn is_fresh(catalog: &Catalog) -> bool {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    now.saturating_sub(catalog.fetched_at) < CATALOG_AGE.as_secs()
+    Catalog::prices_are_fresh(catalog.fetched_at)
 }
 
 /// It blocks on the network: call it off the UI thread.
@@ -80,11 +76,11 @@ pub fn fetch_catalog(client: &Client) -> Result<Catalog, ApiError> {
     Ok(catalog)
 }
 
-/// The saved list while it is fresh or the network is away.
+/// A price used for a purchase must come from a fresh list.
 pub fn catalog(client: &Client) -> Option<Catalog> {
     match saved_catalog() {
         Some(saved) if is_fresh(&saved) => Some(saved),
-        saved => fetch_catalog(client).ok().or(saved),
+        _ => fetch_catalog(client).ok(),
     }
 }
 

@@ -1,0 +1,457 @@
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, ensure};
+use editor_agent::{CREATION_TIMEOUT, ToolReply, describe_review, describe_transcript};
+use editor_core::{
+    MediaId, MessageId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech,
+    media_path,
+};
+use editor_engine::{VideoParts, video_parts};
+use editor_media::Analysis;
+use gpui::{AppContext, Context, Window};
+
+use super::{Assistant, STOPPED, StepKind};
+use crate::cut;
+use crate::editor::speech_job::{
+    audible, installed_model, recognise, recognise_with, replace_captions,
+};
+use crate::editor::{ExportChoice, YOUTUBE, platform_files};
+use crate::files;
+use crate::review;
+use crate::settings::Settings;
+
+const SPEECH_POLL: Duration = Duration::from_millis(100);
+const SPEECH_WAIT: Duration = CREATION_TIMEOUT.saturating_sub(Duration::from_secs(60));
+const MAX_SPEECH_PERCENT_RUNNING: u32 = 99;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+
+impl Assistant {
+    pub(super) fn get_transcript(
+        &mut self,
+        message_id: MessageId,
+        media_id: MediaId,
+        range: Range<i64>,
+        reply: Sender<ToolReply>,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let Some(media) = session
+            .project()
+            .media(media_id)
+            .filter(|media| media.has_audio)
+        else {
+            let _ = reply.send(ToolReply::Refused(
+                "Pass the media_id of an imported file with sound".into(),
+            ));
+            return;
+        };
+        let folder = session.folder().to_owned();
+        let file = media.file.clone();
+        let duration = media.time_base.ticks_to_micros(media.duration);
+        let Some((exchange_index, step_index)) = self.step(StepKind::Speech, cx) else {
+            return;
+        };
+        self.exchanges[exchange_index].steps[step_index].running += 1;
+        let deadline = Instant::now() + SPEECH_WAIT;
+        cx.spawn(async move |assistant, cx| {
+            let requested = range.clone();
+            let prepared = cx
+                .background_spawn(async move {
+                    if let Some(text) = Analysis::load(&folder, media_id)
+                        .and_then(|analysis| cut::transcript(&analysis, media_id, requested.clone()))
+                    {
+                        return Ok((Some(text), None));
+                    }
+                    let model = installed_model()
+                        .ok_or("Download a local speech model in Captions, then try again")?;
+                    let path = media_path(&folder, &file)
+                        .ok_or("The media file is outside the project")?;
+                    let job = recognise_with(
+                        folder,
+                        vec![(media_id, path)],
+                        model,
+                        None,
+                        move |analysis, media_id| cut::transcript(analysis, media_id, requested.clone()),
+                    );
+                    Ok::<_, &'static str>((None, Some(job)))
+                })
+                .await;
+            let mut replied = false;
+            let text = match prepared {
+                Ok((Some(text), _)) => Ok(text),
+                Ok((None, Some(job))) => loop {
+                    if !assistant
+                        .update(cx, |assistant, cx| {
+                            let step = &mut assistant.exchanges[exchange_index].steps[step_index];
+                            let percent = Some(job.percent().min(MAX_SPEECH_PERCENT_RUNNING));
+                            if step.percent != percent {
+                                step.percent = percent;
+                                cx.notify();
+                            }
+                            assistant.is_running(message_id)
+                        })
+                        .unwrap_or(false)
+                    {
+                        break Err(STOPPED);
+                    }
+                    if let Some(result) = job.result() {
+                        break result
+                            .map_err(|_| "The speech of this file could not be recognised")
+                            .and_then(|mut heard| {
+                                heard
+                                    .remove(&media_id)
+                                    .flatten()
+                                    .ok_or("No speech was heard in this file")
+                            });
+                    }
+                    if !replied && Instant::now() >= deadline {
+                        let text = job.speech_progress(|progress| {
+                            let words: Vec<_> = progress.words.iter()
+                                .map(|word| (word.start / 1000, word.end / 1000, word.text.as_str()))
+                                .collect();
+                            let transcript = if words.is_empty() {
+                                String::new()
+                            } else {
+                                describe_transcript(media_id, "", &words, &[], &[], range.clone())
+                            };
+                            format!(
+                                "Partial transcript through {} of {}. Recognition is still running. Call get_transcript again to continue.\n{transcript}",
+                                speech_time(progress.through_micros), speech_time(duration),
+                            )
+                        });
+                        let _ = reply.send(ToolReply::Done { text, frames_png: Vec::new() });
+                        replied = true;
+                    }
+                    cx.background_executor().timer(SPEECH_POLL).await;
+                },
+                Ok((None, None)) => Err("No speech was heard in this file"),
+                Err(reason) => Err(reason),
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                cx.notify();
+                if replied {
+                    return;
+                }
+                if !assistant.is_running(message_id) {
+                    let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                    return;
+                }
+                match text {
+                    Ok(text) => {
+                        let _ = reply.send(ToolReply::Done {
+                            text,
+                            frames_png: Vec::new(),
+                        });
+                    }
+                    Err(reason) => {
+                        let _ = reply.send(ToolReply::Refused(reason.into()));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn export(
+        &mut self,
+        message_id: MessageId,
+        project: Arc<Project>,
+        video_id: VideoId,
+        (platforms, is_youtube): (Vec<Platform>, bool),
+        reply: Sender<ToolReply>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
+            let _ = reply.send(ToolReply::Refused("The video is empty".into()));
+            return;
+        };
+        if is_youtube && !video.is_wide() {
+            let why = "youtube is for a wide 16:9 video; this one is not wide: use shorts";
+            let _ = reply.send(ToolReply::Refused(why.into()));
+            return;
+        }
+        let limits = &cx.global::<Settings>().platforms;
+        if let Some(reason) = export_refusal(video, &platforms, limits) {
+            let _ = reply.send(ToolReply::Refused(reason));
+            return;
+        }
+        let settings = ExportChoice::for_platforms().settings(video, false, 0);
+        let seconds = limits.rules(Platform::Stories).max_seconds;
+        let splits = platforms.contains(&Platform::Stories)
+            && video.frame_rate.frames_to_micros(video.duration())
+                > i64::from(seconds) * MICROS_PER_SECOND;
+        let folder = self.session.read(cx).folder().to_owned();
+
+        cx.spawn(async move |assistant, cx| {
+            let checked = folder.clone();
+            if let Err(error) = cx
+                .background_spawn(async move { files::renders_folder(&checked) })
+                .await
+            {
+                let _ = reply.send(ToolReply::Refused(error.to_string()));
+                return;
+            }
+            let mut parts = VideoParts::default();
+            if splits {
+                let source = project.clone();
+                parts = cx
+                    .background_spawn(
+                        async move { video_parts(&folder, &source, video_id, seconds) },
+                    )
+                    .await;
+            }
+            let _ = assistant.update(cx, |assistant, cx| {
+                // The export is of the video it was asked for, whatever is open by now.
+                if let Some(refusal) = assistant.barred(message_id, None, cx) {
+                    let _ = reply.send(ToolReply::Refused(refusal.into()));
+                    return;
+                }
+                let is_held = assistant.session.read(cx).is_analysing(&parts.unheard);
+                let frames = if is_held { &[][..] } else { &parts.frames };
+                let mut files = platform_files(platforms, frames);
+                if is_youtube {
+                    files.push((YOUTUBE.into(), None));
+                }
+                assistant.session.update(cx, |session, cx| {
+                    session.start_exports(
+                        (&project, video_id),
+                        &files,
+                        None,
+                        &settings,
+                        Some(message_id),
+                        cx,
+                    );
+                    if is_held {
+                        let name = Platform::Stories.name();
+                        session.wait_for_sound(name, seconds, parts.unheard.clone());
+                    }
+                });
+                let held = if is_held {
+                    " Stories wait for the sound analysis, then are cut at pauses by themselves."
+                } else {
+                    ""
+                };
+                let names: Vec<_> = files.iter().map(|(name, _)| name.as_ref()).collect();
+                let _ = reply.send(ToolReply::Done {
+                    text: format!(
+                        "Queued {}. The chat will show the result.{held}",
+                        names.join(", ")
+                    ),
+                    frames_png: Vec::new(),
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn make_captions(
+        &mut self,
+        message_id: MessageId,
+        video_id: VideoId,
+        media_ids: Vec<MediaId>,
+        reply: Sender<ToolReply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let heard_media = audible(session.project(), video_id);
+        let sources: Vec<_> = heard_media
+            .iter()
+            .filter(|media| media_ids.contains(&media.media_id))
+            .map(|media| (media.media_id, media.file.clone()))
+            .collect();
+        let unheard = media_ids
+            .iter()
+            .find(|media_id| !sources.iter().any(|(heard, _)| heard == *media_id));
+        if let Some(media_id) = unheard {
+            let why = format!("{media_id} is not a file with sound on the timeline of this video");
+            let _ = reply.send(ToolReply::Refused(why));
+            return;
+        }
+        let folder = session.folder().to_owned();
+        let Some((exchange_index, step_index)) = self.step(StepKind::Speech, cx) else {
+            return;
+        };
+        let deadline = Instant::now() + SPEECH_WAIT;
+        cx.spawn_in(window, async move |assistant, cx| {
+            let prepared = cx
+                .background_spawn(async move {
+                    let model = installed_model().ok_or(
+                        "There is no speech model on this computer. Open Captions, then Download.",
+                    )?;
+                    let sources = sources
+                        .into_iter()
+                        .map(|(media_id, file)| Some((media_id, media_path(&folder, &file)?)))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("A media file is outside the project")?;
+                    Ok::<_, &'static str>(recognise(folder, sources, model, None))
+                })
+                .await;
+            let job = match prepared {
+                Ok(job) => job,
+                Err(reason) => {
+                    let _ = reply.send(ToolReply::Refused(String::from(reason)));
+                    return;
+                }
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                assistant.exchanges[exchange_index].steps[step_index].running += 1;
+                cx.notify();
+            });
+            let mut replied = false;
+            loop {
+                cx.background_executor().timer(SPEECH_POLL).await;
+                let is_over = assistant.update_in(cx, |assistant, window, cx| {
+                    if !assistant.is_running(message_id) {
+                        if !replied {
+                            let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                        }
+                        return true;
+                    }
+                    let step = &mut assistant.exchanges[exchange_index].steps[step_index];
+                    let percent = job.percent().min(MAX_SPEECH_PERCENT_RUNNING);
+                    if step.percent != Some(percent) {
+                        step.percent = Some(percent);
+                        cx.notify();
+                    }
+                    let Some(result) = job.result() else {
+                        if !replied && Instant::now() >= deadline {
+                            let text = format!(
+                                "Speech analysis is {}% complete and still running. Call make_captions again to add captions when recognition finishes.",
+                                percent,
+                            );
+                            let _ = reply.send(ToolReply::Done { text, frames_png: Vec::new() });
+                            replied = true;
+                        }
+                        return false;
+                    };
+                    if replied {
+                        return true;
+                    }
+                    let prepared = result
+                        // The error names a file with its path.
+                        .map_err(|_| anyhow!("The speech of a file could not be recognised"))
+                        .and_then(|heard| {
+                            let project = assistant.session.read(cx).project();
+                            let video = project.video(video_id);
+                            let captions = video.map_or_else(Vec::new, |video| {
+                                captions_from_speech(project, video, &heard)
+                            });
+                            ensure!(!captions.is_empty(), "No speech was heard in these files");
+                            let note = format!("{} captions are on the video", captions.len());
+                            let operation = replace_captions(project, video_id, captions);
+                            Ok((operation, Some(note)))
+                        });
+                    assistant.insert(
+                        message_id,
+                        video_id,
+                        prepared,
+                        false,
+                        reply.clone(),
+                        window,
+                        cx,
+                    );
+                    true
+                });
+                // Dropping the job cancels the work.
+                if is_over.unwrap_or(true) {
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn review(
+        &mut self,
+        message_id: MessageId,
+        project: Arc<Project>,
+        video_id: VideoId,
+        reply: Sender<ToolReply>,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = self.session.read(cx).folder().to_owned();
+        let platforms = cx.global::<Settings>().platforms.clone();
+        cx.spawn(async move |assistant, cx| {
+            let checked = project.clone();
+            let found = cx
+                .background_spawn(
+                    async move { review::check(&folder, &checked, video_id, &platforms) },
+                )
+                .await;
+            let _ = assistant.update(cx, |assistant, cx| {
+                if !assistant.is_running(message_id) {
+                    let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                    return;
+                }
+                match (found, project.video(video_id)) {
+                    (Ok(findings), Some(video)) => {
+                        let text = describe_review(video, &findings);
+                        if let Some(exchange) = assistant.exchanges.last_mut() {
+                            exchange.review = Some((project, findings));
+                            cx.notify();
+                        }
+                        assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
+                    }
+                    _ => {
+                        let _ = reply.send(ToolReply::Refused(
+                            "The video could not be checked. It is empty, or a file is missing"
+                                .into(),
+                        ));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn speech_time(micros: i64) -> String {
+    let seconds = micros / MICROS_PER_SECOND;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn export_refusal(video: &Video, platforms: &[Platform], limits: &PlatformTable) -> Option<String> {
+    let micros = video.frame_rate.frames_to_micros(video.duration());
+    platforms.iter().find_map(|&platform| {
+        limits.exceeded_export_limit(platform, video).map(|limit| {
+            let duration = micros as f64 / MICROS_PER_SECOND as f64;
+            format!(
+                "{} takes at most {limit} s, and the video is {duration:.3} s long",
+                platform.name()
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::{Clip, PlatformChanges};
+
+    #[test]
+    fn a_long_video_is_refused_for_reels_but_may_be_split_as_stories() {
+        let mut project = Project::new("Export");
+        let video = &mut project.videos[0];
+        let duration = video.frame_rate.micros_to_frames(2_000_000);
+        video.clips.push(Clip::new(MediaId::new(), 0, duration));
+        let reels = PlatformChanges {
+            max_seconds: Some(1),
+            ..PlatformChanges::default()
+        };
+        let limits = PlatformTable([(Platform::Reels, reels)].into());
+        assert_eq!(
+            export_refusal(video, &[Platform::Stories, Platform::Reels], &limits).as_deref(),
+            Some("Reels takes at most 1 s, and the video is 2.000 s long")
+        );
+        assert!(export_refusal(video, &[Platform::Stories], &limits).is_none());
+    }
+}

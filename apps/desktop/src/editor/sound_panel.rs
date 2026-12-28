@@ -1,15 +1,20 @@
-use editor_core::{Media, MediaId, MediaKind, Operation};
+use editor_core::{Media, MediaId, MediaKind, MusicClip, Operation, VideoId};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
     Render, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, canvas, div,
     prelude::*, px,
 };
 
 use super::EditorView;
+use super::clip_properties::MAX_MUSIC_VOLUME;
 use super::create_tab::{CreateTab, Section};
 use super::panel::panel_header;
+use super::property_parts::{row, switch_row};
+use super::voice_tab::VoiceTab;
 use crate::language::tr;
-use crate::parts::{Segmented, button, clock_text, icon, quiet_button, wide_button};
+use crate::parts::{
+    Segmented, SlidePhase, Slider, button, clock_text, icon, raised_button, wide_button,
+};
 use crate::session::{Session, loudest};
 use crate::theme;
 
@@ -45,11 +50,21 @@ pub(super) fn wave(session: &Session, media_id: MediaId, length: i64) -> impl In
     .h(px(WAVE_HEIGHT))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Music,
+    Voice,
+    Create,
+}
+
+const TABS: [Tab; 3] = [Tab::Music, Tab::Voice, Tab::Create];
+
 pub struct SoundPanel {
     session: Entity<Session>,
     editor: WeakEntity<EditorView>,
     create: Option<Entity<CreateTab>>,
-    is_creating: bool,
+    voice: Option<Entity<VoiceTab>>,
+    tab: Tab,
     _session_changed: Subscription,
 }
 
@@ -64,13 +79,20 @@ impl SoundPanel {
             session,
             editor,
             create: None,
-            is_creating: false,
+            voice: None,
+            tab: Tab::Music,
         }
     }
 
-    fn show_tab(&mut self, is_creating: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_creating = is_creating;
-        if is_creating {
+    fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == Tab::Voice && self.voice.is_none() {
+            let session = self.session.clone();
+            let voice = cx.new(|cx| VoiceTab::new(session, cx));
+            cx.observe(&voice, |_, _, cx| cx.notify()).detach();
+            self.voice = Some(voice);
+        }
+        if tab == Tab::Create {
             let create = self.create.get_or_insert_with(|| {
                 let (session, editor) = (self.session.clone(), self.editor.clone());
                 let create =
@@ -146,17 +168,68 @@ impl SoundPanel {
         )
         .into_any_element()
     }
+
+    /// The volume of the music and whether it gets quieter under a voice.
+    fn mix(&self, video_id: VideoId, music: &MusicClip) -> Div {
+        let name = tr("Volume", "Громкость");
+        let (session, music_id) = (self.session.clone(), music.music_id);
+        let position = music.volume_percent as f32 / MAX_MUSIC_VOLUME;
+        let volume = Slider::new(
+            "music-volume",
+            name,
+            position,
+            move |position, phase, window, cx| {
+                let operation = Operation::SetMusicVolume {
+                    video_id,
+                    music_id,
+                    volume_percent: (position * MAX_MUSIC_VOLUME).round() as u32,
+                };
+                session.update(cx, |session, cx| match phase {
+                    SlidePhase::Start => {
+                        session.apply(operation, window, cx);
+                    }
+                    SlidePhase::Move => session.apply_drag(operation, window, cx),
+                });
+            },
+        );
+        let ducked = (!music.is_voice).then(|| {
+            let session = self.session.clone();
+            let operation = Operation::UpdateMusic {
+                video_id,
+                music: MusicClip {
+                    is_ducked: !music.is_ducked,
+                    ..music.clone()
+                },
+            };
+            switch_row(
+                "music-ducked",
+                tr("Quieter under a voice", "Тише под голосом"),
+                music.is_ducked,
+                None::<Div>,
+                move |_, window, cx| {
+                    session.update(cx, |session, cx| {
+                        session.apply(operation.clone(), window, cx);
+                    });
+                },
+            )
+        });
+
+        div()
+            .mt(px(12.0))
+            .child(row(name).child(format!("{} %", music.volume_percent)))
+            .child(volume)
+            .children(ducked)
+    }
 }
 
 impl Render for SoundPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let project = session.project().clone();
-        let music = session.video().music.clone();
-        let removed = session
-            .selected_music()
-            .or_else(|| music.first())
-            .map(|music| music.music_id);
+        let mut music = session.video().music.clone();
+        music.retain(|music| !music.is_voice);
+        let selected = session.selected_music().filter(|music| !music.is_voice);
+        let current = selected.or_else(|| music.first()).cloned();
         let has_clips = !session.video().clips.is_empty();
         let video_id = session.video_id();
 
@@ -186,8 +259,10 @@ impl Render for SoundPanel {
             }))
             .child(icon("plus", px(16.0), theme::text()))
             .child(tr("Add music", "Добавить музыку"));
-        let remove = removed.map(|music_id| {
-            quiet_button("remove-music", tr("Remove music", "Убрать музыку"))
+        let mix = current.as_ref().map(|music| self.mix(video_id, music));
+        let remove = current.map(|music| {
+            let music_id = music.music_id;
+            raised_button("remove-music", tr("Remove music", "Убрать музыку"))
                 .mt(px(12.0))
                 .on_click(cx.listener(move |panel, _, window, cx| {
                     panel.session.update(cx, |session, cx| {
@@ -203,18 +278,26 @@ impl Render for SoundPanel {
             .child(div().h(px(12.0)))
             .children(tracks)
             .children(hint.map(|hint| div().text_color(theme::muted()).child(hint)))
+            .children(mix)
             .children(remove.map(|remove| div().flex().child(remove)));
         let panel = cx.weak_entity();
         let tabs = Segmented::new(
             "sound-tabs",
-            [tr("Music", "Музыка"), tr("Create", "Создать")],
-            usize::from(self.is_creating),
+            [
+                tr("Music", "Музыка"),
+                tr("Voice", "Голос"),
+                tr("Create", "Создать"),
+            ],
+            TABS.iter().position(|tab| *tab == self.tab).unwrap_or(0),
             move |index, window, cx| {
-                let _ = panel.update(cx, |panel, cx| panel.show_tab(index == 1, window, cx));
+                let _ = panel.update(cx, |panel, cx| panel.show_tab(TABS[index], window, cx));
             },
         );
-        let content = match &self.create {
-            Some(create) if self.is_creating => create.clone().into_any_element(),
+        let content = match (self.tab, &self.voice, &self.create) {
+            (Tab::Create, _, Some(create)) => create.clone().into_any_element(),
+            (Tab::Voice, Some(voice), _) => {
+                div().px(px(20.0)).child(voice.clone()).into_any_element()
+            }
             _ => div()
                 .id("sound-music")
                 .size_full()

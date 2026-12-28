@@ -26,36 +26,51 @@ pub fn edit_kind(operation: &Operation) -> EditKind {
         | Operation::TrimClip { .. }
         | Operation::MoveClip { .. }
         | Operation::DeleteClip { .. }
-        | Operation::SetClipSpeed { .. } => EditKind::Clips,
+        | Operation::SetClipSpeed { .. }
+        | Operation::ReplaceClipSource { .. } => EditKind::Clips,
         Operation::SetClipColor { .. } | Operation::SetClipFilter { .. } => EditKind::Color,
-        Operation::SetClipEffect { .. } => EditKind::Effects,
+        Operation::SetClipEffect { .. }
+        | Operation::SetLook { .. }
+        | Operation::AddEffectLayer { .. }
+        | Operation::SetEffectLayer { .. }
+        | Operation::DeleteEffectLayer { .. } => EditKind::Effects,
         Operation::SetClipTransition { .. } => EditKind::Transitions,
         Operation::AddTitle { .. }
         | Operation::UpdateTitle { .. }
-        | Operation::DeleteTitle { .. } => EditKind::Text,
+        | Operation::DeleteTitle { .. }
+        | Operation::SetProgressBar { .. } => EditKind::Text,
         Operation::AddCaption { .. }
         | Operation::UpdateCaption { .. }
         | Operation::DeleteCaption { .. }
-        | Operation::SetCaptionStyle { .. } => EditKind::Captions,
+        | Operation::SetCaptionStyle { .. }
+        | Operation::SetCaptionSettings { .. } => EditKind::Captions,
         Operation::SetClipVolume { .. }
         | Operation::SetClipMuted { .. }
         | Operation::AddMusic { .. }
         | Operation::SetMusicVolume { .. }
         | Operation::DeleteMusic { .. }
-        | Operation::SetFade { .. } => EditKind::Sound,
+        | Operation::SetFade { .. }
+        | Operation::SetDenoised { .. }
+        | Operation::DetachSound { .. } => EditKind::Sound,
         Operation::Batch { operations } => match operations.as_slice() {
             [Operation::AddMedia { .. }, last] => edit_kind(last),
             _ => operations.first().map_or(EditKind::Other, edit_kind),
         },
         Operation::AddMedia { .. }
         | Operation::AddVideo { .. }
+        | Operation::RestoreVideo { .. }
+        | Operation::RememberVariant { .. }
         | Operation::RenameVideo { .. }
         | Operation::SetVideoFormat { .. }
+        | Operation::SetCover { .. }
+        | Operation::SetCoverImage { .. }
+        | Operation::WritePost { .. }
         | Operation::AddOverlay { .. }
         | Operation::UpdateOverlay { .. }
         | Operation::DeleteOverlay { .. }
         | Operation::SetPlacement { .. }
         | Operation::SetGreenScreen { .. }
+        | Operation::SetCutOut { .. }
         | Operation::SetClipBackground { .. }
         | Operation::SetKeyframes { .. }
         | Operation::SetClipCamera { .. }
@@ -92,6 +107,10 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::RenameVideo { name, .. } => {
             return named(tr("Renamed the video", "Видео переименовано"), name);
         }
+        Operation::SetCover { .. } | Operation::SetCoverImage { .. } => {
+            tr("Changed the cover", "Изменена обложка")
+        }
+        Operation::WritePost { .. } => tr("Changed the post", "Изменён текст поста"),
         Operation::InsertClip { .. } => tr("Added a clip", "Добавлен клип"),
         Operation::SplitClip { .. } => tr("Split a clip in two", "Клип разрезан на два"),
         Operation::TrimClip {
@@ -102,6 +121,9 @@ pub fn sentence(operation: &Operation) -> String {
         } => tr("Trimmed the end of a clip", "Обрезан конец клипа"),
         Operation::MoveClip { .. } => tr("Moved a clip", "Клип переставлен"),
         Operation::DeleteClip { .. } => tr("Removed a clip", "Убран клип"),
+        Operation::ReplaceClipSource { .. } => {
+            tr("Replaced a clip source", "Заменён исходник клипа")
+        }
         Operation::SetClipSpeed { speed_percent, .. } => {
             return percent(tr("Clip speed", "Скорость клипа"), *speed_percent);
         }
@@ -149,6 +171,14 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::SetCaptionStyle { .. } => {
             tr("Changed the caption style", "Изменён стиль субтитров")
         }
+        Operation::SetCaptionSettings { .. } => tr("Moved the captions", "Настроены субтитры"),
+        Operation::SetProgressBar { .. } => {
+            tr("Set the progress bar", "Настроена полоса прогресса")
+        }
+        Operation::SetLook { .. } => tr("Styled the whole video", "Применён стиль ко всему видео"),
+        Operation::AddEffectLayer { .. } => tr("Added an effect layer", "Добавлен слой эффекта"),
+        Operation::SetEffectLayer { .. } => tr("Changed an effect layer", "Изменён слой эффекта"),
+        Operation::DeleteEffectLayer { .. } => tr("Removed an effect layer", "Удалён слой эффекта"),
         Operation::AddTitle { title, .. } => {
             return named(tr("Added text", "Добавлен текст"), &title.text);
         }
@@ -164,16 +194,29 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::SetPlacement { .. } => tr("Changed the placement", "Изменено расположение"),
         Operation::SetGreenScreen { .. } => tr("Changed the green screen", "Изменён зелёный экран"),
         Operation::SetClipBackground { .. } => tr("Changed the background", "Изменён фон"),
+        Operation::SetCutOut {
+            is_cut_out: true, ..
+        } => tr("Cut out the person", "Человек вырезан"),
+        Operation::SetCutOut { .. } => tr("Put the background back", "Фон возвращён"),
         Operation::SetTrack { .. } => tr("Changed a track", "Изменена дорожка"),
         Operation::AddTrack { .. } => tr("Added a track", "Добавлена дорожка"),
         Operation::DeleteTrack { .. } => tr("Deleted a track", "Удалена дорожка"),
         Operation::UpdateMusic { .. } => tr("Changed the music", "Изменена музыка"),
         Operation::SetMarkers { .. } => tr("Changed the markers", "Изменены метки"),
+        Operation::RestoreVideo { .. } => tr("Opened a render's edit", "Открыт монтаж рендера"),
+        Operation::RememberVariant { .. } => tr("Saved a variant", "Вариант сохранён"),
         Operation::SetKeyframes { .. } => tr("Changed the animation", "Изменена анимация"),
         Operation::SetClipCamera { .. } => {
             tr("Changed the camera move", "Изменено движение камеры")
         }
         Operation::SetFade { .. } => tr("Changed a fade", "Изменено затухание"),
+        Operation::DetachSound { .. } => tr("Detached the sound", "Звук отделён"),
+        Operation::SetDenoised {
+            is_denoised: true, ..
+        } => tr("Turned noise removal on", "Шумоподавление включено"),
+        Operation::SetDenoised {
+            is_denoised: false, ..
+        } => tr("Turned noise removal off", "Шумоподавление выключено"),
         Operation::Batch { operations } => match operations.as_slice() {
             // New music takes the place of the old one in one step.
             [

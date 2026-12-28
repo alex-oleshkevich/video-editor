@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Видеоредактор</string>
+    <string name="projects">Проекты</string>
+    <string name="more">Ещё</string>
+    <string name="close">Закрыть</string>
+    <string name="cancel">Отменить</string>
+    <string name="back_to_projects">Назад к проектам</string>
+    <string name="no_projects">Проектов ещё нет</string>
+    <string name="no_projects_hint">Скопируйте папку проекта с компьютера на телефон и откройте её здесь</string>
+    <string name="open_project">Открыть проект</string>
+    <string name="open_project_hint">Папка с компьютера</string>
+    <string name="choose_another_folder">Выбрать другую папку</string>
+    <string name="copying">Копируем, %d %%</string>
+    <string name="not_a_project">Это не папка проекта. Выберите ту, в которой лежит файл project.json.</string>
+    <string name="project_unreadable">Проект не открывается: он повреждён или сделан в более новой версии.</string>
+    <string name="project_not_copied">Проект не скопировался. Проверьте, есть ли на телефоне свободное место, и попробуйте ещё раз.</string>
+    <string name="no_video_yet">Здесь появится видео</string>
+    <string name="frame_not_drawn">Этот момент не показать: файл видео пропал или телефон его не читает.</string>
+    <string name="play">Воспроизвести</string>
+    <string name="pause">Пауза</string>
+    <string name="preview">Видео проекта</string>
+</resources>

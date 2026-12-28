@@ -1,13 +1,17 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use editor_core::{
-    FrameRate, Keyframe, Media, MediaId, Project, Property, TrackKind, VideoId, media_path,
-    value_at,
+    FrameRate, Keyframe, Media, MediaId, Project, Property, TrackKind, TransitionKind, VideoId,
+    media_path, value_at,
 };
 
-use crate::audio::{AudioReader, SAMPLE_RATE};
+use crate::analysis::Analysis;
+use crate::audio::SAMPLE_RATE;
+use crate::denoise::SourceSound;
+use crate::duck::{Ducker, Listener};
 use crate::swoosh::Swoosh;
 
 // Below this level the sum passes unchanged; above it, it bends towards 1 and never reaches past.
@@ -28,7 +32,17 @@ struct Track {
     source_micros: i64,
     speed_percent: u32,
     envelope: Envelope,
-    reader: Option<AudioReader>,
+    role: Role,
+    is_denoised: bool,
+    sound: Option<SourceSound>,
+}
+
+/// What a sound is to the music that gets quieter under a voice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Voice,
+    Ducked,
+    Other,
 }
 
 /// How loud a track is along its way.
@@ -87,6 +101,7 @@ pub struct AudioMixer {
     frame_rate: FrameRate,
     tracks: Vec<Track>,
     swooshes: Vec<Swoosh>,
+    ducker: Ducker,
     position: i64,
     scratch: Vec<f32>,
 }
@@ -111,8 +126,9 @@ impl AudioMixer {
                 clip.speed_percent,
                 clip.volume_percent,
                 (&clip.keyframes[..], clip.fade_in, clip.fade_out),
-                clip.is_muted || clip.is_frozen || video.tracks.main.is_silent(),
+                !video.is_clip_audible(clip),
                 video.tracks.main.volume_percent,
+                (Role::Voice, clip.is_denoised),
             )
         });
         let duration = video.duration();
@@ -124,12 +140,20 @@ impl AudioMixer {
                 music.source_start,
                 100,
                 music.volume_percent,
-                (&[][..], music.fade_in, music.fade_out),
+                (&music.keyframes[..], music.fade_in, music.fade_out),
                 video.tracks.get(TrackKind::Music, music.track).is_silent(),
                 video
                     .tracks
                     .get(TrackKind::Music, music.track)
                     .volume_percent,
+                (
+                    match (music.is_voice, music.is_ducked) {
+                        (true, _) => Role::Voice,
+                        (false, true) => Role::Ducked,
+                        (false, false) => Role::Other,
+                    },
+                    music.is_denoised,
+                ),
             )
         });
 
@@ -151,9 +175,16 @@ impl AudioMixer {
                     (&overlay.keyframes[..], overlay.fade_in, overlay.fade_out),
                     video.tracks.overlays.is_silent(),
                     video.tracks.overlays.volume_percent,
+                    (Role::Other, overlay.is_denoised),
                 )
             });
 
+        let has_ducked = video
+            .music
+            .iter()
+            .any(|music| music.is_ducked && !music.is_voice);
+        let mut words = Vec::new();
+        let mut listeners = Vec::new();
         let mut tracks = Vec::new();
         for (
             media_id,
@@ -165,6 +196,7 @@ impl AudioMixer {
             shape,
             is_silent,
             track_percent,
+            (role, is_denoised),
         ) in clips.chain(music).chain(overlays)
         {
             let (media, path) = source(&project, project_dir, media_id)?;
@@ -185,15 +217,31 @@ impl AudioMixer {
                 bail!("a media file has no time base");
             }
 
+            let span = (samples_at(frame_rate, start), samples_at(frame_rate, end));
+            let source_micros = media
+                .time_base
+                .ticks_to_micros(source_start)
+                .clamp(0, MAX_SOURCE_MICROS);
+            if has_ducked && role == Role::Voice {
+                match Analysis::load_for_source(project_dir, media_id, &path)
+                    .and_then(|analysis| spoken(&analysis, span, source_micros, speed_percent))
+                {
+                    Some(said) => words.extend(said),
+                    None => listeners.push(Listener::new(
+                        path.clone(),
+                        span,
+                        (source_micros, speed_percent),
+                        volume_percent as f32 * track_percent as f32 / 10_000.0,
+                        is_denoised,
+                    )),
+                }
+            }
+
             tracks.push(Track {
                 path,
-                start: samples_at(frame_rate, start),
-                end: samples_at(frame_rate, end),
-                source_micros: media
-                    .time_base
-                    .ticks_to_micros(source_start)
-                    .clamp(0, MAX_SOURCE_MICROS),
-                // shortcut: a speed change also changes the pitch; stretch in time when users ask.
+                start: span.0,
+                end: span.1,
+                source_micros,
                 speed_percent,
                 envelope: Envelope {
                     gain: volume_percent as f32 / 100.0,
@@ -202,12 +250,18 @@ impl AudioMixer {
                     fade_in: samples_at(frame_rate, fade_in.max(0)),
                     fade_out: samples_at(frame_rate, fade_out.max(0)),
                 },
-                reader: None,
+                role,
+                is_denoised,
+                sound: None,
             });
         }
 
+        // The swoosh of a transition belongs to the video track and is silent with it.
+        let main = &video.tracks.main;
+        let is_main_heard = !main.is_silent() && main.volume_percent > 0;
         let swooshes = video
             .placed_transitions()
+            .filter(|_| is_main_heard)
             .filter_map(|placed| {
                 let kind = placed.transition.swoosh()?;
                 let middle = samples_at(frame_rate, placed.to.start);
@@ -221,6 +275,7 @@ impl AudioMixer {
             frame_rate,
             tracks,
             swooshes,
+            ducker: Ducker::new(words, listeners),
             position: 0,
             scratch: Vec::new(),
         })
@@ -235,13 +290,31 @@ impl AudioMixer {
             source_micros: 0,
             speed_percent: 100,
             envelope: Envelope::steady(1.0),
-            reader: None,
+            role: Role::Other,
+            is_denoised: false,
+            sound: None,
         };
 
         Self {
             frame_rate: FrameRate::THIRTY,
             tracks: vec![track],
             swooshes: Vec::new(),
+            ducker: Ducker::default(),
+            position: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The sound of a transition by itself, as long as a transition of `micros`.
+    pub fn of_swoosh(kind: TransitionKind, micros: i64) -> Self {
+        let samples = i128::from(micros) * i128::from(SAMPLE_RATE) / 1_000_000;
+        let length = (samples.clamp(0, i128::from(i64::MAX)) as i64).max(MIN_SWOOSH_SAMPLES);
+
+        Self {
+            frame_rate: FrameRate::THIRTY,
+            tracks: Vec::new(),
+            swooshes: vec![Swoosh::new(kind, 0, length)],
+            ducker: Ducker::default(),
             position: 0,
             scratch: Vec::new(),
         }
@@ -250,11 +323,12 @@ impl AudioMixer {
     pub fn seek(&mut self, frame: i64) -> Result<()> {
         self.position = samples_at(self.frame_rate, frame.max(0));
         for track in &mut self.tracks {
-            track.reader = None;
+            track.sound = None;
         }
         for swoosh in &mut self.swooshes {
             swoosh.reset();
         }
+        self.ducker.reset();
 
         Ok(())
     }
@@ -263,33 +337,38 @@ impl AudioMixer {
     pub fn fill(&mut self, samples: &mut [f32]) -> Result<()> {
         samples.fill(0.0);
         let end = self.position.saturating_add(samples.len() as i64 / 2);
+        self.ducker.prepare(self.position, end)?;
 
         for track in &mut self.tracks {
             let from = self.position.max(track.start);
             let to = end.min(track.end);
             if from >= to {
-                track.reader = None;
+                track.sound = None;
                 continue;
             }
 
-            let reader = match &mut track.reader {
-                Some(reader) => reader,
+            let sound = match &mut track.sound {
+                Some(sound) => sound,
                 slot => {
-                    let Some(mut reader) = AudioReader::open(&track.path, track.speed_percent)?
-                    else {
+                    let at = (track.source_micros, from - track.start);
+                    let opened =
+                        SourceSound::open(&track.path, track.speed_percent, at, track.is_denoised)?;
+                    let Some(sound) = opened else {
                         // The file has no sound after all.
                         track.end = track.start;
                         continue;
                     };
-                    reader.seek(reader.position_of(track.source_micros) + (from - track.start))?;
-                    slot.insert(reader)
+                    slot.insert(sound)
                 }
             };
 
             self.scratch.resize((to - from) as usize * 2, 0.0);
-            reader.read(&mut self.scratch)?;
+            sound.read(&mut self.scratch)?;
             let offset = (from - self.position) as usize * 2;
             let length = track.end.saturating_sub(track.start);
+            if track.role == Role::Ducked {
+                self.ducker.apply(&mut self.scratch, from);
+            }
             let gain_at = |sample: i64| {
                 track
                     .envelope
@@ -333,6 +412,29 @@ fn samples_at(frame_rate: FrameRate, frame: i64) -> i64 {
         / i128::from(frame_rate.numerator);
 
     samples.clamp(0, i128::from(i64::MAX)) as i64
+}
+
+/// When the words of a source are on the timeline, in sample pairs. `None` without a transcript.
+fn spoken(
+    analysis: &Analysis,
+    (start, end): (i64, i64),
+    source_micros: i64,
+    speed_percent: u32,
+) -> Option<Vec<Range<i64>>> {
+    let at = |tick| {
+        let micros = analysis.time_base.ticks_to_micros(tick) - source_micros;
+        let pairs = i128::from(micros) * i128::from(SAMPLE_RATE) * 100
+            / (1_000_000 * i128::from(speed_percent));
+        start.saturating_add(pairs as i64).clamp(start, end)
+    };
+    let words = analysis.transcript.as_ref()?.words.iter();
+
+    Some(
+        words
+            .map(|word| at(word.start)..at(word.end))
+            .filter(|word| !word.is_empty())
+            .collect(),
+    )
 }
 
 /// The media and its file. A project file is not trusted to name files outside its folder.

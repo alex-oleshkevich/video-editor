@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use editor_core::{
-    Caption, Clip, Editor, Media, MediaId, MediaKind, Operation, Project, SpokenWord, TimeBase,
-    captions_from_speech,
+    Caption, CaptionId, Clip, Editor, Media, MediaId, MediaKind, Operation, Project, SpokenWord,
+    TimeBase, captions_from_speech, find_key_words,
 };
 
 fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
@@ -21,6 +21,7 @@ fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
         height: 1920,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     });
     project.videos[0].clips = clips
         .iter()
@@ -256,4 +257,56 @@ fn word_times_follow_the_speed_of_their_clip() {
 
     let made = &editor.project().videos[0].captions;
     assert_eq!(timed_words(made), [(0, "Мелем"), (15, "кофе")]);
+}
+
+// The height and the words per line of the captions are one step, and only sane values go in.
+// GIVEN a vertical video without a height for its captions
+// WHEN the height is set to 720 and the words per line to 2
+// THEN one undo brings back a project without the two fields
+// AND a height of 1001 is refused
+#[test]
+fn caption_settings_are_one_step_and_checked() {
+    let project = Project::new("Кофе");
+    let video_id = project.videos[0].video_id;
+    let before = serde_json::to_value(&project).unwrap();
+    let mut editor = Editor::new(project);
+    let settings = |center_y| Operation::SetCaptionSettings {
+        video_id,
+        words_per_line: Some(2),
+        center_y: Some(center_y),
+        key_look: Default::default(),
+    };
+
+    editor.apply(settings(720)).unwrap();
+    assert_eq!(editor.project().videos[0].caption_center_y, Some(720));
+    editor.undo(video_id);
+    assert_eq!(serde_json::to_value(&**editor.project()).unwrap(), before);
+    assert!(editor.apply(settings(1001)).is_err());
+}
+
+// Key words are picked by a plain rule in Russian and in English: numbers, names inside a
+// sentence and long words said once.
+// GIVEN the phrases "Мы мелем 18 грамм для Анны" and "Then we pour it carefully into Napoli cups"
+// WHEN the key words are picked
+// THEN they are "18" and "Анны", and "carefully" and "Napoli"
+// AND picking again changes nothing
+#[test]
+fn key_words_are_numbers_names_and_long_words() {
+    let phrase = |text: &str| Caption {
+        caption_id: CaptionId::new(),
+        start: 0,
+        duration: 90,
+        text: text.into(),
+        look: None,
+        style: None,
+        words: Vec::new(),
+    };
+    let marked = find_key_words(&[
+        phrase("Мы мелем 18 грамм для Анны"),
+        phrase("Then we pour it carefully into Napoli cups"),
+    ]);
+
+    assert_eq!(marked[0].key_words(), [2, 5]);
+    assert_eq!(marked[1].key_words(), [4, 6]);
+    assert!(find_key_words(&marked).is_empty());
 }

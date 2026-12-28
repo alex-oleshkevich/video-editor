@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::Result;
 use editor_core::{FrameRate, Project, VideoId};
-use editor_render::Output;
+use editor_render::{Compositor, Output};
 
 use crate::audio::{AudioRun, Clock, warm_up_output};
 use crate::frames::{FrameMaker, PreviewFrame, preview_frame};
@@ -16,6 +17,33 @@ use crate::frames::{FrameMaker, PreviewFrame, preview_frame};
 const FRAMES_AHEAD: usize = 6;
 const FRAMES_BEFORE_START: usize = 3;
 const FULL_QUEUE_WAIT: Duration = Duration::from_millis(5);
+/// Made before a project is open, for the first preview to take.
+static WARM_COMPOSITOR: Mutex<Option<JoinHandle<Result<Compositor>>>> = Mutex::new(None);
+
+pub fn warm_up_preview() {
+    let task = thread::Builder::new()
+        .name("preview-warm-up".into())
+        .spawn(|| {
+            tracing::debug!(target: "startup", "preview warm-up started");
+            let compositor = Compositor::new_for_preview();
+            match &compositor {
+                Ok(_) => tracing::debug!(target: "startup", "preview warm-up complete"),
+                Err(error) => {
+                    tracing::debug!(target: "startup", %error, "preview warm-up unavailable")
+                }
+            }
+            compositor
+        });
+    *lock(&WARM_COMPOSITOR) = task.ok();
+}
+
+fn preview_compositor() -> Result<Compositor> {
+    let warm = lock(&WARM_COMPOSITOR).take();
+    match warm.map(JoinHandle::join) {
+        Some(Ok(Ok(compositor))) => Ok(compositor),
+        _ => Compositor::new_for_preview(),
+    }
+}
 
 enum Command {
     SetProject(Arc<Project>, VideoId),
@@ -71,8 +99,16 @@ impl Player {
 
         std::thread::Builder::new().name("preview".into()).spawn({
             let shared = shared.clone();
-            move || match FrameMaker::new(folder.clone(), project.clone(), video_id) {
-                Ok(maker) => Worker::new(folder, project, video_id, maker, shared).run(&incoming),
+            move || match preview_compositor() {
+                Ok(compositor) => {
+                    let maker = FrameMaker::with_compositor(
+                        folder.clone(),
+                        project.clone(),
+                        video_id,
+                        compositor,
+                    );
+                    Worker::new(folder, project, video_id, maker, shared).run(&incoming)
+                }
                 Err(error) => {
                     shared.fail(&error, PlayerFailure::Start);
                     shared.done.store(u64::MAX, Ordering::Release);

@@ -1,15 +1,17 @@
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
 use crate::ledger::{Confirmation, Ledger, LedgerError};
-use crate::models::{Model, Work, dollars};
-use crate::openrouter::{ApiError, Client, Reply, ToolUse, image_part};
-use crate::requests::{ChatRequest, PaidRequest};
+use crate::models::{Catalog, Model, Work, dollars};
+use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
+use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
 use crate::{AgentEvent, AgentFailure, Message, ToolCall, ToolReply, TurnEnd};
 
@@ -19,6 +21,7 @@ const MAX_HISTORY_BYTES: usize = 400_000;
 
 pub struct BuiltinSettings {
     pub client: Client,
+    pub catalog_fetched_at: u64,
     pub ledger: Ledger,
     /// A model for `Work::Chat` from the catalog.
     pub model: Model,
@@ -38,7 +41,7 @@ pub enum Halt {
 }
 
 enum Command {
-    Prompt(Message),
+    Prompt(Message, Submission),
     Resume(Option<Confirmation>),
     ResumeCheaper,
     Cancel,
@@ -46,6 +49,7 @@ enum Command {
 
 /// One message of the person and all the model did for it. `turn` holds complete exchanges.
 struct Task {
+    submission: Submission,
     task_id: String,
     model: Model,
     turn: Vec<Value>,
@@ -53,9 +57,10 @@ struct Task {
 
 /// The same commands and events as `Agent`; the model is called from the app itself.
 pub struct BuiltinAgent {
+    catalog_fetched_at: u64,
+    submission: Mutex<Submission>,
     commands: commands::UnboundedSender<Command>,
     stop: Option<oneshot::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl BuiltinAgent {
@@ -71,6 +76,7 @@ impl BuiltinAgent {
             .enable_all()
             .build()?;
 
+        let catalog_fetched_at = settings.catalog_fetched_at;
         let session = Session {
             settings,
             events,
@@ -78,7 +84,7 @@ impl BuiltinAgent {
             halted: None,
             spent_micro_dollars: 0,
         };
-        let thread = thread::Builder::new()
+        thread::Builder::new()
             .name("agent".to_owned())
             .spawn(move || {
                 runtime.block_on(async {
@@ -91,15 +97,26 @@ impl BuiltinAgent {
             })?;
 
         let agent = Self {
+            catalog_fetched_at,
+            submission: Mutex::default(),
             commands,
             stop: Some(stop),
-            thread: Some(thread),
         };
         Ok((agent, received))
     }
 
     pub fn send(&self, message: Message) {
-        let _ = self.commands.send(Command::Prompt(message));
+        let submission = self
+            .submission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .commands
+            .send(Command::Prompt(message, submission.clone()));
+    }
+
+    pub fn prices_are_fresh(&self) -> bool {
+        Catalog::prices_are_fresh(self.catalog_fetched_at)
     }
 
     /// Goes on with the task that stopped on the budget, from the model call that did not happen:
@@ -114,16 +131,20 @@ impl BuiltinAgent {
     }
 
     pub fn cancel(&self) {
+        let mut submission = self
+            .submission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        mem::take(&mut *submission).stop();
         let _ = self.commands.send(Command::Cancel);
     }
 }
 
 impl Drop for BuiltinAgent {
     fn drop(&mut self) {
+        self.cancel();
+        // Not joined: the thread may still wait for a locked ledger, and a drop runs on the UI thread.
         drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -148,11 +169,11 @@ impl Session {
                 },
             };
             let (mut task, mut confirmation) = match command {
-                Command::Prompt(message) => {
+                Command::Prompt(message, submission) => {
                     if let Some(halted) = self.halted.take() {
                         self.remember(halted.turn);
                     }
-                    (self.new_task(message), None)
+                    (self.new_task(message, submission), None)
                 }
                 Command::Resume(confirmation) => match self.halted.take() {
                     Some(task) => (task, confirmation),
@@ -197,9 +218,6 @@ impl Session {
                 }
             };
 
-            if matches!(end, Ok(TurnEnd::Cancelled)) {
-                self.report_spent(&task.task_id);
-            }
             let end = match end {
                 Ok(end) => {
                     self.remember(task.turn);
@@ -227,7 +245,7 @@ impl Session {
         }
     }
 
-    fn new_task(&self, message: Message) -> Task {
+    fn new_task(&self, message: Message, submission: Submission) -> Task {
         let mut content = vec![
             json!({ "type": "text", "text": message.view }),
             json!({ "type": "text", "text": message.text }),
@@ -238,15 +256,10 @@ impl Session {
         }
 
         Task {
+            submission,
             task_id: message.task_id,
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
-        }
-    }
-
-    fn report_spent(&self, task_id: &str) {
-        if let Ok(micro_dollars) = self.settings.ledger.spent_on_task(task_id) {
-            let _ = self.events.send(AgentEvent::TaskSpent { micro_dollars });
         }
     }
 
@@ -258,10 +271,18 @@ impl Session {
     ) -> Result<TurnEnd, Halt> {
         let tools = tool_definitions();
         for _ in 0..MAX_STEPS {
+            if task.submission.is_stopped() {
+                return Ok(TurnEnd::Cancelled);
+            }
             let step = self.step(task, confirmation.as_deref_mut(), &tools);
-            let reply = match step.await {
+            let reply = step.await;
+            if task.submission.is_stopped() {
+                return Ok(TurnEnd::Cancelled);
+            }
+            let reply = match reply {
                 Ok(reply) => reply,
                 Err(halt @ Halt::Budget(..)) => return Err(halt),
+                Err(Halt::Api(ApiError::Stopped)) => return Ok(TurnEnd::Cancelled),
                 Err(Halt::Api(ApiError::KeyRefused)) => {
                     let failure = AgentFailure::SignInNeeded;
                     let _ = self.events.send(AgentEvent::Stopped(failure));
@@ -343,16 +364,43 @@ impl Session {
                 Halt::Budget(refusal, cheaper)
             })?;
         let estimate = reserved.estimate_micro_dollars();
+        let call_id = reserved.call_id().to_owned();
 
-        let events = &self.events;
-        let reply = self
-            .settings
-            .client
-            .chat(reserved, |text| {
-                let _ = events.send(AgentEvent::Text(text.to_owned()));
+        let Ok(runtime) = RUNTIME.as_ref() else {
+            reserved.release();
+            return Err(Halt::Api(ApiError::Network));
+        };
+        let submission = task.submission.clone();
+        let (body, reservation) = Client::chat_body(
+            reserved.checked(submission.clone(), self.settings.catalog_fetched_at),
+        );
+        let client = self.settings.client.clone();
+        let ledger = self.settings.ledger.clone();
+        let task_id = task.task_id.clone();
+        let events = self.events.clone();
+        // A cancelled turn drops the join handle, so the submitted request can still settle.
+        let reply = runtime
+            .spawn(async move {
+                let reply = client
+                    .chat_paid(body, reservation, |text| {
+                        if !submission.is_stopped() {
+                            let _ = events.send(AgentEvent::Text(text.to_owned()));
+                        }
+                    })
+                    .await;
+                report_spent(&ledger, &events, &task_id);
+                reply
             })
-            .await;
-        self.report_spent(&task.task_id);
+            .await
+            .unwrap_or(Err(ApiError::Network));
+        if !task.submission.is_stopped()
+            && let Ok(micro_dollars) = self.settings.ledger.cost_of(&call_id)
+            && micro_dollars > estimate
+        {
+            let _ = self
+                .events
+                .send(AgentEvent::PriceIncreased { micro_dollars });
+        }
         let reply = reply.map_err(Halt::Api)?;
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
@@ -422,6 +470,15 @@ impl Session {
             Ok(Ok(ToolReply::Refused(reason))) => Err(reason),
             _ => Err("the editor did not answer".to_owned()),
         }
+    }
+}
+
+fn report_spent(ledger: &Ledger, events: &Sender<AgentEvent>, task_id: &str) {
+    if let Ok(micro_dollars) = ledger.spent_on_task(task_id) {
+        let _ = events.send(AgentEvent::TaskSpent {
+            task_id: task_id.to_owned(),
+            micro_dollars,
+        });
     }
 }
 

@@ -2,12 +2,15 @@ use std::sync::Arc;
 
 use editor_core::{Item, TrackKind};
 use gpui::{
-    AnyElement, ClickEvent, Context, IntoElement, ObjectFit, ParentElement, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::*, px,
+    AnyElement, ClickEvent, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    prelude::*, px,
 };
 
+use super::super::effects_panel::effect_name;
+use super::super::{TogglePlayback, toggle_playback};
 use super::rows::Rows;
-use super::{HANDLE_WIDTH, Scale, TimelineView};
+use super::{HANDLE_WIDTH, HEADS_WIDTH, Scale};
 use crate::language::tr;
 use crate::parts::{icon, plain_button};
 use crate::session::Session;
@@ -16,8 +19,11 @@ use crate::theme;
 const PICTURE_WIDTH: f32 = 28.0;
 const GRIP_HEIGHT: f32 = 20.0;
 const NARROWEST_TEXT: f32 = 48.0;
+const CHIP_GAP: f32 = 6.0;
+const TITLE_ICON_WIDTH: f32 = 12.0;
 
 /// One thing on a row other than the video's own.
+#[derive(Clone)]
 pub struct Block {
     /// Its place among all the items. The element id hangs on it, and the keyboard focus on that.
     key: usize,
@@ -46,40 +52,75 @@ pub fn blocks(
     let mut blocks = Vec::new();
     let mut seen = 0;
 
-    let mut add = |item: Item, kind: TrackKind, track: u32, name: &str, picture| {
-        let key = seen;
-        seen += 1;
-        let (Some(row), Some((start, end))) = (rows.get(kind, track), video.span(item)) else {
-            return;
+    let mut add =
+        |item: Item, kind: TrackKind, track: u32, start, duration, name: &str, picture| {
+            let key = seen;
+            seen += 1;
+            let Some(row) = rows.get(kind, track) else {
+                return;
+            };
+            let top = row.top - scroll;
+            let left = scale.x(start);
+            let block_width = scale.x(start + duration) - left;
+            if top + row.height < 0.0
+                || top > height
+                || left > width
+                || left + block_width < HEADS_WIDTH
+            {
+                return;
+            }
+            let switches = video.tracks.get(kind, track);
+            blocks.push(Block {
+                key,
+                item,
+                left,
+                top,
+                width: block_width,
+                height: row.height,
+                name: name.replace('\n', " ").into(),
+                picture,
+                is_selected: picked.contains(&item),
+                is_off: switches.is_silent(),
+            });
         };
-        let top = row.top - scroll;
-        let left = scale.x(start);
-        let block_width = scale.x(end) - left;
-        if top + row.height < 0.0 || top > height || left > width || left + block_width < 0.0 {
-            return;
-        }
-        let switches = video.tracks.get(kind, track);
-        blocks.push(Block {
-            key,
-            item,
-            left,
-            top,
-            width: block_width,
-            height: row.height,
-            name: name.replace('\n', " ").into(),
-            picture,
-            is_selected: picked.contains(&item),
-            is_off: switches.is_silent(),
-        });
-    };
 
+    for placed in video.placed_clips() {
+        let name = project
+            .media(placed.clip.media_id)
+            .map(|media| media.name.as_str());
+        add(
+            Item::Clip(placed.clip.clip_id),
+            TrackKind::Main,
+            0,
+            placed.start,
+            placed.clip.duration,
+            name.unwrap_or_default(),
+            None,
+        );
+    }
     for title in &video.titles {
         let item = Item::Title(title.title_id);
-        add(item, TrackKind::Text, title.track, &title.text, None);
+        add(
+            item,
+            TrackKind::Text,
+            title.track,
+            title.start,
+            title.duration,
+            &title.text,
+            None,
+        );
     }
     for caption in &video.captions {
         let item = Item::Caption(caption.caption_id);
-        add(item, TrackKind::Captions, 0, &caption.text, None);
+        add(
+            item,
+            TrackKind::Captions,
+            0,
+            caption.start,
+            caption.duration,
+            &caption.text,
+            None,
+        );
     }
     for overlay in &video.overlays {
         let item = Item::Overlay(overlay.overlay_id);
@@ -94,8 +135,21 @@ pub fn blocks(
             item,
             TrackKind::Overlays,
             0,
+            overlay.start,
+            overlay.duration,
             name.unwrap_or_default(),
             picture,
+        );
+    }
+    for layer in &video.effects {
+        add(
+            Item::Effect(layer.effect_id),
+            TrackKind::Effects,
+            0,
+            layer.start,
+            layer.duration,
+            effect_name(layer.kind),
+            None,
         );
     }
     for music in &video.music {
@@ -107,24 +161,47 @@ pub fn blocks(
             item,
             TrackKind::Music,
             music.track,
+            music.start,
+            music.duration,
             name.unwrap_or_default(),
             None,
         );
     }
 
-    // The selected ones are drawn last, so that their edges are never covered.
-    blocks.sort_by_key(|block| block.is_selected);
+    // The selected ones are drawn last, so that their edges are never covered. A clip has no
+    // edges here and keeps its place in the order of the keyboard.
+    blocks.sort_by_key(|block| block.is_selected && !matches!(block.item, Item::Clip(_)));
     blocks
 }
 
-pub fn element(block: Block, cx: &mut Context<TimelineView>) -> AnyElement {
+pub(super) struct DragBlocks {
+    pub session: Entity<Session>,
+    pub blocks: Vec<Block>,
+}
+
+impl Render for DragBlocks {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().children(
+            self.blocks
+                .iter()
+                .cloned()
+                .map(|block| element(block, &self.session)),
+        )
+    }
+}
+
+pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
     let item = block.item;
+    if let Item::Clip(_) = item {
+        return clip_target(block, session);
+    }
     let kind_name = match item {
         Item::Clip(_) => tr("Video", "Видео"),
         Item::Overlay(_) => tr("On top of the video", "Поверх видео"),
         Item::Title(_) => tr("Text", "Текст"),
         Item::Caption(_) => tr("Caption", "Субтитр"),
         Item::Music(_) => tr("Sound", "Звук"),
+        Item::Effect(_) => tr("Effect layer", "Слой эффекта"),
     };
     let label = format!("{kind_name}: {}", block.name);
     let color = if block.is_off || matches!(item, Item::Caption(_)) {
@@ -155,7 +232,18 @@ pub fn element(block: Block, cx: &mut Context<TimelineView>) -> AnyElement {
     };
     // The waveform of music is painted under its block, so only its name has a ground.
     let is_music = matches!(item, Item::Music(_));
+    let is_title = matches!(item, Item::Title(_));
     let has_edges = block.is_selected;
+    let has_icon_room = block.width > NARROWEST_TEXT;
+    let has_name_room = block.width
+        > NARROWEST_TEXT
+            + if is_title {
+                TITLE_ICON_WIDTH + CHIP_GAP
+            } else {
+                0.0
+            };
+    let chip_padding = if has_edges { HANDLE_WIDTH + 4.0 } else { 8.0 };
+    let session = session.clone();
 
     plain_button(("block", block.key), label)
         .aria_selected(block.is_selected)
@@ -173,23 +261,30 @@ pub fn element(block: Block, cx: &mut Context<TimelineView>) -> AnyElement {
         .text_size(px(12.0))
         .line_height(px(16.0))
         .text_color(color)
+        .on_action({
+            let session = session.clone();
+            move |_: &TogglePlayback, window, cx| toggle_playback(&session, window, cx)
+        })
         // The mouse selects on press; this is for the keyboard.
-        .on_click(cx.listener(move |timeline, event: &ClickEvent, _, cx| {
+        .on_click(move |event: &ClickEvent, _, cx| {
             if event.is_keyboard() {
-                timeline
-                    .session
-                    .update(cx, |session, cx| session.select_item(item, cx));
+                session.update(cx, |session, cx| session.select_item(item, cx));
             }
-        }))
-        .when(block.width > NARROWEST_TEXT, |element| {
+        })
+        .when(is_title && has_icon_room && !has_name_room, |element| {
+            element
+                .pl(px(chip_padding))
+                .child(icon("text", px(TITLE_ICON_WIDTH), theme::muted()))
+        })
+        .when(has_name_room, |element| {
             element.child(
                 div()
                     .h_full()
                     .max_w_full()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .px(px(if has_edges { HANDLE_WIDTH + 4.0 } else { 8.0 }))
+                    .gap(px(CHIP_GAP))
+                    .px(px(chip_padding))
                     .when(is_music, |chip| chip.bg(theme::raised()))
                     .children(block.picture.map(|picture| {
                         img(picture)
@@ -198,14 +293,38 @@ pub fn element(block: Block, cx: &mut Context<TimelineView>) -> AnyElement {
                             .h(px(20.0))
                             .object_fit(ObjectFit::Cover)
                     }))
-                    .when(matches!(item, Item::Title(_)), |chip| {
-                        chip.child(icon("text", px(12.0), theme::muted()))
+                    .when(is_title, |chip| {
+                        chip.child(icon("text", px(TITLE_ICON_WIDTH), theme::muted()))
                     })
                     .child(div().min_w_0().truncate().child(block.name)),
             )
         })
         .when(has_edges, |element| {
             element.child(grip(true)).child(grip(false))
+        })
+        .into_any_element()
+}
+
+/// A clip of the main track is painted with the rows; this is what the keyboard stops on.
+fn clip_target(block: Block, session: &Entity<Session>) -> AnyElement {
+    let item = block.item;
+    let label = format!("{}: {}", tr("Video", "Видео"), block.name);
+    let selected = session.clone();
+    let played = session.clone();
+
+    plain_button(("block", block.key), label)
+        .aria_selected(block.is_selected)
+        .absolute()
+        .left(px(block.left + 1.0))
+        .top(px(block.top))
+        .w(px((block.width - 2.0).max(1.0)))
+        .h(px(block.height))
+        .rounded(px(6.0))
+        .on_action(move |_: &TogglePlayback, window, cx| toggle_playback(&played, window, cx))
+        .on_click(move |event: &ClickEvent, _, cx| {
+            if event.is_keyboard() {
+                selected.update(cx, |session, cx| session.select_item(item, cx));
+            }
         })
         .into_any_element()
 }

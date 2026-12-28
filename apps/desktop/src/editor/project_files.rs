@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::path::PathBuf;
 
 use editor_core::{Media, MediaKind};
 use gpui::{
@@ -7,13 +8,12 @@ use gpui::{
     Subscription, WeakEntity, Window, div, img, prelude::*, px, uniform_list,
 };
 
-use super::history_tab::HistoryTab;
 use super::{CloseTop, EditorView, KEY_CONTEXT, TITLE_HEIGHT};
 use crate::files::{self, RenderedFile};
 use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, TILE_HEIGHT, TILE_WIDTH, icon_button, media_tile_content, primary_button,
-    quiet_button,
+    quiet_button, raised_button,
 };
 use crate::projects::{day_text, plural};
 use crate::session::Session;
@@ -33,10 +33,9 @@ const BYTES_PER_MEGABYTE: u64 = 1_000_000;
 enum Tab {
     Sources,
     Finished,
-    History,
 }
 
-const TABS: [Tab; 3] = [Tab::Sources, Tab::Finished, Tab::History];
+const TABS: [Tab; 2] = [Tab::Sources, Tab::Finished];
 
 pub struct ProjectFiles {
     session: Entity<Session>,
@@ -45,8 +44,8 @@ pub struct ProjectFiles {
     tab: Tab,
     /// `None` while the folder is being read.
     renders: Option<Vec<RenderedFile>>,
-    history: Entity<HistoryTab>,
     _session_changed: Subscription,
+    edit_unavailable: bool,
 }
 
 impl ProjectFiles {
@@ -72,13 +71,13 @@ impl ProjectFiles {
         .detach();
 
         Self {
-            history: cx.new(|cx| HistoryTab::new(session.clone(), focus.clone(), cx)),
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
             session,
             editor,
             focus,
             tab: Tab::Sources,
             renders: None,
+            edit_unavailable: false,
         }
     }
 
@@ -87,6 +86,29 @@ impl ProjectFiles {
         window.defer(cx, move |window, cx| {
             let _ = editor.update(cx, |editor, cx| editor.close_files(window, cx));
         });
+    }
+
+    fn open_version(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let folder = session.read(cx).folder().to_owned();
+        cx.spawn_in(window, async move |view, cx| {
+            let edit = cx
+                .background_spawn(async move { files::render_edit(&folder, &path) })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if let Some(edit) = edit {
+                    if session.update(cx, |session, cx| {
+                        session.open_render_edit(&edit, window, cx)
+                    }) {
+                        view.close(window, cx);
+                    }
+                } else {
+                    view.edit_unavailable = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -105,7 +127,6 @@ impl ProjectFiles {
             [
                 tr("Sources", "Исходники"),
                 tr("Finished videos", "Готовые видео"),
-                tr("History", "История"),
             ],
             self.tab as usize,
             move |index, _, cx| {
@@ -198,12 +219,28 @@ impl ProjectFiles {
         uniform_list(
             "renders",
             renders.len(),
-            cx.processor(|view, range: Range<usize>, _, _| {
+            cx.processor(|view, range: Range<usize>, _, cx| {
                 let renders = view.renders.as_deref().unwrap_or_default();
                 range
                     .map(|index| {
                         let is_last = index + 1 == renders.len();
-                        centered(render_row(index, &renders[index], is_last))
+                        let render = &renders[index];
+                        let mut row = render_row(index, render, is_last);
+                        if render.has_edit {
+                            let path = render.path.clone();
+                            row = row.child(
+                                raised_button(
+                                    ("open-version", index),
+                                    tr("Open this version", "Открыть эту версию"),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.open_version(path.clone(), window, cx);
+                                    },
+                                )),
+                            );
+                        }
+                        centered(row)
                     })
                     .collect()
             }),
@@ -218,7 +255,6 @@ impl Render for ProjectFiles {
         let content = match self.tab {
             Tab::Sources => div().size_full().pt(px(28.0)).child(self.sources(cx)),
             Tab::Finished => div().size_full().pt(px(12.0)).child(self.finished(cx)),
-            Tab::History => div().size_full().child(self.history.clone()),
         };
 
         div()
@@ -230,6 +266,11 @@ impl Render for ProjectFiles {
             .flex_col()
             .on_action(cx.listener(|view, _: &CloseTop, window, cx| view.close(window, cx)))
             .child(self.title_bar(cx))
+            .when(self.edit_unavailable, |view| {
+                view.child(centered(
+                    div().child(tr("This edit is unavailable", "Этот монтаж недоступен")),
+                ))
+            })
             .child(div().flex_1().min_h_0().child(content))
     }
 }

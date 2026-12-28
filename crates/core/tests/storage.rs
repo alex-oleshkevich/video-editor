@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, ColorAdjustment, Project, SaveQueue, StorageError, TextLook, Title,
+    Caption, CaptionId, Clip, ColorAdjustment, Editor, FrameRate, GeneratedVariant, Media, MediaId,
+    MediaKind, Operation, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase, Title,
     TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
     save_project,
 };
@@ -16,6 +17,36 @@ fn temporary_folder(name: &str) -> PathBuf {
     folder
 }
 
+// Saving keeps the bar optional and loading checks its bounds.
+// GIVEN a project created without a progress bar
+// WHEN it is saved, then a bar is added and the file is loaded
+// THEN the first file omits the field and the second opens with the bar
+// AND editing its height outside the valid range makes loading fail
+#[test]
+fn a_progress_bar_is_optional_and_its_height_is_checked_on_load() {
+    let folder = temporary_folder("progress-bar");
+    let mut project = Project::new("Progress");
+    let file = folder.join("project.json");
+    save_project(&folder, &project).unwrap();
+    assert!(
+        !fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"progress_bar\"")
+    );
+
+    project.videos[0].progress_bar = Some(project.videos[0].default_progress_bar());
+    save_project(&folder, &project).unwrap();
+    assert_eq!(load_project(&folder).unwrap(), project);
+    let mut json = serde_json::to_value(&project).unwrap();
+    json["videos"][0]["progress_bar"]["height_percent"] = 101.into();
+    fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(matches!(
+        load_project(&folder),
+        Err(StorageError::Damaged(_))
+    ));
+    fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn a_saved_project_loads_back() {
     let folder = temporary_folder("saved");
@@ -24,6 +55,377 @@ fn a_saved_project_loads_back() {
     save_project(&folder, &project).unwrap();
 
     assert_eq!(load_project(&folder).unwrap(), project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A moved project keeps its redo steps, even if a save was interrupted.
+// GIVEN two saved edits and a return to the first
+// WHEN the project folder moves with a pending history file
+// THEN the second edit can still be redone
+// AND a damaged history leaves the saved project readable
+#[test]
+fn history_moves_with_the_project_and_keeps_newer_steps() {
+    let root = temporary_folder("saved-history");
+    let folder = root.join("original");
+    fs::create_dir(&folder).unwrap();
+    let project = Project::new("Project");
+    let video_id = project.videos[0].video_id;
+    let mut editor = Editor::new(project);
+    for name in ["First", "Second"] {
+        editor
+            .apply(Operation::RenameVideo {
+                video_id,
+                name: name.into(),
+            })
+            .unwrap();
+    }
+    editor.go_to(video_id, 1);
+    let saves = SaveQueue::new();
+    saves.put_editor(folder.clone(), editor);
+    assert!(saves.write().is_empty());
+
+    let moved = root.join("moved");
+    fs::rename(folder, &moved).unwrap();
+    let history = moved.join("history").join(format!("{video_id}.json"));
+    let pending = history.with_extension("pending");
+    fs::rename(&history, &pending).unwrap();
+    let mut opened = SaveQueue::new().open(&moved).unwrap();
+    assert_eq!(opened.project.videos[0].name, "First");
+    assert_eq!(opened.editor.entries(video_id).len(), 2);
+    let first = opened.project.videos[0].clone();
+    opened.editor.redo(video_id);
+    assert_eq!(opened.editor.project().videos[0].name, "Second");
+    opened.editor.restore_video(first).unwrap();
+    assert_eq!(opened.editor.project().videos[0].name, "First");
+    assert_eq!(opened.editor.entries(video_id).len(), 3);
+    opened.editor.undo(video_id);
+    assert_eq!(opened.editor.project().videos[0].name, "Second");
+    drop(opened);
+
+    fs::write(pending, b"{").unwrap();
+    let opened = SaveQueue::new().open(&moved).unwrap();
+    assert_eq!(opened.project.videos[0].name, "First");
+    assert!(opened.editor.entries(video_id).is_empty());
+    drop(opened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+// Projects in the 8c35429 format keep their original bytes.
+// GIVEN a project from before cover images, variants and AI labels
+// WHEN it opens and saves without edits
+// THEN project.json is identical
+#[test]
+fn an_old_project_saves_without_new_fields() {
+    let folder = temporary_folder("old-project");
+    let old = r#"{
+  "schema_version": 0,
+  "project_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "name": "Old project",
+  "media": [
+    {
+      "media_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+      "kind": "image",
+      "name": "Original",
+      "file": "sources/original.png",
+      "time_base": {
+        "numerator": 1,
+        "denominator": 30
+      },
+      "duration": 0,
+      "width": 1080,
+      "height": 1920,
+      "has_audio": false,
+      "is_hdr": false
+    }
+  ],
+  "videos": [
+    {
+      "video_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "name": "Video",
+      "width": 1080,
+      "height": 1920,
+      "frame_rate": {
+        "numerator": 30,
+        "denominator": 1
+      },
+      "clips": [],
+      "music": [],
+      "captions": [],
+      "caption_style": "plain",
+      "titles": []
+    }
+  ]
+}"#;
+    let path = folder.join("project.json");
+    fs::write(&path, old).unwrap();
+    let opened = SaveQueue::new().open(&folder).unwrap();
+    save_project(&folder, &opened.project).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
+    drop(opened);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// An image cover and a generated variant retain their source references.
+// GIVEN a generated image, an original clip and a saved variant
+// WHEN the project is reopened
+// THEN the cover and original clip are still available
+// AND the generated image keeps its AI label
+#[test]
+fn generated_sources_variants_and_cover_survive_a_save() {
+    let folder = temporary_folder("generated-cover");
+    let mut project = Project::new("Generated cover");
+    let video_id = project.videos[0].video_id;
+    let original = Media {
+        media_id: MediaId::new(),
+        kind: MediaKind::Image,
+        name: "Original".into(),
+        file: "sources/original.png".into(),
+        time_base: TimeBase {
+            numerator: 1,
+            denominator: 30,
+        },
+        duration: 0,
+        width: 1080,
+        height: 1920,
+        has_audio: false,
+        is_hdr: false,
+        is_generated: false,
+    };
+    let media_id = MediaId::new();
+    let cover = Media {
+        media_id,
+        name: "Cover".into(),
+        file: "sources/cover.png".into(),
+        is_generated: true,
+        ..original.clone()
+    };
+    let original_clip = Clip::new(original.media_id, 0, 30);
+    let variant_id = MediaId::new();
+    let variant = Media {
+        media_id: variant_id,
+        kind: MediaKind::Video,
+        name: "Variant".into(),
+        file: "sources/variant.mp4".into(),
+        duration: 30,
+        ..cover.clone()
+    };
+    project.media.extend([original, cover, variant]);
+    Operation::Batch {
+        operations: vec![
+            Operation::SetCoverImage { video_id, media_id },
+            Operation::RememberVariant {
+                video_id,
+                variant: Box::new(GeneratedVariant {
+                    media_id: variant_id,
+                    original: original_clip.clone(),
+                    is_extension: false,
+                }),
+            },
+        ],
+    }
+    .apply(&mut project)
+    .unwrap();
+    save_project(&folder, &project).unwrap();
+    let reopened = load_project(&folder).unwrap();
+    assert!(reopened.media(media_id).unwrap().is_generated);
+    assert_eq!(reopened.videos[0].cover_media_id, Some(media_id));
+    assert_eq!(
+        reopened.videos[0].generated_variants[0].original,
+        original_clip
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// Oversized saves leave the previous project readable.
+// GIVEN a saved project and a replacement name of 64 MiB
+// WHEN the replacement is saved
+// THEN the save fails and the old name is still on disk
+#[test]
+fn an_oversized_save_keeps_the_old_file() {
+    let folder = temporary_folder("large-save");
+    let mut project = Project::new("Coffee");
+    save_project(&folder, &project).unwrap();
+    project.name = "x".repeat(64 * 1024 * 1024);
+    assert!(save_project(&folder, &project).is_err());
+    assert_eq!(load_project(&folder).unwrap().name, "Coffee");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// The loader accepts standard and high frame rates and rejects absurd rates.
+// GIVEN a project saved at 24000/1001, 60000/1001, 120 or 240 fps
+// WHEN it is saved and loaded
+// THEN its rate round trips
+// AND editing the file to contain u32::MAX fps makes it unreadable
+#[test]
+fn frame_rates_are_validated_on_load() {
+    let folder = temporary_folder("rate-and-ids");
+    let mut project = Project::new("Coffee");
+    for (numerator, denominator) in [(24000, 1001), (60000, 1001), (120, 1), (240, 1)] {
+        project.videos[0].frame_rate = FrameRate {
+            numerator,
+            denominator,
+        };
+        save_project(&folder, &project).unwrap();
+        assert_eq!(load_project(&folder).unwrap(), project);
+    }
+
+    project.videos[0].frame_rate.numerator = u32::MAX;
+    write_damaged_project(&folder, &project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// GIVEN a project file with two videos that share one ID
+// WHEN the project is loaded
+// THEN it is refused as damaged
+#[test]
+fn duplicate_video_ids_are_refused() {
+    let folder = temporary_folder("duplicate-ids");
+    let mut project = Project::new("Coffee");
+    project.videos.push(project.videos[0].clone());
+    write_damaged_project(&folder, &project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+fn write_damaged_project(folder: &std::path::Path, project: &Project) {
+    fs::write(
+        folder.join("project.json"),
+        serde_json::to_vec(project).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_project(folder),
+        Err(StorageError::Damaged(_))
+    ));
+}
+
+// A clip placement without fit still opens and fit round trips with extended centers.
+// GIVEN a clip saved without is_fitted
+// WHEN the clip is fitted at center (-2000, 3000) and saved
+// THEN the file loads with fit and both centers
+// AND a center beyond the range is refused
+#[test]
+fn clip_fit_and_center_are_validated_on_load() {
+    let folder = temporary_folder("clip-fit");
+    let mut project = Project::new("Coffee");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "coffee.mp4".into(),
+        file: "coffee.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: 1_000_000,
+        width: 1920,
+        height: 1080,
+        has_audio: false,
+        is_hdr: false,
+        is_generated: false,
+    });
+    let mut clip = Clip::new(media_id, 0, 30);
+    clip.placement = Some(Placement::default());
+    project.videos[0].clips.push(clip);
+    save_project(&folder, &project).unwrap();
+    assert!(
+        !fs::read_to_string(folder.join("project.json"))
+            .unwrap()
+            .contains("is_fitted")
+    );
+    assert_eq!(load_project(&folder).unwrap(), project);
+
+    let mut placement = Placement {
+        is_fitted: true,
+        center_x: Some(-2000),
+        center_y: Some(3000),
+        ..Placement::default()
+    };
+    project.videos[0].clips[0].placement = Some(placement);
+    save_project(&folder, &project).unwrap();
+    assert_eq!(load_project(&folder).unwrap(), project);
+
+    placement.center_y = Some(3001);
+    project.videos[0].clips[0].placement = Some(placement);
+    assert!(save_project(&folder, &project).is_err());
+    assert_eq!(
+        load_project(&folder).unwrap().videos[0].clips[0]
+            .placement
+            .unwrap()
+            .center_y,
+        Some(3000)
+    );
+    fs::write(
+        folder.join("project.json"),
+        serde_json::to_vec(&project).unwrap(),
+    )
+    .unwrap();
+    assert!(load_project(&folder).is_err());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// Projects without post fields keep that shape until a post is written.
+// GIVEN a project saved without cover or post fields
+// WHEN it is reopened and a post with one hashtag is written
+// THEN the saved post contains the text and hashtag
+// AND one undo restores the old fields and omits them on save
+#[test]
+fn finish_details_round_trip_and_separate_undos_restore_the_old_project() {
+    let folder = temporary_folder("post");
+    let mut project = Project::new("Coffee");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "Coffee".into(),
+        file: "sources/coffee.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: 1_000_000,
+        width: 1080,
+        height: 1920,
+        has_audio: false,
+        is_hdr: false,
+        is_generated: false,
+    });
+    project.videos[0].clips.push(Clip::new(media_id, 0, 30));
+    let video_id = project.videos[0].video_id;
+    save_project(&folder, &project).unwrap();
+    let old = fs::read_to_string(folder.join("project.json")).unwrap();
+    for field in ["cover_ms", "post_text", "post_hashtags"] {
+        assert!(!old.contains(field));
+    }
+
+    let mut editor = Editor::new(load_project(&folder).unwrap());
+    editor
+        .apply(Operation::SetCover {
+            video_id,
+            at_ms: 500,
+        })
+        .unwrap();
+    editor
+        .apply(Operation::WritePost {
+            video_id,
+            text: "A cup of coffee".into(),
+            hashtags: vec!["coffee".into()],
+        })
+        .unwrap();
+    save_project(&folder, editor.project()).unwrap();
+    let loaded = load_project(&folder).unwrap();
+    assert_eq!(loaded.videos[0].cover_ms, Some(500));
+    assert_eq!(
+        loaded.videos[0].post_text.as_deref(),
+        Some("A cup of coffee")
+    );
+    assert_eq!(
+        loaded.videos[0].post_hashtags.as_ref().unwrap(),
+        &["#coffee"]
+    );
+
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].cover_ms, Some(500));
+    editor.undo(video_id);
+    save_project(&folder, editor.project()).unwrap();
+    assert_eq!(
+        fs::read_to_string(folder.join("project.json")).unwrap(),
+        old
+    );
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -221,6 +623,7 @@ fn project_with_text() -> Project {
         duration: 30,
         text: "Мелем".into(),
         look: None,
+        style: None,
         words: Vec::new(),
     });
     project
@@ -374,13 +777,13 @@ fn a_linked_folder_inside_a_project_is_refused() {
     fs::remove_dir_all(outside).unwrap();
 }
 
-// A number too large to count with is refused at the door.
-// GIVEN a project file whose media lasts 9223372036854775807 ticks
+// Invalid audio lengths are refused on load.
+// GIVEN a project file whose audio lasts -1, 0, or 9223372036854775807 ticks
 // WHEN it is opened
 // THEN it is refused as damaged
 #[test]
-fn a_media_length_too_large_to_count_is_refused() {
-    let folder = temporary_folder("huge");
+fn invalid_audio_lengths_are_refused() {
+    let folder = temporary_folder("invalid-audio-length");
     let mut json = serde_json::to_value(Project::new("Кофе")).unwrap();
     json["media"] = serde_json::json!([{
         "media_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -394,11 +797,14 @@ fn a_media_length_too_large_to_count_is_refused() {
         "has_audio": true,
         "is_hdr": false,
     }]);
-    fs::write(folder.join("project.json"), json.to_string()).unwrap();
+    for duration in [-1, 0, i64::MAX] {
+        json["media"][0]["duration"] = duration.into();
+        fs::write(folder.join("project.json"), json.to_string()).unwrap();
 
-    assert!(matches!(
-        load_project(&folder),
-        Err(StorageError::Damaged(_))
-    ));
+        assert!(matches!(
+            load_project(&folder),
+            Err(StorageError::Damaged(_))
+        ));
+    }
     fs::remove_dir_all(folder).unwrap();
 }

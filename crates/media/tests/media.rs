@@ -4,8 +4,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use editor_core::{
-    Clip, FrameRate, Media, MediaId, MediaKind, MusicClip, MusicId, PixelLayout, Project, Rotation,
-    TimeBase, VideoFrame, load_project, save_project,
+    Clip, FrameRate, Matrix, Media, MediaId, MediaKind, MusicClip, MusicId, PixelLayout, Project,
+    Rotation, TimeBase, TransitionKind, VideoFrame, load_project, save_project,
 };
 use editor_media::{
     AudioCodec, AudioMixer, Content, Decoder, ExportSettings, Exporter, SAMPLE_RATE, VideoCodec,
@@ -261,6 +261,58 @@ fn a_muted_clip_is_silent() {
     assert!(samples.iter().all(|&sample| sample == 0.0));
 }
 
+// A speed change keeps the pitch, and a seek or a split changes nothing that is heard.
+// GIVEN a two second clip of a 440 Hz tone at several speeds
+// WHEN it is mixed from its start, from a place in its middle, and split in two
+// THEN the tone is still 440 Hz AND all three mixes are the same samples
+#[test]
+fn a_speed_change_keeps_the_pitch_and_a_seek_changes_nothing() {
+    let dir = TempDir::new("speed");
+    ffmpeg(
+        "-f lavfi -i aevalsrc=0.5*sin(440*2*PI*t):s=48000:d=10",
+        &dir.file("tone.wav"),
+    );
+    let second = SAMPLE_RATE as usize * 2;
+
+    for speed_percent in [10, 50, 75, 125, 150, 200, 400] {
+        let mut project = project_with(PathBuf::from("tone.wav"));
+        project.media[0].duration = 10_000_000;
+        project.videos[0].clips[0].duration = 60;
+        project.videos[0].clips[0].speed_percent = speed_percent;
+        let video_id = project.videos[0].video_id;
+        let mut split = project.clone();
+        let media_id = split.media[0].media_id;
+        split.videos[0].clips[0].duration = 30;
+        let mut second_half = Clip::new(media_id, 10_000 * i64::from(speed_percent), 30);
+        second_half.speed_percent = speed_percent;
+        split.videos[0].clips.push(second_half);
+        let mixed_from = |project: &Project, frame: i64| {
+            let project = Arc::new(project.clone());
+            let mut mixer = AudioMixer::new(&dir.0, project, video_id).expect("mixer");
+            let mut samples = vec![0.0; second * 2 - second * frame as usize / 30];
+            mixer.seek(frame).expect("seek");
+            for chunk in samples.chunks_mut(1024) {
+                mixer.fill(chunk).expect("fill");
+            }
+            samples
+        };
+
+        let whole = mixed_from(&project, 0);
+        let later = mixed_from(&project, 41);
+        let halves = mixed_from(&split, 0);
+
+        assert!(whole[second * 41 / 30..] == later[..], "{speed_percent}%");
+        assert!(whole == halves, "{speed_percent}%");
+        let left: Vec<f32> = whole.iter().step_by(2).copied().collect();
+        let rises = left[4800..]
+            .windows(2)
+            .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+            .count();
+        let hertz = rises as f32 * SAMPLE_RATE as f32 / (left.len() - 4800) as f32;
+        assert!((hertz - 440.0).abs() < 5.0, "{speed_percent}%: {hertz} Hz");
+    }
+}
+
 // Muting the main track takes the sound of every clip and leaves the music.
 // GIVEN a clip and music of a loud tone and the main track muted
 // WHEN the first second is mixed
@@ -284,6 +336,11 @@ fn a_muted_main_track_leaves_the_music() {
         fade_in: 0,
         fade_out: 0,
         track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
     });
     project.videos[0].tracks.main.is_muted = true;
     let video_id = project.videos[0].video_id;
@@ -330,6 +387,11 @@ fn overlapping_sound_of_an_old_project_opens_on_two_tracks_and_sounds_the_same()
             fade_in: 0,
             fade_out: 0,
             track: 0,
+            is_ducked: false,
+            is_voice: false,
+            is_denoised: false,
+            keyframes: Vec::new(),
+            anchor_clip_id: None,
         });
     }
     project.videos[0].tracks.music = vec![editor_core::Track {
@@ -529,6 +591,7 @@ fn project_with(file: PathBuf) -> Project {
         height: 240,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     });
     project.videos[0].clips.push(Clip::new(media_id, 0, 30));
 
@@ -575,7 +638,7 @@ fn gray(settings: &ExportSettings, frame: i64) -> VideoFrame {
         height: settings.height,
         layout,
         color: editor_core::ColorInfo {
-            matrix: editor_core::Matrix::Bt709,
+            matrix: Matrix::Bt709,
             transfer: editor_core::Transfer::Sdr,
             is_full_range: false,
         },
@@ -707,4 +770,224 @@ fn a_file_takes_the_sound_of_another() {
     assert_eq!((new.width, new.height), (320, 240));
     let micros = new.time_base.ticks_to_micros(new.duration);
     assert!((1_900_000..=2_100_000).contains(&micros), "{micros}");
+}
+
+// Ducked music falls while a voice speaks, comes back after, and a seek changes no sample.
+// GIVEN a clip that sounds from 3 s to 4 s of 8 s and ducked music of a steady tone
+// WHEN the video is mixed from the start and again from 3.5 s
+// THEN the music is under half while the voice speaks AND full before and well after it
+// AND both mixes have the same samples from 3.5 s
+#[test]
+fn ducked_music_falls_under_a_voice_and_a_seek_changes_nothing() {
+    let dir = TempDir::new("duck");
+    ffmpeg(
+        "-f lavfi -i aevalsrc=0.5*sin(440*2*PI*t)*between(t\\,3\\,4):s=48000:d=8",
+        &dir.file("voice.wav"),
+    );
+    ffmpeg(
+        "-f lavfi -i aevalsrc=0.4*sin(220*2*PI*t):s=48000:d=8",
+        &dir.file("music.wav"),
+    );
+    let mut project = project_with(PathBuf::from("voice.wav"));
+    let voice = project.media[0].clone();
+    let music = Media {
+        media_id: MediaId::new(),
+        file: PathBuf::from("music.wav"),
+        ..voice.clone()
+    };
+    let video = &mut project.videos[0];
+    video.clips = vec![Clip::new(voice.media_id, 0, 240)];
+    video.music.push(MusicClip {
+        music_id: MusicId::new(),
+        media_id: music.media_id,
+        start: 0,
+        duration: 240,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: true,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    });
+    project.media.push(music);
+    let video_id = video.video_id;
+    let mixed = |project: &Project, from: i64| {
+        let project = Arc::new(project.clone());
+        let mut mixer = AudioMixer::new(&dir.0, project, video_id).expect("mixer");
+        let mut samples = vec![0.0_f32; (240 - from) as usize * SAMPLES_PER_FRAME * 2];
+        mixer.seek(from).expect("seek");
+        mixer.fill(&mut samples).expect("fill");
+        samples
+    };
+
+    let ducked = mixed(&project, 0);
+    let seeked = mixed(&project, 105);
+    project.videos[0].clips[0].is_muted = true;
+    let alone = mixed(&project, 0);
+
+    let loudest = |samples: &[f32], seconds: std::ops::Range<usize>| {
+        let pair = SAMPLE_RATE as usize * 2;
+        samples[seconds.start * pair..seconds.end * pair]
+            .iter()
+            .fold(0.0_f32, |most, sample| most.max(sample.abs()))
+    };
+    assert!(loudest(&ducked, 1..2) == loudest(&alone, 1..2));
+    assert!(loudest(&ducked, 7..8) == loudest(&alone, 7..8));
+    // The voice is at 0.5, the ducked music at a quarter of 0.4.
+    assert!(loudest(&ducked, 3..4) < 0.61);
+    assert!(loudest(&alone, 3..4) == loudest(&alone, 1..2));
+    assert!(ducked[105 * SAMPLES_PER_FRAME * 2..] == seeked[..]);
+}
+
+// Noise removal quiets a steady noise and keeps the tone over it, and moves nothing in time.
+// GIVEN 6 s of faint noise with a loud tone from 3 s to 4 s
+// WHEN the clip is mixed with noise removal
+// THEN the noise before the tone is at most half as strong
+// AND the tone keeps most of its strength and still starts at 3 s
+#[test]
+fn noise_removal_quiets_the_noise_and_keeps_the_timing() {
+    let dir = TempDir::new("denoise");
+    ffmpeg(
+        "-f lavfi -i aevalsrc=0.04*(random(0)-0.5)+0.4*sin(440*2*PI*t)*between(t\\,3\\,4):s=48000:d=6",
+        &dir.file("noisy.wav"),
+    );
+    let mut project = project_with(PathBuf::from("noisy.wav"));
+    let video = &mut project.videos[0];
+    video.clips = vec![Clip::new(project.media[0].media_id, 0, 180)];
+    let video_id = video.video_id;
+    let mixed = |project: &Project| {
+        let project = Arc::new(project.clone());
+        let mut mixer = AudioMixer::new(&dir.0, project, video_id).expect("mixer");
+        let mut samples = vec![0.0_f32; 180 * SAMPLES_PER_FRAME * 2];
+        mixer.seek(0).expect("seek");
+        mixer.fill(&mut samples).expect("fill");
+        samples
+    };
+
+    let noisy = mixed(&project);
+    project.videos[0].clips[0].is_denoised = true;
+    let cleaned = mixed(&project);
+
+    let pair = SAMPLE_RATE as usize * 2;
+    let strength = |samples: &[f32]| samples.iter().map(|sample| sample * sample).sum::<f32>();
+    let pause = pair..pair * 2;
+    assert!(strength(&cleaned[pause.clone()]) < strength(&noisy[pause]) / 4.0);
+    let tone = pair * 16 / 5..pair * 19 / 5;
+    assert!(strength(&cleaned[tone.clone()]) > strength(&noisy[tone]) / 2.0);
+    let start = |samples: &[f32]| samples.iter().position(|sample| sample.abs() > 0.2);
+    assert!(start(&cleaned).unwrap_or(0).abs_diff(pair * 3) < 960);
+}
+
+// Unmarked video has the same colors here and on Android; a marked file keeps its mark.
+// GIVEN videos without a color matrix of the shapes where the two can differ, and marked ones
+// WHEN a frame of each is decoded
+// THEN only a frame that fits 720 by 576, lying or standing, is read as BT.601
+// AND a marked file is read as it is marked
+#[test]
+fn unmarked_video_gets_the_matrix_of_android() {
+    let dir = TempDir::new("matrix");
+    for (name, size, mark, expected) in [
+        ("wide", "854x478", "", Matrix::Bt709),
+        ("narrow", "404x720", "", Matrix::Bt601),
+        ("vga", "640x480", "", Matrix::Bt601),
+        ("dvd", "720x478", "", Matrix::Bt601),
+        ("hd", "1280x720", "", Matrix::Bt709),
+        (
+            "marked-601",
+            "854x478",
+            "-colorspace smpte170m",
+            Matrix::Bt601,
+        ),
+        ("marked-709", "404x720", "-colorspace bt709", Matrix::Bt709),
+    ] {
+        let path = dir.file(&format!("{name}.mp4"));
+        ffmpeg(
+            &format!("-f lavfi -i color=red:s={size}:d=0.1 -pix_fmt yuv420p {mark}"),
+            &path,
+        );
+
+        let picture = Decoder::open(&path)
+            .and_then(|mut decoder| decoder.frame_at(0))
+            .expect("frame");
+
+        assert_eq!(picture.color.matrix, expected, "{name}");
+    }
+}
+
+/// GIVEN a transition sound WHEN it is played by itself THEN it is heard and then ends.
+#[test]
+fn a_transition_sound_is_heard_by_itself() {
+    let mut mixer = AudioMixer::of_swoosh(TransitionKind::Whip, 400_000);
+    let mut second = vec![0.0; SAMPLE_RATE as usize * 2];
+
+    mixer.fill(&mut second).expect("the sound");
+    assert!(second.iter().any(|sample| sample.abs() > 0.01));
+
+    mixer.fill(&mut second).expect("the silence after it");
+    assert!(second.iter().all(|sample| *sample == 0.0));
+}
+
+/// Puts the box a camera writes for Apple Log into the video description of a MOV.
+/// The index must follow the pictures, as ffmpeg writes it, so that no offset moves.
+fn mark_apple_log(path: &Path) {
+    let mut bytes = fs::read(path).expect("clip");
+    let mut mark = 35_u32.to_be_bytes().to_vec();
+    mark.extend(b"logscom.apple.rec2020.apple-log");
+    let mut at = 0;
+    for name in ["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"] {
+        at += bytes[at..]
+            .windows(4)
+            .position(|found| found == name.as_bytes())
+            .expect("box");
+        let size_at = at - 4;
+        let size = u32::from_be_bytes(bytes[size_at..at].try_into().expect("size"));
+        bytes[size_at..at].copy_from_slice(&(size + 35).to_be_bytes());
+        if name == "avc1" {
+            let end = size_at + size as usize;
+            bytes.splice(end..end, mark.iter().copied());
+        }
+    }
+    fs::write(path, bytes).expect("marked clip");
+}
+
+// Apple Log is known by the mark in the file, never by how grey it looks.
+// GIVEN a video, the same video with a camera's Apple Log mark, and one whose mark lies about
+// its size
+// WHEN each is opened
+// THEN only the honestly marked one decodes as Apple Log
+#[test]
+fn apple_log_is_read_from_the_files_mark() {
+    let dir = TempDir::new("apple-log");
+    let (plain, marked, lying) = (
+        dir.file("plain.mov"),
+        dir.file("marked.mov"),
+        dir.file("lying.mov"),
+    );
+    ffmpeg("-f lavfi -i color=gray:s=64x64:d=0.2 -c:v libx264", &plain);
+    fs::copy(&plain, &marked).expect("copy");
+    mark_apple_log(&marked);
+    let mut bytes = fs::read(&marked).expect("marked");
+    let mark = bytes
+        .windows(4)
+        .position(|found| found == b"logs")
+        .expect("mark");
+    bytes[mark - 4..mark].copy_from_slice(&u32::MAX.to_be_bytes());
+    fs::write(&lying, bytes).expect("lying");
+
+    let transfer = |path: &Path| {
+        let mut decoder = Decoder::open(path)?;
+        anyhow::Ok(decoder.frame_at(0)?.color.transfer)
+    };
+
+    assert_eq!(transfer(&plain).expect("plain"), editor_core::Transfer::Sdr);
+    assert_eq!(
+        transfer(&marked).expect("marked"),
+        editor_core::Transfer::AppleLog
+    );
+    // FFmpeg may refuse such a file; it must not be taken for a marked one, or crash the walk.
+    assert_ne!(transfer(&lying).ok(), Some(editor_core::Transfer::AppleLog));
 }

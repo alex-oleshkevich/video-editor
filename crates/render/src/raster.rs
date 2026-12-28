@@ -31,6 +31,8 @@ const MAX_THREADS: usize = 8;
 static THREADS: LazyLock<usize> = LazyLock::new(|| {
     thread::available_parallelism().map_or(1, |count| count.get().min(MAX_THREADS))
 });
+static LINEAR: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|channel| linear_channel(channel as u8)));
 
 /// An image of one piece of text: premultiplied linear color, stored with the sRGB curve.
 pub(crate) struct Raster {
@@ -184,7 +186,12 @@ impl Painter {
             height: area.height * zoom,
             radius: area.radius * zoom,
         };
-        self.draw_glyphs(fonts, block, zoom, padding, size);
+        for (area, color, opacity) in &block.marks {
+            let color = linear_color(*color);
+            let opacity = *opacity as f32 / 100.0;
+            fill(&mut self.shape, size, place(area), color, opacity);
+        }
+        let has_color = self.draw_glyphs(fonts, block, zoom, padding, size, false);
         for (area, color) in &block.bars {
             fill(
                 &mut self.shape,
@@ -197,6 +204,9 @@ impl Painter {
 
         if let Some(outline) = block.outline {
             self.add_outline(size, outline, outline.radius * zoom);
+            if outline.is_hollow && has_color {
+                self.draw_glyphs(fonts, block, zoom, padding, size, true);
+            }
         }
         if block.glow.is_some() || block.shadow.is_some() {
             self.coverage.clear();
@@ -232,7 +242,9 @@ impl Painter {
         zoom: f32,
         padding: u32,
         size: Size,
-    ) {
+        only_color: bool,
+    ) -> bool {
+        let mut has_color = false;
         for glyph in &block.glyphs {
             let offset = (
                 glyph.x * zoom + padding as f32,
@@ -241,7 +253,30 @@ impl Painter {
             let physical = glyph.glyph.physical(offset, zoom);
             let image = fonts.swash.get_image(&mut fonts.system, physical.cache_key);
             let Some(image) = image else { continue };
-            if image.content != SwashContent::Mask {
+            let left = physical.x + image.placement.left;
+            let top = physical.y - image.placement.top;
+            let width = image.placement.width.max(1) as usize;
+            if image.content == SwashContent::Color {
+                has_color = true;
+                let linear = &*LINEAR;
+                let (pixels, _) = image.data.as_chunks::<4>();
+                for (row, pixels) in pixels.chunks_exact(width).enumerate() {
+                    for (column, &[red, green, blue, alpha]) in pixels.iter().enumerate() {
+                        let x = left + column as i32;
+                        let y = top + row as i32;
+                        if alpha == 0 || !size.contains(x, y) {
+                            continue;
+                        }
+                        over(
+                            &mut self.shape[y as usize * size.width + x as usize],
+                            [red, green, blue].map(|channel| linear[channel as usize]),
+                            f32::from(alpha) / 255.0,
+                        );
+                    }
+                }
+                continue;
+            }
+            if only_color || image.content != SwashContent::Mask {
                 continue;
             }
 
@@ -250,11 +285,8 @@ impl Painter {
             let is_black = glyph.ink.color == 0 && glyph.ink.gradient.is_none();
             let cap_height = glyph.glyph.font_size * zoom * CAP_HEIGHT;
             let cap_top = offset.1 - cap_height;
-            let left = physical.x + image.placement.left;
-            let top = physical.y - image.placement.top;
-            let width = image.placement.width as usize;
 
-            for (row, coverages) in image.data.chunks_exact(width.max(1)).enumerate() {
+            for (row, coverages) in image.data.chunks_exact(width).enumerate() {
                 for (column, coverage) in coverages.iter().enumerate() {
                     let x = left + column as i32;
                     let y = top + row as i32;
@@ -278,6 +310,7 @@ impl Painter {
                 }
             }
         }
+        has_color
     }
 
     fn add_outline(&mut self, size: Size, outline: Outline, radius: f32) {
@@ -482,14 +515,16 @@ fn enlarge<T>(
 fn linear_color(color: Rgb) -> [f32; 3] {
     let [_, red, green, blue] = color.to_be_bytes();
 
-    [red, green, blue].map(|channel| {
-        let encoded = f32::from(channel) / 255.0;
-        if encoded <= 0.040_45 {
-            encoded / 12.92
-        } else {
-            ((encoded + 0.055) / (1.0 + 0.055)).powf(2.4)
-        }
-    })
+    [red, green, blue].map(linear_channel)
+}
+
+fn linear_channel(channel: u8) -> f32 {
+    let encoded = f32::from(channel) / 255.0;
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / (1.0 + 0.055)).powf(2.4)
+    }
 }
 
 fn lookup(table: &[f32], value: f32) -> f32 {

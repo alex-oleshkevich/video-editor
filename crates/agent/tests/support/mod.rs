@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use editor_agent::{ApiKey, Charge, Client, Ledger, Limits, Work};
+use editor_agent::{ApiKey, Charge, Client, Ledger, LedgerError, Limits, Work};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -111,7 +111,11 @@ impl Server {
     }
 
     pub fn client(&self) -> Client {
-        let timeout = Duration::from_millis(500);
+        self.client_waiting(Duration::from_millis(500))
+    }
+
+    // For a test where a timeout is not the point: a loaded machine can take longer to answer.
+    pub fn client_waiting(&self, timeout: Duration) -> Client {
         Client::with_local_server(ApiKey::new(KEY), &self.base, timeout).unwrap()
     }
 }
@@ -195,4 +199,9 @@ fn parse(received: &[u8]) -> Option<Request> {
         authorization: header("authorization"),
         body: serde_json::from_slice(body).unwrap_or_default(),
     })
+}
+
+/// As the settings screen does it: over what is in the file now.
+pub fn set_limits(ledger: &Ledger, limits: Limits) -> Result<(), LedgerError> {
+    ledger.edit_limits_chosen_by_the_person(ledger.limits()?, limits)
 }

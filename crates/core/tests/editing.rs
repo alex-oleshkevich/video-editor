@@ -1,14 +1,118 @@
 #![allow(clippy::unwrap_used)]
 
 use editor_core::{
-    Author, Caption, CaptionId, CaptionWord, Clip, ClipBackground, Edge, Editor, FrameRate,
-    GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
-    Operation, OperationError, Overlay, OverlayId, Placement, Project, Property, SoundItem, Target,
-    TimeBase, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
-    can_replace, swap_clip, value_at,
+    Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
+    ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
+    Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
+    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target, TimeBase,
+    Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
+    can_replace, split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
+
+// One undo restores the style while a manual grade survives a new style.
+// GIVEN two clips, with a manual grade on the first clip
+// WHEN Calm and then Film are applied
+// THEN the first clip keeps its grade and the second clip takes Film
+// AND one undo restores the Calm project exactly
+#[test]
+fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let color = ColorAdjustment {
+        contrast: 25,
+        ..ColorAdjustment::default()
+    };
+    editor
+        .apply(Operation::SetClipColor {
+            video_id,
+            clip_id,
+            color,
+        })
+        .unwrap();
+    editor
+        .apply(Operation::SetLook {
+            video_id,
+            style: VideoStyle::Calm,
+        })
+        .unwrap();
+    let second_clip_id = editor.project().videos[0].clips[1].clip_id;
+    editor
+        .apply(Operation::SetClipCamera {
+            video_id,
+            clip_id: second_clip_id,
+            camera: None,
+        })
+        .unwrap();
+    let calm = editor.project().clone();
+    editor
+        .apply(Operation::SetLook {
+            video_id,
+            style: VideoStyle::Film,
+        })
+        .unwrap();
+
+    let film = &editor.project().videos[0];
+    assert_eq!(film.clips[0].color, color);
+    assert_ne!(film.clips[1].color, calm.videos[0].clips[1].color);
+    assert_eq!(film.clips[1].camera, None);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &calm);
+}
+
+// An effect layer keeps its animation and respects the track lock.
+// GIVEN a 20-frame effect over the cut between two clips
+// WHEN the effect is read halfway through and then deleted on the locked track
+// THEN the strength is halfway between its keys and the delete is refused
+#[test]
+fn effect_strength_changes_across_a_cut_and_the_effect_track_can_be_locked() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    let effect_id = EffectId::new();
+    let key = |at, value| Keyframe {
+        at,
+        property: Property::EffectStrengthPercent,
+        value,
+    };
+    editor
+        .apply(Operation::AddEffectLayer {
+            video_id,
+            layer: EffectLayer {
+                effect_id,
+                start: 20,
+                duration: 20,
+                kind: EffectKind::Grain,
+                strength_percent: 100,
+                keyframes: vec![key(0, 0), key(20, 100)],
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        editor.project().videos[0].effects[0]
+            .effect_at(30)
+            .strength_percent,
+        50
+    );
+
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Effects,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        editor.apply(Operation::DeleteEffectLayer {
+            video_id,
+            effect_id
+        }),
+        Err(OperationError::LockedTrack(TrackKind::Effects, 0))
+    ));
+}
 
 fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
     let mut project = Project::new("Кофе");
@@ -24,6 +128,7 @@ fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
         height: 1920,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     });
     project.videos[0].clips = durations
         .iter()
@@ -46,6 +151,7 @@ fn add_caption(editor: &mut Editor, video_id: VideoId, start: i64) {
         duration: 10,
         text: "Мелем прямо перед варкой".into(),
         look: None,
+        style: None,
         words: Vec::new(),
     };
     editor
@@ -294,7 +400,11 @@ fn undo_changes_only_its_own_video() {
     let mut second = editor.project().videos[0].clone();
     second.video_id = VideoId::new();
     let second_id = second.video_id;
-    editor.apply(Operation::AddVideo { video: second }).unwrap();
+    editor
+        .apply(Operation::AddVideo {
+            video: Box::new(second),
+        })
+        .unwrap();
     let clip_id = editor.project().videos[0].clips[0].clip_id;
 
     for video_id in [first_id, second_id] {
@@ -370,6 +480,8 @@ fn an_overlay_follows_its_clip() {
         keyframes: Vec::new(),
         fade_in: 0,
         fade_out: 0,
+        is_denoised: false,
+        is_cut_out: false,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -420,10 +532,12 @@ fn a_placement_is_set_on_a_clip_and_an_overlay() {
         scale_percent: 60,
         volume_percent: 100,
         green_screen: None,
+        is_cut_out: false,
         placement: None,
         keyframes: Vec::new(),
         fade_in: 0,
         fade_out: 0,
+        is_denoised: false,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -499,6 +613,42 @@ fn a_background_and_a_green_screen_are_checked() {
             green_screen,
         }),
         Err(OperationError::OutOfRange("green screen edge"))
+    );
+}
+
+// GIVEN a video of one clip
+// WHEN its person is cut out, undone, and asked again on a locked track
+// THEN the clip says it is cut out, undo takes that back, and the locked track refuses
+#[test]
+fn a_cut_out_is_one_step_and_a_locked_track_refuses_it() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let cut_out = Operation::SetCutOut {
+        video_id,
+        target: Target::ClipId(clip_id),
+        is_cut_out: true,
+    };
+    let is_cut_out = |editor: &Editor| editor.project().videos[0].clips[0].is_cut_out;
+
+    editor.apply(cut_out.clone()).unwrap();
+    assert!(is_cut_out(&editor));
+    editor.undo(video_id);
+    assert!(!is_cut_out(&editor));
+
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Main,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        editor.apply(cut_out),
+        Err(OperationError::LockedTrack(TrackKind::Main, 0))
     );
 }
 
@@ -664,6 +814,11 @@ fn new_music_takes_the_first_free_track() {
         fade_in: 0,
         fade_out: 0,
         track,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
     };
     let add = |editor: &mut Editor, music| {
         editor
@@ -891,7 +1046,7 @@ fn a_split_keeps_every_picture() {
 }
 
 // A new video takes its frame from its first video.
-// GIVEN an empty project and a 7680x10240 video source
+// GIVEN an empty project and a 6145x8192 video source
 // WHEN the video goes on the timeline
 // THEN the frame is 6144x8192
 // AND undo gives 1080x1920 back
@@ -907,10 +1062,11 @@ fn the_first_video_sets_the_frame() {
         file: "sources/wide.mp4".into(),
         time_base: TimeBase::MICROS,
         duration: SOURCE_TICKS,
-        width: 7680,
-        height: 10240,
+        width: 6145,
+        height: 8192,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     };
     editor.apply(Operation::AddMedia { media }).unwrap();
 
@@ -960,6 +1116,7 @@ fn a_cut_keeps_words_and_items_on_their_picture() {
                 duration: 90,
                 text: "one two three".into(),
                 look: None,
+                style: None,
                 words: words.to_vec(),
             },
         },
@@ -979,6 +1136,11 @@ fn a_cut_keeps_words_and_items_on_their_picture() {
                 fade_in: 0,
                 fade_out: 0,
                 track: 1,
+                is_ducked: false,
+                is_voice: false,
+                is_denoised: false,
+                keyframes: Vec::new(),
+                anchor_clip_id: None,
             },
         },
     ] {
@@ -1002,6 +1164,44 @@ fn a_cut_keeps_words_and_items_on_their_picture() {
     assert_eq!((video.music[0].start, video.music[0].duration), (70, 60));
     editor.undo(video_id);
     assert_eq!(editor.project(), &before);
+}
+
+// Music that ended with the video ends with it again after the video got shorter.
+// GIVEN two clips of 90 frames and music over both of them with a fade out
+// WHEN the second clip is deleted
+// THEN the music ends with the first clip and keeps its fade, and undo gives its length back
+#[test]
+fn music_that_ended_with_the_video_still_does() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: editor.project().media[0].media_id,
+        start: 0,
+        duration: 180,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 15,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    let clip_id = editor.project().videos[0].clips[1].clip_id;
+
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+
+    let shortened = &editor.project().videos[0].music[0];
+    assert_eq!((shortened.duration, shortened.fade_out), (90, 15));
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].music[0].duration, 180);
 }
 
 // A locked track refuses the agent and the person alike.
@@ -1044,8 +1244,97 @@ fn a_locked_track_refuses_both_authors() {
     assert_eq!(editor.apply(delete), refused);
     assert_eq!(editor.project(), &before);
 
-    let media = before.media[0].clone();
+    let media = Media {
+        media_id: MediaId::new(),
+        ..before.media[0].clone()
+    };
     assert_eq!(editor.apply(Operation::AddMedia { media }), Ok(()));
+}
+
+// Stretching beyond the timeline limit is refused atomically.
+// GIVEN a five-hour clip at 30 fps
+// WHEN it is slowed to ten percent
+// THEN the project stays unchanged and the edit reports a timeline error
+#[test]
+fn slowing_a_long_clip_cannot_make_it_unreadable() {
+    let (editor, video_id) = project_with_clips(&[5 * 60 * 60 * 30]);
+    let mut project = Project::clone(editor.project());
+    project.media[0].duration = (5 * 60 * 60 + 1) * 1_000_000;
+    let mut editor = Editor::new(project);
+    let before = editor.project().clone();
+    let clip_id = before.videos[0].clips[0].clip_id;
+    let error = editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 10,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("timeline"));
+    assert_eq!(editor.project(), &before);
+}
+
+// Main-track changes cannot change a locked caption.
+// GIVEN two thirty-frame clips and a locked caption starting at frame ten
+// WHEN either author deletes, moves, trims, or slows the first clip
+// THEN changes to the caption are refused and the project stays unchanged
+// AND slowing the second clip is accepted
+#[test]
+fn clip_edits_refuse_indirect_changes_to_a_locked_track() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    add_caption(&mut editor, video_id, 10);
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Captions,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    let before = editor.project().clone();
+    let clip_id = before.videos[0].clips[0].clip_id;
+    let edits = [
+        Operation::DeleteClip { video_id, clip_id },
+        Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 1,
+        },
+        Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::Start,
+            by: 15,
+        },
+        Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 50,
+        },
+    ];
+    for author in [Author::Person, Author::Agent(MessageId::new())] {
+        for edit in &edits {
+            assert_eq!(
+                editor.apply_as(author, edit.clone()),
+                Err(OperationError::LockedTrack(TrackKind::Captions, 0))
+            );
+            assert_eq!(editor.project(), &before);
+        }
+    }
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id: before.videos[0].clips[1].clip_id,
+            speed_percent: 50,
+        })
+        .unwrap();
+    assert_eq!(
+        editor.project().videos[0].captions,
+        before.videos[0].captions
+    );
 }
 
 // The agent may take back only its own step.
@@ -1094,4 +1383,284 @@ fn a_late_result_replaces_only_an_untouched_clip() {
     assert!(!after(|video| video.clips[1].duration = 50));
     assert!(!after(|video| drop(video.clips.pop())));
     assert!(!after(|video| video.tracks.main.is_locked = true));
+}
+
+// Detached sound stays where it was and travels with its clip.
+// GIVEN two clips of 90 frames
+// WHEN the sound of the second is detached, the clip moves first, its head is trimmed by 30
+// frames and then it is deleted
+// THEN the clip is muted AND the sound is at frame 90 from the same moment of the source
+// AND it is at frame 0 after the move AND it loses the same 30 frames as the clip
+// AND it goes with the clip and one undo brings both back
+#[test]
+fn detached_sound_travels_with_its_clip() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let clip_id = editor.project().videos[0].clips[1].clip_id;
+    let music_id = MusicId::new();
+    let sound = |editor: &Editor| {
+        let music = &editor.project().videos[0].music;
+        music
+            .first()
+            .map(|music| (music.start, music.duration, music.source_start))
+    };
+
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id,
+        })
+        .unwrap();
+    assert!(editor.project().videos[0].clips[1].is_muted);
+    assert_eq!(sound(&editor), Some((90, 90, 1_000_000)));
+
+    editor
+        .apply(Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 0,
+        })
+        .unwrap();
+    assert_eq!(sound(&editor), Some((0, 90, 1_000_000)));
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::Start,
+            by: 30,
+        })
+        .unwrap();
+    assert_eq!(sound(&editor), Some((0, 60, 2_000_000)));
+
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+    assert_eq!(sound(&editor), None);
+    editor.undo(video_id);
+    assert_eq!(sound(&editor), Some((0, 60, 2_000_000)));
+}
+
+// A copy of a clip sounds like the original.
+// GIVEN two clips of 90 frames, the sound of the first detached, quieter and faded
+// WHEN the clip is duplicated, and when it is copied and pasted at the end
+// THEN each copy is muted and has a sound of its own at the same place against it, with the same
+// volume and fade
+// AND one undo takes a copy and its sound back
+#[test]
+fn a_copied_clip_takes_its_detached_sound() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    let sound = MusicClip {
+        volume_percent: 40,
+        fade_in: 15,
+        ..editor.project().videos[0].music[0].clone()
+    };
+    editor
+        .apply(Operation::UpdateMusic {
+            video_id,
+            music: sound,
+        })
+        .unwrap();
+    let sounds = |editor: &Editor| {
+        let video = &editor.project().videos[0];
+        let mut sounds: Vec<_> = video
+            .music
+            .iter()
+            .map(|music| {
+                let clip = video.placed_clip(music.anchor_clip_id.unwrap()).unwrap();
+                assert!(clip.clip.is_muted);
+                (music.start, clip.start, music.volume_percent, music.fade_in)
+            })
+            .collect();
+        sounds.sort_unstable();
+        sounds
+    };
+    let (duplicate, _) = editor.project().videos[0]
+        .duplicate(&[Item::Clip(clip_id)])
+        .unwrap();
+
+    editor.apply(duplicate).unwrap();
+    assert_eq!(sounds(&editor), [(0, 0, 40, 15), (90, 90, 40, 15)]);
+    editor.undo(video_id);
+    assert_eq!(sounds(&editor), [(0, 0, 40, 15)]);
+
+    let video = &editor.project().videos[0];
+    let (paste, _) = video.paste(&video.copy(&[Item::Clip(clip_id)]), 180);
+    editor.apply(paste).unwrap();
+    assert_eq!(sounds(&editor), [(0, 0, 40, 15), (180, 180, 40, 15)]);
+}
+
+// Detaching from a silent main track does not let the sound be heard.
+// GIVEN a muted main track
+// WHEN a clip's sound is detached
+// THEN its new track is muted too, and one undo takes both back
+#[test]
+fn detached_sound_of_a_muted_track_stays_silent() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let is_muted = |editor: &Editor| {
+        editor.project().videos[0]
+            .tracks
+            .get(TrackKind::Music, 0)
+            .is_muted
+    };
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Main,
+            index: 0,
+            track: Track {
+                is_muted: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    assert!(is_muted(&editor));
+
+    editor.undo(video_id);
+    assert!(!is_muted(&editor));
+}
+
+// A locked sound track holds the sound and so the clip it travels with.
+// GIVEN detached sound on a track that is then locked
+// WHEN its clip is deleted
+// THEN the change is refused and nothing moves
+#[test]
+fn a_locked_track_holds_a_sound_and_its_clip() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let clip_id = editor.project().videos[0].clips[1].clip_id;
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Music,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    let before = editor.project().clone();
+
+    let refused = editor.apply(Operation::DeleteClip { video_id, clip_id });
+
+    assert!(matches!(refused, Err(OperationError::LockedTrack(..))));
+    assert_eq!(editor.project(), &before);
+}
+
+// GIVEN two clips on the main track
+// WHEN they are put on one screen
+// THEN each takes its half under what was on top, the longer one's rest plays alone, and one undo
+// restores all of it
+#[test]
+fn two_clips_share_one_screen_in_one_step() {
+    for lengths in [[90, 60], [60, 90]] {
+        let (mut editor, video_id) = project_with_clips(&lengths);
+        let media_id = editor.project().videos[0].clips[0].media_id;
+        let sticker = Overlay::new(media_id, 0, 30, false);
+        let sticker_id = sticker.overlay_id;
+        editor
+            .apply(Operation::AddOverlay {
+                video_id,
+                overlay: sticker,
+            })
+            .unwrap();
+        let before = editor.project().clone();
+        let clips = &editor.project().videos[0].clips;
+        let picked = [clips[1].clip_id, clips[0].clip_id];
+
+        let split = split_screen(editor.project(), video_id, picked, Split::Stacked).unwrap();
+        editor.apply(split).unwrap();
+
+        let video = &editor.project().videos[0];
+        assert_eq!(durations(&editor), [60, 30]);
+        let below = video.clips[0].placement.unwrap();
+        assert_eq!((below.center_x, below.center_y), (Some(500), Some(250)));
+        assert_eq!(video.clips[1].placement, None);
+        let [half, top] = &video.overlays[..] else {
+            panic!("expected the half and the sticker");
+        };
+        assert_eq!((half.start, half.duration), (0, 60));
+        assert_eq!((half.center_x, half.center_y), (500, 750));
+        assert_eq!(top.overlay_id, sticker_id);
+        editor.undo(video_id);
+        assert_eq!(editor.project(), &before);
+    }
+}
+
+// A cut leaves each part of a clip in its place of the camera's move.
+// GIVEN a clip with each kind of camera move, the shake both even and on beats
+// WHEN it is split twice
+// THEN every frame is posed as before the cuts
+#[test]
+fn split_does_not_restart_the_camera_move() {
+    let kinds = [
+        CameraKind::ZoomIn,
+        CameraKind::ZoomOut,
+        CameraKind::Pan,
+        CameraKind::Shake,
+    ];
+    let cameras = kinds
+        .map(|kind| Camera::new(kind, 80))
+        .into_iter()
+        .chain([Camera {
+            shakes: vec![5, 40, 70],
+            ..Camera::new(CameraKind::Shake, 80)
+        }]);
+    for camera in cameras {
+        let (mut editor, video_id) = project_with_clips(&[90]);
+        let clip_id = editor.project().videos[0].clips[0].clip_id;
+        editor
+            .apply(Operation::SetClipCamera {
+                video_id,
+                clip_id,
+                camera: Some(camera.clone()),
+            })
+            .unwrap();
+        let poses = |editor: &Editor| -> Vec<Pose> {
+            let video = &editor.project().videos[0];
+            video
+                .clips
+                .iter()
+                .flat_map(|clip| (0..clip.duration).map(|at| clip.pose_at(at, video.frame_rate)))
+                .collect()
+        };
+        let whole = poses(&editor);
+
+        for at in [30, 25] {
+            let last = editor.project().videos[0].clips.last().unwrap().clip_id;
+            editor
+                .apply(Operation::SplitClip {
+                    video_id,
+                    clip_id: last,
+                    at,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(poses(&editor), whole, "{camera:?}");
+    }
 }

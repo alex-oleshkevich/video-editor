@@ -1,3 +1,5 @@
+mod new_project;
+
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -10,6 +12,8 @@ use gpui::{
     WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
+
+use new_project::NewProject;
 
 use crate::app::Workspace;
 use crate::files::{self, Problem, ProjectCard};
@@ -40,9 +44,12 @@ pub struct ProjectsView {
     shown: Vec<usize>,
     cursor: Option<usize>,
     message: Option<String>,
+    new_project: Option<NewProject>,
     search: Entity<InputState>,
     previews: Entity<Previews>,
     focus: FocusHandle,
+    /// Holds the keyboard when there is no list to hold it, so that Tab starts somewhere.
+    page: FocusHandle,
     scroll: UniformListScrollHandle,
     _subscriptions: [Subscription; 3],
 }
@@ -64,18 +71,23 @@ impl ProjectsView {
         let previews = cx.new(|_| Previews::default());
         let previewed = cx.observe(&previews, |_, _, cx| cx.notify());
         let focus = cx.focus_handle().tab_stop(true);
-        window.focus(&focus, cx);
+        let page = cx.focus_handle();
+        window.focus(&page, cx);
 
         let remembered = cx.global::<Settings>().projects.clone();
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let cards = cx
                 .background_spawn(async move {
                     files::list_projects(&files::projects_folder(), &remembered)
                 })
                 .await;
-            let _ = view.update(cx, |view, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 view.cards = Some(cards);
                 view.filter(cx);
+                // Unless the keyboard has moved on meanwhile.
+                if view.page.is_focused(window) {
+                    view.focus_home(window, cx);
+                }
             });
         })
         .detach();
@@ -86,12 +98,20 @@ impl ProjectsView {
             shown: Vec::new(),
             cursor: None,
             message,
+            new_project: None,
             search,
             previews,
             focus,
+            page,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: [searched, previewed, copied],
         }
+    }
+
+    /// The list of projects, or the page itself when there is none.
+    fn focus_home(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_list = self.cards.as_ref().is_some_and(|cards| !cards.is_empty());
+        window.focus(if has_list { &self.focus } else { &self.page }, cx);
     }
 
     fn filter(&mut self, cx: &mut Context<Self>) {
@@ -122,24 +142,6 @@ impl ProjectsView {
         self.in_workspace(window, cx, |workspace, window, cx| {
             workspace.create(paths, window, cx);
         });
-    }
-
-    fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |view, cx| {
-            let Some(files) = rfd::AsyncFileDialog::new()
-                .set_title(tr(
-                    "Choose videos, photos or music",
-                    "Выберите видео, фото или музыку",
-                ))
-                .pick_files()
-                .await
-            else {
-                return;
-            };
-            let paths = files.iter().map(|file| file.path().to_owned()).collect();
-            let _ = view.update_in(cx, |view, window, cx| view.create(paths, window, cx));
-        })
-        .detach();
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,15 +190,21 @@ impl ProjectsView {
         if let Some(cards) = &mut self.cards {
             cards.retain(|card| card.folder != folder);
         }
-        window.focus(&self.focus, cx);
+        self.focus_home(window, cx);
         self.filter(cx);
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let columns = grid::columns(window);
-        let current = self.cursor.and_then(|at| self.shown.get(at).copied());
+        // Before an arrow is pressed the ring is on the first.
+        let current = self.shown.get(self.cursor.unwrap_or(0)).copied();
 
-        if let Some(at) = grid::step(&event.keystroke, self.cursor, columns, self.shown.len()) {
+        if let Some(at) = grid::step(
+            &event.keystroke,
+            self.cursor.or(Some(0)),
+            columns,
+            self.shown.len(),
+        ) {
             self.cursor = Some(at);
             self.scroll
                 .scroll_to_item(at / columns, ScrollStrategy::Nearest);
@@ -228,7 +236,7 @@ impl ProjectsView {
             tr("From videos, photos or an idea", "Из видео, фото или идеи"),
             true,
         )
-        .on_click(cx.listener(|view, _, window, cx| view.choose_files(window, cx)));
+        .on_click(cx.listener(|view, _, window, cx| view.new_project(window, cx)));
         let open = action_card(
             "open-project",
             "folder",
@@ -264,18 +272,21 @@ impl ProjectsView {
     fn card(
         &self,
         position: usize,
-        is_focused: bool,
+        // The position that shows the focus, when the list has it.
+        is_focused: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let index = *self.shown.get(position)?;
         let card = self.cards.as_ref()?.get(index)?;
-        let picture = card.cover.as_ref().and_then(|(path, ticks)| {
+        let preview = card.cover.as_ref().and_then(|(path, ticks)| {
             self.previews
-                .update(cx, |previews, cx| previews.get(path, *ticks, cx))?
-                .picture
-                .clone()
+                .update(cx, |previews, cx| previews.get(path, *ticks, cx))
         });
-        let has_cursor = is_focused && self.cursor == Some(position);
+        let is_lost = preview
+            .as_ref()
+            .is_some_and(|preview| preview.picture.is_none());
+        let picture = preview.and_then(|preview| preview.picture.clone());
+        let has_cursor = is_focused == Some(position);
         let detail = match card.problem {
             None => day_text(card.changed_at),
             Some(Problem::Missing) => tr("Not found", "Не найден").into(),
@@ -311,20 +322,28 @@ impl ProjectsView {
             .rounded(px(8.0))
             .overflow_hidden()
             .bg(theme::raised())
-            .children(picture.map(|picture| {
+            .children(picture.clone().map(|picture| {
                 img(picture)
                     .size_full()
                     .rounded(px(8.0))
                     .object_fit(ObjectFit::Cover)
             }))
-            .when(card.cover.is_none() && broken.is_none(), |cover| {
+            .when(picture.is_none() && broken.is_none(), |cover| {
+                let lost = is_lost.then(|| tr("File not found", "Файл не найден"));
                 cover.child(
                     div()
                         .size_full()
                         .flex()
+                        .flex_col()
                         .items_center()
                         .justify_center()
-                        .child(icon("film", px(20.0), theme::text())),
+                        .gap(px(12.0))
+                        .child(icon(
+                            if is_lost { "warning" } else { "film" },
+                            px(20.0),
+                            theme::text(),
+                        ))
+                        .children(lost),
                 )
             })
             .children(broken);
@@ -388,7 +407,10 @@ impl ProjectsView {
                 "project-grid",
                 self.shown.len().div_ceil(columns),
                 cx.processor(move |view, rows: Range<usize>, window, cx| {
+                    // Reached by Tab, the list shows where Enter would go.
+                    let first = window.last_input_was_keyboard().then_some(0);
                     let is_focused = view.focus.is_focused(window);
+                    let is_focused = is_focused.then(|| view.cursor.or(first)).flatten();
                     rows.map(|row| {
                         let cards = (row * columns..(row + 1) * columns)
                             .filter_map(|position| view.card(position, is_focused, cx));
@@ -462,6 +484,19 @@ impl Render for ProjectsView {
             .relative()
             .flex()
             .flex_col()
+            .track_focus(&self.page)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                // The dialog keeps the keyboard to itself.
+                if event.keystroke.key != "tab" || view.new_project.is_some() {
+                    return;
+                }
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                 view.create(paths.paths().to_vec(), window, cx);
             }))
@@ -471,6 +506,7 @@ impl Render for ProjectsView {
             .children(message)
             .children(notice_bar(&copies(cx), None, cx))
             .children(progress_bar(&copies(cx), cx))
+            .children(self.new_project_dialog(cx))
     }
 }
 

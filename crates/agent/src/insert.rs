@@ -4,9 +4,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use editor_core::{
-    DEFAULT_GREEN_STRENGTH, DEFAULT_MUSIC_VOLUME, DEFAULT_OVERLAY_SCALE_PERCENT,
-    DEFAULT_OVERLAY_VOLUME, DEFAULT_PICTURE_MICROS, GreenScreen, Media, MediaId, MediaKind,
-    MusicClip, MusicId, Operation, Overlay, OverlayId, Project, VideoId, media_path,
+    DEFAULT_MUSIC_VOLUME, DEFAULT_OVERLAY_SCALE_PERCENT, DEFAULT_PICTURE_MICROS, Media, MediaId,
+    MediaKind, MusicClip, MusicId, Operation, Overlay, Project, VideoId, media_path,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -15,10 +14,14 @@ use crate::edit::MAX_TIME_MS;
 
 const DEFAULT_MEMES: u32 = 10;
 const MAX_MEMES: u32 = 20;
+const MAX_MEME_PAGE: u32 = 50;
 const MAX_QUERY_CHARS: usize = 100;
 const ID_CHARS: usize = 26;
 const MICROS_PER_MS: i64 = 1000;
 const MEME_CENTER: i32 = 500;
+const OVERLAY_UPPER_CENTER: i32 = 300;
+const OVERLAY_SMALL_SCALE: u32 = 35;
+const MAX_REASON_CHARS: usize = 160;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -27,9 +30,18 @@ pub struct SearchMemes {
     pub query: String,
     #[schemars(range(min = 1, max = 20))]
     pub limit: Option<u32>,
+    #[schemars(
+        range(min = 1, max = 50),
+        description = "From 1; more reads further down the list"
+    )]
+    pub page: Option<u32>,
 }
 
 impl SearchMemes {
+    pub fn page(&self) -> u32 {
+        self.page.unwrap_or(1)
+    }
+
     pub fn limit(&self) -> u32 {
         self.limit.unwrap_or(DEFAULT_MEMES)
     }
@@ -42,6 +54,10 @@ impl SearchMemes {
         ensure!(
             (1..=MAX_MEMES).contains(&self.limit()),
             "give a limit from 1 to {MAX_MEMES}"
+        );
+        ensure!(
+            (1..=MAX_MEME_PAGE).contains(&self.page()),
+            "give a page from 1 to {MAX_MEME_PAGE}"
         );
         Ok(())
     }
@@ -80,10 +96,57 @@ pub struct AddSound {
     pub volume_percent: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddOverlay {
+    pub library_id: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub media_id: Option<MediaId>,
+    pub at_ms: i64,
+    pub from_ms: i64,
+    pub duration_ms: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryKind {
+    Music,
+    Sound,
+    Video,
+    Picture,
+    Meme,
+    Created,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchLibrary {
+    pub query: String,
+    pub kind: Option<LibraryKind>,
+    pub limit: Option<u32>,
+}
+
+impl SearchLibrary {
+    pub(crate) fn check(&self) -> Result<()> {
+        SearchMemes {
+            query: self.query.clone(),
+            limit: self.limit,
+            page: None,
+        }
+        .check()
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.limit.unwrap_or(DEFAULT_MEMES)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InsertRequest {
     Meme(AddMeme),
     Sound(AddSound),
+    Overlay(AddOverlay),
 }
 
 impl InsertRequest {
@@ -101,6 +164,24 @@ impl InsertRequest {
                 );
                 (sound.library_id.as_ref(), [sound.from_ms; 2])
             }
+            Self::Overlay(overlay) => {
+                ensure!(
+                    overlay.library_id.is_some() != overlay.media_id.is_some(),
+                    "give exactly one of library_id and media_id"
+                );
+                ensure!(
+                    (1..=MAX_TIME_MS).contains(&overlay.duration_ms),
+                    "give a positive duration"
+                );
+                ensure!(
+                    overlay.reason.chars().count() <= MAX_REASON_CHARS,
+                    "give a short reason"
+                );
+                (
+                    overlay.library_id.as_ref(),
+                    [overlay.at_ms, overlay.from_ms],
+                )
+            }
         };
         ensure!(
             times.iter().all(|ms| (0..=MAX_TIME_MS).contains(ms)),
@@ -110,7 +191,7 @@ impl InsertRequest {
             library_id.is_none_or(|id| {
                 id.len() == ID_CHARS && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
             }),
-            "library_id is an id from search_memes"
+            "give a library id from search results"
         );
         Ok(())
     }
@@ -119,6 +200,15 @@ impl InsertRequest {
         match self {
             Self::Meme(meme) => Some(&meme.library_id),
             Self::Sound(sound) => sound.library_id.as_deref(),
+            Self::Overlay(overlay) => overlay.library_id.as_deref(),
+        }
+    }
+
+    pub fn media_id(&self) -> Option<MediaId> {
+        match self {
+            Self::Meme(_) => None,
+            Self::Sound(sound) => sound.media_id,
+            Self::Overlay(overlay) => overlay.media_id,
         }
     }
 
@@ -153,6 +243,43 @@ impl InsertRequest {
         };
 
         let (added, note) = match self {
+            Self::Overlay(request) => {
+                ensure!(
+                    media.kind != MediaKind::Audio,
+                    "use add_sound with an audio source"
+                );
+                ensure!(
+                    media.kind != MediaKind::Image || request.from_ms == 0,
+                    "a picture has no source time"
+                );
+                let start = frame(request.at_ms);
+                let duration = frame(request.duration_ms).max(1);
+                let source_start = media
+                    .time_base
+                    .micros_to_ticks(request.from_ms * MICROS_PER_MS);
+                let mut overlay = Overlay {
+                    source_start,
+                    ..Overlay::new(media.media_id, start, duration, has_green_screen)
+                };
+                // Footage of the project over a join is a cover shot. What comes from the
+                // library is a sticker or a meme, and stays one.
+                let is_cover = request.library_id.is_none()
+                    && media.is_footage()
+                    && !has_green_screen
+                    && project
+                        .joins(video)
+                        .iter()
+                        .any(|&join| start < join && join < start + duration);
+                if is_cover {
+                    overlay.make_cover(video, media);
+                } else {
+                    overlay.center_y = OVERLAY_UPPER_CENTER;
+                    overlay.scale_percent = OVERLAY_SMALL_SCALE;
+                }
+                let note = (!request.reason.is_empty())
+                    .then(|| format!("Overlay reason: {:?}", request.reason));
+                (Operation::AddOverlay { video_id, overlay }, note)
+            }
             Self::Meme(meme) => {
                 if media.kind == MediaKind::Audio {
                     bail!("this meme is a sound: use add_sound");
@@ -171,21 +298,10 @@ impl InsertRequest {
                 let overlay = Operation::AddOverlay {
                     video_id,
                     overlay: Overlay {
-                        overlay_id: OverlayId::new(),
-                        media_id: media.media_id,
-                        start,
-                        duration,
-                        source_start: 0,
                         center_x: meme.center_x.unwrap_or(MEME_CENTER),
                         center_y: meme.center_y.unwrap_or(MEME_CENTER),
                         scale_percent: meme.scale_percent.unwrap_or(DEFAULT_OVERLAY_SCALE_PERCENT),
-                        volume_percent: DEFAULT_OVERLAY_VOLUME,
-                        green_screen: has_green_screen
-                            .then_some(GreenScreen::new(DEFAULT_GREEN_STRENGTH)),
-                        placement: None,
-                        keyframes: Vec::new(),
-                        fade_in: 0,
-                        fade_out: 0,
+                        ..Overlay::new(media.media_id, start, duration, has_green_screen)
                     },
                 };
                 (overlay, note)
@@ -207,6 +323,11 @@ impl InsertRequest {
                         fade_in: 0,
                         fade_out: 0,
                         track,
+                        is_ducked: true,
+                        is_voice: false,
+                        is_denoised: false,
+                        keyframes: Vec::new(),
+                        anchor_clip_id: None,
                     },
                 };
                 (added, note)

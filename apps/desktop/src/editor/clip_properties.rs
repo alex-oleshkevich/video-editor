@@ -1,28 +1,42 @@
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use editor_agent::shake_times;
 use editor_core::{
-    Border, Clip, ClipBackground, Crop, GreenScreen, Media, MusicClip, Operation, Overlay,
-    Placement, Rgb, Target,
+    Border, Camera, CameraKind, Clip, ClipBackground, ClipId, Crop, FrameRate, Framing,
+    GreenScreen, Keyframe, Media, MediaKind, MusicClip, MusicId, Operation, Overlay, Placement,
+    Property, Rgb, SoundItem, Target, VideoId, framed, value_at,
 };
 use editor_engine::clip_covers;
 use gpui::{
-    App, AppContext, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px, rgb,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, IntoElement,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window, div, img, prelude::*, px, rgb,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 
 use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
 use super::property_parts::{History, color_circle, picker_chip, row, switch_row};
+use crate::cut;
 use crate::language::{Label, tr};
-use crate::parts::{Segmented, SlidePhase, Slider, icon, is_news, plain_button};
+use crate::parts::{
+    Rows, Segmented, SlidePhase, Slider, clock_text, icon, icon_button, is_news, plain_button,
+    raised_button, revealed, rows,
+};
 use crate::session::Session;
 use crate::theme;
 
-const LABEL_WIDTH: f32 = 104.0;
+const LABEL_WIDTH: f32 = 112.0;
+const SAMPLE_SCREEN_HEIGHT: u32 = 720;
+const BACKGROUND_MENU_HEIGHT: f32 = 320.0;
 const VALUE_WIDTH: f32 = 46.0;
 const MAX_VOLUME: f32 = 200.0;
-const MAX_MUSIC_VOLUME: f32 = 100.0;
+const MAX_FADE_SECONDS: i64 = 5;
+const POINT_STEP_MICROS: i64 = 100_000;
+pub(super) const MAX_MUSIC_VOLUME: f32 = 100.0;
 const MIN_SPEED: f32 = 25.0;
 const MAX_SPEED: f32 = 400.0;
 const SPEED_STEP: f32 = 5.0;
@@ -30,6 +44,13 @@ const MIN_SCALE: f32 = 10.0;
 const MAX_SCALE: f32 = 400.0;
 const MAX_TURN: f32 = 180.0;
 const MAX_COLOR_CHANGE: f32 = 100.0;
+const MAX_CAMERA_STRENGTH: f32 = 100.0;
+const DEFAULT_CAMERA_STRENGTH: u32 = 40;
+const CAMERA_PICTURE_WIDTH: f32 = 76.0;
+const CAMERA_PICTURE_HEIGHT: f32 = 38.0;
+const FRAME_CENTER: i32 = 500;
+const THOUSANDTHS_PER_PERCENT: f64 = 10.0;
+const FULL_SCALE: u32 = 100;
 const MAX_BORDER_WIDTH: f32 = 100.0;
 const USUAL_BORDER_WIDTH: u32 = 8;
 /// Thousandths of the picture: what opposite sides can take off together.
@@ -104,11 +125,91 @@ impl Subject {
             Self::Music(_) => None,
         }
     }
+
+    /// Where the frame stands without keyframes: across, down, size, turn, transparency.
+    fn motion(&self) -> [(Property, i32); 5] {
+        let placement = self.placement();
+        let (x, y, scale) = match self {
+            Self::Overlay(overlay) => (overlay.center_x, overlay.center_y, overlay.scale_percent),
+            _ => (
+                placement.center_x.unwrap_or(FRAME_CENTER),
+                placement.center_y.unwrap_or(FRAME_CENTER),
+                placement.scale_percent.unwrap_or(FULL_SCALE),
+            ),
+        };
+
+        [
+            (Property::CenterX, x),
+            (Property::CenterY, y),
+            (Property::ScalePercent, scale as i32),
+            (Property::RotationDegrees, placement.rotation_degrees),
+            (Property::OpacityPercent, placement.opacity_percent as i32),
+        ]
+    }
+
+    fn set_motion_value(
+        &self,
+        video_id: VideoId,
+        target: Target,
+        property: Property,
+        value: i32,
+    ) -> Option<Operation> {
+        let mut placement = self.placement();
+        match property {
+            Property::CenterX => placement.center_x = Some(value),
+            Property::CenterY => placement.center_y = Some(value),
+            Property::ScalePercent => placement.scale_percent = Some(value as u32),
+            Property::RotationDegrees => placement.rotation_degrees = value,
+            Property::OpacityPercent => placement.opacity_percent = value as u32,
+            Property::VolumePercent => {
+                return match self {
+                    Self::Clip(clip) => Some(Operation::SetClipVolume {
+                        video_id,
+                        clip_id: clip.clip_id,
+                        volume_percent: value as u32,
+                    }),
+                    Self::Overlay(overlay) => Some(Operation::UpdateOverlay {
+                        video_id,
+                        overlay: Overlay {
+                            volume_percent: value as u32,
+                            ..overlay.clone()
+                        },
+                    }),
+                    Self::Music(_) => None,
+                };
+            }
+            color_property => {
+                let Self::Clip(clip) = self else {
+                    return None;
+                };
+                let mut color = clip.color;
+                match color_property {
+                    Property::Brightness => color.brightness = value,
+                    Property::Contrast => color.contrast = value,
+                    Property::Saturation => color.saturation = value,
+                    Property::Temperature => color.temperature = value,
+                    _ => return None,
+                }
+                return Some(Operation::SetClipColor {
+                    video_id,
+                    clip_id: clip.clip_id,
+                    color,
+                });
+            }
+        }
+        Some(Operation::SetPlacement {
+            video_id,
+            target,
+            placement,
+        })
+    }
 }
 
 /// The properties of a clip, of an overlay or of music.
 pub struct ClipProperties {
     session: Entity<Session>,
+    scroll: ScrollHandle,
+    shows_motion: bool,
     colors: [Entity<ColorPickerState>; PAINTS.len()],
     history: History<usize>,
     _changed: Vec<Subscription>,
@@ -136,6 +237,13 @@ impl ClipProperties {
                 cx.notify();
             }
         })];
+        changed.push(
+            cx.observe(&session.read(cx).playback.clone(), |view, _, cx| {
+                if view.shows_motion {
+                    cx.notify();
+                }
+            }),
+        );
         for (index, state) in colors.iter().enumerate() {
             changed.push(
                 cx.subscribe_in(state, window, move |view, _, event, window, cx| {
@@ -148,9 +256,11 @@ impl ClipProperties {
         }
 
         let mut view = Self {
+            scroll: ScrollHandle::new(),
             session,
             colors,
             history: History::default(),
+            shows_motion: false,
             _changed: changed,
         };
         view.show_colors(window, cx);
@@ -248,7 +358,7 @@ impl ClipProperties {
     /// A row with a slider from 0 to 1: `change` makes the operation for a position.
     fn slider(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         name: &'static str,
         value: String,
         position: f32,
@@ -260,7 +370,16 @@ impl ClipProperties {
             session.update(cx, |session, cx| {
                 let operation = change(position, session);
                 match phase {
-                    SlidePhase::Start => session.apply(operation, window, cx),
+                    SlidePhase::Start => {
+                        if matches!(operation, Operation::SetKeyframes { .. })
+                            && session.playback.read(cx).is_playing()
+                        {
+                            session
+                                .playback
+                                .update(cx, |playback, cx| playback.toggle(window, cx));
+                        }
+                        session.apply(operation, window, cx);
+                    }
                     SlidePhase::Move => session.apply_drag(operation, window, cx),
                 }
             });
@@ -331,7 +450,391 @@ impl ClipProperties {
         switch_row(id, name, is_on, controls, on_switch)
     }
 
-    fn frame(&self, subject: &Subject, target: Target) -> Div {
+    fn camera(&self, clip: &Clip, cx: &mut Context<Self>) -> Rows {
+        let choices = [
+            (None, tr("None", "Нет"), "∕"),
+            (Some(CameraKind::ZoomIn), tr("Zoom in", "Наезд"), "↘"),
+            (Some(CameraKind::ZoomOut), tr("Zoom out", "Отъезд"), "↖"),
+            (Some(CameraKind::Pan), tr("Pan", "Панорама"), "→"),
+            (Some(CameraKind::Shake), tr("Shake", "Встряска"), "↔"),
+        ];
+        let clip_id = clip.clip_id;
+        let video_id = self.session.read(cx).video_id();
+        let strength_percent = clip
+            .camera
+            .as_ref()
+            .map_or(DEFAULT_CAMERA_STRENGTH, |camera| camera.strength_percent);
+        let selected = clip.camera.as_ref().map(|camera| camera.kind);
+        let thumbnail = self
+            .session
+            .read(cx)
+            .filmstrip(clip.media_id)
+            .and_then(|strip| strip.at(clip.source_start))
+            .cloned();
+        let mut controls = div().flex().flex_wrap().gap(px(4.0));
+        for (index, (kind, label, symbol)) in choices.into_iter().enumerate() {
+            let picture = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .h(px(CAMERA_PICTURE_HEIGHT))
+                .overflow_hidden()
+                .bg(theme::surface())
+                .children(thumbnail.clone().filter(|_| kind.is_some()).map(|image| {
+                    img(image)
+                        .absolute()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .px(px(4.0))
+                        .bg(theme::surface())
+                        .child(symbol),
+                );
+            controls = controls.child(
+                plain_button(("camera", index), label)
+                    .w(px(CAMERA_PICTURE_WIDTH))
+                    .flex_col()
+                    .aria_selected(kind == selected)
+                    .border_1()
+                    .border_color(if kind == selected {
+                        theme::text()
+                    } else {
+                        theme::background().opacity(0.0)
+                    })
+                    .child(picture)
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.apply(
+                            Operation::SetClipCamera {
+                                video_id,
+                                clip_id,
+                                camera: kind.map(|kind| Camera::new(kind, strength_percent)),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+
+        section(tr("Camera", "Камера"), &self.scroll)
+            .child(controls)
+            .children(clip.camera.clone().map(|camera| {
+                self.slider(
+                    "camera-strength",
+                    tr("Strength", "Сила"),
+                    format!("{strength_percent}%"),
+                    strength_percent as f32 / MAX_CAMERA_STRENGTH,
+                    false,
+                    move |position, session| Operation::SetClipCamera {
+                        video_id: session.video_id(),
+                        clip_id,
+                        camera: Some(Camera {
+                            strength_percent: (position * MAX_CAMERA_STRENGTH).round() as u32,
+                            ..camera.clone()
+                        }),
+                    },
+                )
+            }))
+            .children(self.shake_on_beat(clip, cx))
+    }
+
+    /// Puts the jolts of a shake on the beats of the music under the clip.
+    fn shake_on_beat(&self, clip: &Clip, cx: &mut Context<Self>) -> Option<Div> {
+        let camera = clip.camera.clone()?;
+        if camera.kind != CameraKind::Shake {
+            return None;
+        }
+        let video = self.session.read(cx).video();
+        let placed = video.placed_clip(clip.clip_id)?;
+        let span = placed.start..placed.start + clip.duration;
+        let music = video.music.iter().find(|music| {
+            !music.is_voice && music.start < span.end && span.start < music.start + music.duration
+        });
+        let note = |text| div().text_color(theme::muted()).child(text);
+        let Some(music) = music else {
+            let text = tr(
+                "Add music under the clip to shake on its beat",
+                "Добавьте музыку под клип, чтобы трясти по долям",
+            );
+            return Some(div().child(note(text)));
+        };
+
+        let is_on = !camera.shakes.is_empty();
+        let (clip_id, music_id) = (clip.clip_id, music.music_id);
+        let on_switch = cx.listener(move |view, _, window, cx| {
+            let camera = Camera {
+                shakes: Vec::new(),
+                ..camera.clone()
+            };
+            if is_on {
+                let video_id = view.session.read(cx).video_id();
+                let camera = Some(camera);
+                let operation = Operation::SetClipCamera {
+                    video_id,
+                    clip_id,
+                    camera,
+                };
+                view.apply(operation, window, cx);
+            } else {
+                view.shake_to(clip_id, music_id, camera, window, cx);
+            }
+        });
+        let row = switch_row(
+            "camera-on-beat",
+            tr("On the beat", "По долям музыки"),
+            is_on,
+            None::<Div>,
+            on_switch,
+        );
+        let follows = tr(
+            "Moving the music does not move the jolts: switch off and on again",
+            "Перенос музыки не двигает толчки: выключите и включите снова",
+        );
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(row)
+                .children(is_on.then(|| note(follows))),
+        )
+    }
+
+    /// Finds the beats off the main thread and gives the shake their times.
+    fn shake_to(
+        &self,
+        clip_id: ClipId,
+        music_id: MusicId,
+        camera: Camera,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let folder = session.folder().to_owned();
+        let project = session.project().clone();
+        let video_id = session.video_id();
+
+        cx.spawn_in(window, async move |view, cx| {
+            let looked = project.clone();
+            let beats = cx
+                .background_spawn(async move { cut::beats(&folder, &looked, video_id, music_id) })
+                .await;
+            view.update_in(cx, |view, window, cx| {
+                let video = view.session.read(cx).video();
+                let music = video.music.iter().find(|music| music.music_id == music_id);
+                let shakes = music
+                    .zip(music.and_then(|music| project.media(music.media_id)))
+                    .zip(beats.ok())
+                    .map(|((music, media), beats)| {
+                        shake_times(video, clip_id, music, media.time_base, &beats)
+                    })
+                    .unwrap_or_default();
+                if shakes.is_empty() {
+                    let text = tr(
+                        "No clear beat under this clip. Choose other music",
+                        "Под этим клипом нет ясных долей. Выберите другую музыку",
+                    );
+                    view.session.update(cx, |session, cx| {
+                        session.message = Some(text.to_owned());
+                        cx.notify();
+                    });
+                    return;
+                }
+                let camera = Some(Camera { shakes, ..camera });
+                let operation = Operation::SetClipCamera {
+                    video_id,
+                    clip_id,
+                    camera,
+                };
+                view.apply(operation, window, cx);
+            })
+        })
+        .detach();
+    }
+
+    fn keyframe_rows(&self, subject: &Subject, target: Target, cx: &mut Context<Self>) -> Rows {
+        let panel = section(tr("Keyframes", "Ключевые кадры"), &self.scroll);
+        let session = self.session.read(cx);
+        let Some((start, duration, keyframes)) = session.keyframes(target) else {
+            return panel;
+        };
+        let at = session.playback.read(cx).frame() - start;
+        if !(0..duration).contains(&at) {
+            return panel.child(tr(
+                "Move the playhead onto the clip",
+                "Поставьте бегунок на клип",
+            ));
+        }
+        let volume = match subject {
+            Subject::Clip(clip) => clip.volume_percent,
+            Subject::Overlay(overlay) => overlay.volume_percent,
+            Subject::Music(_) => return panel,
+        };
+        let [(_, x), (_, y), (_, scale), (_, rotation), (_, opacity)] = subject.motion();
+        let mut properties = vec![
+            (
+                Property::CenterX,
+                "keyframe-x",
+                tr("Position X", "Положение X"),
+                x,
+            ),
+            (
+                Property::CenterY,
+                "keyframe-y",
+                tr("Position Y", "Положение Y"),
+                y,
+            ),
+            (
+                Property::ScalePercent,
+                "keyframe-scale",
+                tr("Scale", "Масштаб"),
+                scale,
+            ),
+            (
+                Property::RotationDegrees,
+                "keyframe-rotation",
+                tr("Rotation", "Поворот"),
+                rotation,
+            ),
+            (
+                Property::OpacityPercent,
+                "keyframe-opacity",
+                tr("Transparency", "Прозрачность"),
+                opacity,
+            ),
+            (
+                Property::VolumePercent,
+                "keyframe-volume",
+                tr("Volume", "Громкость"),
+                volume as i32,
+            ),
+        ];
+        if let Subject::Clip(clip) = subject {
+            let mut color = clip.color;
+            let channels = [
+                (Property::Brightness, "keyframe-brightness"),
+                (Property::Contrast, "keyframe-contrast"),
+                (Property::Temperature, "keyframe-temperature"),
+                (Property::Saturation, "keyframe-saturation"),
+            ];
+            properties.extend(channels.into_iter().zip(BASIC).map(
+                |((property, id), (_, label, field))| {
+                    (property, id, label.text(), *field(&mut color))
+                },
+            ));
+        }
+
+        let subject = Rc::new(subject.clone());
+        panel.children(properties.into_iter().map(|(property, id, label, still)| {
+            let range = property.range_for(target);
+            let (min, max) = (*range.start(), *range.end());
+            let value = value_at(keyframes, property, at, still as f32).round() as i32;
+            let display = match property {
+                Property::CenterX | Property::CenterY => {
+                    let number = format!("{:.1}", f64::from(value) / THOUSANDTHS_PER_PERCENT);
+                    format!("{} %", number.replace('.', tr(".", ",")))
+                }
+                Property::OpacityPercent => format!("{} %", max - value),
+                Property::ScalePercent | Property::VolumePercent => {
+                    format!("{value} %")
+                }
+                Property::RotationDegrees => format!("{value}°"),
+                _ => signed(value),
+            };
+            if !range.contains(&value) {
+                return row(label).gap_2().child(display).child(
+                    div()
+                        .text_color(theme::muted())
+                        .child(tr("◇ Outside keyframe range", "◇ Вне диапазона")),
+                );
+            }
+            let slider_value = move |value| {
+                if property == Property::OpacityPercent {
+                    max - value
+                } else {
+                    value
+                }
+            };
+            let has_keyframe = keyframes
+                .iter()
+                .any(|key| key.at == at && key.property == property);
+            let is_animated = keyframes.iter().any(|key| key.property == property);
+            let subject = subject.clone();
+            let change = move |value, session: &Session| {
+                let mut keyframes = session
+                    .keyframes(target)
+                    .map_or_else(Vec::new, |(_, _, keys)| keys.to_vec());
+                keyframes.retain(|key| key.at != at || key.property != property);
+                if let Some(value) = value {
+                    keyframes.push(Keyframe {
+                        at,
+                        property,
+                        value,
+                    });
+                }
+                Operation::SetKeyframes {
+                    video_id: session.video_id(),
+                    target,
+                    keyframes,
+                }
+            };
+            let slider = self.slider(
+                id,
+                label,
+                display,
+                (slider_value(value) - min) as f32 / (max - min) as f32,
+                min < 0,
+                move |position, session| {
+                    let value = slider_value(min + ((max - min) as f32 * position).round() as i32);
+                    if !is_animated
+                        && let Some(operation) =
+                            subject.set_motion_value(session.video_id(), target, property, value)
+                    {
+                        return operation;
+                    }
+                    change(Some(value), session)
+                },
+            );
+            let action = if has_keyframe {
+                tr("Remove keyframe", "Удалить ключевой кадр")
+            } else {
+                tr("Add keyframe", "Добавить ключевой кадр")
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(slider.flex_1().min_w_0())
+                .child(
+                    plain_button(
+                        ("keyframe-toggle", property as usize),
+                        format!("{action} · {label}"),
+                    )
+                    .aria_selected(has_keyframe)
+                    .child(if has_keyframe { "◆" } else { "◇" })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let operation =
+                            change((!has_keyframe).then_some(value), view.session.read(cx));
+                        view.apply(operation, window, cx);
+                    })),
+                )
+        }))
+    }
+
+    fn frame(
+        &self,
+        subject: &Subject,
+        target: Target,
+        media: &Media,
+        cx: &mut Context<Self>,
+    ) -> Rows {
         let placement = subject.placement();
         let scale = match subject {
             Subject::Overlay(overlay) => overlay.scale_percent,
@@ -370,7 +873,77 @@ impl ClipProperties {
             },
         );
 
-        section(tr("Frame", "Кадр"))
+        let framing = match subject {
+            Subject::Clip(clip) => {
+                let video = self.session.read(cx).video();
+                let video_id = video.video_id;
+                let frame = (video.width, video.height);
+                let source = (media.width, media.height);
+                let clip_id = clip.clip_id;
+                let background = clip.background;
+                let blurred = Some(ClipBackground::Blur);
+                let selected = match (placement.is_fitted, background == blurred) {
+                    (true, true) => 2,
+                    (true, false) => 1,
+                    (false, _) => 0,
+                };
+                let view = cx.weak_entity();
+                let choose =
+                    move |index, window: &mut Window, cx: &mut App| {
+                        let framing = if index == 0 {
+                            Framing::Fill
+                        } else {
+                            Framing::Fit
+                        };
+                        let Some(placement) = framed(framing, placement, source, frame) else {
+                            let _ =
+                                view.update(cx, |view, cx| {
+                                    view.session.update(cx, |session, cx| {
+                                        session.message = Some(tr(
+                                    "This crop exceeds the limits for filling the frame.",
+                                    "Эта обрезка превышает пределы заполнения кадра.",
+                                ).into());
+                                        cx.notify();
+                                    });
+                                });
+                            return;
+                        };
+                        let mut operations = vec![Operation::SetPlacement {
+                            video_id,
+                            target,
+                            placement,
+                        }];
+                        let new_background = if index == 2 {
+                            blurred
+                        } else {
+                            background.filter(|value| Some(*value) != blurred)
+                        };
+                        if new_background != background {
+                            operations.push(Operation::SetClipBackground {
+                                video_id,
+                                clip_id,
+                                background: new_background,
+                            });
+                        }
+                        let _ = view.update(cx, |view, cx| {
+                            view.apply(Operation::Batch { operations }, window, cx);
+                        });
+                    };
+                Some(Segmented::new(
+                    "clip-framing",
+                    [
+                        tr("Fill", "Заполнить"),
+                        tr("Fit", "Вписать"),
+                        tr("Blur", "Размыть фон"),
+                    ],
+                    selected,
+                    choose,
+                ))
+            }
+            _ => None,
+        };
+        section(tr("Frame", "Кадр"), &self.scroll)
+            .children(framing)
             .child(size)
             .child(turn)
             .child(see_through)
@@ -384,7 +957,7 @@ impl ClipProperties {
         media: &Media,
         has_gaps: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Rows {
         let is_open = IS_MORE_OPEN.load(Ordering::Relaxed);
         let name = tr("More", "Ещё");
         let chevron = if is_open {
@@ -402,7 +975,11 @@ impl ClipProperties {
             }))
             .child(heading(name))
             .child(icon(chevron, px(14.0), theme::muted()));
-        let more = div().flex().flex_col().py(px(8.0)).child(header);
+        let more = rows("more", &self.scroll)
+            .flex()
+            .flex_col()
+            .py(px(8.0))
+            .child(header);
         if !is_open {
             return more;
         }
@@ -509,7 +1086,9 @@ impl ClipProperties {
         });
 
         let background = match subject {
-            Subject::Clip(clip) if has_gaps => Some(self.background(clip, cx)),
+            Subject::Clip(clip) if has_gaps || clip.green_screen.is_some() => {
+                Some(self.background(clip, cx))
+            }
             _ => None,
         };
 
@@ -524,7 +1103,8 @@ impl ClipProperties {
     }
 
     fn background(&self, clip: &Clip, cx: &mut Context<Self>) -> Div {
-        let video_id = self.session.read(cx).video_id();
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
         let clip_id = clip.clip_id;
         let selected = match clip.background {
             None => 0,
@@ -564,15 +1144,65 @@ impl ClipProperties {
             _ => None,
         };
 
+        let project = session.project().clone();
+        let chosen = clip.background.and_then(|background| match background {
+            ClipBackground::Image { media_id } => Some(media_id),
+            _ => None,
+        });
+        let label = chosen.and_then(|id| project.media(id)).map_or_else(
+            || tr("Choose a picture", "Выбрать картинку").to_owned(),
+            |media| media.name.clone(),
+        );
+        let view = cx.weak_entity();
+        let picture = Button::new("background-image")
+            .ghost()
+            .label(label)
+            .dropdown_menu(move |menu, _, _| {
+                let mut pictures = project
+                    .media
+                    .iter()
+                    .filter(|media| media.kind == MediaKind::Image)
+                    .peekable();
+                if pictures.peek().is_none() {
+                    return menu.item(
+                        PopupMenuItem::new(tr(
+                            "No pictures in this project",
+                            "В проекте нет картинок",
+                        ))
+                        .disabled(true),
+                    );
+                }
+                pictures.fold(
+                    menu.scrollable(true).max_h(px(BACKGROUND_MENU_HEIGHT)),
+                    |menu, media| {
+                        let media_id = media.media_id;
+                        let view = view.clone();
+                        menu.item(
+                            PopupMenuItem::new(media.name.clone())
+                                .checked(chosen == Some(media_id))
+                                .on_click(move |_, window, cx| {
+                                    let operation = Operation::SetClipBackground {
+                                        video_id,
+                                        clip_id,
+                                        background: Some(ClipBackground::Image { media_id }),
+                                    };
+                                    let _ = view
+                                        .update(cx, |view, cx| view.apply(operation, window, cx));
+                                }),
+                        )
+                    },
+                )
+            });
         div()
             .flex()
             .flex_col()
             .child(subheading(tr("Behind the clip", "Позади клипа")))
             .child(Segmented::new("clip-background", options, selected, choose))
             .children(chip.map(|chip| row(tr("Color", "Цвет")).child(chip)))
+            .child(row(tr("Picture", "Картинка")).child(picture))
     }
 
-    fn sound(&self, subject: &Subject, cx: &mut Context<Self>) -> Div {
+    fn sound(&self, subject: &Subject, cx: &mut Context<Self>) -> Rows {
         let video_id = self.session.read(cx).video_id();
         let (percent, max) = match subject {
             Subject::Clip(clip) => (clip.volume_percent, MAX_VOLUME),
@@ -610,8 +1240,8 @@ impl ClipProperties {
                 }
             },
         );
-        let mute = match subject {
-            Subject::Clip(clip) => Some(self.switch(
+        let switches = match subject {
+            Subject::Clip(clip) => vec![self.switch(
                 "sound-mute",
                 tr("No sound", "Без звука"),
                 clip.is_muted,
@@ -622,14 +1252,311 @@ impl ClipProperties {
                     is_muted: !clip.is_muted,
                 },
                 cx,
-            )),
+            )],
+            Subject::Overlay(_) => Vec::new(),
+            Subject::Music(music) => {
+                let is_voice = self.switch(
+                    "sound-voice",
+                    tr("This is a voice", "Это голос"),
+                    music.is_voice,
+                    None,
+                    Operation::UpdateMusic {
+                        video_id,
+                        music: MusicClip {
+                            is_voice: !music.is_voice,
+                            ..music.clone()
+                        },
+                    },
+                    cx,
+                );
+                let is_ducked = (!music.is_voice).then(|| {
+                    self.switch(
+                        "sound-ducked",
+                        tr("Quieter under a voice", "Тише под голосом"),
+                        music.is_ducked,
+                        None,
+                        Operation::UpdateMusic {
+                            video_id,
+                            music: MusicClip {
+                                is_ducked: !music.is_ducked,
+                                ..music.clone()
+                            },
+                        },
+                        cx,
+                    )
+                });
+                let video = self.session.read(cx).video();
+                // Turned on, it travels with the clip under its start.
+                let under = video.clip_at(music.start).map(|placed| placed.clip.clip_id);
+                let is_anchored = music.anchor_clip_id.is_some();
+                let anchored = self.switch(
+                    "sound-anchor",
+                    tr("Moves with the clip", "Ездит с клипом"),
+                    is_anchored,
+                    None,
+                    Operation::UpdateMusic {
+                        video_id,
+                        music: MusicClip {
+                            anchor_clip_id: under.filter(|_| !is_anchored),
+                            ..music.clone()
+                        },
+                    },
+                    cx,
+                );
+                is_ducked.into_iter().chain([is_voice, anchored]).collect()
+            }
+        };
+        let (item, is_denoised) = match subject {
+            Subject::Clip(clip) => (SoundItem::ClipId(clip.clip_id), clip.is_denoised),
+            Subject::Overlay(overlay) => (
+                SoundItem::OverlayId(overlay.overlay_id),
+                overlay.is_denoised,
+            ),
+            Subject::Music(music) => (SoundItem::MusicId(music.music_id), music.is_denoised),
+        };
+        let denoise = self.switch(
+            "sound-denoise",
+            tr("Remove noise", "Убрать шум"),
+            is_denoised,
+            None,
+            Operation::SetDenoised {
+                video_id,
+                item,
+                is_denoised: !is_denoised,
+            },
+            cx,
+        );
+
+        // Points take the place of the one volume.
+        let volume = match subject {
+            Subject::Music(music) if !music.keyframes.is_empty() => div()
+                .text_color(theme::muted())
+                .child(tr("The points set the volume", "Громкость задают точки")),
+            _ => volume,
+        };
+        let points = match subject {
+            Subject::Music(music) => self.points(music, cx),
+            _ => Vec::new(),
+        };
+
+        let detach = match subject {
+            Subject::Clip(clip) if !clip.is_muted => Some(self.detach(clip, cx)),
             _ => None,
         };
 
-        section(tr("Sound", "Звук")).child(volume).children(mute)
+        section(tr("Sound", "Звук"), &self.scroll)
+            .child(volume)
+            .children(switches)
+            .child(denoise)
+            .children(points)
+            .children(detach)
     }
 
-    fn speed(&self, clip: &Clip) -> Div {
+    fn detach(&self, clip: &Clip, cx: &mut Context<Self>) -> Div {
+        let video_id = self.session.read(cx).video_id();
+        // A sound of its own has no speed, so it could not sound the same.
+        let can_detach = clip.speed_percent == 100;
+        let clip_id = clip.clip_id;
+        let button = raised_button("sound-detach", tr("Detach sound", "Отделить звук"))
+            .when(!can_detach, |button| button.opacity(0.4))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if can_detach {
+                    view.apply(
+                        Operation::DetachSound {
+                            video_id,
+                            clip_id,
+                            music_id: MusicId::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }));
+        let hint =
+            (!can_detach).then_some(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(div().flex().child(button))
+            .children(hint.map(|hint| div().text_color(theme::muted()).child(hint)))
+    }
+
+    /// The volume points of music, for a person at the keyboard.
+    fn points(&self, music: &MusicClip, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let session = self.session.read(cx);
+        let video = session.video();
+        let (video_id, rate) = (video.video_id, video.frame_rate);
+        let playhead = session.playback.read(cx).frame() - music.start;
+        let step = rate.micros_to_frames(POINT_STEP_MICROS).max(1);
+        let changed = |keyframes: Vec<Keyframe>| Operation::UpdateMusic {
+            video_id,
+            music: MusicClip {
+                keyframes,
+                ..music.clone()
+            },
+        };
+
+        let point_rows = music.keyframes.iter().enumerate().map(|(index, point)| {
+            let micros = rate.frames_to_micros(music.start + point.at);
+            let tenth = micros / 100_000 % 10;
+            let time = format!("{}{}{tenth}", clock_text(micros / 1_000_000), tr(".", ","));
+            let first = index
+                .checked_sub(1)
+                .map_or(0, |before| music.keyframes[before].at + 1);
+            let last = music
+                .keyframes
+                .get(index + 1)
+                .map_or(music.duration, |next| next.at - 1);
+            let moves =
+                [
+                    ("point-earlier", "back", tr("Earlier", "Раньше"), -step),
+                    ("point-later", "chevron-right", tr("Later", "Позже"), step),
+                ]
+                .map(|(id, name, label, by)| {
+                    let mut points = music.keyframes.clone();
+                    points[index].at = (point.at + by).clamp(first, last.max(first));
+                    let operation = changed(points);
+                    icon_button((id, index), name, label, theme::text()).on_click(cx.listener(
+                        move |view, _, window, cx| view.apply(operation.clone(), window, cx),
+                    ))
+                });
+            let mut rest = music.keyframes.clone();
+            rest.remove(index);
+            let operation = changed(rest);
+            let delete = icon_button(
+                ("point-delete", index),
+                "trash",
+                tr("Remove the point", "Убрать точку"),
+                theme::text(),
+            )
+            .on_click(
+                cx.listener(move |view, _, window, cx| view.apply(operation.clone(), window, cx)),
+            );
+            let music = music.clone();
+            let level = self.slider(
+                ("point-level", index),
+                tr("Level", "Уровень"),
+                format!("{} %", point.value),
+                point.value as f32 / MAX_MUSIC_VOLUME,
+                false,
+                move |position, session| {
+                    let mut keyframes = music.keyframes.clone();
+                    keyframes[index].value = (position * MAX_MUSIC_VOLUME).round() as i32;
+                    Operation::UpdateMusic {
+                        video_id: session.video_id(),
+                        music: MusicClip {
+                            keyframes,
+                            ..music.clone()
+                        },
+                    }
+                },
+            );
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().child(time))
+                        .children(moves)
+                        .child(delete),
+                )
+                .child(level)
+        });
+
+        let with_new = with_point(music, playhead);
+        let can_add = with_new.is_some();
+        let operation = with_new.map(changed);
+        let add = raised_button(
+            "point-add",
+            tr("Add a point at the playhead", "Поставить точку на бегунке"),
+        )
+        .when(!can_add, |button| button.opacity(0.4))
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if let Some(operation) = &operation {
+                view.apply(operation.clone(), window, cx);
+            }
+        }));
+
+        let without = changed(Vec::new());
+        let remove = (!music.keyframes.is_empty()).then(|| {
+            let button = raised_button("points-clear", tr("Remove all points", "Убрать все точки"))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply(without.clone(), window, cx);
+                }));
+            div().flex().child(button)
+        });
+
+        let title = subheading(tr("Volume points", "Точки громкости")).into_any_element();
+        let add = div().flex().child(add).into_any_element();
+
+        std::iter::once(title)
+            .chain(point_rows.map(IntoElement::into_any_element))
+            .chain([add])
+            .chain(remove.map(IntoElement::into_any_element))
+            .collect()
+    }
+
+    fn fades(&self, subject: &Subject, frame_rate: FrameRate) -> Rows {
+        let (item, fade_in, fade_out, duration) = match subject {
+            Subject::Clip(clip) => (
+                SoundItem::ClipId(clip.clip_id),
+                clip.fade_in,
+                clip.fade_out,
+                clip.duration,
+            ),
+            Subject::Overlay(overlay) => (
+                SoundItem::OverlayId(overlay.overlay_id),
+                overlay.fade_in,
+                overlay.fade_out,
+                overlay.duration,
+            ),
+            Subject::Music(music) => (
+                SoundItem::MusicId(music.music_id),
+                music.fade_in,
+                music.fade_out,
+                music.duration,
+            ),
+        };
+        let longest = frame_rate
+            .micros_to_frames(MAX_FADE_SECONDS * 1_000_000)
+            .min(duration)
+            .max(1);
+        let slider = |id, name, is_start: bool| {
+            let frames = if is_start { fade_in } else { fade_out };
+            let micros = frame_rate.frames_to_micros(frames);
+            let number = format!("{:.1}", micros as f64 / 1_000_000.0).replace('.', tr(".", ","));
+            self.slider(
+                id,
+                name,
+                format!("{number} {}", tr("s", "с")),
+                frames as f32 / longest as f32,
+                false,
+                move |position, session| {
+                    let frames = (position * longest as f32).round() as i64;
+                    let (fade_in, fade_out) = if is_start {
+                        (frames, fade_out)
+                    } else {
+                        (fade_in, frames)
+                    };
+                    Operation::SetFade {
+                        video_id: session.video_id(),
+                        item,
+                        fade_in,
+                        fade_out,
+                    }
+                },
+            )
+        };
+
+        section(tr("Start and end", "Начало и конец"), &self.scroll)
+            .child(slider("fade-in", tr("Fade in", "Нарастание"), true))
+            .child(slider("fade-out", tr("Fade out", "Затухание"), false))
+    }
+
+    fn speed(&self, clip: &Clip) -> Rows {
         let clip_id = clip.clip_id;
         // The middle of the slider is the normal speed.
         let position = (clip.speed_percent as f32 / MIN_SPEED).ln() / (MAX_SPEED / MIN_SPEED).ln();
@@ -649,10 +1576,10 @@ impl ClipProperties {
             },
         );
 
-        section(tr("Speed", "Скорость")).child(speed)
+        section(tr("Speed", "Скорость"), &self.scroll).child(speed)
     }
 
-    fn color(&self, clip: &Clip) -> Div {
+    fn color(&self, clip: &Clip) -> Rows {
         let clip_id = clip.clip_id;
         let color = clip.color;
         let sliders = BASIC.map(|(id, name, value_of)| {
@@ -679,10 +1606,10 @@ impl ClipProperties {
             )
         });
 
-        section(tr("Color", "Цвет")).children(sliders)
+        section(tr("Color", "Цвет"), &self.scroll).children(sliders)
     }
 
-    fn green_screen(&self, subject: &Subject, target: Target, cx: &mut Context<Self>) -> Div {
+    fn green_screen(&self, subject: &Subject, target: Target, cx: &mut Context<Self>) -> Rows {
         let video_id = self.session.read(cx).video_id();
         let screen = subject.green_screen();
         let changed = |green_screen: Option<GreenScreen>| Operation::SetGreenScreen {
@@ -698,7 +1625,7 @@ impl ClipProperties {
             changed(screen.is_none().then_some(GreenScreen::new(USUAL_STRENGTH))),
             cx,
         );
-        let section = section(tr("Green screen", "Зелёный фон")).child(remove);
+        let section = section(tr("Green screen", "Зелёный фон"), &self.scroll).child(remove);
         let Some(screen) = screen else {
             return section;
         };
@@ -768,24 +1695,110 @@ impl ClipProperties {
         let name = tr("Screen color", "Цвет экрана");
         let own = picker_chip(&self.colors[Paint::Screen as usize], name, face);
 
+        let pick = match target {
+            Target::ClipId(clip_id) => {
+                let label = tr("Pick color on video", "Взять цвет с видео");
+                Some(
+                    raised_button("pick-screen-color", label).on_click(cx.listener(
+                        move |view, _, _, cx| {
+                            view.session.update(cx, |session, cx| {
+                                let video = session.video();
+                                let Some(placed) = video.placed_clip(clip_id) else {
+                                    return;
+                                };
+                                let clip = placed.clip;
+                                let Some(media) = session.project().media(clip.media_id) else {
+                                    return;
+                                };
+                                let frame = session.playback.read(cx).frame();
+                                let local = (frame - placed.start).clamp(0, clip.duration - 1);
+                                let ticks =
+                                    clip.source_ticks_at(local, video.frame_rate, media.time_base);
+                                session.preview_source(
+                                    clip.media_id,
+                                    ticks,
+                                    SAMPLE_SCREEN_HEIGHT,
+                                    cx,
+                                );
+                                session.screen_pick = Some(clip_id);
+                                cx.notify();
+                            });
+                        },
+                    )),
+                )
+            }
+            _ => None,
+        };
+        let label = if self.session.read(cx).compare.is_some() {
+            tr("Hide before and after", "Скрыть «до и после»")
+        } else {
+            tr("Before and after", "До и после")
+        };
+        let compare = raised_button("compare-background", label).on_click(cx.listener(
+            move |view, _, window, cx| {
+                if let Target::ClipId(clip_id) = target {
+                    super::created::show_clip(&view.session, clip_id, window, cx);
+                }
+                view.session.update(cx, |session, cx| {
+                    if session.compare.take().is_none() {
+                        let mut before = session.project().as_ref().clone();
+                        let video_id = session.video_id();
+                        if let Some(video) = before
+                            .videos
+                            .iter_mut()
+                            .find(|video| video.video_id == video_id)
+                        {
+                            match target {
+                                Target::ClipId(clip_id) => {
+                                    if let Some(clip) =
+                                        video.clips.iter_mut().find(|clip| clip.clip_id == clip_id)
+                                    {
+                                        clip.green_screen = None;
+                                        clip.background = None;
+                                    }
+                                }
+                                Target::OverlayId(overlay_id) => {
+                                    if let Some(overlay) = video
+                                        .overlays
+                                        .iter_mut()
+                                        .find(|overlay| overlay.overlay_id == overlay_id)
+                                    {
+                                        overlay.green_screen = None;
+                                    }
+                                }
+                            }
+                            session.compare = Some(before.into());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        ));
+
         section
             .children(sliders)
             .child(row(tr("Color", "Цвет")).child(automatic).child(own))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(pick)
+                    .child(compare),
+            )
     }
 }
 
 impl Render for ClipProperties {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scrolled = |content| super::panel::scrolled("clip-properties", &self.scroll, content);
         let content = div()
-            .id("clip-properties")
-            .size_full()
-            .overflow_y_scroll()
             .px(px(24.0))
             .pt(px(4.0))
             .pb(px(24.0))
             .text_size(px(13.0));
         let Some(subject) = self.subject(cx) else {
-            return content;
+            return scrolled(content);
         };
 
         let session = self.session.read(cx);
@@ -796,8 +1809,9 @@ impl Render for ClipProperties {
             Subject::Music(music) => music.media_id,
         };
         let Some(media) = session.project().media(media_id).cloned() else {
-            return content;
+            return scrolled(content);
         };
+        let frame_rate = video.frame_rate;
         let has_gaps = match &subject {
             Subject::Clip(clip) => {
                 let source = (media.width, media.height);
@@ -807,12 +1821,58 @@ impl Render for ClipProperties {
         };
 
         let target = subject.target();
+        let content = content.when(target.is_some(), |content| {
+            let view = cx.weak_entity();
+            let tabs = Segmented::new(
+                "clip-property-tabs",
+                [tr("Frame", "Кадр"), tr("Motion", "Движение")],
+                usize::from(self.shows_motion),
+                move |index, _, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.shows_motion = index == 1;
+                        cx.notify();
+                    });
+                },
+            );
+            content.child(revealed("clip-tabs", &self.scroll, tabs))
+        });
+        if self.shows_motion
+            && let Some(target) = target
+        {
+            let camera = match &subject {
+                Subject::Clip(clip) => Some(self.camera(clip, cx)),
+                _ => None,
+            };
+            return scrolled(
+                content
+                    .children(camera)
+                    .child(self.keyframe_rows(&subject, target, cx)),
+            );
+        }
+
+        let content =
+            if matches!(subject, Subject::Clip(_)) && !session.settings_targets().is_empty() {
+                let label = tr(
+                    "Copy settings to selected clips",
+                    "Копировать настройки на выбранные клипы",
+                );
+                let copy = plain_button("copy-clip-settings", label)
+                    .child(label)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.session
+                            .update(cx, |session, cx| session.copy_settings(window, cx));
+                    }));
+                content.child(revealed("clip-copy", &self.scroll, copy))
+            } else {
+                content
+            };
         let mut sections = Vec::new();
         if let Some(target) = target {
-            sections.push(self.frame(&subject, target));
+            sections.push(self.frame(&subject, target, &media, cx));
         }
         if media.has_audio {
             sections.push(self.sound(&subject, cx));
+            sections.push(self.fades(&subject, frame_rate));
         }
         if let Subject::Clip(clip) = &subject {
             sections.push(self.speed(clip));
@@ -824,12 +1884,89 @@ impl Render for ClipProperties {
         }
         let last = sections.len().saturating_sub(1);
 
-        content.children(sections.into_iter().enumerate().map(|(index, section)| {
-            section.when(index < last, |section| {
-                section.border_b_1().border_color(theme::line())
-            })
-        }))
+        scrolled(
+            content.children(sections.into_iter().enumerate().map(|(index, section)| {
+                section.when(index < last, |section| {
+                    section.border_b_1().border_color(theme::line())
+                })
+            })),
+        )
     }
+}
+
+/// The points with one more at `at`, as loud as the sound is there.
+fn with_point(music: &MusicClip, at: i64) -> Option<Vec<Keyframe>> {
+    let is_taken = music.keyframes.iter().any(|point| point.at == at);
+    if !(0..=music.duration).contains(&at) || is_taken {
+        return None;
+    }
+    let value = value_at(
+        &music.keyframes,
+        Property::VolumePercent,
+        at,
+        music.volume_percent as f32,
+    );
+    let mut points = music.keyframes.clone();
+    let index = points.partition_point(|point| point.at < at);
+    points.insert(
+        index,
+        Keyframe {
+            at,
+            property: Property::VolumePercent,
+            value: value.round() as i32,
+        },
+    );
+
+    Some(points)
+}
+
+/// A volume point of the selected sound under the playhead.
+pub(super) fn point_at_playhead(session: &Session, cx: &App) -> Option<Operation> {
+    let music = session.selected_music()?;
+    let keyframes = with_point(music, session.playback.read(cx).frame() - music.start)?;
+
+    Some(Operation::UpdateMusic {
+        video_id: session.video_id(),
+        music: MusicClip {
+            keyframes,
+            ..music.clone()
+        },
+    })
+}
+
+/// Keyframes that hold the selected picture as it is under the playhead.
+pub(super) fn keyframe_at_playhead(session: &Session, cx: &App) -> Option<Operation> {
+    let subject = session
+        .selected_clip()
+        .map(|placed| Subject::Clip(placed.clip.clone()))
+        .or_else(|| session.selected_overlay().cloned().map(Subject::Overlay))?;
+    let target = subject.target()?;
+    let (start, duration, keyframes) = session.keyframes(target)?;
+    let at = session.playback.read(cx).frame() - start;
+    if !(0..duration).contains(&at) {
+        return None;
+    }
+
+    let mut after = keyframes.to_vec();
+    for (property, still) in subject.motion() {
+        let value = value_at(keyframes, property, at, still as f32).round() as i32;
+        let is_keyed = keyframes
+            .iter()
+            .any(|key| key.at == at && key.property == property);
+        if !is_keyed && property.range_for(target).contains(&value) {
+            after.push(Keyframe {
+                at,
+                property,
+                value,
+            });
+        }
+    }
+
+    (after.len() > keyframes.len()).then(|| Operation::SetKeyframes {
+        video_id: session.video_id(),
+        target,
+        keyframes: after,
+    })
 }
 
 fn heading(name: &'static str) -> Div {
@@ -840,8 +1977,8 @@ fn subheading(name: &'static str) -> Div {
     heading(name).mt(px(12.0)).mb(px(8.0))
 }
 
-fn section(name: &'static str) -> Div {
-    div()
+fn section(name: &'static str, scroll: &ScrollHandle) -> Rows {
+    rows(name, scroll)
         .flex()
         .flex_col()
         .py(px(12.0))

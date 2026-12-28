@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use editor_agent::{Grouping, Limits, Total, dollars};
+use editor_agent::{Grouping, LedgerError, Limits, Total, dollars};
 use editor_core::load_project;
 use gpui::{
     App, AppContext, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render,
     SharedString, Styled, Subscription, Task, Window, div, px, relative,
 };
+use gpui_component::WindowExt;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::notification::Notification;
 
 use super::Settings;
 use crate::account;
 use crate::files;
 use crate::language::{Language, tr};
-use crate::parts::{Segmented, icon};
+use crate::parts::{Segmented, field_ring, icon};
 use crate::theme;
 
 const MICRO_PER_DOLLAR: i64 = 1_000_000;
@@ -62,6 +64,55 @@ struct Spent {
     names: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
+enum NotSaved {
+    Failed,
+    ChangedElsewhere,
+}
+
+impl NotSaved {
+    fn log(error: &anyhow::Error) -> Self {
+        // The kind of the failure only: no amount goes to the log.
+        let is_changed = matches!(error.downcast_ref(), Some(LedgerError::LimitsChanged));
+        tracing::warn!(is_changed, "cannot write the limits");
+        if is_changed {
+            Self::ChangedElsewhere
+        } else {
+            Self::Failed
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Failed => tr(
+                "The limit could not be saved. Try again",
+                "Не удалось сохранить лимит. Попробуйте ещё раз",
+            ),
+            Self::ChangedElsewhere => tr(
+                "The limit changed in another window. Check it and set it again",
+                "Лимит изменён в другом окне. Проверьте его и задайте заново",
+            ),
+        }
+    }
+
+    fn notify(self, window: &mut Window, cx: &mut App) {
+        window.push_notification(Notification::warning(self.message()), cx);
+    }
+}
+
+fn limit_mut(limits: &mut Limits, index: usize) -> &mut Option<i64> {
+    match index {
+        0 => &mut limits.task,
+        1 => &mut limits.project,
+        2 => &mut limits.month,
+        _ => &mut limits.confirm_above,
+    }
+}
+
+fn limit(mut limits: Limits, index: usize) -> Option<i64> {
+    *limit_mut(&mut limits, index)
+}
+
 enum State {
     Loading,
     Ready(Spent),
@@ -73,7 +124,9 @@ pub struct BudgetPage {
     grouping: usize,
     amounts: [Entity<InputState>; 4],
     is_invalid: [bool; 4],
-    has_failed_to_save: bool,
+    not_saved: Option<NotSaved>,
+    /// The limits as the fields last showed them: an edit is made over what the person saw.
+    seen: Limits,
     loading: Option<Task<()>>,
     _typed: Vec<Subscription>,
 }
@@ -104,10 +157,20 @@ impl BudgetPage {
             })
             .collect();
         // Leaving the page does not blur the field first.
-        cx.on_release(|page, cx| {
+        let window_handle = window.window_handle();
+        cx.on_release(move |page, cx| {
             let changed = (0..LABELS.len()).filter_map(|index| page.commit(index, cx));
-            if let Some(limits) = changed.last() {
-                write(limits, cx).detach();
+            if let Some((before, after)) = changed.reduce(|(before, _), (_, after)| (before, after))
+            {
+                let written = write(before, after, cx);
+                cx.spawn(async move |cx| {
+                    if let Err(error) = written.await {
+                        let problem = NotSaved::log(&error);
+                        let _ =
+                            window_handle.update(cx, |_, window, cx| problem.notify(window, cx));
+                    }
+                })
+                .detach();
             }
         })
         .detach();
@@ -116,7 +179,13 @@ impl BudgetPage {
             grouping: 0,
             amounts,
             is_invalid: [false; 4],
-            has_failed_to_save: false,
+            not_saved: None,
+            seen: Limits {
+                task: None,
+                project: None,
+                month: None,
+                confirm_above: None,
+            },
             loading: None,
             _typed,
         };
@@ -136,9 +205,7 @@ impl BudgetPage {
             let _ = page.update_in(cx, |page, window, cx| {
                 match spent {
                     Ok(spent) => {
-                        if matches!(page.state, State::Loading) {
-                            page.fill(spent.limits, window, cx);
-                        }
+                        page.fill(spent.limits, window, cx);
                         page.state = State::Ready(spent);
                     }
                     Err(error) => {
@@ -151,37 +218,35 @@ impl BudgetPage {
         }));
     }
 
+    /// Shows the file's limits in every field the person has not edited.
     fn fill(&mut self, limits: Limits, window: &mut Window, cx: &mut Context<Self>) {
-        let values = [
-            limits.task,
-            limits.project,
-            limits.month,
-            limits.confirm_above,
-        ];
-        for (input, value) in self.amounts.iter().zip(values) {
+        let is_first = matches!(self.state, State::Loading);
+        for (index, input) in self.amounts.iter().enumerate() {
+            let is_edited = parse_amount(&input.read(cx).value()) != limit(self.seen, index);
+            if is_edited && !is_first {
+                continue;
+            }
+            let value = limit(limits, index);
+            *limit_mut(&mut self.seen, index) = value;
             let text = value.map(amount_text).unwrap_or_default();
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
     }
 
     /// The limits to write when the field holds a new, good amount.
-    fn commit(&mut self, index: usize, cx: &App) -> Option<Limits> {
+    fn commit(&mut self, index: usize, cx: &App) -> Option<(Limits, Limits)> {
         let State::Ready(spent) = &mut self.state else {
             return None;
         };
         let amount = parse_amount(&self.amounts[index].read(cx).value())?;
-        let limit = match index {
-            0 => &mut spent.limits.task,
-            1 => &mut spent.limits.project,
-            2 => &mut spent.limits.month,
-            _ => &mut spent.limits.confirm_above,
-        };
-        if *limit == Some(amount) {
+        if limit(self.seen, index) == Some(amount) {
             return None;
         }
-        *limit = Some(amount);
+        let before = self.seen;
+        *limit_mut(&mut self.seen, index) = Some(amount);
+        *limit_mut(&mut spent.limits, index) = Some(amount);
 
-        Some(spent.limits)
+        Some((before, self.seen))
     }
 
     fn finish(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,18 +255,29 @@ impl BudgetPage {
             let text = amount_text(amount);
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
-        let Some(limits) = self.commit(index, cx) else {
+        let Some((before, after)) = self.commit(index, cx) else {
             return;
         };
         cx.notify();
 
-        let written = write(limits, cx);
-        cx.spawn(async move |page, cx| {
-            let written = written.await;
-            let _ = page.update(cx, |page, cx| {
-                page.has_failed_to_save = written.is_err();
+        let written = write(before, after, cx);
+        cx.spawn_in(window, async move |page, cx| {
+            let problem = written.await.err().map(|error| NotSaved::log(&error));
+            let shown = page.update_in(cx, |page, window, cx| {
+                page.not_saved = problem;
+                // The fields show what is in the file now, after a refusal every one of them.
+                if problem.is_some() {
+                    page.state = State::Loading;
+                }
+                page.load(window, cx);
                 cx.notify();
             });
+            // The person has left the page: say it where they are.
+            if shown.is_err()
+                && let Some(problem) = problem
+            {
+                let _ = cx.update(|window, cx| problem.notify(window, cx));
+            }
         })
         .detach();
     }
@@ -270,7 +346,9 @@ impl BudgetPage {
                                     .px_0()
                                     .text_right()
                                     .aria_label(label),
-                            ),
+                            )
+                            .relative()
+                            .child(field_ring(&self.amounts[index], 8.0)),
                     ),
             )
             .children(error)
@@ -367,20 +445,15 @@ impl Render for BudgetPage {
             }
             State::Failed => {
                 return div().child(note(tr(
-                    "Could not read the budget file. No paid call is made without it",
-                    "Не удалось прочитать файл бюджета. Без него платные вызовы не делаются",
+                    "Could not read the budget. Reopen this page to try again.",
+                    "Не удалось прочитать бюджет. Откройте эту страницу снова, чтобы повторить попытку.",
                 )));
             }
         };
         let rows: Vec<Div> = (0..LABELS.len())
             .map(|index| self.limit_row(index))
             .collect();
-        let not_saved = self.has_failed_to_save.then(|| {
-            note(tr(
-                "The limit could not be saved. Try again",
-                "Не удалось сохранить лимит. Попробуйте ещё раз",
-            ))
-        });
+        let not_saved = self.not_saved.map(|problem| note(problem.message()));
 
         div()
             .pb(px(24.0))
@@ -390,9 +463,9 @@ impl Render for BudgetPage {
     }
 }
 
-fn write(limits: Limits, cx: &App) -> Task<Result<()>> {
+fn write(before: Limits, after: Limits, cx: &App) -> Task<Result<()>> {
     cx.background_spawn(async move {
-        account::ledger()?.set_limits_chosen_by_the_person(limits)?;
+        account::ledger()?.edit_limits_chosen_by_the_person(before, after)?;
         Ok(())
     })
 }
@@ -474,7 +547,7 @@ fn row_name(grouping: Grouping, total: &Total, names: &HashMap<String, String>) 
 
 fn read(grouping: Grouping, remembered: Vec<std::path::PathBuf>) -> Result<Spent> {
     let ledger = account::ledger()?;
-    let month = ledger.current_month()?;
+    let (limits, month, rows) = ledger.budget_snapshot(grouping)?;
     let mut names = HashMap::new();
     if grouping == Grouping::Project {
         let listed = std::fs::read_dir(files::projects_folder())
@@ -497,14 +570,14 @@ fn read(grouping: Grouping, remembered: Vec<std::path::PathBuf>) -> Result<Spent
     }
 
     Ok(Spent {
-        limits: ledger.limits()?,
+        limits,
         month: month
             .rsplit('-')
             .next()
             .and_then(|number| number.parse::<usize>().ok())
             .map_or(0, |number| number.clamp(1, 12) - 1),
-        month_total: ledger.spent_this_month()?,
-        rows: ledger.totals(grouping, Some(&month))?,
+        month_total: rows.iter().map(|total| total.micro_dollars).sum(),
+        rows,
         names,
     })
 }

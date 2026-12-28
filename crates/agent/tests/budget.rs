@@ -2,11 +2,21 @@
 
 mod support;
 
+use std::fs::File;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use editor_agent::{Confirmation, LedgerError, Limits, Model, Price, Scope, VideoRequest, Work};
-use support::{DOLLAR, Folder, charge, limits};
+use editor_agent::{
+    Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Model, Price, Scope, Submission,
+    VideoRequest, Work,
+};
+use support::{Answer, DOLLAR, Folder, Server, charge, limits, set_limits};
+
+// A call that waits for a held file lasts at least this long: the ledger's busy timeout.
+const FILE_WAIT: Duration = Duration::from_secs(5);
+const PICO_PER_SECOND: u64 = 60_000_000_000;
+const CLIP_SECONDS: u32 = 5;
+const CLIP_PRICE: i64 = 300_000;
 
 // Two calls cannot both take the last money.
 // GIVEN a task limit of $1.00 and two connections to one budget file
@@ -17,9 +27,7 @@ use support::{DOLLAR, Folder, charge, limits};
 fn two_parallel_reservations_cannot_both_take_the_last_money() {
     let folder = Folder::new();
     let (first, second) = (folder.ledger(), folder.ledger());
-    first
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&first, limits(DOLLAR)).unwrap();
 
     for round in 0..20 {
         let task = format!("task {round}");
@@ -51,9 +59,7 @@ fn two_parallel_reservations_cannot_both_take_the_last_money() {
 fn a_reservation_left_open_counts_as_spent() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     drop(ledger.reserve(charge("a/model", 600_000), None).unwrap());
     drop(ledger);
 
@@ -76,14 +82,16 @@ fn a_reservation_left_open_counts_as_spent() {
 fn the_strictest_limit_wins_and_a_dear_call_is_confirmed() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(Limits {
+    set_limits(
+        &ledger,
+        Limits {
             task: Some(2 * DOLLAR),
             project: Some(5 * DOLLAR),
             month: Some(DOLLAR),
             confirm_above: Some(500_000),
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
 
     let refused = ledger.reserve(charge("a/model", 1_200_000), None);
     assert!(matches!(
@@ -101,7 +109,7 @@ fn the_strictest_limit_wins_and_a_dear_call_is_confirmed() {
     let reservation = ledger
         .reserve(charge("a/model", 700_000), Some(&mut yes))
         .unwrap();
-    reservation.settle(1_100_000, Some(1));
+    reservation.settle(1_100_000, Some(1)).unwrap();
 
     assert_eq!(ledger.spent_this_month().unwrap(), 1_100_000);
 }
@@ -118,7 +126,7 @@ fn one_confirmation_is_bound_to_its_task_and_its_amount() {
     let ledger = folder.ledger();
     let mut limits = limits(100 * DOLLAR);
     limits.confirm_above = Some(100_000);
-    ledger.set_limits_chosen_by_the_person(limits).unwrap();
+    set_limits(&ledger, limits).unwrap();
     let is_allowed = |work, task: &str, yes: &mut Confirmation| {
         let mut charge = charge("a/model", 400_000);
         (charge.work, charge.task_id) = (work, task.into());
@@ -136,7 +144,7 @@ fn one_confirmation_is_bound_to_its_task_and_its_amount() {
 }
 
 // A budget file of a newer app is not touched.
-// GIVEN a budget file with schema version 2
+// GIVEN a budget file with schema version 5
 // WHEN the app opens it
 // THEN it is refused
 #[test]
@@ -145,7 +153,7 @@ fn a_budget_file_of_a_newer_version_is_refused() {
     let file = folder.0.join("budget.db");
     rusqlite::Connection::open(&file)
         .unwrap()
-        .pragma_update(None, "user_version", 2)
+        .pragma_update(None, "user_version", 5)
         .unwrap();
 
     assert!(matches!(
@@ -168,15 +176,200 @@ fn a_held_back_cost_is_written_when_the_budget_closes() {
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
 
     let started = Instant::now();
-    reservation.settle(200_000, None);
+    reservation.settle(200_000, None).unwrap();
     let settling = started.elapsed();
     let closing = thread::spawn(move || drop(ledger));
     thread::sleep(Duration::from_millis(300));
     other.execute_batch("COMMIT").unwrap();
     closing.join().unwrap();
 
-    assert!(settling < Duration::from_secs(1));
+    assert!(settling < FILE_WAIT, "{settling:?}");
     assert_eq!(folder.ledger().spent_this_month().unwrap(), 200_000);
+}
+
+// A known cost survives while the main budget file is busy.
+// GIVEN a $0.50 reservation and an exclusive writer on the budget database
+// WHEN a $1 cost arrives and a second ledger opens
+// THEN that ledger can read the durable cost before the main writer releases
+#[test]
+fn a_busy_budget_keeps_the_provider_receipt_on_disk() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let reservation = ledger.reserve(charge("a/model", 500_000), None).unwrap();
+    let call_id = reservation.call_id().to_owned();
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    reservation.settle(DOLLAR, None).unwrap();
+    let second = folder.ledger();
+    assert_eq!(second.cost_of(&call_id).unwrap(), DOLLAR);
+    assert_eq!(second.spent_this_month().unwrap(), DOLLAR);
+    assert_eq!(second.spent_on_task("task").unwrap(), DOLLAR);
+    assert_eq!(
+        second.left("task", "project").unwrap(),
+        Some((Scope::Task, DOLLAR))
+    );
+    let (_, _, rows) = second.budget_snapshot(Grouping::Work).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].micro_dollars, DOLLAR);
+    assert!(!rows[0].is_estimate);
+    writer.execute_batch("COMMIT").unwrap();
+    assert_eq!(second.spent_this_month().unwrap(), DOLLAR);
+}
+
+// A call that waits to reserve does not hold up the receipt of another.
+// GIVEN one ledger and another writer that holds the budget file
+// WHEN a reservation waits for that writer
+// AND the same ledger settles an earlier call
+// THEN the settlement returns while the reservation still waits
+// AND the reservation goes through when the writer lets go
+#[test]
+fn a_waiting_reservation_does_not_hold_up_a_receipt() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let earlier = ledger.reserve(charge("a/model", 300_000), None).unwrap();
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let waiting = ledger.clone();
+    let reserved =
+        thread::spawn(move || waiting.reserve(charge("a/model", 300_000), None).map(drop));
+    thread::sleep(Duration::from_millis(200));
+    let _ = earlier.settle(200_000, None);
+    let is_still_waiting = !reserved.is_finished();
+
+    writer.execute_batch("COMMIT").unwrap();
+    reserved.join().unwrap().unwrap();
+    assert!(is_still_waiting);
+}
+
+// A slow disk does not refuse a call while there is money.
+// GIVEN another writer that holds the budget file for longer than a read waits
+// WHEN a reservation is made
+// THEN it goes through when the writer lets go
+#[test]
+fn a_reservation_waits_out_a_slow_writer() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let reserved =
+        thread::spawn(move || ledger.reserve(charge("a/model", 300_000), None).map(drop));
+    thread::sleep(Duration::from_secs(6));
+    writer.execute_batch("COMMIT").unwrap();
+
+    reserved.join().unwrap().unwrap();
+}
+
+// A wait that runs out refuses the call: with no reservation nothing can be sent.
+// GIVEN another writer that does not let go of the budget file
+// WHEN a reservation is made
+// THEN it is refused after the wait and nothing is counted
+#[test]
+fn a_reservation_whose_wait_runs_out_is_refused() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let refused = ledger.reserve(charge("a/model", 300_000), None);
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    assert!(refused.is_err());
+    assert_eq!(left(&ledger), DOLLAR);
+}
+
+// Two copies of the app never undo each other's limits.
+// GIVEN two copies that read the same limits
+// WHEN each edits another limit, and then the old one raises a limit that the other changed
+// THEN both edits stay
+// AND the stale raise is refused
+#[test]
+fn edits_keep_other_limits_and_reject_a_stale_raise() {
+    let folder = Folder::new();
+    let first = folder.ledger();
+    let second = folder.ledger();
+    let before = first.limits().unwrap();
+    let lowered = Limits {
+        task: Some(DOLLAR / 2),
+        ..before
+    };
+    first
+        .edit_limits_chosen_by_the_person(before, lowered)
+        .unwrap();
+    second
+        .edit_limits_chosen_by_the_person(
+            before,
+            Limits {
+                project: Some(DOLLAR),
+                ..before
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        second.edit_limits_chosen_by_the_person(
+            before,
+            Limits {
+                task: Some(3 * DOLLAR),
+                ..before
+            }
+        ),
+        Err(LedgerError::LimitsChanged)
+    ));
+    assert_eq!(
+        folder.ledger().limits().unwrap(),
+        Limits {
+            project: Some(DOLLAR),
+            ..lowered
+        }
+    );
+}
+
+// Two cards for the same shortfall cannot add twice.
+// GIVEN a monthly limit of $0.10 and two refused $0.50 requests
+// WHEN the first card adds $1, is used again, and the second card is used
+// THEN only $1 of allowance exists for the refusal's month
+#[test]
+fn each_card_adds_once_and_only_while_it_is_needed() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(
+        &ledger,
+        Limits {
+            task: None,
+            project: None,
+            month: Some(100_000),
+            confirm_above: None,
+        },
+    )
+    .unwrap();
+    let month = ledger.current_month().unwrap();
+    let offer = || match ledger.reserve(charge("a/model", 500_000), None) {
+        Err(LedgerError::OverLimit { offer, .. }) => offer,
+        _ => panic!("a budget card must be offered"),
+    };
+    let first = offer();
+    let second = offer();
+
+    for offer in [&first, &first, &second] {
+        ledger
+            .accept_allowance_chosen_by_the_person(offer, DOLLAR)
+            .unwrap();
+    }
+
+    let connection = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
+    let result: (String, i64) = connection
+        .query_row(
+            "SELECT key, SUM(amount) FROM allowances WHERE scope = 'month'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(result, (month, DOLLAR));
 }
 
 // A length the model cannot make has no price, so it cannot pass a limit of nothing.
@@ -187,7 +380,7 @@ fn a_held_back_cost_is_written_when_the_budget_closes() {
 fn a_length_the_model_does_not_list_has_no_price() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger.set_limits_chosen_by_the_person(limits(0)).unwrap();
+    set_limits(&ledger, limits(0)).unwrap();
     let model = Model {
         model_id: "a/video".into(),
         name: "Video".into(),
@@ -200,6 +393,7 @@ fn a_length_the_model_does_not_list_has_no_price() {
         resolutions: Vec::new(),
         tasks: Vec::new(),
         required_inputs: Vec::new(),
+        frame_images: Vec::new(),
     };
 
     for seconds in [0, 7] {
@@ -228,14 +422,16 @@ fn a_length_the_model_does_not_list_has_no_price() {
 fn added_money_is_for_one_task_and_the_limits_stay() {
     let folder = Folder::new();
     let ledger = folder.ledger();
-    ledger
-        .set_limits_chosen_by_the_person(limits(DOLLAR))
-        .unwrap();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
     ledger.record_agent_cost("task", "project", "agent", 900_000);
     drop(ledger);
     rusqlite::Connection::open(folder.0.join("budget.db"))
         .unwrap()
-        .execute_batch("DROP TABLE allowances; PRAGMA user_version = 1")
+        .execute_batch(
+            "DROP TABLE used_allowances; DROP TABLE allowances;
+             ALTER TABLE calls DROP COLUMN refused; ALTER TABLE calls DROP COLUMN accepted_cost;
+             PRAGMA user_version = 1",
+        )
         .unwrap();
 
     let ledger = folder.ledger();
@@ -248,4 +444,149 @@ fn added_money_is_for_one_task_and_the_limits_stay() {
     assert_eq!(ledger.task_limit("task").unwrap(), Some(2 * DOLLAR));
     assert_eq!(ledger.task_limit("other").unwrap(), Some(DOLLAR));
     assert_eq!(ledger.limits().unwrap(), limits(DOLLAR));
+}
+
+fn video_model() -> Model {
+    Model {
+        model_id: "a/video".into(),
+        name: "Video".into(),
+        inputs: Vec::new(),
+        outputs: vec!["video".into()],
+        parameters: Vec::new(),
+        max_output_tokens: 0,
+        price: Price::Video(vec![("duration_seconds".into(), PICO_PER_SECOND)]),
+        durations: Vec::new(),
+        resolutions: Vec::new(),
+        tasks: Vec::new(),
+        required_inputs: Vec::new(),
+        frame_images: Vec::new(),
+    }
+}
+
+fn clip() -> VideoRequest<'static> {
+    VideoRequest {
+        prompt: "steam",
+        seconds: CLIP_SECONDS,
+        resolution: "720p",
+        aspect_ratio: None,
+        task: None,
+        first_frame_png: None,
+        last_frame_png: None,
+        source: None,
+    }
+}
+
+fn hold(
+    ledger: &Ledger,
+    count: u32,
+    yes: Option<&mut Confirmation>,
+) -> Result<Vec<Hold>, LedgerError> {
+    ledger.hold("task", "project", &video_model(), &clip(), count, yes)
+}
+
+fn left(ledger: &Ledger) -> i64 {
+    ledger.left("task", "project").unwrap().unwrap().1
+}
+
+// Variants are paid for together or not at all.
+// GIVEN clips of $0.30, a task limit of $0.50 and later of $1.00 with a question above $0.50
+// WHEN two are held at once
+// THEN the small limit refuses both and nothing is held
+// AND the person is asked for the sum, and after a yes both are held
+#[test]
+fn variants_are_held_all_or_none() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(500_000)).unwrap();
+    assert!(matches!(
+        hold(&ledger, 2, None),
+        Err(LedgerError::OverLimit {
+            estimate_micro_dollars: 600_000,
+            ..
+        })
+    ));
+    assert_eq!(left(&ledger), 500_000);
+
+    let mut limits = limits(DOLLAR);
+    limits.confirm_above = Some(500_000);
+    set_limits(&ledger, limits).unwrap();
+    assert!(matches!(
+        hold(&ledger, 2, None),
+        Err(LedgerError::NeedsConfirmation {
+            estimate_micro_dollars: 600_000,
+            ..
+        })
+    ));
+    assert_eq!(left(&ledger), DOLLAR);
+
+    let mut yes = Confirmation::given_by_the_person("task", 600_000);
+    let holds = hold(&ledger, 2, Some(&mut yes)).unwrap();
+
+    assert_eq!(holds.len(), 2);
+    assert_eq!(left(&ledger), DOLLAR - 2 * CLIP_PRICE);
+}
+
+// Only a variant that may have been sent keeps its money.
+// GIVEN three held clips
+// WHEN one is given up, one is left by a quit before it was sent, and one is sent with no answer
+// THEN the first two give their money back and the sent one stays counted
+#[tokio::test(flavor = "multi_thread")]
+async fn a_variant_never_sent_gives_its_money_back() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let mut holds = hold(&ledger, 3, None).unwrap().into_iter();
+    let mut take = || {
+        let next = holds.next().unwrap();
+        next.take(&video_model(), clip()).unwrap()
+    };
+    let (quit, sent) = (take(), take());
+
+    drop(holds);
+    let started = Instant::now();
+    while left(&ledger) != DOLLAR - 2 * CLIP_PRICE {
+        assert!(started.elapsed() < FILE_WAIT);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let sent_id = sent.call_id().to_owned();
+    let server = Server::start(|_, _| Answer::Status(500));
+    let request = sent.checked(Submission::default(), now());
+    let to = folder.0.join("clip.mp4");
+    assert!(server.client().video(request, &to).await.is_err());
+    drop(quit);
+
+    let reopened = folder.ledger();
+    assert_eq!(
+        reopened.unanswered_payment().unwrap(),
+        Some((sent_id, CLIP_PRICE))
+    );
+    assert_eq!(left(&reopened), DOLLAR - CLIP_PRICE);
+}
+
+// A check of earlier payments that runs at the same time does not refuse a call.
+// GIVEN another check that holds its lock for a moment
+// WHEN a reservation is made meanwhile
+// THEN it gets the money
+#[test]
+fn a_reservation_waits_for_another_scan() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let scan = File::create(folder.0.join("budget.db.payment-lookup.lock")).unwrap();
+    scan.lock().unwrap();
+
+    let reserved =
+        thread::spawn(move || ledger.reserve(charge("a/model", 300_000), None).map(drop));
+    thread::sleep(Duration::from_millis(600));
+    scan.unlock().unwrap();
+
+    reserved.join().unwrap().unwrap();
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }

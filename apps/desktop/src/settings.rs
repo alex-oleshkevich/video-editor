@@ -1,58 +1,46 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context, Result};
-use editor_agent::AgentCommand;
-use editor_core::PlatformTable;
+use editor_agent::{Advice, AgentCommand, AgentModel};
+use editor_core::{Platform, PlatformTable, ProjectId};
 use gpui::{
     AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FontWeight, Global,
-    IntoElement, ParentElement, Render, Role, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, WeakEntity, Window, accesskit::Toggled, div, prelude::*, px,
+    IntoElement, ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Subscription, WeakEntity, Window, accesskit::Toggled, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
-use crate::parts::{
-    button, field, icon_button, plain_button, switch, window_bar, window_bar_group,
-};
+use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
 use crate::theme;
 
+mod agents;
 mod budget;
 mod key;
 mod models;
 
+pub use agents::{AgentStarts, LastStart, model_picker};
+
+use agents::Found;
 use budget::BudgetPage;
 use key::KeyField;
 use models::ModelsPage;
 
+const PAGE_BLEED: f32 = 6.0;
+static ADVICE: Mutex<Advice> = Mutex::new(Advice::new());
+
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_REMEMBERED_PROJECTS: usize = 100;
 const CLAUDE_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.119.2";
-
-/// Agents of the ACP registry: the name, the program, its arguments and how to get it.
-const OTHER_AGENTS: [(&str, &str, &str, &str); 5] = [
-    (
-        "Codex",
-        "codex-acp",
-        "",
-        "npm install -g @agentclientprotocol/codex-acp",
-    ),
-    (
-        "Gemini CLI",
-        "gemini",
-        " --acp",
-        "npm install -g @google/gemini-cli",
-    ),
-    ("OpenCode", "opencode", " acp", "opencode.ai"),
-    ("Goose", "goose", " acp", "block.github.io/goose"),
-    ("Cursor", "cursor-agent", " acp", "cursor.com/cli"),
-];
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,6 +48,8 @@ pub struct Settings {
     pub language: Language,
     pub agent: AgentChoice,
     pub export: ExportChoice,
+    /// The platforms the person ticked at the last export of a project.
+    pub export_platforms: BTreeMap<ProjectId, Vec<Platform>>,
     /// Safe zones and length limits, editable here because platforms change them.
     pub platforms: PlatformTable,
     /// Projects opened from outside the usual folder, the newest first.
@@ -68,8 +58,23 @@ pub struct Settings {
     pub models: BTreeMap<String, String>,
     /// The agent edits without showing a plan first.
     pub skips_plans: bool,
+    /// The assistant only advises: the app refuses what would change the project or cost money.
+    pub advises_only: bool,
+    /// The file was there and could not be read, so the switch above is on.
+    #[serde(skip)]
+    pub was_unreadable: bool,
     /// The height of the timeline once the person has dragged its edge.
     pub timeline_height: Option<f32>,
+}
+
+impl Settings {
+    pub fn remember_export_platforms(&mut self, project_id: ProjectId, platforms: Vec<Platform>) {
+        self.export_platforms.insert(project_id, platforms);
+        // Ids grow with time, so the first one is the oldest project.
+        while self.export_platforms.len() > MAX_REMEMBERED_PROJECTS {
+            self.export_platforms.pop_first();
+        }
+    }
 }
 
 impl Global for Settings {}
@@ -80,14 +85,29 @@ pub struct AgentChoice {
     pub kind: AgentKind,
     /// The command line of the person's own agent, kept while Claude Code is chosen.
     pub command: String,
+    pub models: BTreeMap<AgentKind, AgentModels>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentModels {
+    /// What the agent offered when it last started.
+    pub offered: Vec<AgentModel>,
+    /// None leaves the model to the agent.
+    pub chosen: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     BuiltIn,
     #[default]
     ClaudeCode,
+    Codex,
+    Gemini,
+    OpenCode,
+    Goose,
+    Cursor,
     Other,
 }
 
@@ -96,7 +116,12 @@ impl AgentKind {
         match self {
             Self::BuiltIn => tr("Built-in", "Встроенный"),
             Self::ClaudeCode => "Claude Code",
-            Self::Other => tr("Another agent", "Другой агент"),
+            Self::Codex => "Codex",
+            Self::Gemini => "Gemini CLI",
+            Self::OpenCode => "OpenCode",
+            Self::Goose => "Goose",
+            Self::Cursor => "Cursor",
+            Self::Other => tr("Own agent", "Свой агент"),
         }
     }
 }
@@ -104,23 +129,42 @@ impl AgentKind {
 impl AgentChoice {
     /// The program is started directly: no shell ever reads the command line.
     pub fn command(&self) -> Option<AgentCommand> {
-        let (program, arguments) = match self.kind {
-            AgentKind::BuiltIn => return None,
+        match self.kind {
+            AgentKind::BuiltIn => None,
+            AgentKind::Codex => Some(AgentCommand::Codex {
+                program: if cfg!(windows) {
+                    "codex-acp.cmd"
+                } else {
+                    "codex-acp"
+                }
+                .into(),
+            }),
             AgentKind::ClaudeCode => {
                 let npx = if cfg!(target_os = "windows") {
                     "npx.cmd"
                 } else {
                     "npx"
                 };
-                (npx.into(), vec!["-y".into(), CLAUDE_PACKAGE.into()])
+                Some(AgentCommand::ClaudeCode {
+                    program: npx.into(),
+                    arguments: vec!["-y".into(), CLAUDE_PACKAGE.into()],
+                })
+            }
+            AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Goose | AgentKind::Cursor => {
+                let setup = self.kind.setup()?;
+                Some(AgentCommand::Outside {
+                    program: setup.program_file(),
+                    arguments: split_command(setup.arguments),
+                })
             }
             AgentKind::Other => {
                 let mut parts = split_command(&self.command).into_iter();
-                (parts.next()?, parts.collect())
+                Some(AgentCommand::Outside {
+                    program: parts.next()?,
+                    arguments: parts.collect(),
+                })
             }
-        };
-
-        Some(AgentCommand { program, arguments })
+        }
     }
 }
 
@@ -144,18 +188,46 @@ fn split_command(line: &str) -> Vec<String> {
 }
 
 impl Settings {
-    /// A missing or damaged file means the defaults: settings never stop the app.
+    /// Settings never stop the app. A missing file means the defaults; a file that cannot be read
+    /// may have held "advice only", so that is on until the person says otherwise.
     pub fn load() -> Self {
-        settings_folder()
-            .and_then(|folder| fs::read(folder.join(SETTINGS_FILE)).ok())
-            .and_then(|json| serde_json::from_slice(&json).ok())
-            .unwrap_or_default()
+        let settings = match Self::read() {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "cannot read the settings");
+                Self {
+                    advises_only: true,
+                    was_unreadable: true,
+                    ..Self::default()
+                }
+            }
+        };
+        set_advice(settings.advises_only);
+
+        settings
     }
 
-    fn save(&self) -> Result<()> {
+    /// None when there is no file.
+    fn read() -> Result<Option<Self>> {
+        let Some(folder) = settings_folder() else {
+            return Ok(None);
+        };
+        match fs::read(folder.join(SETTINGS_FILE)) {
+            Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // A new file takes the place of the old one at once, so it is never read half written.
+    fn save(settings: &Value) -> Result<()> {
         let folder = settings_folder().context("no folder for settings")?;
         fs::create_dir_all(&folder)?;
-        fs::write(folder.join(SETTINGS_FILE), serde_json::to_vec_pretty(self)?)?;
+        let new = folder.join(format!("{SETTINGS_FILE}.{}", std::process::id()));
+        let mut file = fs::File::create(&new)?;
+        file.write_all(&serde_json::to_vec_pretty(settings)?)?;
+        file.sync_all()?;
+        fs::rename(&new, folder.join(SETTINGS_FILE))?;
         Ok(())
     }
 
@@ -180,20 +252,99 @@ impl Settings {
 
     pub fn change(change: impl FnOnce(&mut Self), cx: &mut App) {
         let settings = cx.global_mut::<Self>();
+        let before = serde_json::to_value(&*settings);
+        let advised = settings.advises_only;
         change(settings);
-        let _ = writer().send(settings.clone());
+        if settings.advises_only != advised {
+            settings.was_unreadable = false;
+            set_advice(settings.advises_only);
+        }
+        if let (Ok(before), Ok(after)) = (before, serde_json::to_value(&*settings)) {
+            let _ = writer().send(Write::Change { before, after });
+        }
     }
 }
 
+fn set_advice(is_on: bool) {
+    ADVICE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set(is_on);
+}
+
+/// For work off the UI thread too.
+pub fn advice() -> Advice {
+    *ADVICE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Returns once every change made so far is in the file. It blocks: for the quit of the app.
+pub fn flush() {
+    let (written, wait) = channel();
+    if writer().send(Write::Flush(written)).is_ok() {
+        let _ = wait.recv();
+    }
+}
+
+/// Writes into `saved` only what differs between `before` and `after`: another copy of the app
+/// may have written the file since this one read it.
+fn apply_changes(saved: &mut Value, before: &Value, after: &Value) {
+    if before == after {
+        return;
+    }
+    match (saved, before, after) {
+        (Value::Object(saved), Value::Object(before), Value::Object(after)) => {
+            for name in before.keys().filter(|name| !after.contains_key(*name)) {
+                saved.remove(name);
+            }
+            for (name, value) in after {
+                match before.get(name) {
+                    Some(old) if old == value => {}
+                    Some(old) => {
+                        let kept = saved.entry(name.clone()).or_insert(Value::Null);
+                        apply_changes(kept, old, value);
+                    }
+                    None => {
+                        saved.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (saved, _, after) => *saved = after.clone(),
+    }
+}
+
+enum Write {
+    Change { before: Value, after: Value },
+    Flush(Sender<()>),
+}
+
 /// One thread writes the file, so a newer change never lands before an older one.
-fn writer() -> &'static Sender<Settings> {
-    static WRITER: OnceLock<Sender<Settings>> = OnceLock::new();
+fn writer() -> &'static Sender<Write> {
+    static WRITER: OnceLock<Sender<Write>> = OnceLock::new();
 
     WRITER.get_or_init(|| {
-        let (sender, changes) = channel::<Settings>();
+        let (sender, writes) = channel::<Write>();
         std::thread::spawn(move || {
-            for settings in changes {
-                if let Err(error) = settings.save() {
+            for write in writes {
+                let (before, after) = match write {
+                    Write::Change { before, after } => (before, after),
+                    Write::Flush(written) => {
+                        let _ = written.send(());
+                        continue;
+                    }
+                };
+                // A file that is missing or damaged is written whole.
+                let settings = match Settings::read().ok().flatten() {
+                    Some(saved) => serde_json::to_value(saved).map(|mut saved| {
+                        apply_changes(&mut saved, &before, &after);
+                        saved
+                    }),
+                    None => Ok(after),
+                };
+                let saved = settings
+                    .map_err(Into::into)
+                    .and_then(|settings| Settings::save(&settings));
+                if let Err(error) = saved {
                     tracing::warn!(error = format!("{error:#}"), "cannot save the settings");
                 }
             }
@@ -230,10 +381,14 @@ pub struct SettingsView {
     key: Entity<KeyField>,
     models: Option<Entity<ModelsPage>>,
     budget: Option<Entity<BudgetPage>>,
-    has_claude: Option<bool>,
-    /// The program file of each of `OTHER_AGENTS` found on this computer.
-    other_agents: Vec<Option<String>>,
-    _command_changed: Subscription,
+    /// None while the programs of the agents are looked for.
+    found: Option<Found>,
+    /// The agent whose install or sign in command is shown.
+    open_setup: Option<AgentKind>,
+    /// The agent the person last asked to check again.
+    checked: Option<AgentKind>,
+    is_copied: bool,
+    _subscriptions: [Subscription; 3],
 }
 
 impl SettingsView {
@@ -249,43 +404,38 @@ impl SettingsView {
                 .placeholder("my-agent --acp")
                 .default_value(written)
         });
-        let _command_changed = cx.subscribe(&command, |_, command, event, cx| {
+        let command_changed = cx.subscribe(&command, |_, command, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let written = command.read(cx).value().to_string();
-                Settings::change(|settings| settings.agent.command = written, cx);
+                Settings::change(
+                    |settings| {
+                        if settings.agent.command != written {
+                            settings.agent.models.remove(&AgentKind::Other);
+                            settings.agent.command = written;
+                        }
+                    },
+                    cx,
+                );
+                cx.notify();
             }
         });
-
-        cx.spawn(async move |view, cx| {
-            let (has_claude, other_agents) = cx
-                .background_spawn(async {
-                    let has_claude =
-                        find_program("claude").is_some() && find_program("npx").is_some();
-                    let other_agents = OTHER_AGENTS
-                        .iter()
-                        .map(|(_, program, ..)| find_program(program))
-                        .collect();
-                    (has_claude, other_agents)
-                })
-                .await;
-            let _ = view.update(cx, |view, cx| {
-                view.has_claude = Some(has_claude);
-                view.other_agents = other_agents;
-                cx.notify();
-            });
-        })
-        .detach();
+        let key = cx.new(|cx| KeyField::new(window, cx));
+        let key_changed = cx.observe(&key, |_, _, cx| cx.notify());
+        let started = cx.observe_global::<AgentStarts>(|_, cx| cx.notify());
+        agents::look_for_programs(cx);
 
         Self {
             workspace,
             page,
             command,
-            key: cx.new(|cx| KeyField::new(window, cx)),
+            key,
             models: None,
             budget: None,
-            has_claude: None,
-            other_agents: Vec::new(),
-            _command_changed,
+            found: None,
+            open_setup: None,
+            checked: None,
+            is_copied: false,
+            _subscriptions: [command_changed, key_changed, started],
         }
     }
 
@@ -334,14 +484,18 @@ impl SettingsView {
 
     fn general_page(&self, cx: &mut ViewContext<Self>) -> Div {
         let languages = Language::ALL.map(|language| {
-            radio_row(language.name(), language == Language::current())
-                .h(px(44.0))
-                .items_center()
-                .text_size(px(15.0))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.choose_language(language, window, cx);
-                }))
-                .child(language.name())
+            radio_row(
+                language.name(),
+                language.name(),
+                language == Language::current(),
+            )
+            .h(px(44.0))
+            .items_center()
+            .text_size(px(15.0))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.choose_language(language, window, cx);
+            }))
+            .child(language.name())
         });
 
         div()
@@ -381,109 +535,6 @@ impl SettingsView {
                 .child(cost),
         )
     }
-
-    /// A click only writes the command: nothing is installed or started.
-    fn catalogue(&self, cx: &mut ViewContext<Self>) -> Div {
-        let rows = OTHER_AGENTS.iter().zip(&self.other_agents).enumerate().map(
-            |(index, (&(name, _, arguments, source), found))| {
-                let row = div()
-                    .h(px(32.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(name);
-                let Some(program) = found else {
-                    let text = match Language::current() {
-                        Language::English => format!("Not installed. Get it: {source}"),
-                        Language::Russian => format!("Не установлен. Где взять: {source}"),
-                    };
-                    return row.child(div().text_color(theme::muted()).child(text));
-                };
-                let command = format!("{program}{arguments}");
-                let label = tr("Use", "Выбрать");
-
-                row.child(
-                    button(("use-agent", index), name)
-                        .px(px(8.0))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            let written = command.clone();
-                            view.command.update(cx, |input, cx| {
-                                input.set_value(written.clone(), window, cx);
-                            });
-                            Settings::change(|settings| settings.agent.command = written, cx);
-                            cx.notify();
-                        }))
-                        .child(label),
-                )
-            },
-        );
-
-        div().mt(px(8.0)).ml(px(28.0)).children(rows)
-    }
-
-    fn agent_page(&self, cx: &mut ViewContext<Self>) -> Div {
-        let current = cx.global::<Settings>().agent.kind;
-        let claude_found = match self.has_claude {
-            Some(true) => tr("Found on this computer", "Найден на этом компьютере"),
-            Some(false) => tr(
-                "Not found. Install Claude Code and Node.js",
-                "Не найден. Установите Claude Code и Node.js",
-            ),
-            None => tr("Looking for it…", "Ищу…"),
-        };
-        let other = tr("Any agent with ACP support", "Любой с поддержкой ACP");
-        let built_in = tr(
-            "Works through OpenRouter, needs your key",
-            "Работает через OpenRouter, нужен ваш ключ",
-        );
-        let rows = [
-            (AgentKind::BuiltIn, built_in),
-            (AgentKind::ClaudeCode, claude_found),
-            (AgentKind::Other, other),
-        ]
-        .map(|(kind, detail)| {
-            radio_row(kind.name(), kind == current)
-                .items_start()
-                .py(px(8.0))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    Settings::change(|settings| settings.agent.kind = kind, cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .line_height(px(20.0))
-                                .child(kind.name()),
-                        )
-                        .child(
-                            div()
-                                .mt(px(2.0))
-                                .line_height(px(18.0))
-                                .text_color(theme::muted())
-                                .child(detail),
-                        ),
-                )
-        });
-        let command = (current == AgentKind::Other).then(|| {
-            field().mt(px(8.0)).ml(px(28.0)).child(
-                Input::new(&self.command)
-                    .appearance(false)
-                    .px_0()
-                    .aria_label(tr("Agent command", "Команда агента")),
-            )
-        });
-
-        div()
-            .child(page_title(tr("Who edits", "Кто монтирует")))
-            .children(rows)
-            .children(command)
-            .children((current == AgentKind::Other).then(|| self.catalogue(cx)))
-            .child(self.key.clone())
-            .child(self.plan_switch(cx))
-    }
 }
 
 fn page_title(title: &'static str) -> Div {
@@ -497,7 +548,7 @@ fn page_title(title: &'static str) -> Div {
         .child(title)
 }
 
-fn radio_row(label: &'static str, is_current: bool) -> Stateful<Div> {
+fn radio_row(id: &'static str, label: impl Into<SharedString>, is_current: bool) -> Stateful<Div> {
     let ring = div()
         .flex_none()
         .size(px(16.0))
@@ -515,7 +566,7 @@ fn radio_row(label: &'static str, is_current: bool) -> Stateful<Div> {
     // As tall as a line of the label, so the ring is centred on the first line.
     let ring = div().h(px(20.0)).flex().items_center().child(ring);
 
-    plain_button(label, label)
+    plain_button(id, label)
         .role(Role::RadioButton)
         .aria_toggled(if is_current {
             Toggled::True
@@ -525,23 +576,6 @@ fn radio_row(label: &'static str, is_current: bool) -> Stateful<Div> {
         .gap(px(12.0))
         .hover(|row| row.opacity(0.85))
         .child(ring)
-}
-
-/// The file name to start, with the extension Windows needs.
-fn find_program(program: &str) -> Option<String> {
-    let extensions: &[&str] = if cfg!(target_os = "windows") {
-        &[".exe", ".cmd"]
-    } else {
-        &[""]
-    };
-    let path = std::env::var_os("PATH")?;
-
-    std::env::split_paths(&path).find_map(|folder| {
-        extensions
-            .iter()
-            .map(|extension| format!("{program}{extension}"))
-            .find(|file| folder.join(file).is_file())
-    })
 }
 
 impl Render for SettingsView {
@@ -583,20 +617,53 @@ impl Render for SettingsView {
             )
             .child(
                 div()
-                    .id("settings-pages")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .flex()
+                    .justify_center()
+                    .gap(px(48.0 - PAGE_BLEED))
+                    // The list of pages stays; only the page scrolls.
                     .child(
                         div()
                             .py(px(28.0))
                             .flex()
-                            .justify_center()
-                            .items_start()
-                            .gap(px(48.0))
-                            .child(div().flex().flex_col().gap(px(4.0)).children(pages))
-                            .child(content.w(px(520.0))),
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(pages),
+                    )
+                    .child(
+                        div()
+                            .id("settings-pages")
+                            .h_full()
+                            // Quiet buttons hang over the edge of the page by their padding.
+                            .px(px(PAGE_BLEED))
+                            .overflow_y_scroll()
+                            .child(content.w(px(520.0)).py(px(28.0))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::apply_changes;
+
+    // A second copy of the app keeps what the first one turned on.
+    // GIVEN a file where another copy turned "advice only" and plans on since this one read it
+    // WHEN this copy saves a new timeline height
+    // THEN the file has the new height and keeps both switches
+    #[test]
+    fn a_save_writes_only_what_this_copy_changed() {
+        let before = json!({"advises_only": false, "skips_plans": true, "timeline_height": null});
+        let after = json!({"advises_only": false, "skips_plans": true, "timeline_height": 300.0});
+        let mut saved =
+            json!({"advises_only": true, "skips_plans": false, "timeline_height": null});
+
+        apply_changes(&mut saved, &before, &after);
+
+        let kept = json!({"advises_only": true, "skips_plans": false, "timeline_height": 300.0});
+        assert_eq!(saved, kept);
     }
 }

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Video editor</string>
+    <string name="projects">Projects</string>
+    <string name="more">More</string>
+    <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
+    <string name="back_to_projects">Back to projects</string>
+    <string name="no_projects">No projects yet</string>
+    <string name="no_projects_hint">Copy a project folder from your computer to the phone and open it here</string>
+    <string name="open_project">Open project</string>
+    <string name="open_project_hint">A folder from your computer</string>
+    <string name="choose_another_folder">Choose another folder</string>
+    <string name="copying">Copying, %d%%</string>
+    <string name="not_a_project">This is not a project folder. Choose the one with the project.json file.</string>
+    <string name="project_unreadable">The project does not open. It is damaged or made in a newer version.</string>
+    <string name="project_not_copied">The project was not copied. Check that the phone has free space and try again.</string>
+    <string name="no_video_yet">The video will appear here</string>
+    <string name="frame_not_drawn">This moment cannot be shown. A video file is missing or this phone cannot read it.</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="preview">Video of the project</string>
+</resources>

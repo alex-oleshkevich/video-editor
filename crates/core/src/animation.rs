@@ -18,6 +18,8 @@ const SHAKE_REACH: f32 = 15.0;
 /// Radians a second, two that do not repeat together.
 const SHAKE_ACROSS: f32 = 63.0;
 const SHAKE_DOWN: f32 = 87.0;
+/// How long the jolt of one beat takes to die away.
+const JOLT_SECONDS: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +30,7 @@ pub enum Property {
     ScalePercent,
     RotationDegrees,
     OpacityPercent,
+    EffectStrengthPercent,
     VolumePercent,
     Brightness,
     Contrast,
@@ -36,12 +39,22 @@ pub enum Property {
 }
 
 impl Property {
+    pub fn range_for(self, target: crate::Target) -> RangeInclusive<i32> {
+        if matches!(target, crate::Target::ClipId(_))
+            && matches!(self, Self::CenterX | Self::CenterY)
+        {
+            crate::placement::MIN_CLIP_CENTER..=crate::placement::MAX_CLIP_CENTER
+        } else {
+            self.range()
+        }
+    }
+
     pub fn range(self) -> RangeInclusive<i32> {
         match self {
             Self::CenterX | Self::CenterY => 0..=1000,
             Self::ScalePercent => 10..=400,
             Self::RotationDegrees => -360..=360,
-            Self::OpacityPercent => 0..=100,
+            Self::OpacityPercent | Self::EffectStrengthPercent => 0..=100,
             Self::VolumePercent => 0..=200,
             Self::Brightness | Self::Contrast | Self::Saturation | Self::Temperature => -100..=100,
         }
@@ -70,13 +83,59 @@ pub enum CameraKind {
 }
 
 /// A move of the camera over the whole clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub struct Camera {
     pub kind: CameraKind,
     #[schemars(range(min = 0, max = 100))]
     pub strength_percent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub timing: Option<CameraTiming>,
+    /// Frames from the start of the clip on which a shake jolts; none shakes evenly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub shakes: Vec<i64>,
+}
+
+/// The place of a clip in a longer move that a cut left it a part of, in frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraTiming {
+    pub offset: i64,
+    pub length: i64,
+}
+
+impl Camera {
+    pub fn new(kind: CameraKind, strength_percent: u32) -> Self {
+        Self {
+            kind,
+            strength_percent,
+            timing: None,
+            shakes: Vec::new(),
+        }
+    }
+
+    /// Called before a cut shortens a clip that was `duration` long, so the move stays as long.
+    pub(crate) fn keep_timing(&mut self, duration: i64) {
+        self.timing.get_or_insert(CameraTiming {
+            offset: 0,
+            length: duration,
+        });
+    }
+
+    /// Times follow the clip's: stretched with its speed, then moved by what its head loses.
+    pub(crate) fn move_times(&mut self, (numerator, denominator): (i64, i64), cut: i64) {
+        let stretched = |time: i64| time.saturating_mul(numerator) / denominator.max(1);
+        if let Some(timing) = &mut self.timing {
+            timing.offset = stretched(timing.offset).saturating_add(cut);
+            timing.length = stretched(timing.length).max(1);
+        }
+        for shake in &mut self.shakes {
+            *shake = stretched(*shake) - cut;
+        }
+    }
 }
 
 /// Where a picture is at one moment, finer than the whole numbers of the project so that slow
@@ -134,12 +193,15 @@ impl Clip {
             opacity_percent: value(Property::OpacityPercent, placement.opacity_percent as f32),
         };
 
-        let Some(camera) = self.camera else {
+        let Some(camera) = &self.camera else {
             return pose;
         };
         let strength = camera.strength_percent.min(MAX_PERCENT) as f32 / MAX_PERCENT as f32;
-        let through = (at as f32 / (self.duration - 1).max(1) as f32).clamp(0.0, 1.0);
-        let seconds = frame_rate.frames_to_micros(at) as f32 / MICROS_PER_SECOND;
+        let (in_move, length) = camera.timing.map_or((at, self.duration), |timing| {
+            (at.saturating_add(timing.offset), timing.length)
+        });
+        let through = (in_move as f32 / (length - 1).max(1) as f32).clamp(0.0, 1.0);
+        let seconds = |frames| frame_rate.frames_to_micros(frames) as f32 / MICROS_PER_SECOND;
         let zoom = match camera.kind {
             CameraKind::ZoomIn => ZOOM * eased(through),
             CameraKind::ZoomOut => ZOOM * (1.0 - eased(through)),
@@ -148,8 +210,23 @@ impl Clip {
                 PAN_ZOOM
             }
             CameraKind::Shake => {
-                pose.center_x += (seconds * SHAKE_ACROSS).sin() * SHAKE_REACH * strength;
-                pose.center_y += (seconds * SHAKE_DOWN).sin() * SHAKE_REACH * strength;
+                let (across, down) = if camera.shakes.is_empty() {
+                    let seconds = seconds(in_move);
+                    ((seconds * SHAKE_ACROSS).sin(), (seconds * SHAKE_DOWN).sin())
+                } else {
+                    let beat = camera.shakes.iter().filter(|&&beat| beat <= at).max();
+                    beat.map_or((0.0, 0.0), |beat| {
+                        let since = seconds(at - beat);
+                        let left = (1.0 - since / JOLT_SECONDS).max(0.0).powi(2);
+                        // A cosine, so the picture is furthest out on the beat itself.
+                        (
+                            (since * SHAKE_ACROSS).cos() * left,
+                            (since * SHAKE_DOWN).cos() * left,
+                        )
+                    })
+                };
+                pose.center_x += across * SHAKE_REACH * strength;
+                pose.center_y += down * SHAKE_REACH * strength;
                 SHAKE_ZOOM
             }
         };

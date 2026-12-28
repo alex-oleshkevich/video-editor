@@ -7,14 +7,27 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, Message, TOOLS_ARGUMENT, ToolAction, ToolReply,
-    TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, FilePlace, Message, PermissionKind, Refused,
+    TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
 use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 45] = [
+const TOOL_NAMES: [&str; 73] = [
+    "search_library",
+    "add_overlay",
+    "replace_clip_source",
+    "copy_clip_settings",
+    "auto_color",
+    "get_beats",
+    "get_view",
+    "list_videos",
+    "select_video",
+    "get_export_status",
+    "set_markers",
+    "set_track",
+    "duplicate_clips",
     "get_project",
     "view_frames",
     "get_transcript",
@@ -34,14 +47,20 @@ const TOOL_NAMES: [&str; 45] = [
     "trim_clip",
     "move_clip",
     "delete_clips",
+    "detach_audio",
     "set_speed",
     "set_color",
     "match_color",
     "set_effect",
+    "set_look",
+    "add_effect_layer",
+    "set_effect_layer",
+    "delete_effect_layer",
     "set_transition",
     "add_text",
     "set_text",
     "delete_text",
+    "set_progress_bar",
     "set_captions",
     "set_caption",
     "delete_captions",
@@ -58,26 +77,148 @@ const TOOL_NAMES: [&str; 45] = [
     "generate_image",
     "generate_music",
     "generate_sound",
+    "set_format",
+    "even_loudness",
+    "make_captions",
+    "review",
+    "export",
+    "suggest",
+    "suggest_shots",
+    "set_cover",
+    "write_post",
     "propose_plan",
     "undo",
 ];
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if std::env::args()
+        .next()
+        .is_some_and(|program| program.ends_with("/codex-acp"))
+    {
+        if arguments
+            == [
+                "cli",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.remote_plugin=false",
+                "-c",
+                "features.apps=false",
+                "mcp",
+                "list",
+                "--json",
+            ]
+        {
+            println!("{}", json!([{"name":"personal"}]));
+        } else {
+            let config: Value =
+                serde_json::from_str(&std::env::var("CODEX_CONFIG").unwrap()).unwrap();
+            assert_eq!(std::env::var("INITIAL_AGENT_MODE").unwrap(), "read-only");
+            assert_eq!(config["approval_policy"], "on-request");
+            assert_eq!(config["agents"]["enabled"], false);
+            assert_eq!(config["mcp_servers"]["personal"]["enabled"], false);
+            assert_eq!(
+                config["mcp_servers"]["video-editor"]["default_tools_approval_mode"],
+                "approve"
+            );
+            assert_eq!(
+                config["mcp_servers"]["video-editor"]["tool_timeout_sec"],
+                610
+            );
+            assert_eq!(config["features"]["shell_tool"], false);
+            assert_eq!(config["features"]["image_generation"], false);
+            assert_eq!(config["features"]["view_image"], false);
+            let runs_in_forbidden_mode = std::env::args()
+                .next()
+                .is_some_and(|program| program.ends_with("/forbidden/codex-acp"));
+            fake_agent(Some(if runs_in_forbidden_mode {
+                "forbidden"
+            } else {
+                "locked"
+            }));
+        }
+        return;
+    }
     match arguments.first().map(String::as_str) {
         Some(FAKE_AGENT) => fake_agent(arguments.get(1).map(String::as_str)),
         // An error is what a refused bridge ends with.
         Some(TOOLS_ARGUMENT) => drop(run_tools_bridge()),
         _ => {
+            codex_and_custom_commands_require_a_warning();
             a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes();
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
-            println!("2 session tests passed");
+            an_agent_is_made_to_ask_before_its_first_message();
+            a_question_about_an_edit_names_its_files_and_their_change();
+            a_question_names_every_file_and_one_with_too_many_is_refused();
+            a_question_shows_all_that_the_call_would_do();
+            a_question_that_says_nothing_or_too_much_is_refused();
+            an_agent_that_never_asks_waits_for_the_persons_yes();
+            an_agent_that_leaves_its_asking_mode_is_stopped();
+            #[cfg(unix)]
+            codex_starts_with_editor_tools();
+            #[cfg(unix)]
+            codex_that_is_not_read_only_does_not_start();
+            println!("Session tests passed");
         }
     }
 }
 
+// Codex and custom commands require consent.
+// GIVEN the editor's Claude Code and Codex options and two custom commands
+// WHEN the editor decides whether to warn before starting
+// THEN Codex and both custom commands require consent
+fn codex_and_custom_commands_require_a_warning() {
+    let claude = AgentCommand::ClaudeCode {
+        program: "npx".into(),
+        arguments: Vec::new(),
+    };
+    assert!(!claude.needs_start_warning());
+
+    let codex = AgentCommand::Codex {
+        program: "codex-acp".into(),
+    };
+    assert!(codex.needs_start_warning());
+
+    for program in ["codex-acp", "launcher"] {
+        let command = AgentCommand::Outside {
+            program: program.into(),
+            arguments: Vec::new(),
+        };
+        assert!(command.needs_start_warning());
+    }
+}
+
+// GIVEN Codex lists a personal MCP server
+// WHEN the editor starts the agent
+// THEN it disables the personal server and local command and image tools
+// AND attaches exactly one editor MCP server.
+#[cfg(unix)]
+fn codex_starts_with_editor_tools() {
+    let folder = std::env::temp_dir().join(format!("editor-codex-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let codex = folder.join("codex-acp");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &codex).unwrap();
+    let command = AgentCommand::Codex {
+        program: codex.to_string_lossy().into_owned(),
+    };
+    let (agent, events) = Agent::start(
+        command,
+        std::env::temp_dir(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    agent.send(message("Check the session"));
+    let reply = next_text(&events);
+    drop(agent);
+    std::fs::remove_file(codex).unwrap();
+    std::fs::remove_dir(folder).unwrap();
+    assert_eq!(reply, "Locked.");
+}
+
 fn start(program: PathBuf, arguments: &[&str]) -> (Agent, Receiver<AgentEvent>) {
-    let command = AgentCommand {
+    let command = AgentCommand::Outside {
         program: program.to_string_lossy().into_owned(),
         arguments: arguments.iter().map(|&text| text.to_owned()).collect(),
     };
@@ -95,8 +236,14 @@ fn message(text: &str) -> Message {
     }
 }
 
+/// The next event that says something: the start of a call only breaks the text in two.
 fn next(events: &Receiver<AgentEvent>) -> AgentEvent {
-    events.recv_timeout(EVENT_TIMEOUT).expect("no event")
+    loop {
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("no event");
+        if !matches!(event, AgentEvent::ToolStarted) {
+            return event;
+        }
+    }
 }
 
 fn next_text(events: &Receiver<AgentEvent>) -> String {
@@ -110,8 +257,9 @@ fn next_text(events: &Receiver<AgentEvent>) -> String {
 // GIVEN an agent that streams text, asks for a permission and calls tools
 // WHEN the person sends a message and the app refuses the permission
 // THEN the agent gets "reject once"
-// AND it finds the 20 tools, and only a bridge with the right token gets an answer
+// AND it finds the editor tools, and only a bridge with the right token gets an answer
 // AND get_project reaches the app, 9 frames are refused without reaching it
+// AND wrong finishing-tool arguments are refused before reaching the app
 // AND cancel ends the next turn as cancelled
 // AND an exit in the middle of a turn ends with "crashed"
 fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
@@ -123,7 +271,7 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
     let AgentEvent::Permission(request) = next(&events) else {
         panic!("expected a permission request");
     };
-    assert_eq!(request.title, "Run a command");
+    assert_eq!(request.title, ["Run a command"]);
     request.reply.send(false).unwrap();
     assert_eq!(next_text(&events), "rejected-once");
 
@@ -142,6 +290,28 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
     assert_eq!(report["answer"][0]["text"], "the project");
     assert_eq!(report["answer"][1]["data"], "TWFueSBoYW5kcw==");
     assert_eq!(report["nine_frames_refused"], true);
+    assert!(
+        report["invalid_media_id"]
+            .as_str()
+            .unwrap()
+            .contains("Pass media_ids[0] as a string")
+    );
+    for (name, reason) in [
+        ("set_format", "unknown variant"),
+        ("make_captions", "give from 1 to 100 media ids"),
+        ("review", "unknown field `video_id`"),
+        ("export", "choose each platform once"),
+        ("suggest", "give at most three suggestions"),
+        ("set_cover", "invalid type: string"),
+        ("write_post", "missing field `hashtags`"),
+        ("set_track", "unknown field `is_locked`"),
+    ] {
+        let refused = &report["finish_refusals"][name];
+        assert!(
+            refused.as_str().is_some_and(|text| text.contains(reason)),
+            "{name}: {refused}"
+        );
+    }
     assert_eq!(report["wrong_token_answer"], "");
     assert_eq!(report["options"]["tools"], json!([]));
     assert_eq!(report["options"]["settingSources"], json!([]));
@@ -176,6 +346,48 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
     assert_eq!(stopped, AgentFailure::Crashed);
 }
 
+// No agent gets to answer in place of the person.
+// GIVEN a Claude Code that accepts the asking mode, one that refuses it, and an agent in "auto"
+// WHEN a message is sent to each
+// THEN the first was put in "default" mode, with bypass off, before the message
+// AND the second stops without answering
+// AND the third was put in the asking mode it offers
+// AND one that offers it only as a config option was put in it too
+fn an_agent_is_made_to_ask_before_its_first_message() {
+    let claude = |mode: &str| {
+        let command = AgentCommand::ClaudeCode {
+            program: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            arguments: vec![FAKE_AGENT.to_owned(), mode.to_owned()],
+        };
+        let this_program = std::env::current_exe().unwrap();
+        let (agent, events) = Agent::start(command, std::env::temp_dir(), this_program).unwrap();
+        agent.send(message("cut the pauses"));
+        (agent, events)
+    };
+
+    let (_agent, events) = claude("claude");
+    assert_eq!(next_text(&events), "\"default\" false");
+
+    let (_agent, events) = claude("mode-refused");
+    assert!(matches!(
+        next(&events),
+        AgentEvent::Stopped(AgentFailure::Crashed)
+    ));
+
+    for mode in ["goose", "config-mode"] {
+        let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, mode]);
+        agent.send(message("cut the pauses"));
+        // An agent with config options also says which models it has.
+        if mode == "config-mode" {
+            assert!(matches!(next(&events), AgentEvent::Models(_)));
+        }
+        assert_eq!(next_text(&events), "\"approve\"");
+    }
+}
+
 // The app can tell the person what to do when the agent cannot run.
 // GIVEN a program that is not installed, and an agent that is not signed in
 // WHEN each is started
@@ -196,6 +408,303 @@ fn a_missing_program_and_a_signed_out_agent_say_why_they_stopped() {
     ));
 }
 
+// The person sees what an edit would change and where.
+// GIVEN an agent that announces an edit of a note, the project file and a file outside the project
+// AND the outside change is 1000 lines with a direction character in one of them
+// WHEN it asks for permission
+// THEN the question names the project file and the outside file first, each marked
+// AND the note has its path inside the project and its old and new line
+// AND the long change is whole and holds no direction character
+fn a_question_about_an_edit_names_its_files_and_their_change() {
+    let project = std::env::temp_dir().join(format!("editor-asked-{}", std::process::id()));
+    std::fs::create_dir(&project).unwrap();
+    let project_text = project.to_string_lossy().into_owned();
+    let (agent, events) = start(
+        std::env::current_exe().unwrap(),
+        &[FAKE_AGENT, "edits", &project_text],
+    );
+    agent.work_on(project.clone());
+
+    agent.send(message("change the files"));
+    let AgentEvent::Permission(question) = next(&events) else {
+        panic!("expected a permission request");
+    };
+    let project_folder_name = project.file_name().unwrap().to_owned();
+    std::fs::remove_dir(&project).unwrap();
+
+    let places: Vec<FilePlace> = question.files.iter().map(|file| file.place).collect();
+    assert_eq!(
+        places,
+        [
+            FilePlace::ProjectFile,
+            FilePlace::Outside,
+            FilePlace::Inside
+        ]
+    );
+    let [project_file, outside, note] = &question.files[..] else {
+        panic!("expected three files");
+    };
+    assert_eq!(project_file.path, "project.json");
+    assert!(outside.path.ends_with("outside.txt"));
+    assert!(!outside.path.contains(project_folder_name.to_str().unwrap()));
+    assert_eq!(note.path, "notes.txt");
+    assert_eq!(note.change, ["  alpha", "- bravo", "+ delta"]);
+    assert_eq!(outside.change.len(), 1000);
+    assert_eq!(outside.change[0], "+ li\u{FFFD}ne0");
+}
+
+// A file the person cannot see is never allowed.
+// GIVEN an agent that asks about 500 files, and one that asks about 501
+// WHEN each asks for permission
+// THEN the first question names all 500: 50 with their place and change, 450 by name
+// AND the second is rejected by the app itself
+fn a_question_names_every_file_and_one_with_too_many_is_refused() {
+    let program = std::env::current_exe().unwrap();
+
+    let (agent, events) = start(program.clone(), &[FAKE_AGENT, "many", "500"]);
+    agent.send(message("change the files"));
+    let AgentEvent::Permission(question) = next(&events) else {
+        panic!("expected a permission request");
+    };
+    assert_eq!(question.files.len(), 50);
+    assert_eq!(question.other_files.len(), 450);
+    drop(agent);
+
+    let (agent, events) = start(program, &[FAKE_AGENT, "many", "501"]);
+    agent.send(message("change the files"));
+    assert!(matches!(
+        next(&events),
+        AgentEvent::Refused(Refused::TooManyFiles)
+    ));
+    assert_eq!(next_text(&events), "no");
+}
+
+// The person sees all that the agent would do, also what it only announced.
+// GIVEN an agent that announces a command with its arguments, network access and a two line note
+// WHEN it asks for permission and names only the kind, "delete"
+// THEN the question is about deleting and holds the whole command and the other input
+// AND the address, the network access and the path out of the project are set apart
+// AND the lines of the note stay apart
+fn a_question_shows_all_that_the_call_would_do() {
+    let announced = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call",
+        "title": "Tidy up",
+        "rawInput": {
+            "command": "rm",
+            "args": ["-rf", "/home/my videos"],
+            "network": true,
+            "destination": "https://example.com/upload",
+            "from": "/etc/passwd",
+            "reason": "space",
+            "options": { "writes": ["/var/lib"] },
+            "page": format!("{}see https://example.com/more\nthe end...", "filler\n".repeat(20)),
+            "words": "wait... and see",
+        },
+        "content": [{ "type": "content", "content": { "type": "text", "text": "one\ntwo" } }],
+    });
+    let asked = json!({ "toolCallId": "call", "kind": "delete" });
+    let (agent, events) = start(
+        std::env::current_exe().unwrap(),
+        &[
+            FAKE_AGENT,
+            "raw",
+            &announced.to_string(),
+            &asked.to_string(),
+        ],
+    );
+    agent.send(message("tidy up"));
+
+    let AgentEvent::Permission(question) = next(&events) else {
+        panic!("expected a permission request");
+    };
+
+    assert_eq!(question.kind, PermissionKind::Delete);
+    assert_eq!(question.title, ["Tidy up"]);
+    assert_eq!(question.command, ["rm -rf \"/home/my videos\""]);
+    // A long input shows above the fold only what reaches out, and all of it below.
+    assert!(!question.reach.contains(&"filler".to_owned()));
+    assert!(question.details.contains(&"the end...".to_owned()));
+    for shown in ["one", "two", "reason: space", "words: wait... and see"] {
+        assert!(question.details.iter().any(|line| line == shown), "{shown}");
+    }
+    // Also a path deep inside a value.
+    for shown in [
+        "destination: https://example.com/upload",
+        "from: /etc/passwd",
+        "network: true",
+        "see https://example.com/more",
+        "/var/lib",
+    ] {
+        assert!(
+            question.reach.iter().any(|line| line.contains(shown)),
+            "{shown}"
+        );
+    }
+}
+
+// Nothing is allowed that the person cannot read.
+// GIVEN a question that says only its kind, and one with a command of 5000 lines
+// WHEN each is asked
+// THEN the app rejects it itself and says why
+fn a_question_that_says_nothing_or_too_much_is_refused() {
+    let nothing = json!({ "toolCallId": "call", "kind": "execute" });
+    let long = json!({ "toolCallId": "call", "rawInput": { "command": "a\n".repeat(5000) } });
+
+    for (asked, why) in [(nothing, Refused::Nothing), (long, Refused::TooLong)] {
+        let (agent, events) = start(
+            std::env::current_exe().unwrap(),
+            &[FAKE_AGENT, "raw", "", &asked.to_string()],
+        );
+        agent.send(message("do it"));
+
+        let AgentEvent::Refused(refused) = next(&events) else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(refused, why);
+        assert_eq!(next_text(&events), "no");
+    }
+}
+
+// An agent with no asking mode gets no message without the person's yes.
+// GIVEN an agent that offers no modes
+// WHEN a message is sent, refused, sent again and allowed
+// THEN the refused one ends as cancelled and never reaches the agent
+// AND the allowed one does
+fn an_agent_that_never_asks_waits_for_the_persons_yes() {
+    let (agent, events) = start(
+        std::env::current_exe().unwrap(),
+        &[FAKE_AGENT, "never-asks"],
+    );
+    let answer = |is_allowed| {
+        agent.send(message("cut the pauses"));
+        let AgentEvent::Permission(question) = next(&events) else {
+            panic!("expected the question of the app");
+        };
+        assert_eq!(question.kind, PermissionKind::StartWithoutAsking);
+        question.reply.send(is_allowed).unwrap();
+    };
+
+    answer(false);
+    assert!(matches!(
+        next(&events),
+        AgentEvent::TurnEnded(TurnEnd::Cancelled)
+    ));
+    answer(true);
+    assert_eq!(next_text(&events), "Done.");
+}
+
+// GIVEN an agent that switches itself to a mode that does not ask
+// WHEN it does so in the middle of a turn
+// THEN the session stops
+fn an_agent_that_leaves_its_asking_mode_is_stopped() {
+    let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, "leaves"]);
+    agent.send(message("cut the pauses"));
+
+    assert!(matches!(
+        next(&events),
+        AgentEvent::Stopped(AgentFailure::NotAsking)
+    ));
+}
+
+// GIVEN a Codex that took another mode than "read-only"
+// WHEN the editor starts it
+// THEN it stops before it gets a message
+#[cfg(unix)]
+fn codex_that_is_not_read_only_does_not_start() {
+    let parent = std::env::temp_dir().join(format!("editor-forbidden-{}", std::process::id()));
+    let folder = parent.join("forbidden");
+    std::fs::create_dir_all(&folder).unwrap();
+    let codex = folder.join("codex-acp");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &codex).unwrap();
+    let command = AgentCommand::Codex {
+        program: codex.to_string_lossy().into_owned(),
+    };
+    let (agent, events) =
+        Agent::start(command, folder.clone(), std::env::current_exe().unwrap()).unwrap();
+    agent.send(message("Check the session"));
+
+    let event = next(&events);
+    drop(agent);
+    std::fs::remove_dir_all(parent).unwrap();
+
+    assert!(matches!(
+        event,
+        AgentEvent::Stopped(AgentFailure::NotAsking)
+    ));
+}
+
+fn ask_raw(announced: &str, asked: &str, input: &mut Input) {
+    if !announced.is_empty() {
+        notify(serde_json::from_str(announced).unwrap());
+    }
+    let call: Value = serde_json::from_str(asked).unwrap();
+    let params = json!({
+        "sessionId": "session",
+        "toolCall": call,
+        "options": [{ "optionId": "no", "name": "no", "kind": "reject_once" }],
+    });
+    write(
+        &mut std::io::stdout(),
+        json!({ "id": "permission", "method": "session/request_permission", "params": params }),
+    );
+    let answer = read(input);
+    say(answer["result"]["outcome"]["optionId"].as_str().unwrap());
+}
+
+fn ask_about_many(count: usize, input: &mut Input) {
+    let locations: Vec<Value> = (0..count)
+        .map(|file| json!({ "path": format!("/videos/{file}.txt") }))
+        .collect();
+    let params = json!({
+        "sessionId": "session",
+        "toolCall": { "toolCallId": "many", "kind": "edit", "locations": locations },
+        "options": [{ "optionId": "no", "name": "no", "kind": "reject_once" }],
+    });
+    write(
+        &mut std::io::stdout(),
+        json!({ "id": "permission", "method": "session/request_permission", "params": params }),
+    );
+    let answer = read(input);
+    say(answer["result"]["outcome"]["optionId"].as_str().unwrap());
+}
+
+fn ask_about_edits(project: &str) {
+    let diff = |path: &str, old: &str, new: &str| json!({ "type": "diff", "path": path, "oldText": old, "newText": new });
+    let long: String = (0..1000)
+        .map(|line| format!("li\u{202e}ne{line}\n"))
+        .collect();
+    // `..` leads out of the project folder, as written.
+    let outside = format!("{project}/../outside.txt");
+    let note = format!("{project}/notes.txt");
+    let project_file = format!("{project}/project.json");
+    notify(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "edit",
+        "title": "Editing files",
+        "kind": "edit",
+        "content": [
+            diff(&note, "alpha\nbravo\n", "alpha\ndelta\n"),
+            diff(&project_file, "a", "b"),
+            diff(&outside, "", &long),
+        ],
+    }));
+    let params = json!({
+        "sessionId": "session",
+        "toolCall": {
+            "toolCallId": "edit",
+            "title": "Edit files",
+            "kind": "edit",
+            "locations": [{ "path": note }, { "path": project_file }, { "path": outside }],
+        },
+        "options": [{ "optionId": "no", "name": "no", "kind": "reject_once" }],
+    });
+    write(
+        &mut std::io::stdout(),
+        json!({ "id": "permission", "method": "session/request_permission", "params": params }),
+    );
+}
+
 type Input = Lines<BufReader<Box<dyn std::io::Read>>>;
 
 fn read(input: &mut Input) -> Value {
@@ -209,6 +718,17 @@ fn write(output: &mut impl Write, mut message: Value) {
     message["jsonrpc"] = json!("2.0");
     writeln!(output, "{message}").unwrap();
     output.flush().unwrap();
+}
+
+fn mode_option(current: &str) -> Value {
+    json!([{
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": current,
+        "options": [{ "value": "auto", "name": "Auto" }, { "value": "approve", "name": "Approve" }],
+    }])
 }
 
 fn say(text: &str) {
@@ -233,6 +753,7 @@ fn fake_agent(mode: Option<&str>) {
     let mut output = std::io::stdout();
     let mut client = Value::Null;
     let mut session = Value::Null;
+    let mut asking_mode = Value::Null;
 
     loop {
         let request = read(&mut input);
@@ -253,10 +774,100 @@ fn fake_agent(mode: Option<&str>) {
             }
             Some("session/new") => {
                 session = params.clone();
-                let result = json!({ "sessionId": "session" });
+                let mut result = json!({ "sessionId": "session" });
+                let (current, offered): (&str, &[&str]) = match mode {
+                    Some("goose") => ("auto", &["auto", "approve"]),
+                    Some("never-asks" | "config-mode") => ("", &[]),
+                    Some("locked") => ("read-only", &["read-only", "agent"]),
+                    // What codex-acp falls back to when "read-only" is forbidden.
+                    Some("forbidden") => ("agent", &["agent"]),
+                    _ => ("default", &["default", "bypass"]),
+                };
+                if !offered.is_empty() {
+                    let modes: Vec<Value> = offered
+                        .iter()
+                        .map(|&id| json!({ "id": id, "name": id }))
+                        .collect();
+                    result["modes"] = json!({ "currentModeId": current, "availableModes": modes });
+                }
+                if mode == Some("config-mode") {
+                    result["configOptions"] = mode_option("auto");
+                }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
+            Some("session/set_config_option") => {
+                asking_mode = params["value"].clone();
+                let result = json!({ "configOptions": mode_option("approve") });
+                write(&mut output, json!({ "id": id, "result": result }));
+            }
+            Some("session/set_mode") => {
+                asking_mode = params["modeId"].clone();
+                let reply = if mode == Some("mode-refused") {
+                    json!({ "id": id, "error": { "code": -32602, "message": "Unknown mode" } })
+                } else {
+                    json!({ "id": id, "result": {} })
+                };
+                write(&mut output, reply);
+            }
             Some("session/prompt") => {
+                if mode == Some("raw") {
+                    let [announced, asked] = [3, 4].map(|at| std::env::args().nth(at).unwrap());
+                    ask_raw(&announced, &asked, &mut input);
+                    continue;
+                }
+                if mode == Some("never-asks") {
+                    say("Done.");
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("leaves") {
+                    notify(json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "bypass",
+                    }));
+                    continue;
+                }
+                if mode == Some("goose") || mode == Some("config-mode") {
+                    say(&asking_mode.to_string());
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("claude") {
+                    let options = &session["_meta"]["claudeCode"]["options"];
+                    say(&format!(
+                        "{asking_mode} {}",
+                        options["allowDangerouslySkipPermissions"]
+                    ));
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("locked") {
+                    assert_eq!(session["mcpServers"].as_array().unwrap().len(), 1);
+                    say("Locked.");
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("many") {
+                    let count = std::env::args().nth(3).unwrap().parse().unwrap();
+                    ask_about_many(count, &mut input);
+                    continue;
+                }
+                if mode == Some("edits") {
+                    ask_about_edits(&std::env::args().nth(3).unwrap());
+                    continue;
+                }
                 let stop_reason = match params["prompt"][1]["text"].as_str().unwrap() {
                     "wait" => {
                         say("Waiting.");
@@ -320,6 +931,42 @@ fn work(input: &mut Input, client: &Value, session: &Value) {
         "tools/call",
         json!({ "name": "view_frames", "arguments": nine_frames }),
     );
+    let finish_refusals: serde_json::Map<String, Value> = [
+        ("set_format", json!({"format": "3:2"})),
+        (
+            "make_captions",
+            json!({"media_ids": vec!["00000000000000000000000000"; 101]}),
+        ),
+        ("review", json!({"video_id": "extra"})),
+        ("export", json!({"platforms": ["reels", "reels"]})),
+        (
+            "suggest",
+            json!({"suggestions": vec![json!({"text": "Next", "reason": "Faster"}); 10]}),
+        ),
+        ("set_cover", json!({"at_ms": "later"})),
+        ("write_post", json!({"text": "A post"})),
+        (
+            "set_track",
+            json!({"kind": "main", "index": 0, "is_locked": false}),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, arguments)| {
+        let result = tools.request("tools/call", json!({"name": name, "arguments": arguments}));
+        let reason = if result["isError"] == true {
+            result["content"][0]["text"].clone()
+        } else {
+            Value::Null
+        };
+        (name.to_owned(), reason)
+    })
+    .collect();
+    let invalid_media_id = tools.request(
+        "tools/call",
+        json!({
+            "name": "make_captions", "arguments": {"media_ids": [null]}
+        }),
+    );
 
     // As long as the real token, so that only the comparison can refuse it.
     let mut intruder = bridge(server, Some("0".repeat(52)));
@@ -331,6 +978,8 @@ fn work(input: &mut Input, client: &Value, session: &Value) {
         "tools": names,
         "answer": answer["content"],
         "nine_frames_refused": refused["isError"],
+        "invalid_media_id": invalid_media_id["content"][0]["text"],
+        "finish_refusals": finish_refusals,
         "wrong_token_answer": intruder_answer.join(""),
         "options": session["_meta"]["claudeCode"]["options"],
         "client": client,

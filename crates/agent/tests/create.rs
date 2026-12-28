@@ -18,6 +18,7 @@ fn project_with_a_video() -> (Project, MediaId) {
         height: 1920,
         has_audio: true,
         is_hdr: false,
+        is_generated: false,
     });
 
     (project, media_id)

@@ -16,7 +16,7 @@ use super::panel::{labelled_slider, panel_shell, sample_tile, slide};
 use crate::color_match;
 use crate::files::render_image;
 use crate::language::{Label, tr};
-use crate::parts::{Slider, icon, plain_button, primary_button, quiet_button, wide_button};
+use crate::parts::{Slider, icon, plain_button, quiet_button, revealed, wide_button};
 use crate::session::{Panel, Session};
 use crate::theme;
 
@@ -108,6 +108,8 @@ pub(super) fn signed(value: i32) -> String {
 }
 
 pub struct ColorPanel {
+    scroll: gpui::ScrollHandle,
+    filters_scroll: gpui::ScrollHandle,
     session: Entity<Session>,
     samples: Vec<Option<Arc<RenderImage>>>,
     subject: Option<ClipPicture>,
@@ -125,6 +127,8 @@ impl ColorPanel {
         let playback = session.read(cx).playback.clone();
 
         Self {
+            scroll: gpui::ScrollHandle::new(),
+            filters_scroll: gpui::ScrollHandle::new(),
             _changed: [
                 cx.observe_in(&session, window, |panel, _, window, cx| {
                     panel.take_picked_clip(window, cx);
@@ -299,8 +303,8 @@ impl ColorPanel {
                     Err(error) => {
                         tracing::warn!(error = format!("{error:#}"), "no color from the picture");
                         panel.note = Some(Label(
-                            "Could not read the picture of the clip",
-                            "Не удалось прочитать кадр клипа",
+                            "Could not read the frame. Try another clip.",
+                            "Кадр не прочитан. Попробуйте другой клип.",
                         ));
                     }
                 }
@@ -319,7 +323,7 @@ impl ColorPanel {
         if self.matching.is_some() {
             let text = tr(
                 "Pick a clip: click or Enter · Esc",
-                "Клип: щелчок или Enter · Esc",
+                "Выберите клип: щелчок или Enter · Esc",
             );
 
             return plain_button("color-picking", text)
@@ -348,8 +352,11 @@ impl ColorPanel {
                 .into_any_element();
         }
 
-        let auto = primary_button("color-auto", tr("Auto", "Авто"))
+        let auto_name = tr("Auto", "Авто");
+        let auto = wide_button("color-auto", auto_name)
             .w(px(88.0))
+            .h(px(BUTTON_HEIGHT))
+            .child(auto_name)
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.measure(
                     move |folder, project, video_id| {
@@ -391,7 +398,7 @@ impl ColorPanel {
             });
             let sample = self.samples.get(index).cloned().flatten();
 
-            sample_tile(name.text(), sample, is_current, TILE_WIDTH, TILE_HEIGHT)
+            let tile = sample_tile(name.text(), sample, is_current, TILE_WIDTH, TILE_HEIGHT)
                 .items_center()
                 .on_click(cx.listener(move |panel, _, window, cx| {
                     let operation = Operation::SetClipFilter {
@@ -400,7 +407,8 @@ impl ColorPanel {
                         filter,
                     };
                     panel.apply(operation, window, cx);
-                }))
+                }));
+            revealed(("reveal-filter", index), &self.filters_scroll, tile)
         });
 
         div()
@@ -408,6 +416,7 @@ impl ColorPanel {
             .flex()
             .gap(px(8.0))
             .overflow_x_scroll()
+            .track_scroll(&self.filters_scroll)
             .children(tiles)
             .into_any_element()
     }
@@ -492,11 +501,24 @@ impl ColorPanel {
         }
 
         section
-            .children(FINE.map(|value| self.value(clip, value)))
-            .child(self.everywhere(clip, cx))
+            .children((0_usize..).zip(FINE).map(|(index, value)| {
+                revealed(
+                    ("reveal-fine", index),
+                    &self.scroll,
+                    self.value(clip, value),
+                )
+            }))
+            .child(revealed(
+                "reveal-everywhere",
+                &self.scroll,
+                self.everywhere(clip, cx),
+            ))
             .when(
                 clip.color != ColorAdjustment::default() || clip.filter.is_some(),
-                |section| section.child(self.reset(clip.clip_id, cx)),
+                |section| {
+                    let reset = self.reset(clip.clip_id, cx);
+                    section.child(revealed("reveal-color-reset", &self.scroll, reset))
+                },
             )
     }
 
@@ -606,6 +628,6 @@ impl Render for ColorPanel {
                 .into_any_element(),
         };
 
-        panel_shell(tr("Color", "Цвет"), &self.session, content)
+        panel_shell(tr("Color", "Цвет"), &self.session, &self.scroll, content)
     }
 }

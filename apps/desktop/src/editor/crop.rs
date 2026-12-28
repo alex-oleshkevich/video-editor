@@ -1,20 +1,19 @@
 use std::sync::Arc;
 
 use editor_core::{
-    Clip, ClipId, Crop, Framing, Handle, Operation, Percent, Placement, Project, Target, VideoId,
-    drag_crop, framed, moved_crop, shaped_crop,
+    Clip, ClipId, Crop, Framing, Handle, Operation, Placement, Project, Target, VideoId, drag_crop,
+    framed, moved_crop, shaped_crop,
 };
 use editor_engine::clip_corners;
 use gpui::{
     App, Bounds, Context, DispatchPhase, Div, Entity, EntityId, FocusHandle, FontWeight, Global,
     HitboxBehavior, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, Size,
-    Stateful, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px,
-    size,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px, size,
 };
 
 use crate::language::tr;
-use crate::parts::{SlidePhase, Slider, button, icon, plain_button, primary_button};
+use crate::parts::{SlidePhase, Slider, icon, plain_button, primary_button};
 use crate::session::{RightTab, Session};
 use crate::theme;
 
@@ -69,8 +68,6 @@ struct Cropping {
     fills: bool,
     ratio: Ratio,
     project: Arc<Project>,
-    /// Where the preview draws while the mode is open.
-    area: Size<Pixels>,
     drag: Option<Drag>,
 }
 
@@ -115,21 +112,9 @@ fn filled(session: &Session, placement: Placement) -> Option<Placement> {
 }
 
 /// The clip as the crop screen shows it: the whole picture, still, in the middle of the area.
-fn shown_whole(
-    clip: &Clip,
-    draft: Placement,
-    (source_width, source_height): (u32, u32),
-    area: Size<Pixels>,
-) -> Clip {
-    let (width, height) = (f32::from(area.width), f32::from(area.height));
-    let (source_width, source_height) = (source_width.max(1) as f32, source_height.max(1) as f32);
-    let (sin, cos) = (draft.rotation_degrees as f32).to_radians().sin_cos();
-    let (sin, cos) = (sin.abs(), cos.abs());
-    let whole = (width / (source_width * cos + source_height * sin))
-        .min(height / (source_width * sin + source_height * cos));
-    let covering = (width / source_width).max(height / source_height);
+fn shown_whole(clip: &Clip, draft: Placement) -> Clip {
     let placement = Placement {
-        scale_percent: Some((whole / covering * 100.0) as Percent),
+        is_fitted: true,
         rotation_degrees: draft.rotation_degrees,
         is_mirrored: draft.is_mirrored,
         ..Placement::default()
@@ -160,11 +145,8 @@ fn preview_copy(project: &Project, video_id: VideoId, cropping: &Cropping) -> Pr
     video.captions.clear();
     for clip in &mut video.clips {
         clip.transition = None;
-        if clip.clip_id == cropping.clip_id
-            && let Some(media) = project.media(clip.media_id)
-        {
-            let source = (media.width, media.height);
-            *clip = shown_whole(clip, cropping.draft, source, cropping.area);
+        if clip.clip_id == cropping.clip_id {
+            *clip = shown_whole(clip, cropping.draft);
         }
     }
 
@@ -189,17 +171,6 @@ fn set_mode(
         playback.set_project(project, video_id, window, cx);
     });
     session.update(cx, |_, cx| cx.notify());
-}
-
-/// The preview tells where it draws, which the size of the picture there depends on.
-pub fn fit_into(session: &Entity<Session>, area: Size<Pixels>, window: &mut Window, cx: &mut App) {
-    let Some(mut cropping) = current(session.read(cx), cx).cloned() else {
-        return;
-    };
-    if cropping.area != area {
-        cropping.area = area;
-        set_mode(Some(cropping), session, window, cx);
-    }
 }
 
 pub fn start(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
@@ -235,15 +206,12 @@ pub fn start(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
         }
     });
     session.update(cx, |session, _| session.tab = RightTab::Properties);
-    let video = session.read(cx).video();
-    let area = size(px(video.width as f32), px(video.height as f32));
     let cropping = Cropping {
         clip_id,
         draft,
         fills,
         ratio: Ratio::Free,
         project: session.read(cx).project().clone(),
-        area,
         drag: None,
     };
     set_mode(Some(cropping), session, window, cx);
@@ -357,7 +325,7 @@ impl Boxes {
         let frames_in = (session.playback.read(cx).frame() - placed.start)
             .clamp(0, (placed.clip.duration - 1).max(0));
         let source = (media.width, media.height);
-        let clip = shown_whole(placed.clip, cropping.draft, source, area.size);
+        let clip = shown_whole(placed.clip, cropping.draft);
         let placement = clip.placement.unwrap_or_default();
         let corners = |crop| {
             clip_corners(
@@ -661,7 +629,7 @@ impl CropPanel {
         icon_name: Option<&str>,
         label: &'static str,
     ) -> Stateful<Div> {
-        button(id, label)
+        plain_button(id, label)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .flex_1()
             .h(px(36.0))

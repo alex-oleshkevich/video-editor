@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use editor_core::{OpenedProject, StorageError};
+use editor_core::{OpenedProject, Platform, StorageError};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, prelude::*, px,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, prelude::*,
+    px,
 };
 use gpui_component::FocusTrapElement;
 
@@ -36,11 +37,12 @@ struct CloseQuestion {
     keep: FocusHandle,
     dialog: FocusHandle,
     previous: Option<FocusHandle>,
+    _export_end: Option<Subscription>,
 }
 
 #[derive(Clone)]
 enum CloseReason {
-    Exporting(Entity<Session>),
+    Exporting(Entity<Session>, bool),
     NotSaved(Option<Entity<Session>>),
 }
 
@@ -96,13 +98,16 @@ impl Workspace {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = match &self.screen {
             Screen::Editor(editor) | Screen::Settings(_, Some(editor)) => {
+                if !editor.update(cx, |editor, cx| editor.save_export_post(window, cx)) {
+                    return;
+                }
                 Some(editor.read(cx).session().clone())
             }
             _ => None,
         };
         match session {
             Some(session) if session.read(cx).is_exporting() => {
-                self.ask_before_close(CloseReason::Exporting(session), window, cx);
+                self.ask_before_close(CloseReason::Exporting(session, false), window, cx);
             }
             session => self.save_and_close(session, window, cx),
         }
@@ -120,7 +125,21 @@ impl Workspace {
         let keep = cx.focus_handle().tab_stop(true);
         let previous = window.focused(cx);
         window.focus(&keep, cx);
+        // Once the export is over there is nothing left to lose, so the question goes away.
+        let export_end = match &reason {
+            CloseReason::Exporting(session, _) => {
+                Some(
+                    cx.observe_in(session, window, |workspace, session, window, cx| {
+                        if !session.read(cx).is_exporting() {
+                            workspace.stay_open(window, cx);
+                        }
+                    }),
+                )
+            }
+            CloseReason::NotSaved(_) => None,
+        };
         self.close_question = Some(CloseQuestion {
+            _export_end: export_end,
             reason,
             keep,
             dialog: cx.focus_handle(),
@@ -141,7 +160,13 @@ impl Workspace {
     /// The person's choice to close although something is lost by it.
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.close_question.take().map(|question| question.reason) {
-            Some(CloseReason::Exporting(session)) => self.save_and_close(Some(session), window, cx),
+            Some(CloseReason::Exporting(session, true)) => {
+                self.closing = Some(session.update(cx, |session, cx| session.close(cx)));
+                self.open_projects(window, cx);
+            }
+            Some(CloseReason::Exporting(session, false)) => {
+                self.save_and_close(Some(session), window, cx);
+            }
             Some(CloseReason::NotSaved(_)) => window.remove_window(),
             None => {}
         }
@@ -163,14 +188,36 @@ impl Workspace {
 
     fn close_question(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let question = self.close_question.as_ref()?;
-        let is_exporting = matches!(question.reason, CloseReason::Exporting(_));
-        let (lose, keep) = if is_exporting {
+        let is_exporting = matches!(question.reason, CloseReason::Exporting(..));
+        let is_returning = matches!(question.reason, CloseReason::Exporting(_, true));
+        let (title, message, lose, keep) = if is_exporting {
             (
-                tr("Cancel export and close", "Отменить экспорт и закрыть"),
+                tr("A video is being exported", "Видео ещё экспортируется"),
+                if is_returning {
+                    tr(
+                        "Going back to projects cancels the export",
+                        "Если вернуться к проектам, экспорт отменится",
+                    )
+                } else {
+                    tr(
+                        "Closing the window cancels the export",
+                        "Если закрыть окно, экспорт отменится",
+                    )
+                },
+                if is_returning {
+                    tr("Cancel export and go back", "Отменить экспорт и вернуться")
+                } else {
+                    tr("Cancel export and close", "Отменить экспорт и закрыть")
+                },
                 tr("Keep exporting", "Продолжить экспорт"),
             )
         } else {
             (
+                tr("Changes could not be saved", "Не удалось сохранить правки"),
+                tr(
+                    "Closing now loses unsaved changes. Check the disk before retrying",
+                    "Если закрыть окно сейчас, несохранённые правки пропадут. Проверьте диск перед повтором",
+                ),
                 tr("Close without saving", "Закрыть без сохранения"),
                 tr("Retry", "Повторить"),
             )
@@ -198,12 +245,9 @@ impl Workspace {
                 div()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("A video is being exported", "Видео ещё экспортируется")),
+                    .child(title),
             )
-            .child(div().text_color(theme::muted()).child(tr(
-                "Closing the window cancels the export",
-                "Если закрыть окно, экспорт отменится",
-            )))
+            .child(div().text_color(theme::muted()).child(message))
             .child(
                 div()
                     .mt(px(12.0))
@@ -314,10 +358,21 @@ impl Workspace {
                 open_error(&error).to_owned()
             })
         };
-        self.start(load, paths, window, cx);
+        self.start(load, paths, String::new(), window, cx);
     }
 
     pub fn create(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_video(paths, None, String::new(), window, cx);
+    }
+
+    pub fn create_video(
+        &mut self,
+        paths: Vec<PathBuf>,
+        format: Option<((u32, u32), Option<Platform>)>,
+        idea: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let offered = paths.clone();
         let load = move || {
             let first = offered.iter().find(|path| files::is_importable(path));
@@ -335,7 +390,7 @@ impl Workspace {
                     name.to_string_lossy().into_owned()
                 });
 
-            files::create_project(&files::projects_folder(), &name)
+            files::create_project(&files::projects_folder(), &name, format)
                 .and_then(|(folder, _)| {
                     let folder = folder.canonicalize()?;
                     let opened = session::open_project(&folder)?;
@@ -350,7 +405,7 @@ impl Workspace {
                     .to_owned()
                 })
         };
-        self.start(load, paths, window, cx);
+        self.start(load, paths, idea, window, cx);
     }
 
     /// Reads or makes a project and its playback in the background, then shows the editor.
@@ -358,6 +413,7 @@ impl Workspace {
         &mut self,
         load: impl FnOnce() -> Result<(PathBuf, OpenedProject, bool), String> + Send + 'static,
         paths: Vec<PathBuf>,
+        idea: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -389,7 +445,10 @@ impl Workspace {
                         Settings::remember_project(folder.clone(), cx);
                     }
                     let session = Session::open(folder, opened, playback, cx);
-                    session.update(cx, |session, cx| session.import(paths, window, cx));
+                    session.update(cx, |session, cx| {
+                        session.starting_idea = idea;
+                        session.import(paths, None, window, cx);
+                    });
                     workspace.show_editor(session, window, cx);
                 }
                 Err(message) => {
@@ -413,6 +472,20 @@ impl Workspace {
     }
 
     pub fn show_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Editor(editor) = &self.screen {
+            if !editor.update(cx, |editor, cx| editor.save_export_post(window, cx)) {
+                return;
+            }
+            let session = editor.read(cx).session().clone();
+            if session.read(cx).is_exporting() {
+                self.ask_before_close(CloseReason::Exporting(session, true), window, cx);
+                return;
+            }
+        }
+        self.open_projects(window, cx);
+    }
+
+    fn open_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = Screen::Projects(Self::projects(None, window, cx));
         cx.notify();
     }

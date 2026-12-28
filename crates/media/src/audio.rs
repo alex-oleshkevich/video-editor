@@ -6,12 +6,14 @@ use ffmpeg::format::context::Input;
 use ffmpeg::{codec, decoder, frame};
 use ffmpeg_next as ffmpeg;
 
+use crate::analysis::level_db;
 use crate::probe;
-use crate::raw::Resampler;
+use crate::raw::{Resampler, read_packet};
 
 /// Stereo f32, interleaved.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const PEAKS_PER_SECOND: u32 = 50;
+const LEVELS_PER_SECOND: u32 = 100;
 
 // A break in the timestamps longer than this is not filled with silence.
 const MAX_GAP: i64 = 60 * SAMPLE_RATE as i64;
@@ -19,10 +21,11 @@ const MAX_GAP: i64 = 60 * SAMPLE_RATE as i64;
 const MIN_GAP: i64 = SAMPLE_RATE as i64 / 50;
 // A day of sound; a file with broken timestamps cannot ask for more.
 const MAX_PEAKS: usize = 24 * 3600 * PEAKS_PER_SECOND as usize;
+const MAX_LEVELS: usize = 24 * 3600 * LEVELS_PER_SECOND as usize;
 // Decoding starts this far before a seek target, so the first samples are whole.
 const PREROLL_MICROS: i64 = 100_000;
 
-// A position counts sample pairs from the first picture (or first sound), after the speed change.
+// A position counts sample pairs from the first picture (or first sound).
 pub(crate) struct AudioReader {
     name: String,
     input: Input,
@@ -30,7 +33,6 @@ pub(crate) struct AudioReader {
     codec: decoder::Audio,
     time_base: TimeBase,
     origin_micros: i64,
-    speed_percent: u32,
     resampler: Option<Resampler>,
     /// Samples from `position` on.
     buffer: Vec<f32>,
@@ -44,7 +46,7 @@ pub(crate) struct AudioReader {
 
 impl AudioReader {
     /// `None` when the file has no sound.
-    pub(crate) fn open(path: &Path, speed_percent: u32) -> Result<Option<Self>> {
+    pub(crate) fn open(path: &Path) -> Result<Option<Self>> {
         let name = probe::file_name(path);
         let input = probe::open_input(path)?;
         let Some(stream) = probe::audio_stream(&input) else {
@@ -69,7 +71,6 @@ impl AudioReader {
             time_base,
             origin_micros,
             codec,
-            speed_percent,
             name,
             input,
             resampler: None,
@@ -81,16 +82,8 @@ impl AudioReader {
         }))
     }
 
-    pub(crate) fn position_of(&self, source_micros: i64) -> i64 {
-        let position = i128::from(source_micros) * i128::from(SAMPLE_RATE) * 100
-            / (1_000_000 * i128::from(self.speed_percent));
-
-        position as i64
-    }
-
     pub(crate) fn seek(&mut self, position: i64) -> Result<()> {
-        let source_micros = (i128::from(position) * 1_000_000 * i128::from(self.speed_percent)
-            / (100 * i128::from(SAMPLE_RATE))) as i64;
+        let source_micros = (i128::from(position) * 1_000_000 / i128::from(SAMPLE_RATE)) as i64;
         let micros = self
             .origin_micros
             .saturating_add(source_micros)
@@ -154,7 +147,7 @@ impl AudioReader {
         let mut packet = ffmpeg::Packet::empty();
 
         loop {
-            if packet.read(&mut self.input).is_err() {
+            if !read_packet(&mut self.input, &mut packet, &self.name)? {
                 self.codec.send_eof()?;
                 return Ok(());
             }
@@ -177,7 +170,7 @@ impl AudioReader {
                 .time_base
                 .ticks_to_micros(pts)
                 .saturating_sub(self.origin_micros);
-            let start = self.position_of(micros);
+            let start = (i128::from(micros) * i128::from(SAMPLE_RATE) / 1_000_000) as i64;
             let gap = start.saturating_sub(expected);
 
             if !self.is_placed {
@@ -195,7 +188,7 @@ impl AudioReader {
 
         let resampler = match &mut self.resampler {
             Some(resampler) if resampler.accepts(decoded) => resampler,
-            slot => slot.insert(Resampler::new(decoded, SAMPLE_RATE, self.speed_percent)?),
+            slot => slot.insert(Resampler::new(decoded, SAMPLE_RATE)?),
         };
 
         let start = self.buffer.len();
@@ -209,9 +202,29 @@ impl AudioReader {
     }
 }
 
+/// The level of each hundredth of a second of the sound, in dB of full scale. It decodes the
+/// whole file. Empty for a file without sound.
+pub fn levels(path: &Path) -> Result<Vec<f32>> {
+    let Some(mut reader) = AudioReader::open(path)? else {
+        return Ok(Vec::new());
+    };
+
+    let mut block = vec![0.0; (SAMPLE_RATE / LEVELS_PER_SECOND) as usize * 2];
+    let mut mono = vec![0.0; block.len() / 2];
+    let mut levels = Vec::new();
+    while levels.len() < MAX_LEVELS && reader.read(&mut block)? > 0 {
+        for (sample, pair) in mono.iter_mut().zip(block.as_chunks::<2>().0) {
+            *sample = (pair[0] + pair[1]) * 0.5;
+        }
+        levels.push(level_db(&mono));
+    }
+
+    Ok(levels)
+}
+
 /// The loudest sample in each fiftieth of a second, 0 to 255. Empty for a file without sound.
 pub fn waveform(path: &Path) -> Result<Vec<u8>> {
-    let Some(mut reader) = AudioReader::open(path, 100)? else {
+    let Some(mut reader) = AudioReader::open(path)? else {
         return Ok(Vec::new());
     };
 

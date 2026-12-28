@@ -80,6 +80,9 @@ impl Rows {
         if has_captions {
             rows.push(TrackKind::Captions, 0, TEXT_HEIGHT);
         }
+        if !video.effects.is_empty() || tracks.effects != Track::default() {
+            rows.push(TrackKind::Effects, 0, TEXT_HEIGHT);
+        }
         if has_overlays {
             rows.push(TrackKind::Overlays, 0, OVERLAY_HEIGHT);
         }
@@ -162,6 +165,7 @@ impl Rows {
             Item::Clip(_) => self.get(TrackKind::Main, 0),
             Item::Overlay(_) => self.get(TrackKind::Overlays, 0),
             Item::Caption(_) => self.get(TrackKind::Captions, 0),
+            Item::Effect(_) => self.get(TrackKind::Effects, 0),
             Item::Title(title_id) => {
                 let title = video
                     .titles

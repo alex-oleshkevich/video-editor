@@ -1,5 +1,6 @@
 const TRANSFER_HLG: u32 = 1u;
 const TRANSFER_PQ: u32 = 2u;
+const TRANSFER_APPLE_LOG: u32 = 3u;
 
 struct Picture {
     // source_uv = origin + axis_x * pixel.x + axis_y * pixel.y
@@ -90,6 +91,15 @@ fn pq_to_linear(signal: vec3f) -> vec3f {
     return pow(ratio, vec3f(1.0 / 0.1593017578125)) * 10000.0 / SDR_WHITE_NITS;
 }
 
+// Scene light, where 1.0 is a white card and SDR white.
+fn apple_log_to_linear(signal: vec3f) -> vec3f {
+    let turn = APPLE_LOG_C * (APPLE_LOG_RT - APPLE_LOG_R0) * (APPLE_LOG_RT - APPLE_LOG_R0);
+    let low = sqrt(max(signal, vec3f(0.0)) / APPLE_LOG_C) + APPLE_LOG_R0;
+    let high = exp2((signal - APPLE_LOG_DELTA) / APPLE_LOG_GAMMA) - APPLE_LOG_BETA;
+
+    return max(select(low, high, signal >= vec3f(turn)), vec3f(0.0));
+}
+
 // Pulls colors outside BT.709 toward gray, then rolls the highlights off without a hard clip.
 fn tone_map(color: vec3f, tone: vec4f) -> vec3f {
     let knee = tone.x;
@@ -167,6 +177,8 @@ fn to_light(signal: vec3f, tone: vec4f) -> vec3f {
         color = hlg_to_linear(signal);
     } else if picture.transfer == TRANSFER_PQ {
         color = pq_to_linear(signal);
+    } else if picture.transfer == TRANSFER_APPLE_LOG {
+        color = apple_log_to_linear(signal);
     } else {
         color = srgb_decode(signal);
     }

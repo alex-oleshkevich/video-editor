@@ -1,10 +1,18 @@
-use editor_core::{CaptionId, MediaKind, Operation, Overlay, Title, TrackKind, VideoId};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use editor_core::{
+    CameraKind, CaptionId, ClipId, GreenScreen, MediaKind, Operation, Overlay, ProgressBar, Target,
+    Title, TrackKind, VideoId,
+};
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
 use gpui::{
-    Bounds, Context, Corners, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
-    Render, SharedString, Size, Styled, Subscription, WeakEntity, Window, canvas, div, point, px,
-    size,
+    App, Bounds, Context, Corners, CursorStyle, Div, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString, Size,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, point,
+    prelude::FluentBuilder, px, size,
 };
 use gpui_component::menu::ContextMenuExt;
 
@@ -14,21 +22,30 @@ use super::compare::Compare;
 use super::crop;
 use super::menus;
 use super::platform_view;
+use super::{TogglePlayback, toggle_playback};
 use crate::files;
 use crate::language::{Language, tr};
-use crate::parts::icon;
+use crate::parts::{icon, plain_button};
 use crate::playback::Playback;
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
+pub const COLOR_PICK_CONTEXT: &str = "ColorPick";
 const TOP_MARGIN: Pixels = px(28.0);
 const BOTTOM_MARGIN: Pixels = px(26.0);
 const SIDE_MARGIN: Pixels = px(24.0);
 pub(super) const CORNER_RADIUS: Pixels = px(10.0);
 const HINT_WIDTH: f32 = 240.0;
+const HINT_PADDING: Pixels = px(8.0);
+const PREVIEW_LOADING_DELAY: Duration = Duration::from_millis(200);
 const FRAME_PADDING: Pixels = px(6.0);
+const ZOOM_LABEL_ROOM: Pixels = px(108.0);
+const ZOOM_LABEL_HEIGHT: Pixels = px(20.0);
 const HANDLE_SIZE: Pixels = px(8.0);
 const HANDLE_REACH: Pixels = px(10.0);
+const AIM_RADIUS: Pixels = px(9.0);
+const FINE_AIM: f32 = 0.01;
+const COARSE_AIM: f32 = 0.1;
 const MIN_TITLE_SCALE: f32 = 20.0;
 const MIN_OVERLAY_SCALE: f32 = 10.0;
 const MAX_SCALE: f32 = 400.0;
@@ -96,6 +113,13 @@ struct Drag {
 }
 
 /// The picture in the middle. It redraws on every video frame, so nothing else lives here.
+/// Where the eyedropper points when the keyboard drives it, as parts of the picture.
+struct Aim {
+    at: Point<f32>,
+    focus: FocusHandle,
+    back: Option<FocusHandle>,
+}
+
 pub struct PreviewView {
     session: Entity<Session>,
     playback: Entity<Playback>,
@@ -105,8 +129,12 @@ pub struct PreviewView {
     /// Where the preview itself starts.
     origin: Point<Pixels>,
     drag: Option<Drag>,
+    aim: Option<Aim>,
+    bar_drag: Option<(ProgressBar, Pixels, bool)>,
     editing: Option<in_place::InPlace>,
     pub(super) compare: Compare,
+    loading: Option<Task<()>>,
+    show_loading: bool,
     _changed: [Subscription; 2],
 }
 
@@ -125,8 +153,27 @@ impl PreviewView {
             place: Bounds::default(),
             origin: Point::default(),
             drag: None,
+            aim: None,
+            bar_drag: None,
             editing: None,
             compare: Compare::default(),
+            loading: None,
+            show_loading: false,
+        }
+    }
+
+    fn update_loading(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        if !waiting {
+            self.loading = None;
+            self.show_loading = false;
+        } else if self.loading.is_none() {
+            self.loading = Some(cx.spawn(async move |preview, cx| {
+                cx.background_executor().timer(PREVIEW_LOADING_DELAY).await;
+                let _ = preview.update(cx, |preview, cx| {
+                    preview.show_loading = true;
+                    cx.notify();
+                });
+            }));
         }
     }
 
@@ -237,8 +284,38 @@ impl PreviewView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).screen_pick.is_some() {
+            return;
+        }
         if self.editing.is_some() && self.press_in_text(event, window, cx) {
             return;
+        }
+        let session = self.session.read(cx);
+        let video = session.video();
+        let text_track = video.tracks.get(TrackKind::Text, 0);
+        if event.button == MouseButton::Left
+            && !text_track.is_hidden
+            && !text_track.is_locked
+            && !crop::is_cropping(session, cx)
+            && !self.playback.read(cx).is_playing()
+            && let Some(bar) = video.progress_bar
+        {
+            let filled = ProgressBar::filled_width(
+                self.playback.read(cx).frame(),
+                video.duration(),
+                f32::from(self.place.size.width).round() as u32,
+            );
+            let (top, height) =
+                bar.vertical_bounds(f32::from(self.place.size.height).round() as u32);
+            let hit = Bounds::new(
+                self.place.origin + point(px(0.0), px(top as f32)),
+                size(px(filled as f32), px(height as f32)),
+            );
+            if filled > 0 && hit.dilate(HANDLE_REACH).contains(&event.position) {
+                self.bar_drag = Some((bar, event.position.y, false));
+                cx.notify();
+                return;
+            }
         }
         let selected = self.selected(cx);
         let items = self.items_on_screen(cx);
@@ -303,6 +380,26 @@ impl PreviewView {
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.place;
+        if let Some((bar, from, has_started)) = &mut self.bar_drag {
+            let shift = ((event.position.y - *from) / place.size.height * 1000.0).round() as i32;
+            let center_y = (bar.center_y + shift).clamp(0, 1000);
+            if center_y == bar.center_y && !*has_started {
+                return;
+            }
+            self.session.update(cx, |session, cx| {
+                let operation = Operation::SetProgressBar {
+                    video_id: session.video_id(),
+                    bar: Some(ProgressBar { center_y, ..*bar }),
+                };
+                if *has_started {
+                    session.apply_drag(operation, window, cx);
+                } else {
+                    session.apply(operation, window, cx);
+                }
+            });
+            *has_started = true;
+            return;
+        }
         if self.compare.is_splitting {
             self.compare.move_to(event.position.x, place);
             cx.notify();
@@ -420,10 +517,27 @@ fn follow_mouse(preview: &WeakEntity<PreviewView>, window: &mut Window) {
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
+        let source_picture = session.source_picture.clone();
+        let screen_pick = session.screen_pick;
+        let is_aiming = screen_pick.is_some() && source_picture.is_some();
         let before = session.compare.clone().map(|project| {
             let folder = session.folder().to_owned();
             (folder, project, session.video_id())
         });
+        // The eyedropper takes the keyboard while it is open, and gives it back.
+        if !is_aiming {
+            if let Some(back) = self.aim.take().and_then(|aim| aim.back) {
+                window.focus(&back, cx);
+            }
+        } else if self.aim.is_none() {
+            let aim = Aim {
+                at: point(0.5, 0.5),
+                focus: cx.focus_handle(),
+                back: window.focused(cx),
+            };
+            window.focus(&aim.focus, cx);
+            self.aim = Some(aim);
+        }
         let compare_parts = match before {
             Some(before) => {
                 let frame = self.playback.read(cx).frame();
@@ -441,7 +555,10 @@ impl Render for PreviewView {
             .editing
             .as_ref()
             .is_some_and(|editing| editing.is_selecting);
-        let is_dragging = self.drag.is_some() || self.compare.is_splitting || is_selecting;
+        let is_dragging = self.drag.is_some()
+            || self.bar_drag.is_some()
+            || self.compare.is_splitting
+            || is_selecting;
         let marks = self.marks(cx);
         let hidden_input = self.hidden_input(cx);
         let selected = self.selected(cx).and_then(|selected| {
@@ -464,9 +581,76 @@ impl Render for PreviewView {
         let video_size = size(px(video.width as f32), px(video.height as f32));
         let is_empty = video.clips.is_empty();
         let is_cropping = crop::is_cropping(session, cx);
-        let interface = platform_view::shown_rules(video.platform, cx).filter(|_| !is_cropping);
+        let interface = platform_view::shown_rules(video.active_platform(), cx)
+            .filter(|_| !is_cropping && video.has_platform_buttons());
+
+        let sticker_place = interface
+            .and_then(|rules| platform_view::sticker_place(self.place, rules))
+            .map(|bounds| {
+                platform_view::sticker_box(
+                    bounds,
+                    self.origin - point(FRAME_PADDING, FRAME_PADDING),
+                )
+            });
 
         let playback = self.playback.read(cx);
+        let zoom_end = session.selected_clip().and_then(|placed| {
+            let clip = placed.clip;
+            let at = playback.frame() - placed.start;
+            if is_cropping || playback.is_playing() || !(0..clip.duration).contains(&at) {
+                return None;
+            }
+            let camera = clip.camera.as_ref()?;
+            if !matches!(camera.kind, CameraKind::ZoomIn | CameraKind::ZoomOut) {
+                return None;
+            }
+
+            let current = clip.pose_at(at, video.frame_rate);
+            let end = clip.pose_at(clip.duration - 1, video.frame_rate);
+            let scale = current.scale_percent / end.scale_percent;
+            let center =
+                |current, end| (current + (MIDDLE as f32 - end) * scale) / (MIDDLE * 2) as f32;
+            Some((
+                scale,
+                center(current.center_x, end.center_x),
+                center(current.center_y, end.center_y),
+                camera.kind,
+            ))
+        });
+        let zoom_frame = |place: Bounds<Pixels>, scale, x, y| {
+            let center = place.origin + point(place.size.width * x, place.size.height * y);
+            Bounds::centered_at(
+                center,
+                size(place.size.width * scale, place.size.height * scale),
+            )
+        };
+        let zoom_label = zoom_end.map(|(scale, x, y, kind)| {
+            let place = self.place;
+            let frame = zoom_frame(place, scale, x, y);
+            let left = frame
+                .left()
+                .min(place.right() - ZOOM_LABEL_ROOM)
+                .max(self.origin.x);
+            let top = frame
+                .top()
+                .min(place.bottom() - ZOOM_LABEL_HEIGHT)
+                .max(self.origin.y);
+            let label = if kind == CameraKind::ZoomOut {
+                tr("End · wider view", "Конец · шире кадр")
+            } else {
+                tr("End", "Конец")
+            };
+            div()
+                .absolute()
+                .left(left - self.origin.x + FRAME_PADDING)
+                .top(top - self.origin.y + FRAME_PADDING)
+                .rounded(px(4.0))
+                .px_1()
+                .text_size(px(12.0))
+                .text_color(theme::white())
+                .bg(theme::background().opacity(0.8))
+                .child(label)
+        });
         let picture = playback
             .picture()
             .filter(|_| !is_empty && playback.failure.is_none());
@@ -486,19 +670,23 @@ impl Render for PreviewView {
             .map(|media| missing_text(&files::source_name(media)));
         let playback = self.playback.clone();
 
+        self.update_loading(picture.is_none() && !is_empty && !has_failed, cx);
         let hint = if has_failed {
             Some(failure_text(broken_file).into_any_element())
         } else if let Some((name, percent)) = copying {
             Some(copying_text(name, percent).into_any_element())
         } else if is_empty {
             Some(tr("Drop videos here", "Перетащите сюда видео").into_any_element())
+        } else if self.show_loading {
+            Some(tr("Loading preview…", "Загружаем кадр…").into_any_element())
         } else {
             None
         };
 
+        // A narrow frame in a small window wraps the hint inside itself.
+        let hint_width = (self.place.size.width - HINT_PADDING * 2.0).min(px(HINT_WIDTH));
         let crop_frame = crop::overlay(&self.session, self.place, cx.entity_id(), cx);
         let session = self.session.clone();
-        let cropped = self.session.clone();
 
         div()
             .size_full()
@@ -508,6 +696,7 @@ impl Render for PreviewView {
                 MouseButton::Left,
                 cx.listener(|preview, _, _, cx| {
                     preview.drag = None;
+                    preview.bar_drag = None;
                     preview.compare.is_splitting = false;
                     if let Some(editing) = &mut preview.editing {
                         editing.is_selecting = false;
@@ -546,7 +735,6 @@ impl Render for PreviewView {
                             playback.update(cx, |playback, cx| {
                                 playback.set_size(target, window, cx);
                             });
-                            crop::fit_into(&cropped, place.size, window, cx);
                         });
                         place
                     },
@@ -568,7 +756,10 @@ impl Render for PreviewView {
                             platform_view::paint_interface(place, rules, window);
                         }
                         if let Some((frame, guides)) = item_frame {
-                            let mask = Some(gpui::ContentMask { bounds });
+                            // Past the picture the frame would cover the player; the corners stay whole.
+                            let mask = Some(gpui::ContentMask {
+                                bounds: place.dilate(HANDLE_SIZE / 2.0),
+                            });
                             window.with_content_mask(mask, |window| {
                                 paint_item_frame(place, frame, guides, window);
                             });
@@ -576,6 +767,19 @@ impl Render for PreviewView {
                         if let Some(frame) = caption_frame {
                             let border = gpui::BorderStyle::Solid;
                             window.paint_quad(gpui::outline(frame, theme::white(), border));
+                        }
+                        if let Some((scale, x, y, _)) = zoom_end {
+                            let frame = zoom_frame(place, scale, x, y);
+                            window.with_content_mask(
+                                Some(gpui::ContentMask { bounds }),
+                                |window| {
+                                    window.paint_quad(gpui::outline(
+                                        frame,
+                                        theme::white(),
+                                        gpui::BorderStyle::Dashed,
+                                    ));
+                                },
+                            );
                         }
                         if let Some(marks) = marks {
                             marks.paint(window);
@@ -587,6 +791,8 @@ impl Render for PreviewView {
                 )
                 .size_full(),
             )
+            .children(sticker_place)
+            .children(zoom_label)
             .children(compare_parts)
             .children(crop_frame)
             .children(hidden_input)
@@ -599,7 +805,7 @@ impl Render for PreviewView {
                     .justify_center()
                     .text_size(px(15.0))
                     .text_color(theme::muted())
-                    .child(div().max_w(px(HINT_WIDTH)).text_center().child(hint))
+                    .child(div().max_w(hint_width).text_center().child(hint))
             }))
             .children(missing.map(|missing| {
                 div()
@@ -617,6 +823,194 @@ impl Render for PreviewView {
                     .child(div().min_w_0().truncate().child(missing))
             }))
             .context_menu(move |menu, _, cx| menus::on_preview(menu, &session, cx))
+            .children(source_picture.map(|picture| {
+                let session = self.session.clone();
+                let sample = picture.clone();
+                let dimensions = picture.size(0);
+                let dimensions = size(
+                    px(dimensions.width.0 as f32),
+                    px(dimensions.height.0 as f32),
+                );
+                let fitted = Rc::new(Cell::new(Bounds::default()));
+                let pick_area = fitted.clone();
+                let pick_session = session.clone();
+                let key_sample = picture.clone();
+                let key_session = session.clone();
+                let aim_focus = self.aim.as_ref().map(|aim| aim.focus.clone());
+                let aim_at = self.aim.as_ref().map(|aim| aim.at);
+                div()
+                    .id("source-preview")
+                    .aria_label(if screen_pick.is_some() {
+                        tr(
+                            "Pick a color: arrows move, Enter picks",
+                            "Выбор цвета: стрелки двигают, Enter берёт",
+                        )
+                    } else {
+                        tr("Source picture", "Кадр источника")
+                    })
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .bg(theme::black())
+                    .when_some(screen_pick, |view, clip_id| {
+                        view.cursor(CursorStyle::Crosshair).on_mouse_down(
+                            MouseButton::Left,
+                            move |event, window, cx| {
+                                let area = pick_area.get();
+                                if !area.contains(&event.position) {
+                                    return;
+                                }
+                                let inside = event.position - area.origin;
+                                let at =
+                                    point(inside.x / area.size.width, inside.y / area.size.height);
+                                pick_color(&pick_session, clip_id, &sample, at, window, cx);
+                                cx.stop_propagation();
+                            },
+                        )
+                    })
+                    .when_some(aim_focus.zip(screen_pick), |view, (focus, clip_id)| {
+                        let sample = key_sample.clone();
+                        let session = key_session.clone();
+                        view.key_context(COLOR_PICK_CONTEXT)
+                            .track_focus(&focus)
+                            .on_action(cx.listener(|view, _: &TogglePlayback, window, cx| {
+                                toggle_playback(&view.session, window, cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |view, event: &KeyDownEvent, window, cx| {
+                                    let Some(aim) = &mut view.aim else {
+                                        return;
+                                    };
+                                    // Enter on the Cancel button must only cancel.
+                                    if !focus.is_focused(window) {
+                                        return;
+                                    }
+                                    let step = if event.keystroke.modifiers.shift {
+                                        COARSE_AIM
+                                    } else {
+                                        FINE_AIM
+                                    };
+                                    let (right, down) = match event.keystroke.key.as_str() {
+                                        "left" => (-step, 0.0),
+                                        "right" => (step, 0.0),
+                                        "up" => (0.0, -step),
+                                        "down" => (0.0, step),
+                                        "enter" | "space" => {
+                                            let at = aim.at;
+                                            pick_color(&session, clip_id, &sample, at, window, cx);
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        _ => return,
+                                    };
+                                    aim.at = point(
+                                        (aim.at.x + right).clamp(0.0, 1.0),
+                                        (aim.at.y + down).clamp(0.0, 1.0),
+                                    );
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                },
+                            ))
+                    })
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                let place = fit(bounds, dimensions);
+                                fitted.set(place);
+                                place
+                            },
+                            move |_, place, window, _| {
+                                let _ = window.paint_image(
+                                    place,
+                                    place,
+                                    Corners::all(CORNER_RADIUS),
+                                    picture,
+                                    0,
+                                    false,
+                                );
+                                if let Some(at) = aim_at {
+                                    paint_aim(place, at, window);
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .child(
+                        plain_button(
+                            "close-source",
+                            if screen_pick.is_some() {
+                                tr("Cancel color picker", "Отменить выбор цвета")
+                            } else {
+                                tr("Back to timeline", "Вернуться к таймлайну")
+                            },
+                        )
+                        .absolute()
+                        .top(TOP_MARGIN)
+                        .right(SIDE_MARGIN)
+                        .bg(theme::raised())
+                        .child(if screen_pick.is_some() {
+                            tr("Cancel", "Отмена")
+                        } else {
+                            tr("Back to timeline", "Вернуться к таймлайну")
+                        })
+                        .on_click(move |_, _, cx| {
+                            session.update(cx, |session, cx| session.close_source_preview(cx));
+                        }),
+                    )
+            }))
+    }
+}
+
+fn pick_color(
+    session: &Entity<Session>,
+    clip_id: ClipId,
+    sample: &RenderImage,
+    at: Point<f32>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let size = sample.size(0);
+    let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+    let x = ((at.x * width as f32) as usize).min(width.saturating_sub(1));
+    let y = ((at.y * height as f32) as usize).min(height.saturating_sub(1));
+    let offset = (y * width + x) * 4;
+    let Some(pixel) = sample
+        .as_bytes(0)
+        .and_then(|bytes| bytes.get(offset..offset + 3))
+    else {
+        return;
+    };
+    let color = u32::from_be_bytes([0, pixel[2], pixel[1], pixel[0]]);
+    session.update(cx, |session, cx| {
+        let Some(screen) = session
+            .video()
+            .placed_clip(clip_id)
+            .and_then(|placed| placed.clip.green_screen)
+        else {
+            return;
+        };
+        let operation = Operation::SetGreenScreen {
+            video_id: session.video_id(),
+            target: Target::ClipId(clip_id),
+            green_screen: Some(GreenScreen {
+                color: Some(color),
+                ..screen
+            }),
+        };
+        session.apply(operation, window, cx);
+    });
+}
+
+/// A black ring around a white one, seen on any picture.
+fn paint_aim(place: Bounds<Pixels>, at: Point<f32>, window: &mut Window) {
+    let center = place.origin + point(place.size.width * at.x, place.size.height * at.y);
+    for (radius, color) in [
+        (AIM_RADIUS, theme::black()),
+        (AIM_RADIUS - px(1.0), theme::white()),
+    ] {
+        let bounds = Bounds::centered_at(center, size(radius * 2.0, radius * 2.0));
+        let ring = gpui::outline(bounds, color, gpui::BorderStyle::Solid);
+        window.paint_quad(ring.corner_radii(radius));
     }
 }
 
@@ -632,28 +1026,33 @@ fn copying_text(name: SharedString, percent: u64) -> Div {
         .child(format!("{percent} %"))
 }
 
+pub(super) fn source_failure_text(name: &str) -> String {
+    tr(
+        "Could not open “{file}”. Restore a working copy in the project folder or delete the clip",
+        "Не удалось открыть «{file}». Верните исправную копию в папку проекта или удалите клип",
+    )
+    .replace("{file}", name)
+}
+
 fn failure_text(broken_file: Option<String>) -> SharedString {
-    match (broken_file, Language::current()) {
-        (None, _) => tr(
-            "Cannot draw the picture",
-            "Не получается нарисовать картинку",
+    match broken_file {
+        None => tr(
+            "Cannot draw the picture. Reopen the project to try again.",
+            "Не удалось показать кадр. Откройте проект заново.",
         )
         .into(),
-        (Some(name), Language::English) => format!(
-            "Could not open “{name}”. Put it back into the project folder or delete the clip"
-        )
-        .into(),
-        (Some(name), Language::Russian) => {
-            format!("Не удалось открыть «{name}». Верните файл в папку проекта или удалите клип")
-                .into()
-        }
+        Some(name) => source_failure_text(&name).into(),
     }
 }
 
 fn missing_text(name: &str) -> SharedString {
     match Language::current() {
-        Language::English => format!("Left out, could not open “{name}”").into(),
-        Language::Russian => format!("Не показано: не удалось открыть «{name}»").into(),
+        Language::English => {
+            format!("Restore “{name}” to the project folder or remove the overlay").into()
+        }
+        Language::Russian => {
+            format!("Верните «{name}» в папку проекта или удалите наложение").into()
+        }
     }
 }
 

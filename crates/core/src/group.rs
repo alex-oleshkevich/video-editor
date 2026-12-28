@@ -1,6 +1,7 @@
 use crate::operation::{Edge, Operation};
 use crate::project::{
-    Caption, CaptionId, Clip, ClipId, MusicClip, MusicId, Overlay, OverlayId, Title, TitleId, Video,
+    Caption, CaptionId, Clip, ClipId, EffectId, EffectLayer, MusicClip, MusicId, Overlay,
+    OverlayId, Title, TitleId, TrackKind, Video,
 };
 
 /// One thing on the timeline.
@@ -11,6 +12,7 @@ pub enum Item {
     Title(TitleId),
     Caption(CaptionId),
     Music(MusicId),
+    Effect(EffectId),
 }
 
 /// What was copied. The frames are counted from where the earliest of it starts.
@@ -21,6 +23,9 @@ pub struct Copied {
     titles: Vec<Title>,
     captions: Vec<Caption>,
     music: Vec<MusicClip>,
+    effects: Vec<EffectLayer>,
+    /// The sounds that travel with the copied clips, their frames counted from their clip.
+    anchored: Vec<MusicClip>,
 }
 
 impl Copied {
@@ -30,6 +35,7 @@ impl Copied {
             && self.titles.is_empty()
             && self.captions.is_empty()
             && self.music.is_empty()
+            && self.effects.is_empty()
     }
 }
 
@@ -53,6 +59,11 @@ impl Video {
             .chain(titles)
             .chain(captions)
             .chain(music)
+            .chain(
+                self.effects
+                    .iter()
+                    .map(|layer| Item::Effect(layer.effect_id)),
+            )
             .collect()
     }
 
@@ -79,9 +90,28 @@ impl Video {
                 let music = self.music.iter().find(|other| other.music_id == id)?;
                 (music.start, music.duration)
             }
+            Item::Effect(effect_id) => {
+                let layer = self
+                    .effects
+                    .iter()
+                    .find(|layer| layer.effect_id == effect_id)?;
+                (layer.start, layer.duration)
+            }
         };
 
         Some((start, start + duration))
+    }
+
+    pub fn duplicate(&self, items: &[Item]) -> Option<(Operation, Vec<Item>)> {
+        let spans: Vec<_> = items.iter().filter_map(|item| self.span(*item)).collect();
+        let end = spans.iter().map(|(_, end)| *end).max()?;
+        let has_clips = items.iter().any(|item| matches!(item, Item::Clip(_)));
+        let at = if has_clips || end < self.duration() {
+            end
+        } else {
+            spans.iter().map(|(start, _)| *start).min().unwrap_or(0)
+        };
+        Some(self.paste(&self.copy(items), at))
     }
 
     pub fn copy(&self, items: &[Item]) -> Copied {
@@ -91,6 +121,21 @@ impl Video {
             .map(|(start, _)| start)
             .min()
             .unwrap_or(0);
+        let anchored: Vec<MusicClip> = self
+            .music
+            .iter()
+            .filter_map(|music| {
+                let clip_id = music.anchor_clip_id?;
+                if !items.contains(&Item::Clip(clip_id)) {
+                    return None;
+                }
+                let start = music.start - self.placed_clip(clip_id)?.start;
+                Some(MusicClip {
+                    start,
+                    ..music.clone()
+                })
+            })
+            .collect();
         let mut copied = Copied {
             clips: self
                 .clips
@@ -120,8 +165,20 @@ impl Video {
                 .music
                 .iter()
                 .filter(|music| items.contains(&Item::Music(music.music_id)))
+                .filter(|music| {
+                    anchored
+                        .iter()
+                        .all(|sound| sound.music_id != music.music_id)
+                })
                 .cloned()
                 .collect(),
+            effects: self
+                .effects
+                .iter()
+                .filter(|layer| items.contains(&Item::Effect(layer.effect_id)))
+                .cloned()
+                .collect(),
+            anchored,
         };
         for overlay in &mut copied.overlays {
             overlay.start -= origin;
@@ -134,6 +191,9 @@ impl Video {
         }
         for music in &mut copied.music {
             music.start -= origin;
+        }
+        for layer in &mut copied.effects {
+            layer.start -= origin;
         }
 
         copied
@@ -156,20 +216,56 @@ impl Video {
             Some(placed) => placed.start,
             None => self.duration(),
         };
+        let inserted = copied.clips.iter().map(|clip| clip.duration).sum::<i64>();
+        let end = self.duration() + inserted;
+        // The video as it will be once the clips are in: the sounds after them move along.
+        let mut shifted = self.clone();
+        for music in &mut shifted.music {
+            let clip = music.anchor_clip_id.and_then(|id| self.placed_clip(id));
+            if clip.is_some_and(|placed| placed.index >= index) {
+                music.start += inserted;
+            }
+        }
+        let mut sounds = Vec::new();
+        let mut clip_start = at;
         for (offset, clip) in copied.clips.iter().enumerate() {
-            let clip = Clip {
-                clip_id: ClipId::new(),
-                ..clip.clone()
-            };
-            added.push(Item::Clip(clip.clip_id));
+            let clip_id = ClipId::new();
+            for sound in &copied.anchored {
+                if sound.anchor_clip_id != Some(clip.clip_id) {
+                    continue;
+                }
+                let start = (clip_start + sound.start).clamp(0, (end - 1).max(0));
+                let duration = sound.duration.min(end - start);
+                let track =
+                    shifted.free_track(TrackKind::Music, sound.track, (start, duration), &[]);
+                let sound = MusicClip {
+                    music_id: MusicId::new(),
+                    start,
+                    duration,
+                    track,
+                    anchor_clip_id: Some(clip_id),
+                    ..sound.clone()
+                };
+                shifted.music.push(sound.clone());
+                sounds.push(sound);
+            }
+            clip_start += clip.duration;
+            added.push(Item::Clip(clip_id));
             operations.push(Operation::InsertClip {
                 video_id,
                 index: index + offset,
-                clip,
+                clip: Clip {
+                    clip_id,
+                    ..clip.clone()
+                },
             });
         }
+        // A sound needs its clip, so they come after all of them.
+        for music in sounds {
+            added.push(Item::Music(music.music_id));
+            operations.push(Operation::AddMusic { video_id, music });
+        }
 
-        let end = self.duration() + copied.clips.iter().map(|clip| clip.duration).sum::<i64>();
         let place = |offset: i64, duration: i64| {
             let start = (at + offset).clamp(0, (end - 1).max(0));
             (start, duration.min(end - start))
@@ -213,10 +309,23 @@ impl Video {
                 music_id: MusicId::new(),
                 start,
                 duration,
+                anchor_clip_id: None,
                 ..music.clone()
             };
             added.push(Item::Music(music.music_id));
             operations.push(Operation::AddMusic { video_id, music });
+        }
+
+        for layer in &copied.effects {
+            let (start, duration) = place(layer.start, layer.duration);
+            let layer = EffectLayer {
+                effect_id: EffectId::new(),
+                start,
+                duration,
+                ..layer.clone()
+            };
+            added.push(Item::Effect(layer.effect_id));
+            operations.push(Operation::AddEffectLayer { video_id, layer });
         }
 
         (Operation::Batch { operations }, added)
@@ -239,6 +348,10 @@ impl Video {
                     caption_id,
                 }),
                 Item::Music(music_id) => Some(Operation::DeleteMusic { video_id, music_id }),
+                Item::Effect(effect_id) => Some(Operation::DeleteEffectLayer {
+                    video_id,
+                    effect_id,
+                }),
             })
             .collect();
         operations.extend(items.iter().filter_map(|item| match *item {

@@ -3,6 +3,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
+use super::commands::{self, shown_keys};
 use super::{DIALOG_KEY_CONTEXT, EditorView};
 use crate::language::tr;
 use crate::parts::{popover_surface, quiet_button};
@@ -11,6 +12,7 @@ use crate::theme;
 const WIDTH: f32 = 720.0;
 const MAX_HEIGHT: f32 = 600.0;
 const KEYS_WIDTH: f32 = 132.0;
+const ROW_HEIGHT: f32 = 40.0;
 
 pub fn list(focus: &FocusHandle, cx: &mut Context<EditorView>) -> AnyElement {
     let secondary = if cfg!(target_os = "macos") {
@@ -18,69 +20,27 @@ pub fn list(focus: &FocusHandle, cx: &mut Context<EditorView>) -> AnyElement {
     } else {
         "Ctrl+"
     };
-    let option = if cfg!(target_os = "macos") {
-        "⌥"
-    } else {
-        "Alt+"
-    };
-    let keys = |keys: &str| keys.replace('^', secondary).replace('~', option);
-    let shortcuts = [
-        ("Space", tr("Play or pause", "Играть или пауза")),
+    // What the mouse does with a key held, and the key that is not a command.
+    let extras = [
         (
-            "J  K  L",
-            tr(
-                "Back a second, pause, play",
-                "Назад на секунду, пауза, играть",
-            ),
+            format!("Shift  {secondary}click"),
+            tr("Add to the selection", "Добавить к выделению").to_owned(),
         ),
-        ("←  →", tr("One frame", "На кадр")),
-        ("Shift+←  →", tr("Ten frames", "На десять кадров")),
-        ("↑  ↓", tr("Previous or next cut", "К соседнему стыку")),
         (
-            "~←  →",
-            tr("Select the item beside it", "Выделить соседний элемент"),
+            "Esc".to_owned(),
+            tr("Close or deselect", "Закрыть или снять выделение").to_owned(),
         ),
-        ("~↑  ↓", tr("Select on another track", "На другую дорожку")),
-        (
-            "Home  End",
-            tr("Start or end of the video", "В начало или конец"),
-        ),
-        ("S  ^B", tr("Split at the playhead", "Разрезать на бегунке")),
-        ("Q  W", tr("Trim start or end", "Обрезать начало или конец")),
-        ("Delete", tr("Delete", "Удалить")),
-        (
-            "^C  ^X  ^V",
-            tr("Copy, cut, paste", "Копировать, вырезать, вставить"),
-        ),
-        ("^D", tr("Duplicate", "Дублировать")),
-        ("^A", tr("Select all", "Выделить всё")),
-        (
-            "Shift  ^click",
-            tr("Add to the selection", "Добавить к выделению"),
-        ),
-        ("^Z", tr("Undo", "Отменить")),
-        ("^Y  ^Shift+Z", tr("Redo", "Повторить")),
-        ("M", tr("Marker on or off", "Поставить или снять метку")),
-        ("N", tr("Snapping on or off", "Прилипание вкл/выкл")),
-        (
-            "Shift+Z",
-            tr("Fit the video in the timeline", "Вписать ролик в таймлайн"),
-        ),
-        ("^+  ^−", tr("Zoom the timeline", "Масштаб таймлайна")),
-        ("F", tr("Full screen", "Во весь экран")),
-        ("^I", tr("Add files", "Добавить файлы")),
-        ("^E", tr("Export", "Экспорт")),
-        (
-            "Esc",
-            tr("Close or deselect", "Закрыть или снять выделение"),
-        ),
-        ("?  F1", tr("This list", "Этот список")),
     ];
+    let shortcuts = commands::table()
+        .into_iter()
+        .filter(|command| !command.keys.is_empty())
+        .map(|command| (shown_keys(command.keys, cx), command.name()))
+        .chain(extras);
 
-    let rows = shortcuts.into_iter().map(|(shortcut, name)| {
+    let rows = shortcuts.map(|(shortcut, name)| {
         div()
             .w_1_2()
-            .h(px(30.0))
+            .min_h(px(ROW_HEIGHT))
             .flex()
             .items_center()
             .gap(px(12.0))
@@ -89,9 +49,9 @@ pub fn list(focus: &FocusHandle, cx: &mut Context<EditorView>) -> AnyElement {
                     .w(px(KEYS_WIDTH))
                     .flex_none()
                     .text_color(theme::muted())
-                    .child(keys(shortcut)),
+                    .child(shortcut),
             )
-            .child(div().truncate().child(name))
+            .child(div().flex_1().min_w_0().whitespace_normal().child(name))
     });
 
     popover_surface()

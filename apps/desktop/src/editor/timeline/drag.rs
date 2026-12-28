@@ -1,4 +1,4 @@
-use editor_core::{Caption, Item, MusicClip, Operation, Title, TrackKind, Video};
+use editor_core::{Caption, EffectLayer, Item, MusicClip, Operation, Title, TrackKind, Video};
 use gpui::{Context, Window};
 
 use super::rows::Rows;
@@ -11,6 +11,7 @@ pub enum Dragged {
     Title(Box<Title>),
     Music(MusicClip),
     Caption(Box<Caption>),
+    Effect(Box<EffectLayer>),
 }
 
 impl Dragged {
@@ -31,6 +32,11 @@ impl Dragged {
                 .iter()
                 .find(|caption| caption.caption_id == caption_id)
                 .map(|caption| Self::Caption(Box::new(caption.clone()))),
+            Item::Effect(effect_id) => video
+                .effects
+                .iter()
+                .find(|layer| layer.effect_id == effect_id)
+                .map(|layer| Self::Effect(Box::new(layer.clone()))),
             _ => None,
         }
     }
@@ -40,6 +46,7 @@ impl Dragged {
             Self::Title(title) => Item::Title(title.title_id),
             Self::Music(music) => Item::Music(music.music_id),
             Self::Caption(caption) => Item::Caption(caption.caption_id),
+            Self::Effect(layer) => Item::Effect(layer.effect_id),
         }
     }
 
@@ -48,6 +55,7 @@ impl Dragged {
             Self::Title(_) => TrackKind::Text,
             Self::Music(_) => TrackKind::Music,
             Self::Caption(_) => TrackKind::Captions,
+            Self::Effect(_) => TrackKind::Effects,
         }
     }
 
@@ -56,6 +64,7 @@ impl Dragged {
             Self::Title(title) => (title.start, title.duration),
             Self::Music(music) => (music.start, music.duration),
             Self::Caption(caption) => (caption.start, caption.duration),
+            Self::Effect(layer) => (layer.start, layer.duration),
         }
     }
 
@@ -63,7 +72,7 @@ impl Dragged {
         match self {
             Self::Title(title) => title.track,
             Self::Music(music) => music.track,
-            Self::Caption(_) => 0,
+            Self::Caption(_) | Self::Effect(_) => 0,
         }
     }
 }
@@ -90,6 +99,7 @@ fn room(video: &Video, dragged: &Dragged) -> (i64, i64) {
             .filter(|caption| caption.caption_id != own.caption_id)
             .map(|caption| (caption.start, caption.start + caption.duration))
             .collect(),
+        Dragged::Effect(_) => Vec::new(),
     };
     let from = spans
         .iter()
@@ -154,6 +164,10 @@ impl TimelineView {
         };
 
         match dragged {
+            Dragged::Effect(layer) => Operation::SetEffectLayer {
+                video_id,
+                layer: layer.with_span(start, duration, head),
+            },
             Dragged::Caption(caption) => Operation::UpdateCaption {
                 video_id,
                 caption: Caption {
@@ -184,6 +198,7 @@ impl TimelineView {
                         duration,
                         track,
                         source_start: (music.source_start + head_ticks).max(0),
+                        keyframes: music.keyframes_from(head),
                         ..music.clone()
                     },
                 }
@@ -243,20 +258,27 @@ impl TimelineView {
             Some(editor_core::Edge::Start) => &[start],
             Some(editor_core::Edge::End) => &[start + duration],
         };
+        let mut moved = vec![dragged.item()];
+        moved.extend(others.iter().map(Dragged::item));
+
         // A move to another track alone must not slide the item along time.
         let by = if (x - from.0).abs() < DRAG_START {
             0
         } else {
-            self.snapped(edges, scale.frames_in(x - from.0), video, &scale, cx)
+            self.snapped(
+                edges,
+                scale.frames_in(x - from.0),
+                &moved,
+                video,
+                &scale,
+                cx,
+            )
         };
         let target = if (y - from.1).abs() < DRAG_START {
             dragged.track()
         } else {
             Self::pointed_track(rows, self.content_y(y), dragged)
         };
-        let mut moved = vec![dragged.item()];
-        moved.extend(others.iter().map(Dragged::item));
-
         let first = Self::changed(session, dragged, *edge, by, target, &moved);
         let operation = if others.is_empty() {
             first

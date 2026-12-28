@@ -36,6 +36,7 @@ icons!(
     "film",
     "fit",
     "folder",
+    "full-screen",
     "history",
     "library",
     "lock",
@@ -45,9 +46,11 @@ icons!(
     "mic",
     "minus",
     "mirror",
+    "next-cut",
     "pause",
     "play",
     "plus",
+    "previous-cut",
     "rainbow",
     "redo",
     "rotate",
@@ -95,11 +98,15 @@ const NAME_FILES: [&[u8]; 3] = [
     include_bytes!("../../../assets/fonts/names/NunitoName.ttf"),
 ];
 
+const EMOJI_FONT: &[u8] =
+    include_bytes!("../../../assets/fonts/noto-color-emoji/NotoColorEmoji.ttf");
+
 pub fn load_fonts(cx: &App) -> Result<()> {
     cx.text_system().add_fonts(
         FONT_FILES
             .into_iter()
             .chain(NAME_FILES)
+            .chain(std::iter::once(EMOJI_FONT))
             .map(Cow::Borrowed)
             .collect(),
     )

@@ -1,14 +1,14 @@
-use std::fs::DirEntry;
+use std::fs::{DirEntry, File};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
 use crate::language::tr;
 use anyhow::{Context, Result, bail};
 use editor_agent::same_media;
 use editor_core::{
-    Media, MediaId, MediaKind, Project, StorageError, folder_inside, load_project, media_path,
-    save_project,
+    Media, MediaId, MediaKind, MusicId, Platform, Project, StorageError, folder_inside,
+    load_project, media_path, read_project, save_project,
 };
 use editor_engine::free_path;
 use editor_library::{Library, NewItem, Origin, copy_in};
@@ -17,9 +17,9 @@ use image::{Frame, RgbaImage};
 
 const SOURCES: &str = "sources";
 const RENDERS: &str = "renders";
-const COVER_HEIGHT: u32 = 634;
 const RENDER_COVER_HEIGHT: u32 = 256;
 const MAX_NAME_CHARS: usize = 60;
+const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;
 // shortcut: each tab of the media library lists at most this many, page it when one outgrows that.
@@ -101,6 +101,7 @@ pub struct RenderedFile {
     pub bytes: u64,
     pub seconds: i64,
     pub cover: Option<Arc<RenderImage>>,
+    pub has_edit: bool,
 }
 
 pub fn projects_folder() -> PathBuf {
@@ -124,6 +125,18 @@ pub fn models_folder() -> PathBuf {
     data_folder().join("models")
 }
 
+pub fn speech_cache_folder() -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_default();
+    let cache = if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").map_or(home, PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Caches")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from)
+    };
+    cache.join("video-editor").join("speech")
+}
+
 fn data_folder() -> PathBuf {
     let from_variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let home = std::env::home_dir().unwrap_or_default();
@@ -138,7 +151,12 @@ fn data_folder() -> PathBuf {
     data.join("video-editor")
 }
 
-pub fn save_to_library(source: &Path, name: String, is_meme: bool) -> Result<()> {
+pub fn save_to_library(
+    source: &Path,
+    name: String,
+    is_meme: bool,
+    is_generated: bool,
+) -> Result<()> {
     let probed = editor_media::probe(source)?;
     if probed.kind != MediaKind::Image && probed.duration == 0 {
         bail!("the file has no length");
@@ -153,7 +171,15 @@ pub fn save_to_library(source: &Path, name: String, is_meme: bool) -> Result<()>
         width: probed.width,
         height: probed.height,
         has_audio: probed.has_audio,
-        origin: Origin::Own,
+        origin: if is_generated || project_source_is_generated(source) {
+            Origin::Created {
+                prompt: String::new(),
+                model: String::new(),
+                cost_micro_dollars: 0,
+            }
+        } else {
+            Origin::Own
+        },
     };
     Library::open(&library_folder())?.add(source, item)?;
 
@@ -281,6 +307,9 @@ fn add_renders(finished: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Pr
             continue;
         };
 
+        if is_cover(&file) {
+            continue;
+        }
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let (video, platform) = stem.rsplit_once(", ").unwrap_or((&stem, ""));
         let detail = if project.videos.len() > 1 && !platform.is_empty() {
@@ -300,6 +329,12 @@ fn add_renders(finished: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Pr
             file,
         });
     }
+}
+
+/// The cover that an export writes beside its video is not a video of its own.
+fn is_cover(file: &Path) -> bool {
+    file.file_stem()
+        .is_some_and(|stem| stem.to_string_lossy().ends_with(".cover"))
 }
 
 fn search_text(parts: &[&str]) -> String {
@@ -332,10 +367,6 @@ pub fn preview(path: &Path, ticks: i64) -> Preview {
     }
 }
 
-pub fn cover(path: &Path, ticks: i64) -> Option<Arc<RenderImage>> {
-    picture(path, ticks, COVER_HEIGHT)
-}
-
 pub fn picture(path: &Path, ticks: i64, height: u32) -> Option<Arc<RenderImage>> {
     let mut picture = None;
     editor_media::thumbnails(path, &[ticks], height, |_, thumbnail| {
@@ -366,9 +397,10 @@ fn read_render(entry: &DirEntry) -> Option<RenderedFile> {
         return None;
     }
     let path = entry.path();
-    if path
-        .extension()
-        .is_some_and(|extension| extension == "part")
+    if is_cover(&path)
+        || path
+            .extension()
+            .is_some_and(|extension| extension == "part")
     {
         return None;
     }
@@ -383,8 +415,56 @@ fn read_render(entry: &DirEntry) -> Option<RenderedFile> {
         bytes: metadata.len(),
         seconds: (micros + MICROS_PER_SECOND / 2) / MICROS_PER_SECOND,
         cover: picture(&path, 0, RENDER_COVER_HEIGHT),
+        has_edit: path
+            .with_extension("edit.json")
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_file()),
         path,
     })
+}
+
+/// Removes what an export that was killed left in the renders folder. Only the open project may
+/// call it: its lock keeps another copy of the app from exporting here, and what this copy writes
+/// is newer than its start.
+pub fn sweep_export_parts(folder: &Path) {
+    static FIRST_SWEEP: LazyLock<SystemTime> = LazyLock::new(SystemTime::now);
+    let started = *FIRST_SWEEP;
+    if !folder.join(RENDERS).is_dir() {
+        return;
+    }
+    let entries = renders_folder(folder)
+        .ok()
+        .and_then(|renders| std::fs::read_dir(renders).ok());
+    for entry in entries.into_iter().flatten().flatten() {
+        // Only the names our own export gives: "<file>.<id>.part".
+        let is_ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".part"))
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, id)| {
+                id.len() == PART_ID_CHARS && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        let is_left = entry.metadata().is_ok_and(|found| {
+            found.is_file() && found.modified().is_ok_and(|changed| changed < started)
+        });
+        if is_ours && is_left {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub fn render_edit(folder: &Path, path: &Path) -> Option<Project> {
+    let directory = folder.join(RENDERS);
+    if path.parent()? != directory || !directory.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let path = path.with_extension("edit.json");
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let edit = read_project(File::open(path).ok()?).ok()?;
+    (edit.videos.len() == 1).then_some(edit)
 }
 
 pub fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
@@ -393,11 +473,21 @@ pub fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<Render
     Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
 }
 
-pub fn create_project(root: &Path, name: &str) -> Result<(PathBuf, Project)> {
+pub fn create_project(
+    root: &Path,
+    name: &str,
+    format: Option<((u32, u32), Option<Platform>)>,
+) -> Result<(PathBuf, Project)> {
     let folder = free_path(root, &safe_name(name), "");
     std::fs::create_dir_all(folder.join(SOURCES)).context("cannot create the project folder")?;
 
-    let project = Project::new(name);
+    let mut project = Project::new(name);
+    if let Some(((width, height), platform)) = format {
+        let video = &mut project.videos[0];
+        video.width = width;
+        video.height = height;
+        video.platform = platform;
+    }
     save_project(&folder, &project)?;
 
     Ok((folder, project))
@@ -418,7 +508,7 @@ pub fn is_importable(source: &Path) -> bool {
     probe_media(source).is_ok()
 }
 
-fn probe_media(source: &Path) -> Result<editor_media::ProbedMedia> {
+pub(crate) fn probe_media(source: &Path) -> Result<editor_media::ProbedMedia> {
     let probed = editor_media::probe(source)?;
     if probed.kind != MediaKind::Image && probed.duration == 0 {
         bail!("the file has no length");
@@ -433,12 +523,15 @@ pub fn take_from_library(
     project: &Project,
     source: &Path,
     name: String,
+    is_generated: bool,
 ) -> Result<(Media, bool)> {
     if let Some(media) = same_media(project, folder, source) {
         return Ok((media.clone(), false));
     }
 
-    Ok((import_media_as(folder, source, name, |_| {})?, true))
+    let mut media = import_media_as(folder, source, name, |_| {})?;
+    media.is_generated |= is_generated;
+    Ok((media, true))
 }
 
 pub fn import_media_as(
@@ -454,7 +547,9 @@ pub fn import_media_as(
         .map(|extension| format!(".{}", extension.to_string_lossy()))
         .unwrap_or_default();
 
-    let sources = folder_inside(folder, SOURCES).context("the sources folder is not safe")?;
+    let sources = folder_inside(folder, SOURCES)
+        .map_err(StorageError::from)
+        .context("the sources folder is not safe")?;
     let file_name = format!("{}{extension}", safe_name(&name));
     let copy = copy_in(source, &sources, file_name.as_ref(), on_bytes)
         .context("cannot copy the file into the project")?;
@@ -470,11 +565,72 @@ pub fn import_media_as(
         height: probed.height,
         has_audio: probed.has_audio,
         is_hdr: probed.is_hdr,
+        is_generated: project_source_is_generated(source),
     })
 }
 
+/// Where a new voice recording is written, inside the project.
+pub fn new_recording(folder: &Path) -> std::io::Result<PathBuf> {
+    let sources = folder_inside(folder, SOURCES)?;
+    std::fs::create_dir_all(&sources)?;
+
+    Ok(sources.join(format!("voice-{}.wav", MusicId::new())))
+}
+
+/// The recording as media of the project. `None` when nothing was written into it.
+pub fn recorded_media(path: &Path, name: String) -> Option<Media> {
+    let probed = probe_media(path).ok()?;
+
+    Some(Media {
+        media_id: MediaId::new(),
+        kind: probed.kind,
+        name,
+        file: Path::new(SOURCES).join(path.file_name()?),
+        time_base: probed.time_base,
+        duration: probed.duration,
+        width: probed.width,
+        height: probed.height,
+        has_audio: probed.has_audio,
+        is_hdr: probed.is_hdr,
+        is_generated: false,
+    })
+}
+
+fn project_source_is_generated(source: &Path) -> bool {
+    let Some(directory) = source.parent() else {
+        return false;
+    };
+    let Some(folder) = directory.parent() else {
+        return false;
+    };
+    if directory.file_name().is_some_and(|name| name == SOURCES) {
+        if !folder
+            .join("project.json")
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_file())
+        {
+            return false;
+        }
+        let Ok(project) = load_project(folder) else {
+            return false;
+        };
+        return project.media.iter().any(|media| {
+            media.is_generated && media_path(folder, &media.file).is_some_and(|path| path == source)
+        });
+    }
+    if directory.file_name().is_some_and(|name| name == RENDERS)
+        && let Some(edit) = render_edit(folder, source)
+    {
+        return edit
+            .videos
+            .first()
+            .is_some_and(|video| crate::review::first_generated(&edit, video).is_some());
+    }
+    false
+}
+
 pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf> {
-    let renders = folder_inside(folder, RENDERS).context("the renders folder is not safe")?;
+    let renders = renders_folder(folder)?;
 
     Ok(free_path(
         &renders,
@@ -483,7 +639,13 @@ pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf
     ))
 }
 
-fn safe_name(name: &str) -> String {
+pub fn renders_folder(folder: &Path) -> Result<PathBuf> {
+    folder_inside(folder, RENDERS)
+        .map_err(StorageError::from)
+        .context("the renders folder is not safe")
+}
+
+pub fn safe_name(name: &str) -> String {
     let safe: String = name
         .chars()
         .filter(|character| !character.is_control() && !r#"/\:*?"<>|"#.contains(*character))
@@ -500,4 +662,44 @@ fn safe_name(name: &str) -> String {
 
 pub fn source_name(media: &Media) -> String {
     file_name(&media.file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use super::*;
+
+    // Opening a project deletes files, so only what a killed export left may go.
+    // GIVEN a renders folder with an old part of an export, a fresh one, a foreign part and a video
+    // WHEN the project is swept
+    // THEN only the old part of an export is gone
+    #[test]
+    fn only_what_a_killed_export_left_is_swept() {
+        let folder =
+            std::env::temp_dir().join(format!("video-editor-sweep-{}", std::process::id()));
+        let renders = folder.join(RENDERS);
+        fs::create_dir_all(&renders).expect("folder");
+        let minute = Duration::from_secs(60);
+        // The second part stands for one that this copy of the app is writing.
+        let (old, fresh) = (SystemTime::now() - minute, SystemTime::now() + minute);
+        let names = [
+            "film.mp4.01JZ0000000000000000000000.part",
+            "film.mp4.01JZ0000000000000000000001.part",
+            "notes.part",
+            "film.mp4",
+        ];
+        for name in names {
+            let file = File::create(renders.join(name)).expect("file");
+            let changed = if name == names[1] { fresh } else { old };
+            file.set_modified(changed).expect("time");
+        }
+
+        sweep_export_parts(&folder);
+
+        let left = names.map(|name| renders.join(name).exists());
+        fs::remove_dir_all(&folder).expect("clean");
+        assert_eq!(left, [false, true, true, true]);
+    }
 }
