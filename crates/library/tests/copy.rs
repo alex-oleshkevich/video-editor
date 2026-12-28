@@ -176,3 +176,32 @@ fn a_cancelled_project_copy_leaves_nothing() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+// The next copy removes what a killed app left of a project copy, and nothing else.
+// GIVEN a half copy with the copy marker, a folder without it and a project with a left marker
+// WHEN another copy is made beside them
+// THEN the half copy is gone
+// AND the two other folders stay
+#[test]
+fn the_next_copy_removes_a_half_made_one() -> Result<(), Box<dyn Error>> {
+    let (root, source, _) = folders()?;
+    save_project(&source, &Project::new("Trip"))?;
+    let half = root.join("half");
+    let other = root.join("other");
+    let whole = root.join("whole");
+    fs::create_dir_all(half.join("sources"))?;
+    fs::write(half.join(".copy.video-editor-part"), "")?;
+    fs::create_dir_all(&other)?;
+    fs::create_dir_all(&whole)?;
+    fs::write(whole.join(".copy.video-editor-part"), "")?;
+    save_project(&whole, &Project::new("Whole"))?;
+
+    copy_project(&source, &root.join("Trip copy"), "Trip copy", |_, _| true)?;
+
+    assert!(!half.exists());
+    assert!(other.exists());
+    assert!(whole.exists());
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

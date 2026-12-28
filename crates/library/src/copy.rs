@@ -11,8 +11,10 @@ const BLOCK_BYTES: u64 = 8 * 1024 * 1024;
 /// Marks a half-written copy as ours, so only our own leftovers are ever removed.
 const PART_EXTENSION: &str = "video-editor-part";
 const PROJECT_FILE: &str = "project.json";
+/// Locked in the folder of a project copy while it is made.
+const COPY_MARKER: &str = ".copy.video-editor-part";
 /// What a copy of a project does without: it is made again, or belongs to the original.
-const NOT_COPIED: [&str; 3] = ["cache", "renders", "project.lock"];
+const NOT_COPIED: [&str; 4] = ["cache", "renders", "project.lock", COPY_MARKER];
 
 #[derive(Debug, Error)]
 pub enum CopyError {
@@ -106,7 +108,12 @@ pub fn copy_project(
     let mut done = 0;
     // Last, so that a copy cut short by closing the app is not listed as a project.
     files.sort_by_key(|file| file == Path::new(PROJECT_FILE));
+    if let Some(root) = target.parent() {
+        remove_half_copies(root);
+    }
     fs::create_dir(target)?;
+    let marker = File::create_new(target.join(COPY_MARKER))?;
+    marker.lock()?;
 
     let copied = files
         .iter()
@@ -133,8 +140,28 @@ pub fn copy_project(
     if copied.is_err() {
         // Made by this call, so only its own files go.
         let _ = fs::remove_dir_all(target);
+    } else {
+        let _ = fs::remove_file(target.join(COPY_MARKER));
     }
     copied
+}
+
+/// Removes the project copies that a killed app left in `root`. A folder with `project.json` stays:
+/// it is listed, and the person may have worked in it.
+fn remove_half_copies(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        let is_half = entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && !folder.join(PROJECT_FILE).exists()
+            && File::open(folder.join(COPY_MARKER)).is_ok_and(|file| file.try_lock().is_ok());
+
+        if is_half {
+            let _ = fs::remove_dir_all(&folder);
+        }
+    }
 }
 
 /// Every plain file under `folder`, as paths inside it. Links stay behind: they lead elsewhere.
