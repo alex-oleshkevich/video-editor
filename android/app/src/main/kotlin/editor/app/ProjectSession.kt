@@ -178,9 +178,12 @@ class ProjectSession(folder: File) : Closeable {
         bitmap.copyPixelsFromBuffer(pixels)
     }
 
-    /** The first frame as a file. `false` when it cannot be drawn. */
+    /** The first frame as a file. `false` when there is none or it cannot be drawn. */
     fun saveCover(file: File): Boolean {
-        if (info.frameCount == 0L) return false
+        if (info.frameCount == 0L) {
+            file.delete()
+            return false
+        }
         val scale = COVER_SIDE.toFloat() / maxOf(info.width, info.height)
         val (width, height) = listOf(info.width, info.height).map { (it * scale).roundToInt().coerceAtLeast(1) }
         val cover = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)

@@ -60,12 +60,20 @@ class ClipOrder {
     var held by mutableStateOf<Clip?>(null)
         private set
     var fingerX by mutableFloatStateOf(0f)
+        private set
+    private var hasMoved by mutableStateOf(false)
 
     val list = LazyListState()
 
     fun lift(clip: Clip, x: Float) {
         held = clip
         fingerX = x
+        hasMoved = false
+    }
+
+    fun drag(x: Float) {
+        fingerX = x
+        hasMoved = true
     }
 
     fun drop() {
@@ -76,6 +84,13 @@ class ClipOrder {
     fun Density.placeAt(x: Float, count: Int): Int {
         val scrolled = list.firstVisibleItemIndex * CARD_STEP.toPx() + list.firstVisibleItemScrollOffset
         return ((x - ORDER_MARGIN.toPx() + scrolled) / CARD_STEP.toPx()).toInt().coerceIn(0, count - 1)
+    }
+
+    /** Where the held clip goes. `null` when it is held no more or an undo took it away. */
+    fun Density.target(clips: List<Clip>): Int? {
+        val from = clips.indexOfFirst { it.clipId == held?.clipId }
+        // A short row cannot bring every card under the finger, so a finger that rests moves nothing.
+        return if (from < 0) null else if (hasMoved) placeAt(fingerX, clips.size) else from
     }
 }
 
@@ -116,13 +131,12 @@ fun TimelineOrOrder(
                         }
                     }
                 },
-                onDrag = { change, _ -> order.fingerX = change.position.x },
+                onDrag = { change, _ -> order.drag(change.position.x) },
                 onDragEnd = {
                     val clips = player.info?.clips.orEmpty()
-                    order.held?.let { held ->
-                        val to = with(order) { placeAt(order.fingerX, clips.size) }
-                        if (clips.indexOf(held) != to) player.move(held, to)
-                    }
+                    val to = with(order) { target(clips) }
+                    val held = order.held
+                    if (held != null && to != null && clips[to].clipId != held.clipId) player.move(held, to)
                     order.drop()
                 },
                 onDragCancel = order::drop,
@@ -136,16 +150,16 @@ fun TimelineOrOrder(
 @Composable
 private fun Cards(player: Player, order: ClipOrder, thumbnails: Thumbnails, width: Float) {
     val clips = player.info?.clips.orEmpty()
-    val held = order.held
+    val density = LocalDensity.current
+    val to = with(order) { density.target(clips) }
+    val held = order.held.takeIf { to != null }
 
     LaunchedEffect(clips, thumbnails) { thumbnails.load(clips.map { thumbnails.moment(it, it.fromMicros) }) }
 
     Box(Modifier.fillMaxWidth().height(ORDER_HEIGHT)) {
-        val density = LocalDensity.current
-        val shown = if (held == null) {
+        val shown = if (held == null || to == null) {
             clips
         } else {
-            val to = with(order) { density.placeAt(fingerX, clips.size) }
             clips.filter { it.clipId != held.clipId }.toMutableList().apply { add(to, held) }
         }
         LazyRow(

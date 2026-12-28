@@ -51,15 +51,15 @@ private enum class ClipPanel { Speed, Volume }
 @Composable
 fun EditorScreen(player: Player, addedPercent: Int?, onBack: () -> Unit, onAddMedia: () -> Unit) {
     val order = remember(player) { ClipOrder() }
-    var openPanel by remember(player) { mutableStateOf<ClipPanel?>(null) }
     val filmHeight = with(LocalDensity.current) { FILM_HEIGHT.roundToPx() }
     val thumbnails = remember(player, filmHeight) { Thumbnails(filmHeight) }
     val waves = remember(player) { Waves() }
     val clip = player.selected
-    val panel = openPanel.takeIf { clip != null }
+    // Another clip can be a photo, which has no speed and no sound.
+    var panel by remember(player, clip?.clipId) { mutableStateOf<ClipPanel?>(null) }
     BackHandler(player.selected != null) { player.select(null) }
     BackHandler(order.isOpen) { order.isOpen = false }
-    BackHandler(panel != null) { openPanel = null }
+    BackHandler(panel != null) { panel = null }
 
     // A panel is drawn down to the edge of the screen, so each bottom part keeps off that edge itself.
     val edges = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
@@ -69,10 +69,10 @@ fun EditorScreen(player: Player, addedPercent: Int?, onBack: () -> Unit, onAddMe
         if (panel == null) Transport(player, order) else Spacer(Modifier.height(8.dp))
         TimelineOrOrder(player, order, thumbnails, waves, Modifier.fillMaxWidth())
         when {
-            clip != null && panel == ClipPanel.Speed -> SpeedPanel(player, clip) { openPanel = null }
-            clip != null && panel == ClipPanel.Volume -> VolumePanel(player, clip) { openPanel = null }
+            clip != null && panel == ClipPanel.Speed -> SpeedPanel(player, clip) { panel = null }
+            clip != null && panel == ClipPanel.Volume -> VolumePanel(player, clip) { panel = null }
             order.isOpen -> OrderDone { order.isOpen = false }
-            else -> Tools(player, addedPercent, onAddMedia, { openPanel = it }, { order.isOpen = true })
+            else -> Tools(player, addedPercent, onAddMedia, { panel = it }, { order.isOpen = true })
         }
     }
 

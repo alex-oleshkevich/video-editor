@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -94,7 +95,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun back() {
         addJob?.cancel()
-        (screen as? Screen.Editor)?.player?.close(onClosed = {
+        (screen as? Screen.Editor)?.player?.close(onClosed = { isSaved ->
+            if (!isSaved) problem = R.string.not_saved
             // The cover and the place in the list can be new after an edit.
             viewModelScope.launch { readProjects() }
         })
@@ -106,13 +108,19 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         if (addJob?.isActive == true) return
         addJob = viewModelScope.launch {
             try {
-                val sources = withContext(Dispatchers.IO) {
-                    store.copySources(files, store.folder(projectId)) {
+                withContext(Dispatchers.IO) {
+                    val onPercent = { percent: Int ->
                         ensureActive()
-                        addedPercent = it
+                        addedPercent = percent
+                    }
+                    store.copySources(files, store.folder(projectId), onPercent) { sources ->
+                        // The player finishes an insertion it took, so the wait cannot be cancelled either.
+                        val isInserted = withContext(NonCancellable + Dispatchers.Main) {
+                            player.insertAfterPlayhead(sources)
+                        }
+                        if (!isInserted) throw IOException("the project refused the files")
                     }
                 }
-                player.insertAfterPlayhead(sources)
             } catch (error: IOException) {
                 player.problem = if (error is UnreadableFile) R.string.file_unreadable else R.string.not_added
             } finally {

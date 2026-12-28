@@ -61,8 +61,10 @@ private val HANDLE_WIDTH = 18.dp
 private val HANDLE_TOUCH = 48.dp
 private val BORDER = 2.dp
 
-/** Where the clips are on the screen while the playhead stays in the middle. All in pixels. */
+/** Where the clips are on the screen now, while the playhead stays in the middle. All in pixels. */
 class TimelineScale(private val player: Player, private val density: Density, private val width: Float) {
+    /** Read once: during a trim it takes a search through all clips. */
+    private val position = player.drawnPosition
     private val frameWidth = player.info?.frameRate.let { rate ->
         val framesPerSecond = if (rate == null) 1f else rate.numerator.toFloat() / rate.denominator
         with(density) { SECOND_WIDTH.toPx() } / framesPerSecond
@@ -70,7 +72,7 @@ class TimelineScale(private val player: Player, private val density: Density, pr
 
     fun framesIn(pixels: Float) = pixels / frameWidth
 
-    fun left(clip: Clip) = width / 2 + (clip.start - player.position) * frameWidth
+    fun left(clip: Clip) = width / 2 + (clip.start - position) * frameWidth
 
     fun right(clip: Clip) = left(clip) + clip.duration * frameWidth
 
@@ -126,12 +128,13 @@ class TimelineScale(private val player: Player, private val density: Density, pr
 fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Modifier = Modifier) {
     var width by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
-    val scale = remember(player, player.info?.frameRate, density, width) { TimelineScale(player, density, width.toFloat()) }
-    val current by rememberUpdatedState(scale)
+    val currentScale by rememberUpdatedState { TimelineScale(player, density, width.toFloat()) }
 
-    LaunchedEffect(scale, thumbnails) {
-        snapshotFlow { scale.visible().flatMap { clip -> scale.tiles(clip).map { (_, micros) -> thumbnails.moment(clip, micros) } }.toSet() }
-            .collectLatest { thumbnails.load(it) }
+    LaunchedEffect(player, thumbnails) {
+        snapshotFlow {
+            val scale = currentScale()
+            scale.visible().flatMap { clip -> scale.tiles(clip).map { (_, micros) -> thumbnails.moment(clip, micros) } }.toSet()
+        }.collectLatest { thumbnails.load(it) }
     }
 
     val sources = player.info?.clips.orEmpty().filter { it.hasSound }.map { it.path }.distinct()
@@ -139,7 +142,7 @@ fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Mod
 
     val scroll = rememberScrollableState { delta ->
         val before = player.position
-        player.seek(before - current.framesIn(delta))
+        player.seek(before - currentScale().framesIn(delta))
         if (player.position == before) 0f else delta
     }
     val label = stringResource(R.string.timeline)
@@ -157,12 +160,13 @@ fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Mod
             .scrollable(scroll, Orientation.Horizontal)
             .pointerInput(player) {
                 detectTapGestures { place ->
-                    val clip = current.clipAt(place.x)
+                    val clip = currentScale().clipAt(place.x)
                     player.select(if (clip?.clipId == player.selected?.clipId) null else clip)
                 }
             }
-            .pointerInput(player) { trimWithHandles(player) { current } },
+            .pointerInput(player) { trimWithHandles(player) { currentScale() } },
     ) {
+        val scale = currentScale()
         for (clip in scale.visible()) {
             film(clip, scale, thumbnails)
             if (clip.hasSound) wave(clip, scale, waves)

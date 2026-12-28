@@ -82,12 +82,18 @@ class ProjectStore(private val context: Context) {
         var progress = ImportedProject(name, picture = null, percent = 0)
         onProgress(progress)
         progress = progress.copy(picture = thumbnail(uris.first()))
-        val sources = copySources(uris, copy) { onProgress(progress.copy(percent = it)) }
-        NativeSession.create(copy.path, name, Json.encodeToString(sources))
+        copySources(uris, copy, onPercent = { onProgress(progress.copy(percent = it)) }) { sources ->
+            NativeSession.create(copy.path, name, Json.encodeToString(sources))
+        }
     }
 
-    /** Copies videos and photos into a project folder. A failure or a cancel leaves none of them. */
-    suspend fun copySources(uris: List<Uri>, folder: File, onPercent: (Int) -> Unit): List<Source> {
+    /** Copies videos and photos into a project folder for `use`. A failure or a cancel, also there, leaves none of them. */
+    suspend fun copySources(
+        uris: List<Uri>,
+        folder: File,
+        onPercent: (Int) -> Unit,
+        use: suspend (List<Source>) -> Unit,
+    ) {
         val copies = mutableListOf<File>()
         try {
             val picked = uris.map(::describe)
@@ -103,7 +109,7 @@ class ProjectStore(private val context: Context) {
                 measure(path, target, file)
             }
             currentCoroutineContext().ensureActive()
-            return sources
+            use(sources)
         } catch (error: Exception) {
             copies.forEach { it.delete() }
             // The app that gives the files can throw anything.
