@@ -2105,12 +2105,14 @@ impl Render for TimelineView {
             })
             .collect();
         let session = self.session.read(cx);
-        let can_split = session.selected_clip().is_some()
-            || session.selected_music().is_some()
-            || session.selected_effect().is_some_and(|layer| {
+        // What `split_at_playhead` cuts: with nothing picked, the clip under the playhead.
+        let can_split = match session.selected_effect() {
+            Some(layer) => {
                 let frame = session.playback.read(cx).frame();
                 layer.start < frame && frame < layer.end()
-            });
+            }
+            None => session.selected_music().is_some() || !session.video().clips.is_empty(),
+        };
         let timeline = cx.weak_entity();
         let rows_view = self.rows_scroll.view.clone();
         let is_dragging = self.drag.is_some();
@@ -2300,7 +2302,8 @@ fn ruler_labels(scale: &Scale, duration: i64, width: f32) -> Vec<(f32, SharedStr
         .map(|index| index * step)
         .take_while(|seconds| seconds * 1_000_000 < duration)
         .map(|seconds| (scale.x_of_micros(seconds * 1_000_000), seconds))
-        .take_while(|(x, _)| *x < width)
+        // A label with no room to its right would wrap or be cut: it is left out.
+        .take_while(|(x, _)| x + LABEL_WIDTH <= width)
         .map(|(x, seconds)| (x, clock_text(seconds).into()))
         .collect()
 }
@@ -2362,6 +2365,7 @@ impl Render for PlayheadView {
                     .top(px(RULER_TOP))
                     .text_size(px(12.0))
                     .line_height(px(16.0))
+                    .whitespace_nowrap()
                     .text_color(theme::muted())
                     .child(label.clone())
             });
@@ -2431,6 +2435,31 @@ impl PlayControls {
 impl Render for PlayControls {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let playback = self.playback.read(cx);
+        // Seen whatever the left panel shows, and ends the recording from here.
+        let recording = playback.dubbing.as_ref().map(|dubbing| {
+            let label = tr("Stop recording", "Остановить запись");
+            let time = clock_text(dubbing.since.elapsed().as_secs() as i64);
+
+            button("stop-dubbing", label)
+                .absolute()
+                .left(px(8.0))
+                .h(px(32.0))
+                .px(px(8.0))
+                .gap(px(6.0))
+                .bg(theme::track())
+                .child(icon("mic", px(16.0), theme::accent()))
+                .child(time)
+                .child(div().size(px(10.0)).rounded(px(2.0)).bg(theme::accent()))
+                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                .on_click(cx.listener(|controls, _, _, cx| {
+                    controls.playback.update(cx, |playback, cx| {
+                        if let Some(dubbing) = &mut playback.dubbing {
+                            dubbing.is_stop_asked = true;
+                            cx.notify();
+                        }
+                    });
+                }))
+        });
         let (icon_name, label) = if playback.is_playing() {
             ("pause", tr("Pause", "Остановить"))
         } else {
@@ -2456,6 +2485,7 @@ impl Render for PlayControls {
             .gap(px(8.0))
             .text_size(px(13.0))
             .child(div().w(px(56.0)).text_right().child(now))
+            .children(recording)
             .child(action(
                 "previous-cut",
                 "previous-cut",

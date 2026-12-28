@@ -51,9 +51,9 @@ use editor_core::{Edge, Split};
 
 use gpui::profiler::{FrameDurationSnapshot, InputLatencySnapshot};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, StyleRefinement,
-    Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString,
+    StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
 };
 use gpui::{ClickEvent, CursorStyle, DragMoveEvent, Empty, StatefulInteractiveElement, Task};
 
@@ -61,7 +61,7 @@ use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
 use crate::parts::{icon, icon_button, quiet_button};
-use crate::session::{ExportSummary, Panel, Session};
+use crate::session::{AddTo, ExportSummary, Panel, Session};
 use crate::settings::{Page, Settings};
 use crate::theme;
 use gpui_component::window_paddings;
@@ -107,6 +107,7 @@ const RESIZE_REACH: Pixels = px(6.0);
 pub const RAIL_WIDTH: Pixels = px(72.0);
 pub const PANEL_RIGHT: Pixels = px(372.0);
 pub const CHAT_WIDTH: Pixels = px(340.0);
+const COPY_NAME_WIDTH: f32 = 280.0;
 /// What Shift with an arrow moves the playhead by.
 const LEAP_FRAMES: i64 = 10;
 
@@ -135,6 +136,7 @@ actions!(
         ImportFiles,
         OpenExport,
         CloseTop,
+        ConfirmDialog,
         NextControl,
         PreviousControl,
         LogFrameTimes,
@@ -178,6 +180,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", NextControl, Some(DIALOG_KEY_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousControl, Some(DIALOG_KEY_CONTEXT)),
+        KeyBinding::new("enter", ConfirmDialog, Some(DIALOG_KEY_CONTEXT)),
         KeyBinding::new("escape", CloseTop, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", EditTextByEnter, Some(EDITING_KEYS)),
         // Deeper than the editor's keys, so these win while the words have the focus.
@@ -222,6 +225,19 @@ pub fn bind_keys(cx: &mut App) {
             speech_tab::ClearSpoken,
             Some(speech_tab::KEY_CONTEXT),
         ),
+        // On a row of the video list these win over the keys of the timeline.
+        KeyBinding::new("f2", video_list::RenameListed, Some(video_list::KEYS)),
+        KeyBinding::new(
+            "secondary-d",
+            video_list::DuplicateListed,
+            Some(video_list::KEYS),
+        ),
+        KeyBinding::new("delete", video_list::DeleteListed, Some(video_list::KEYS)),
+        KeyBinding::new(
+            "backspace",
+            video_list::DeleteListed,
+            Some(video_list::KEYS),
+        ),
         KeyBinding::new("f12", LogFrameTimes, Some(KEY_CONTEXT)),
     ]);
 }
@@ -246,6 +262,8 @@ pub struct EditorView {
     effects_panel: Entity<EffectsPanel>,
     transitions_panel: Entity<TransitionsPanel>,
     overlay: Option<Overlay>,
+    /// The video whose name is being typed in the list.
+    renaming_video: Option<video_list::Renaming>,
     /// Run from the palette in this session, the last one first.
     recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
@@ -254,6 +272,19 @@ pub struct EditorView {
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
     _focus_lost: Subscription,
+    _window_back: Subscription,
+}
+
+fn copying_notice(name: SharedString, percent: u64) -> Div {
+    crate::parts::popover_surface()
+        .px(px(16.0))
+        .min_h(px(40.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(tr("Copying", "Копируется"))
+        .child(div().max_w(px(COPY_NAME_WIDTH)).truncate().child(name))
+        .child(format!("{percent}\u{a0}%"))
 }
 
 /// The video alone, over everything else.
@@ -345,11 +376,20 @@ impl EditorView {
             effects_panel: cx.new(|cx| EffectsPanel::new(session.clone(), cx)),
             transitions_panel: cx.new(|cx| TransitionsPanel::new(session.clone(), cx)),
             overlay: None,
+            renaming_video: None,
             recent_commands: Vec::new(),
             files: None,
             full_screen: None,
             measured: None,
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            // The person may have put a missing file back while the window was away.
+            _window_back: cx.observe_window_activation(window, |editor, window, cx| {
+                if window.is_window_active() {
+                    editor
+                        .session
+                        .update(cx, |session, cx| session.read_lost_again(cx));
+                }
+            }),
             // A deleted thing takes the focus with it, and the shortcuts would stop.
             _focus_lost: cx.on_focus_lost(window, |editor, window, cx| {
                 if editor.files.is_none() {
@@ -435,6 +475,7 @@ impl EditorView {
     }
 
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_video_rename(window, cx);
         if !self.save_export_post(window, cx) {
             return;
         }
@@ -481,8 +522,9 @@ impl EditorView {
     }
 
     pub fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session
-            .update(cx, |session, cx| session.choose_files(None, window, cx));
+        self.session.update(cx, |session, cx| {
+            session.choose_files(AddTo::Media, window, cx)
+        });
     }
 
     fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -667,15 +709,23 @@ impl EditorView {
         );
     }
 
-    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.overlay.as_ref()? {
-            Overlay::Export(dialog) => Some(
-                crate::parts::dialog_shade(
-                    cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                    dialog.clone().into_any_element(),
+            Overlay::Export(dialog) => {
+                // The top stays where it is while the check and the sizes make the dialog grow.
+                let room = window_room(window).height - TITLE_HEIGHT;
+                let top = ((room - px(export_dialog::DIALOG_HEIGHT)) / 2.0).max(px(0.0));
+
+                Some(
+                    crate::parts::dialog_shade(
+                        cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                        dialog.clone().into_any_element(),
+                    )
+                    .items_start()
+                    .pt(top)
+                    .into_any_element(),
                 )
-                .into_any_element(),
-            ),
+            }
             Overlay::Result(dialog) => Some(
                 crate::parts::dialog_shade(
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
@@ -723,39 +773,44 @@ impl EditorView {
         cx.notify();
     }
 
+    /// The news above the playback: how far a copy is, and under it a message.
     fn message(&self, timeline_height: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
+        // An empty video says it in the middle of the preview.
+        let copying = session
+            .importing()
+            .filter(|_| !session.video().clips.is_empty())
+            .map(|(name, percent)| copying_notice(name.clone(), *percent));
         // A change that is not on the disk matters more than any other news, and stays until it is.
         let is_unsaved = session.is_unsaved();
         let message = if is_unsaved {
-            tr(
-                "Not saved. Check disk space and folder access",
-                "Не сохранено. Проверьте место на диске и доступ к папке",
-            )
-            .to_owned()
-        } else {
-            session.message.clone()?
-        };
-        let button = if is_unsaved {
-            quiet_button("save-again", tr("Retry", "Повторить")).on_click(
-                cx.listener(|editor, _, _, cx| editor.session.update(cx, Session::save_again)),
+            Some(
+                tr(
+                    "Not saved. Check disk space and folder access",
+                    "Не сохранено. Проверьте место на диске и доступ к папке",
+                )
+                .to_owned(),
             )
         } else {
-            quiet_button("close-message", tr("Got it", "Понятно")).on_click(cx.listener(
-                |editor, _, _, cx| {
-                    editor.session.update(cx, |session, cx| {
-                        session.message = None;
-                        cx.notify();
-                    });
-                },
-            ))
+            session.message.clone()
         };
+        let message = message.map(|message| {
+            let button = if is_unsaved {
+                quiet_button("save-again", tr("Retry", "Повторить")).on_click(
+                    cx.listener(|editor, _, _, cx| editor.session.update(cx, Session::save_again)),
+                )
+            } else {
+                quiet_button("close-message", tr("Got it", "Понятно")).on_click(cx.listener(
+                    |editor, _, _, cx| {
+                        editor.session.update(cx, |session, cx| {
+                            session.message = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+            };
 
-        Some(
             crate::parts::popover_surface()
-                .absolute()
-                .bottom(timeline_height + px(PLAYBACK_HEIGHT + 16.0))
-                .left(px(96.0))
                 .pl(px(16.0))
                 .pr(px(8.0))
                 .min_h(px(48.0))
@@ -766,8 +821,21 @@ impl EditorView {
                 .child(icon("warning", px(20.0), theme::text()))
                 .child(div().w(px(360.0)).whitespace_normal().child(message))
                 .child(button.mx_0().px(px(8.0)))
-                .into_any_element(),
-        )
+        });
+
+        (copying.is_some() || message.is_some()).then(|| {
+            div()
+                .absolute()
+                .bottom(timeline_height + px(PLAYBACK_HEIGHT + 16.0))
+                .left(px(96.0))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.0))
+                .children(copying)
+                .children(message)
+                .into_any_element()
+        })
     }
 
     fn play(&mut self, is_wanted: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -876,7 +944,7 @@ impl Render for EditorView {
                 .into_any_element(),
         });
         let timeline_height = px(timeline_height(window, cx));
-        let overlay = self.overlay(cx);
+        let overlay = self.overlay(window, cx);
         let message = self.message(timeline_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
 
@@ -1092,9 +1160,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::log_frame_times))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, window, cx| {
                 let paths = paths.paths().to_vec();
-                editor
-                    .session
-                    .update(cx, |session, cx| session.import(paths, None, window, cx));
+                editor.session.update(cx, |session, cx| {
+                    session.import(paths, AddTo::Media, window, cx)
+                });
             }))
             .map(|root| {
                 if let Some(full_screen) = &self.full_screen {

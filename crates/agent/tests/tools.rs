@@ -14,7 +14,7 @@ use editor_agent::{
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Edge,
     Editor, EffectKind, Item, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Overlay,
-    OverlayId, Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
+    OverlayId, Platform, Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
 };
 use serde_json::json;
 
@@ -166,6 +166,7 @@ fn sample() -> Sample {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     let music_id = MusicId::new();
     let video = &mut project.videos[0];
@@ -267,6 +268,31 @@ fn set_format_can_fit_all_clips_in_one_edit() {
 
     project.videos[0].tracks.main.is_locked = true;
     assert!(request.operation(&project, video_id).is_err());
+}
+
+// The platform changes with the format, and only a 9:16 frame takes one.
+// GIVEN a video for Reels
+// WHEN set_format requests 9:16 for TikTok
+// THEN the video is for TikTok and one undo restores the project
+// AND 1:1 for TikTok is refused
+#[test]
+fn set_format_takes_a_platform_only_with_a_tall_frame() {
+    let project = sample().project;
+    let video_id = project.videos[0].video_id;
+    let request = |format: &str| {
+        let arguments = json!({"format": format, "platform": "tiktok"});
+        EditRequest::SetFormat(serde_json::from_value(arguments).unwrap())
+    };
+    let mut editor = Editor::new(project.clone());
+    editor
+        .apply(request("9:16").operation(&project, video_id).unwrap())
+        .unwrap();
+
+    let video = editor.project().video(video_id).unwrap();
+    assert_eq!(video.platform, Some(Platform::TikTok));
+    editor.undo(video_id);
+    assert_eq!(editor.project().as_ref(), &project);
+    assert!(request("1:1").operation(&project, video_id).is_err());
 }
 
 // Every edit tool changes the project the way its parameters say, in milliseconds.

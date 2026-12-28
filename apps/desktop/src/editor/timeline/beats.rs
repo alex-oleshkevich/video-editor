@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use editor_core::{Edge, Item, MediaId, MusicClip, TimeBase, TrackKind, Video};
+use editor_core::{Edge, Item, MediaId, MusicClip, Operation, TimeBase, TrackKind, Video};
 use gpui::{App, AppContext, Context, Window};
 
 use super::pointing::SNAP_REACH;
 use super::{Scale, TimelineView};
 use crate::session::Session;
-use crate::{cut, language::tr};
+use crate::{cut, language::Language, language::tr};
 
 #[derive(Default)]
 pub(super) struct BeatMarks {
@@ -205,18 +205,32 @@ impl TimelineView {
                 }
                 session.message = None;
                 if let Ok(Some(operation)) = cut {
+                    let moved = match &operation {
+                        Operation::CutRanges { ranges, .. } => Some(ranges.len()),
+                        _ => None,
+                    };
                     session.apply(operation, window, cx);
+                    // A refused edit has its own message.
+                    if let Some(moved) = moved
+                        && session.message.is_none()
+                    {
+                        session.message = Some(match Language::current() {
+                            Language::English => format!("Cuts moved to the beat: {moved}"),
+                            Language::Russian => format!("Склеек подвинуто под бит: {moved}"),
+                        });
+                        cx.notify();
+                    }
                     return;
                 }
                 session.message = Some(
                     match (by, has_captions) {
                         (CutBy::Scenes, false) => tr(
-                            "No scene change to cut at outside words. Speech needs captions first",
-                            "Нет смены сцен вне слов. Для речи сначала нужны субтитры",
+                            "Nothing to cut: the picture does not change between phrases. Make captions first, so that speech is known",
+                            "Резать нечего: в паузах кадр не меняется. Сначала сделайте субтитры, чтобы знать, где речь",
                         ),
                         (CutBy::Scenes, true) => tr(
-                            "No scene change to cut at outside words",
-                            "Нет смены сцен вне слов",
+                            "Nothing to cut: the picture does not change between phrases",
+                            "Резать нечего: в паузах между фразами кадр не меняется",
                         ),
                         (CutBy::Beats, false) => tr(
                             "No clip can end on a beat outside words. Speech needs captions first",

@@ -33,7 +33,6 @@ enum Take {
         path: PathBuf,
         /// The playhead when it began, where the voice goes.
         at_frame: i64,
-        ticks: u32,
     },
     Saving,
 }
@@ -97,25 +96,30 @@ impl VoiceTab {
             return;
         };
 
+        let playback = self.session.read(cx).playback.clone();
+        playback.update(cx, |playback, cx| playback.start_dubbing(window, cx));
         self.take = Take::Recording {
             recording,
             path,
             at_frame,
-            ticks: 0,
         };
         // A new task replaces the count-in, which has done its work.
         self.clock = Some(cx.spawn_in(window, async move |tab, cx| {
             loop {
                 cx.background_executor().timer(LOOK_AGAIN).await;
                 let is_going = tab.update_in(cx, |tab, window, cx| {
-                    let Take::Recording {
-                        recording, ticks, ..
-                    } = &mut tab.take
-                    else {
+                    let Take::Recording { recording, .. } = &tab.take else {
                         return false;
                     };
-                    *ticks += 1;
-                    let is_over = recording.is_over();
+                    let playback = tab.session.read(cx).playback.clone();
+                    let is_stop_asked = playback
+                        .read(cx)
+                        .dubbing
+                        .as_ref()
+                        .is_some_and(|dubbing| dubbing.is_stop_asked);
+                    let is_over = is_stop_asked || recording.is_over();
+                    // The counter goes on also when the picture has reached its end.
+                    playback.update(cx, |_, cx| cx.notify());
                     if is_over {
                         tab.save(window, cx);
                     }
@@ -140,6 +144,8 @@ impl VoiceTab {
         else {
             return;
         };
+        let playback = self.session.read(cx).playback.clone();
+        playback.update(cx, |playback, cx| playback.stop_dubbing(window, cx));
         let name = tr("Voice", "Голос").to_string();
         let saved = cx.background_spawn(async move {
             let failure = recording.finish().err();
@@ -350,10 +356,12 @@ impl VoiceTab {
                     )
                     .child(cancel)
             }
-            Take::Recording {
-                recording, ticks, ..
-            } => {
-                let seconds = i64::from(*ticks) * LOOK_AGAIN.as_millis() as i64 / 1000;
+            Take::Recording { recording, .. } => {
+                let playback = self.session.read(cx).playback.read(cx);
+                let seconds = playback
+                    .dubbing
+                    .as_ref()
+                    .map_or(0, |dubbing| dubbing.since.elapsed().as_secs() as i64);
                 let level = recording.level().clamp(0.0, 1.0);
                 let meter = div()
                     .id("record-level")

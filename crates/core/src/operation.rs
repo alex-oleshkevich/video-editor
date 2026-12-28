@@ -59,8 +59,20 @@ pub enum Operation {
     AddMedia {
         media: Media,
     },
+    /// Takes a file out of the media list or brings it back; the file stays in the project folder.
+    SetMediaRemoved {
+        media_id: MediaId,
+        is_removed: bool,
+    },
     AddVideo {
         video: Box<Video>,
+        /// Where it goes; at the end without one.
+        #[serde(default)]
+        after: Option<VideoId>,
+    },
+    /// No undo brings it back: the history of a video goes with it.
+    DeleteVideo {
+        video_id: VideoId,
     },
     RestoreVideo {
         video: Box<Video>,
@@ -431,7 +443,9 @@ impl Operation {
                     .find_map(|operation| operation.locked_track(video));
             }
             Self::AddMedia { .. }
+            | Self::SetMediaRemoved { .. }
             | Self::AddVideo { .. }
+            | Self::DeleteVideo { .. }
             | Self::RestoreVideo { .. }
             | Self::RememberVariant { .. }
             | Self::RenameVideo { .. }
@@ -450,7 +464,10 @@ impl Operation {
     /// The video this changes, or `None` when it only adds something to the project.
     pub fn video_id(&self) -> Result<Option<VideoId>, OperationError> {
         match self {
-            Self::AddMedia { .. } | Self::AddVideo { .. } => Ok(None),
+            Self::AddMedia { .. }
+            | Self::SetMediaRemoved { .. }
+            | Self::AddVideo { .. }
+            | Self::DeleteVideo { .. } => Ok(None),
             Self::RestoreVideo { video } => Ok(Some(video.video_id)),
             Self::RenameVideo { video_id, .. }
             | Self::RememberVariant { video_id, .. }
@@ -583,7 +600,31 @@ impl Operation {
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
         match self {
             Self::AddMedia { media } => project.media.push(media.clone()),
-            Self::AddVideo { video } => project.videos.push((**video).clone()),
+            Self::SetMediaRemoved {
+                media_id,
+                is_removed,
+            } => {
+                let media = project
+                    .media
+                    .iter_mut()
+                    .find(|media| media.media_id == *media_id)
+                    .ok_or(OperationError::NotFound("media"))?;
+                media.is_removed = *is_removed;
+            }
+            Self::AddVideo { video, after } => {
+                let after = after.and_then(|after| {
+                    project
+                        .videos
+                        .iter()
+                        .position(|video| video.video_id == after)
+                });
+                let at = after.map_or(project.videos.len(), |at| at + 1);
+                project.videos.insert(at, (**video).clone());
+            }
+            Self::DeleteVideo { video_id } => {
+                video_mut(project, *video_id)?;
+                project.videos.retain(|video| video.video_id != *video_id);
+            }
             Self::RememberVariant { video_id, variant } => {
                 let variants = &mut video_mut(project, *video_id)?.generated_variants;
                 if variants

@@ -4,12 +4,13 @@ use gpui::{
     Context, Div, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::{ChatView, price_up};
+use super::{Answer, ChatView, price_up};
 use crate::assistant::{Exchange, ShotCard};
 use crate::creation::{Price, State};
 use crate::language::{Language, tr};
 use crate::parts::{primary_button, quiet_button};
 use crate::projects::plural;
+use crate::session::AddTo;
 use crate::theme;
 
 impl ChatView {
@@ -56,7 +57,7 @@ impl ChatView {
         let add = primary_button(SharedString::from(format!("shot-add-{key}")), add).on_click(
             cx.listener(move |chat, _, window, cx| {
                 chat.session.update(cx, |session, cx| {
-                    session.choose_files(after, window, cx);
+                    session.choose_files(AddTo::Video(after), window, cx);
                 });
             }),
         );
@@ -73,10 +74,25 @@ impl ChatView {
             (Some(State::Running), _) => muted(tr("Creating", "Создаётся")),
             (Some(_), _) => div(),
             (None, Price::Loading) => muted(tr("Checking the price", "Узнаю цену")),
-            (None, Price::NoKey) => muted(tr(
-                "To create it, add an OpenRouter key in Settings",
-                "Чтобы создать, добавьте ключ OpenRouter в настройках",
-            )),
+            (None, Price::NoKey) => {
+                let label = tr("Open settings", "Открыть настройки");
+                let id = SharedString::from(format!("shot-settings-{key}"));
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(4.0))
+                    .child(muted(tr(
+                        "To create it, add an OpenRouter key in Settings",
+                        "Чтобы создать, добавьте ключ OpenRouter в настройках",
+                    )))
+                    .child(
+                        quiet_button(id, label).on_click(cx.listener(|chat, _, window, cx| {
+                            chat.answer(Answer::Settings, window, cx);
+                        })),
+                    )
+            }
             (None, Price::Unknown) => muted(tr(
                 "It cannot be created now: the price is unknown",
                 "Сейчас создать нельзя: цена неизвестна",

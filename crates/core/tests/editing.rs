@@ -129,6 +129,7 @@ fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips = durations
         .iter()
@@ -402,6 +403,7 @@ fn undo_changes_only_its_own_video() {
     let second_id = second.video_id;
     editor
         .apply(Operation::AddVideo {
+            after: None,
             video: Box::new(second),
         })
         .unwrap();
@@ -452,6 +454,32 @@ fn the_edits_of_one_agent_message_are_undone_together() {
     assert_eq!(durations(&editor), [60, 30]);
     editor.undo(video_id);
     assert_eq!(durations(&editor), [90, 60]);
+}
+
+// Files added in one go are one step.
+// GIVEN a video of one 90-frame clip, then a second and a third clip added as two steps
+// WHEN the third step is joined to the second
+// THEN one undo leaves only the first clip
+// AND one redo brings both added clips back
+#[test]
+fn joined_steps_are_undone_and_redone_together() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let media_id = editor.project().media[0].media_id;
+    let insert = |index, duration| Operation::InsertClip {
+        video_id,
+        index,
+        clip: Clip::new(media_id, 0, duration),
+    };
+
+    editor.apply(insert(1, 60)).unwrap();
+    editor.apply(insert(2, 30)).unwrap();
+    editor.join_last_step(video_id);
+    editor.undo(video_id);
+    assert_eq!(durations(&editor), [90]);
+    assert!(!editor.can_undo(video_id));
+
+    editor.redo(video_id);
+    assert_eq!(durations(&editor), [90, 60, 30]);
 }
 
 // An overlay stays on the picture it was put on.
@@ -992,31 +1020,6 @@ fn moved_clips_keep_their_order() {
     assert_eq!(durations(&editor), [20, 40, 10, 30]);
 }
 
-// Esc in a text that is typed on the picture takes back the typing and nothing else.
-// GIVEN a trimmed clip and then a second edit that is still open, as typing is
-// WHEN the open step is cancelled
-// THEN the second edit is gone AND it cannot be redone AND the first can still be undone
-#[test]
-fn a_cancelled_step_is_gone_for_good() {
-    let (mut editor, video_id) = project_with_clips(&[90]);
-    let clip_id = editor.project().videos[0].clips[0].clip_id;
-    let trim = |by| Operation::TrimClip {
-        video_id,
-        clip_id,
-        edge: Edge::End,
-        by,
-    };
-
-    editor.apply(trim(-10)).unwrap();
-    editor.apply(trim(-1)).unwrap();
-    editor.replace_last(trim(-20)).unwrap();
-    editor.cancel_open_step(video_id);
-
-    assert_eq!(durations(&editor), [80]);
-    assert!(!editor.can_redo(video_id));
-    assert!(editor.can_undo(video_id));
-}
-
 // A split does not make a later frame show the picture before it.
 // GIVEN a 1/1000 source and a clip cut at any frame
 // WHEN a frame of the second half is asked for
@@ -1067,6 +1070,7 @@ fn the_first_video_sets_the_frame() {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     };
     editor.apply(Operation::AddMedia { media }).unwrap();
 
@@ -1663,4 +1667,30 @@ fn split_does_not_restart_the_camera_move() {
 
         assert_eq!(poses(&editor), whole, "{camera:?}");
     }
+}
+
+// A removed file is listed again as soon as a video uses it.
+// GIVEN a video with one clip, deleted, and its file then removed from the project
+// WHEN the delete is undone
+// THEN the file is listed again
+// AND it was not listed before the undo
+#[test]
+fn undo_brings_a_removed_file_back() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let media_id = editor.project().media[0].media_id;
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+    editor
+        .apply(Operation::SetMediaRemoved {
+            media_id,
+            is_removed: true,
+        })
+        .unwrap();
+    assert_eq!(editor.project().listed_media().count(), 0);
+
+    editor.undo(video_id);
+
+    assert_eq!(editor.project().listed_media().count(), 1);
 }

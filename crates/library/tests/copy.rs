@@ -3,7 +3,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use editor_library::{CopyError, copy_in, copy_out, remove_leftovers};
+use editor_core::{Project, load_project, save_project};
+use editor_library::{CopyError, copy_in, copy_out, copy_project, remove_leftovers};
 use ulid::Ulid;
 
 /// A project with `sources/clip.mp4`, and an empty folder to copy into.
@@ -97,7 +98,7 @@ fn a_file_brought_in_overwrites_nothing_and_sweeps_leftovers() -> io::Result<()>
         &project.join("sources/clip.mp4"),
         &target,
         "clip.mp4".as_ref(),
-        |_| {},
+        |_| true,
     )?;
 
     assert_eq!(copy, target.join("clip 2.mp4"));
@@ -106,4 +107,72 @@ fn a_file_brought_in_overwrites_nothing_and_sweeps_leftovers() -> io::Result<()>
     assert_eq!(fs::read_dir(&target)?.count(), 2);
 
     fs::remove_dir_all(root)
+}
+
+// A copy that the person stops leaves nothing in the folder.
+// GIVEN an empty folder
+// WHEN a file is brought in and the copy is stopped after the first block
+// THEN the copy fails and the folder is still empty
+#[test]
+fn a_stopped_copy_in_leaves_nothing() -> io::Result<()> {
+    let (root, project, target) = folders()?;
+
+    let copy = copy_in(
+        &project.join("sources/clip.mp4"),
+        &target,
+        "clip.mp4".as_ref(),
+        |_| false,
+    );
+
+    assert!(copy.is_err());
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+
+    fs::remove_dir_all(root)
+}
+
+// A copy of a project is a project of its own.
+// GIVEN a project with a source file and a rendered video
+// WHEN it is copied as "Trip copy"
+// THEN the copy has that name, another id and the source
+// AND it has no renders, and the original is as it was
+#[test]
+fn a_copied_project_gets_its_own_id() -> Result<(), Box<dyn Error>> {
+    let (root, source, _) = folders()?;
+    let original = Project::new("Trip");
+    save_project(&source, &original)?;
+    fs::create_dir_all(source.join("renders"))?;
+    fs::write(source.join("renders/trip.mp4"), "done")?;
+    let target = root.join("Trip copy");
+
+    copy_project(&source, &target, "Trip copy", |_, _| true)?;
+
+    let copy = load_project(&target)?;
+    assert_eq!(copy.name, "Trip copy");
+    assert_ne!(copy.project_id, original.project_id);
+    assert_eq!(fs::read_to_string(target.join("sources/clip.mp4"))?, "new");
+    assert!(!target.join("renders").exists());
+    assert_eq!(load_project(&source)?, original);
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+// A cancelled copy of a project leaves nothing behind.
+// GIVEN a project with a source file
+// WHEN its copy is cancelled after the first block
+// THEN the call fails
+// AND there is no folder of the copy
+#[test]
+fn a_cancelled_project_copy_leaves_nothing() -> Result<(), Box<dyn Error>> {
+    let (root, source, _) = folders()?;
+    save_project(&source, &Project::new("Trip"))?;
+    let target = root.join("Trip copy");
+
+    let copied = copy_project(&source, &target, "Trip copy", |_, _| false);
+
+    assert!(copied.is_err());
+    assert!(!target.exists());
+
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

@@ -51,6 +51,8 @@ enum Command {
     Seek(i64),
     Play(i64),
     Pause(i64),
+    /// Whether the sound stays off from the next start of playback.
+    SetMuted(bool),
 }
 
 /// Marks an error of the renderer, apart from one of a source file.
@@ -143,6 +145,10 @@ impl Player {
         self.send(Command::Pause(at_frame));
     }
 
+    pub fn set_muted(&mut self, is_muted: bool) {
+        self.send(Command::SetMuted(is_muted));
+    }
+
     /// The position on the timeline in microseconds, or `None` until playback has started.
     pub fn position_micros(&self) -> Option<i64> {
         let run = lock(&self.shared.run);
@@ -195,6 +201,7 @@ struct Worker {
     size: Option<(u32, u32)>,
     state: State,
     received: u64,
+    is_muted: bool,
 }
 
 enum State {
@@ -236,6 +243,7 @@ impl Worker {
                 is_drawn: false,
             },
             received: 0,
+            is_muted: false,
         }
     }
 
@@ -319,6 +327,7 @@ impl Worker {
                 }
             }
             Command::Seek(frame) | Command::Pause(frame) => self.show(frame),
+            Command::SetMuted(is_muted) => self.is_muted = is_muted,
             Command::Play(from_frame) => {
                 let end = self.maker.video().map_or(0, |video| video.duration());
                 *lock(&self.shared.run) = None;
@@ -394,20 +403,26 @@ impl Worker {
             && matches!(sound, Sound::NotStarted)
             && is_enough
         {
-            let run = AudioRun::start(
-                self.folder.clone(),
-                self.project.clone(),
-                self.video_id,
-                from_frame,
-            );
+            let run = (!self.is_muted).then(|| {
+                AudioRun::start(
+                    self.folder.clone(),
+                    self.project.clone(),
+                    self.video_id,
+                    from_frame,
+                )
+            });
             let clock = match run {
-                Ok(run) => {
+                Some(Ok(run)) => {
                     let clock = run.clock.clone();
                     *sound = Sound::Playing { _run: run };
                     clock
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     tracing::warn!(error = format!("{error:#}"), "playing without sound");
+                    *sound = Sound::Missing;
+                    Clock::start_now()
+                }
+                None => {
                     *sound = Sound::Missing;
                     Clock::start_now()
                 }

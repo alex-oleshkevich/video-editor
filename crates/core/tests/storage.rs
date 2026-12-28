@@ -190,6 +190,7 @@ fn generated_sources_variants_and_cover_survive_a_save() {
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     };
     let media_id = MediaId::new();
     let cover = Media {
@@ -320,6 +321,7 @@ fn clip_fit_and_center_are_validated_on_load() {
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     let mut clip = Clip::new(media_id, 0, 30);
     clip.placement = Some(Placement::default());
@@ -383,6 +385,7 @@ fn finish_details_round_trip_and_separate_undos_restore_the_old_project() {
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips.push(Clip::new(media_id, 0, 30));
     let video_id = project.videos[0].video_id;

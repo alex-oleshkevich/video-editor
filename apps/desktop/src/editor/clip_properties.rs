@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use editor_agent::shake_times;
 use editor_core::{
     Border, Camera, CameraKind, Clip, ClipBackground, ClipId, Crop, FrameRate, Framing,
-    GreenScreen, Keyframe, Media, MediaKind, MusicClip, MusicId, Operation, Overlay, Placement,
-    Property, Rgb, SoundItem, Target, VideoId, framed, value_at,
+    GreenScreen, Item, Keyframe, Media, MediaKind, MusicClip, MusicId, Operation, Overlay,
+    Placement, Property, Rgb, SoundItem, Target, VideoId, framed, value_at,
 };
 use editor_engine::clip_covers;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
+    ParentElement, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, Window, div, img, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -21,7 +21,7 @@ use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
 use super::property_parts::{History, color_circle, picker_chip, row, switch_row};
 use crate::cut;
-use crate::language::{Label, tr};
+use crate::language::{Label, decimal, tr};
 use crate::parts::{
     Rows, Segmented, SlidePhase, Slider, clock_text, icon, icon_button, is_news, plain_button,
     raised_button, revealed, rows,
@@ -100,6 +100,14 @@ enum Subject {
 }
 
 impl Subject {
+    fn item(&self) -> Item {
+        match self {
+            Self::Clip(clip) => Item::Clip(clip.clip_id),
+            Self::Overlay(overlay) => Item::Overlay(overlay.overlay_id),
+            Self::Music(music) => Item::Music(music.music_id),
+        }
+    }
+
     /// What a frame and a green screen belong to; music has neither.
     fn target(&self) -> Option<Target> {
         match self {
@@ -219,8 +227,13 @@ impl ClipProperties {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let colors = PAINTS.map(|_| cx.new(|cx| ColorPickerState::new(window, cx)));
         let mut shown = None;
+        let mut opened = None;
         let mut changed = vec![cx.observe_in(&session, window, move |view, _, window, cx| {
             let subject = view.subject(cx);
+            // Another item is shown from its first row.
+            if is_news(&mut opened, subject.as_ref().map(Subject::item)) {
+                view.scroll.set_offset(Point::default());
+            }
             let session = view.session.read(cx);
             let video = session.video();
             let media = subject.as_ref().and_then(|subject| {
@@ -739,7 +752,7 @@ impl ClipProperties {
             let display = match property {
                 Property::CenterX | Property::CenterY => {
                     let number = format!("{:.1}", f64::from(value) / THOUSANDTHS_PER_PERCENT);
-                    format!("{} %", number.replace('.', tr(".", ",")))
+                    format!("{} %", decimal(number))
                 }
                 Property::OpacityPercent => format!("{} %", max - value),
                 Property::ScalePercent | Property::VolumePercent => {
@@ -1527,7 +1540,7 @@ impl ClipProperties {
         let slider = |id, name, is_start: bool| {
             let frames = if is_start { fade_in } else { fade_out };
             let micros = frame_rate.frames_to_micros(frames);
-            let number = format!("{:.1}", micros as f64 / 1_000_000.0).replace('.', tr(".", ","));
+            let number = decimal(format!("{:.1}", micros as f64 / 1_000_000.0));
             self.slider(
                 id,
                 name,
@@ -1563,7 +1576,7 @@ impl ClipProperties {
         let speed = self.slider(
             "clip-speed",
             tr("Pace", "Темп"),
-            format!("{}×", f64::from(clip.speed_percent) / 100.0),
+            format!("{}×", decimal(f64::from(clip.speed_percent) / 100.0)),
             position,
             false,
             move |position, session| {
@@ -1856,8 +1869,9 @@ impl Render for ClipProperties {
                     "Copy settings to selected clips",
                     "Копировать настройки на выбранные клипы",
                 );
-                let copy = plain_button("copy-clip-settings", label)
-                    .child(label)
+                let copy = raised_button("copy-clip-settings", label)
+                    .self_start()
+                    .mt(px(12.0))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.session
                             .update(cx, |session, cx| session.copy_settings(window, cx));

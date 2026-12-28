@@ -9,11 +9,12 @@ use anyhow::{Context, Result};
 use editor_agent::{Advice, AgentCommand, AgentModel};
 use editor_core::{Platform, PlatformTable, ProjectId};
 use gpui::{
-    AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FontWeight, Global,
-    IntoElement, ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, accesskit::Toggled, div, prelude::*, px,
+    AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FocusHandle, FontWeight,
+    Global, IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, accesskit::Toggled, div,
+    prelude::*, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Escape, InputEvent, InputState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -28,7 +29,7 @@ mod budget;
 mod key;
 mod models;
 
-pub use agents::{AgentStarts, LastStart, model_picker};
+pub use agents::{AgentStarts, LastStart, find_installed_agent, model_picker};
 
 use agents::Found;
 use budget::BudgetPage;
@@ -82,7 +83,12 @@ impl Global for Settings {}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentChoice {
-    pub kind: AgentKind,
+    /// None until the person picks one.
+    #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
+    chosen: Option<AgentKind>,
+    /// The one to use until then, by what is on this computer.
+    #[serde(skip)]
+    installed: AgentKind,
     /// The command line of the person's own agent, kept while Claude Code is chosen.
     pub command: String,
     pub models: BTreeMap<AgentKind, AgentModels>,
@@ -100,8 +106,8 @@ pub struct AgentModels {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
-    BuiltIn,
     #[default]
+    BuiltIn,
     ClaudeCode,
     Codex,
     Gemini,
@@ -127,9 +133,14 @@ impl AgentKind {
 }
 
 impl AgentChoice {
+    pub fn kind(&self) -> AgentKind {
+        self.chosen.unwrap_or(self.installed)
+    }
+
     /// The program is started directly: no shell ever reads the command line.
     pub fn command(&self) -> Option<AgentCommand> {
-        match self.kind {
+        let kind = self.kind();
+        match kind {
             AgentKind::BuiltIn => None,
             AgentKind::Codex => Some(AgentCommand::Codex {
                 program: if cfg!(windows) {
@@ -151,7 +162,7 @@ impl AgentChoice {
                 })
             }
             AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Goose | AgentKind::Cursor => {
-                let setup = self.kind.setup()?;
+                let setup = kind.setup()?;
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
                     arguments: split_command(setup.arguments),
@@ -377,6 +388,8 @@ pub enum Page {
 pub struct SettingsView {
     workspace: WeakEntity<Workspace>,
     page: Page,
+    /// Where the keyboard rests, so that Esc is heard.
+    focus: FocusHandle,
     command: Entity<InputState>,
     key: Entity<KeyField>,
     models: Option<Entity<ModelsPage>>,
@@ -423,10 +436,13 @@ impl SettingsView {
         let key_changed = cx.observe(&key, |_, _, cx| cx.notify());
         let started = cx.observe_global::<AgentStarts>(|_, cx| cx.notify());
         agents::look_for_programs(cx);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
 
         Self {
             workspace,
             page,
+            focus,
             command,
             key,
             models: None,
@@ -437,6 +453,13 @@ impl SettingsView {
             is_copied: false,
             _subscriptions: [command_changed, key_changed, started],
         }
+    }
+
+    fn leave(&self, window: &mut Window, cx: &mut ViewContext<Self>) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.leave_settings(window, cx));
+        });
     }
 
     fn choose_language(
@@ -589,20 +612,23 @@ impl Render for SettingsView {
             Page::Models => div().children(self.models.clone()),
             Page::Budget => div().children(self.budget.clone()),
         };
-        let back = icon_button("back", "back", tr("Back", "Назад"), theme::text()).on_click(
-            cx.listener(|view, _, window, cx| {
-                let workspace = view.workspace.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ =
-                        workspace.update(cx, |workspace, cx| workspace.leave_settings(window, cx));
-                });
-            }),
-        );
+        let back = icon_button("back", "back", tr("Back", "Назад"), theme::text())
+            .on_click(cx.listener(|view, _, window, cx| view.leave(window, cx)));
 
         div()
             .size_full()
             .flex()
             .flex_col()
+            .track_focus(&self.focus)
+            // A field passes Esc on: it is left first, and the next Esc leaves the settings.
+            .on_action(cx.listener(|view, _: &Escape, window, cx| {
+                window.focus(&view.focus, cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    view.leave(window, cx);
+                }
+            }))
             .child(
                 window_bar().child(
                     div()

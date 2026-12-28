@@ -515,7 +515,9 @@ pub(crate) fn tools() -> Vec<Tool> {
             "set_format",
             "Changes the shape of the frame of the video: 9:16 (Reels, TikTok, Shorts, \
              Stories), 4:5 or 1:1 (feed posts), 16:9 (YouTube). Optional fit sets all main-track \
-             clips to fill or fit the frame. Omit it to keep their framing mode.",
+             clips to fill or fit the frame. Omit it to keep their framing mode. Optional \
+             platform, only with 9:16, says where the video goes and sets its safe zones and \
+             length limit. Omit it to keep the platform.",
         ),
         tool::<EvenLoudness>(
             "even_loudness",

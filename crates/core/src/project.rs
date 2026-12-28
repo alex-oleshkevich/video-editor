@@ -96,6 +96,9 @@ pub struct Media {
     pub is_hdr: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub is_generated: bool,
+    /// Taken out of the media list. A video that uses the file still lists and plays it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub is_removed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -990,6 +993,19 @@ impl Project {
         self.media.iter().find(|media| media.media_id == media_id)
     }
 
+    pub fn is_media_used(&self, media_id: MediaId) -> bool {
+        self.videos
+            .iter()
+            .any(|video| video.media_ids().any(|used| used == media_id))
+    }
+
+    /// The media of the project as a person and the agent see it.
+    pub fn listed_media(&self) -> impl Iterator<Item = &Media> {
+        self.media
+            .iter()
+            .filter(|media| !media.is_removed || self.is_media_used(media.media_id))
+    }
+
     /// The same project with one video on another frame grid, for an export at another frame rate.
     pub fn with_frame_rate(&self, video_id: VideoId, frame_rate: FrameRate) -> Self {
         let mut project = self.clone();
@@ -1010,6 +1026,27 @@ impl Project {
 }
 
 impl Video {
+    /// Every file the video shows or plays, its cover and what its variants keep.
+    pub fn media_ids(&self) -> impl Iterator<Item = MediaId> + '_ {
+        let clips = self.clips.iter().flat_map(|clip| {
+            let background = match clip.background {
+                Some(ClipBackground::Image { media_id }) => Some(media_id),
+                _ => None,
+            };
+            [Some(clip.media_id), background].into_iter().flatten()
+        });
+        let variants = self
+            .generated_variants
+            .iter()
+            .flat_map(|variant| [variant.media_id, variant.original.media_id]);
+
+        clips
+            .chain(self.music.iter().map(|music| music.media_id))
+            .chain(self.overlays.iter().map(|overlay| overlay.media_id))
+            .chain(variants)
+            .chain(self.cover_media_id)
+    }
+
     /// The rows of one kind: those that were added and those something is on.
     pub fn track_count(&self, kind: TrackKind) -> u32 {
         let (listed, last_used) = match kind {

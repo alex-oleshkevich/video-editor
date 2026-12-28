@@ -258,8 +258,7 @@ fn cover_shots(folder: &Path, project: &Project, video: &Video) -> Vec<String> {
 
     let mut shots = Vec::new();
     for media in project
-        .media
-        .iter()
+        .listed_media()
         .filter(|media| media.is_footage() && !take.contains(&media.media_id))
     {
         let used = shown(media);
@@ -489,8 +488,7 @@ fn scene_cards(analysis: &Analysis, notes: Option<&[SceneNote]>) -> Vec<Value> {
 pub fn find(folder: &Path, project: &Project, query: &str) -> (String, Vec<MediaId>) {
     let mut undescribed = Vec::new();
     let media: Vec<Searchable> = project
-        .media
-        .iter()
+        .listed_media()
         .map(|media| {
             let notes = load_notes(folder, media.media_id);
             if notes.is_none() && media.kind != MediaKind::Audio {

@@ -2,17 +2,17 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use editor_agent::{CopyClipSettings, EditRequest};
+use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
-    Author, CaptionId, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME, DEFAULT_PICTURE_MICROS, Editor,
-    EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS, Media, MediaId, MediaKind,
-    MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay, OverlayId,
-    PlacedClip, Project, ProjectHold, SaveQueue, StorageError, Target, TimeBase, Title, TitleId,
-    TrackKind, Video, VideoId, media_path,
+    Author, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
+    DEFAULT_PICTURE_MICROS, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS,
+    Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
+    OperationError, Overlay, OverlayId, PlacedClip, Project, ProjectHold, SaveQueue, StorageError,
+    Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -53,6 +53,12 @@ static SAVES: SaveQueue = SaveQueue::new();
 
 pub fn open_project(folder: &Path) -> Result<OpenedProject, StorageError> {
     SAVES.open(folder)
+}
+
+/// Renames a project that is not open; its folder stays.
+pub fn rename_project(folder: &Path, name: String) -> Result<(), StorageError> {
+    let project_id = load_project(folder)?.project_id.to_string();
+    SAVES.change(folder, &project_id, |project| project.name = name)
 }
 
 pub fn add_to_closed(
@@ -190,6 +196,14 @@ pub enum CaptionSelection {
     Track,
 }
 
+/// Where added files go besides the media of the project.
+#[derive(Clone, Copy)]
+pub enum AddTo {
+    Media,
+    /// The video: after this clip or at its end; a sound starts at the playhead.
+    Video(Option<ClipId>),
+}
+
 /// One open project: the document, the selection and the background work around it.
 pub struct Session {
     folder: PathBuf,
@@ -214,6 +228,8 @@ pub struct Session {
     pub tab: RightTab,
     /// Set for a title that was just added: its words wait to be typed over.
     pub is_typing_requested: bool,
+    /// Set when files have just been added to the media: the panel shows them.
+    pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
     pub is_typed: bool,
     pub echo: Entity<Echo>,
@@ -229,6 +245,8 @@ pub struct Session {
     pub source_picture: Option<Arc<RenderImage>>,
     /// What the person asked for when making the project, for the chat to take.
     pub starting_idea: String,
+    /// The chat saved with the project, for the chat to take.
+    pub restored_chat: Vec<ChatMessage>,
     /// The clip whose screen color the next click on the source picture gives.
     pub screen_pick: Option<ClipId>,
     source_picture_job: Option<Task<()>>,
@@ -236,6 +254,10 @@ pub struct Session {
     pub message: Option<String>,
     /// The file being copied into the project and how much of it is there, in percent.
     importing: Option<(SharedString, u64)>,
+    /// The additions of files still under way: one for all the files added together.
+    running_imports: usize,
+    /// Set to end the copies under way, each of which holds it.
+    import_stop: Arc<AtomicBool>,
     saving: Option<Task<()>>,
     exporting: Option<Task<()>>,
 }
@@ -281,6 +303,7 @@ impl Session {
                 hatched: None,
                 tab: RightTab::Agent,
                 is_typing_requested: false,
+                is_media_revealed: false,
                 is_typed: false,
                 echo: {
                     let session = cx.entity();
@@ -297,11 +320,14 @@ impl Session {
                 has_speech_model: None,
                 source_picture: None,
                 starting_idea: String::new(),
+                restored_chat: Vec::new(),
                 screen_pick: None,
                 source_picture_job: None,
                 exports: Vec::new(),
                 message: None,
                 importing: None,
+                running_imports: 0,
+                import_stop: Arc::default(),
                 saving: None,
                 exporting: None,
             };
@@ -647,11 +673,6 @@ impl Session {
         self.editor.applied(self.video_id)
     }
 
-    pub fn cancel_open_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.cancel_open_step(self.video_id);
-        self.finish_edit(Ok(()), window, cx);
-    }
-
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.undo_video(self.video_id, window, cx);
     }
@@ -679,11 +700,57 @@ impl Session {
         self.apply(
             Operation::AddVideo {
                 video: Box::new(video),
+                after: None,
             },
             window,
             cx,
         );
         self.open_video(video_id, window, cx);
+    }
+
+    /// The copy lands after its original and opens.
+    pub fn duplicate_video(
+        &mut self,
+        video_id: VideoId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(original) = self.project().video(video_id) else {
+            return;
+        };
+        let mut copy = original.clone();
+        copy.video_id = VideoId::new();
+        copy.name = format!("{} {}", original.name, tr("copy", "копия"));
+        let copy_id = copy.video_id;
+
+        self.apply(
+            Operation::AddVideo {
+                video: Box::new(copy),
+                after: Some(video_id),
+            },
+            window,
+            cx,
+        );
+        self.open_video(copy_id, window, cx);
+    }
+
+    /// The last video stays. When the open one goes, its neighbour opens.
+    pub fn delete_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        let videos = &self.project().videos;
+        let Some(at) = videos.iter().position(|video| video.video_id == video_id) else {
+            return;
+        };
+        let neighbour = videos
+            .get(at + 1)
+            .or_else(|| videos.get(at.checked_sub(1)?));
+        let Some(neighbour_id) = neighbour.map(|video| video.video_id) else {
+            return;
+        };
+        if video_id == self.video_id {
+            self.open_video(neighbour_id, window, cx);
+        }
+
+        self.apply(Operation::DeleteVideo { video_id }, window, cx);
     }
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
@@ -946,12 +1013,18 @@ impl Session {
         }
         self.exporting = None;
         self.saving = None;
+        self.import_stop.store(true, Ordering::Relaxed);
+        // A later addition, if the person stays after all, is not stopped.
+        self.import_stop = Arc::default();
+        // Held until the copies end: a file that just landed still has to reach the project.
+        let held = cx.entity();
 
         cx.spawn(async move |session, cx| {
             let executor = cx.background_executor().clone();
-            while jobs
-                .iter()
-                .any(|job| matches!(job.status(), ExportStatus::Running { .. }))
+            while held.read_with(cx, |session, _| session.is_importing())
+                || jobs
+                    .iter()
+                    .any(|job| matches!(job.status(), ExportStatus::Running { .. }))
             {
                 executor
                     .timer(std::time::Duration::from_millis(EXPORT_POLL_MILLIS))
@@ -962,13 +1035,8 @@ impl Session {
         })
     }
 
-    /// The system picker, then an import. The files go after this clip, or to the end.
-    pub fn choose_files(
-        &mut self,
-        after: Option<ClipId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The system picker, then an import.
+    pub fn choose_files(&mut self, to: AddTo, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |session, cx| {
             let Some(files) = rfd::AsyncFileDialog::new()
                 .set_title(tr("Add files", "Добавить файлы"))
@@ -979,7 +1047,7 @@ impl Session {
             };
             let paths: Vec<PathBuf> = files.iter().map(|file| file.path().to_owned()).collect();
             let _ = session.update_in(cx, |session, window, cx| {
-                session.import(paths, after, window, cx)
+                session.import(paths, to, window, cx)
             });
         })
         .detach();
@@ -988,27 +1056,46 @@ impl Session {
     pub fn import(
         &mut self,
         paths: Vec<PathBuf>,
-        mut after: Option<ClipId>,
+        to: AddTo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let folder = self.folder.clone();
+        // What the last import could not do is old news now.
+        self.message = None;
+        let stop = self.start_import(cx);
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
             let mut has_source_folder_error = false;
+            let mut step = None;
+            let mut after = match to {
+                AddTo::Video(after) => after,
+                AddTo::Media => None,
+            };
+            let mut has_added_media = false;
             for path in paths {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let folder = folder.clone();
                 let file_name = path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let imported = copy_into_project(&session, folder, path, None, cx).await;
+                let imported =
+                    copy_into_project(&session, folder, path, None, stop.clone(), cx).await;
 
                 match imported {
                     Ok(media) => {
-                        let _ = session.update_in(cx, |session, window, cx| {
-                            after = session.add_media(media, after, window, cx);
+                        let _ = session.update_in(cx, |session, window, cx| match to {
+                            AddTo::Media => {
+                                session.add_source(&media, window, cx);
+                                has_added_media = true;
+                            }
+                            AddTo::Video(_) => session.join_step(&mut step, cx, |session, cx| {
+                                after = session.add_media(media, after, window, cx);
+                            }),
                         });
                     }
                     Err(error) => {
@@ -1023,7 +1110,11 @@ impl Session {
             }
 
             let _ = session.update(cx, |session, cx| {
-                session.show_import(None, cx);
+                session.end_import(cx);
+                if has_added_media {
+                    session.panel = Some(Panel::Media);
+                    session.is_media_revealed = true;
+                }
                 if has_source_folder_error {
                     session.message = Some(
                         tr(
@@ -1040,6 +1131,53 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    /// Whether files are still being added. Leaving now would lose them.
+    pub fn is_importing(&self) -> bool {
+        self.running_imports > 0
+    }
+
+    /// Returns the flag that stops this addition.
+    fn start_import(&mut self, cx: &mut Context<Self>) -> Arc<AtomicBool> {
+        self.running_imports += 1;
+        cx.notify();
+        self.import_stop.clone()
+    }
+
+    fn end_import(&mut self, cx: &mut Context<Self>) {
+        self.running_imports -= 1;
+        self.show_import(None, cx);
+        cx.notify();
+    }
+
+    /// Runs the edit for one file and joins its history step to `step`, that of the files added
+    /// with it before: one undo takes all of them back.
+    fn join_step(
+        &mut self,
+        step: &mut Option<SystemTime>,
+        cx: &mut Context<Self>,
+        add: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let before = self.newest_step();
+        add(self, cx);
+        let added = self.newest_step();
+        if added == before {
+            return;
+        }
+        // An edit the person made while the files were copied stays a step of its own.
+        if step.is_some() && *step == before {
+            self.editor.join_last_step(self.video_id);
+            self.save_soon(cx);
+        }
+        *step = added;
+    }
+
+    fn newest_step(&self) -> Option<SystemTime> {
+        let last = self.editor.applied(self.video_id).checked_sub(1)?;
+        let entry = self.editor.entries(self.video_id).get(last)?;
+
+        Some(entry.at)
     }
 
     pub fn importing(&self) -> Option<&(SharedString, u64)> {
@@ -1066,8 +1204,36 @@ impl Session {
                 self.analyse(&media, cx);
             }
             self.add_overlay(media, window, cx);
-        } else {
+        } else if media.kind == MediaKind::Audio {
             self.add_media(media, None, window, cx);
+        } else {
+            self.add_source(&media, window, cx);
+            let index = cut_near(self.video(), self.playback.read(cx).frame());
+            self.add_to_timeline(&media, index, window, cx);
+            if let Some(clip) = self.video().clips.get(index) {
+                let clip_id = clip.clip_id;
+                self.pick(vec![Item::Clip(clip_id)], cx);
+            }
+        }
+    }
+
+    /// The media joins the sources of the project, or comes back when it was removed.
+    fn add_source(&mut self, media: &Media, window: &mut Window, cx: &mut Context<Self>) {
+        let media_id = media.media_id;
+        match self.project().media(media_id) {
+            None => {
+                self.analyse(media, cx);
+                let media = media.clone();
+                self.apply(Operation::AddMedia { media }, window, cx);
+            }
+            Some(saved) if saved.is_removed => {
+                let brought_back = Operation::SetMediaRemoved {
+                    media_id,
+                    is_removed: false,
+                };
+                self.apply(brought_back, window, cx);
+            }
+            Some(_) => {}
         }
     }
 
@@ -1112,16 +1278,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ClipId> {
-        if self.project().media(media.media_id).is_none() {
-            self.analyse(&media, cx);
-            self.apply(
-                Operation::AddMedia {
-                    media: media.clone(),
-                },
-                window,
-                cx,
-            );
-        }
+        self.add_source(&media, window, cx);
         let clips = &self.video().clips;
         let index = after
             .and_then(|after| clips.iter().position(|clip| clip.clip_id == after))
@@ -1496,6 +1653,23 @@ impl Session {
         self.source_picture_job = None;
         self.source_picture = None;
         cx.notify();
+    }
+
+    /// A file that was away may be back: the sources that did not open are read again.
+    pub fn read_lost_again(&mut self, cx: &mut Context<Self>) {
+        let lost: Vec<Media> = self
+            .project()
+            .media
+            .iter()
+            .filter(|media| {
+                self.filmstrip(media.media_id)
+                    .is_some_and(Filmstrip::is_unreadable)
+            })
+            .cloned()
+            .collect();
+        for media in lost {
+            self.analyse(&media, cx);
+        }
     }
 
     fn make_filmstrip(&mut self, media: &Media, path: PathBuf, cx: &mut Context<Self>) {
@@ -1880,7 +2054,7 @@ impl Session {
         let folder = self.folder.clone();
         self.prepare_export(
             index,
-            move || Export::missing_file(&scanned, video_id, &folder),
+            move || lost_source(&scanned, video_id, &folder).map(|(_, name)| name),
             move |session, index, missing_file| {
                 for (other, export) in session.exports.iter_mut().enumerate() {
                     if other == index
@@ -2016,20 +2190,6 @@ impl Export {
         Arc::ptr_eq(&self.project, &other.project) && self.frames == other.frames
     }
 
-    fn missing_file(project: &Project, video_id: VideoId, folder: &Path) -> Option<String> {
-        let video = project.video(video_id)?;
-        let clips = video.clips.iter().map(|clip| clip.media_id);
-        let music = video.music.iter().map(|music| music.media_id);
-        let overlays = video.overlays.iter().map(|overlay| overlay.media_id);
-
-        clips
-            .chain(music)
-            .chain(overlays)
-            .filter_map(|media_id| project.media(media_id))
-            .find(|media| !folder.join(&media.file).exists())
-            .map(files::source_name)
-    }
-
     fn render_name(&self) -> String {
         let video_name = self
             .project
@@ -2108,6 +2268,7 @@ pub async fn copy_into_project(
     folder: PathBuf,
     path: PathBuf,
     name: Option<String>,
+    stop: Arc<AtomicBool>,
     cx: &mut AsyncWindowContext,
 ) -> Result<Media> {
     let shown: SharedString = name
@@ -2118,9 +2279,10 @@ pub async fn copy_into_project(
         })
         .unwrap_or_default()
         .into();
-    let _ = session.update(cx, |session, cx| {
+    let project = session.update(cx, |session, cx| {
         session.show_import(Some((shown.clone(), 0)), cx);
-    });
+        session.editor.project().clone()
+    })?;
 
     let total = Arc::new(AtomicU64::new(0));
     let copied = Arc::new(AtomicU64::new(0));
@@ -2145,17 +2307,54 @@ pub async fn copy_into_project(
     });
 
     cx.background_spawn(async move {
+        // The same content is not copied, or listed, a second time.
+        if let Some(media) = same_media(&project, &folder, &path) {
+            return Ok(media.clone());
+        }
         let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
         total.store(size, Ordering::Relaxed);
-        let on_bytes = |count| {
-            copied.fetch_add(count, Ordering::Relaxed);
+        let name = match name {
+            Some(name) => name,
+            None => files::stem(&path)?,
         };
-        match name {
-            Some(name) => files::import_media_as(&folder, &path, name, on_bytes),
-            None => files::import_media(&folder, &path, on_bytes),
-        }
+        files::import_media_while(&folder, &path, name, |count| {
+            copied.fetch_add(count, Ordering::Relaxed);
+            !stop.load(Ordering::Relaxed)
+        })
     })
     .await
+}
+
+/// The first place of the video whose file is gone: its frame and the name of the file. It reads
+/// the disk: not for the UI thread.
+pub fn lost_source(project: &Project, video_id: VideoId, folder: &Path) -> Option<(i64, String)> {
+    let video = project.video(video_id)?;
+    let clips = video
+        .placed_clips()
+        .map(|placed| (placed.start, placed.clip.media_id));
+    let music = video
+        .music
+        .iter()
+        .map(|music| (music.start, music.media_id));
+    let overlays = video
+        .overlays
+        .iter()
+        .map(|overlay| (overlay.start, overlay.media_id));
+
+    clips
+        .chain(music)
+        .chain(overlays)
+        .filter_map(|(at, media_id)| Some((at, project.media(media_id)?)))
+        .find(|(_, media)| !folder.join(&media.file).exists())
+        .map(|(at, media)| (at, files::source_name(media)))
+}
+
+/// The place in the main track of the cut nearest to `frame`.
+fn cut_near(video: &Video, frame: i64) -> usize {
+    video
+        .placed_clips()
+        .take_while(|placed| placed.start + placed.clip.duration / 2 < frame)
+        .count()
 }
 
 pub fn source_too_short() -> &'static str {

@@ -266,6 +266,12 @@ impl Editor {
             return Err(error);
         }
 
+        if let Operation::DeleteVideo { video_id } = &operation
+            && let Some(history) = Arc::make_mut(&mut self.histories).get_mut(video_id)
+        {
+            // Saving an empty history removes its file.
+            *history = History::default();
+        }
         if let Some(video_id) = operation.video_id()? {
             let before = found(&self.project, video_id)?;
             let after = found(&project, video_id)?;
@@ -345,17 +351,25 @@ impl Editor {
         Ok(true)
     }
 
-    pub fn cancel_open_step(&mut self, video_id: VideoId) {
-        let is_open = self
-            .histories
-            .get(&video_id)
-            .is_some_and(|history| history.has_open_step);
-        if is_open {
-            self.undo(video_id);
-            if let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) {
-                history.entries.truncate(history.applied);
-            }
+    /// Makes the newest step a part of the one before it, so that one undo takes back both.
+    pub fn join_last_step(&mut self, video_id: VideoId) {
+        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
+            return;
+        };
+        if history.applied < 2 || history.applied < history.entries.len() {
+            return;
         }
+        let Some(last) = history.entries.pop() else {
+            return;
+        };
+        if let Some(entry) = history.entries.last_mut() {
+            let entry = Arc::make_mut(entry);
+            entry.add(last.operation.clone());
+            entry.after = last.after.clone();
+            entry.at = last.at;
+        }
+        history.applied = history.entries.len();
+        history.has_open_step = false;
     }
 
     pub fn undo(&mut self, video_id: VideoId) {

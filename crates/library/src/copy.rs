@@ -3,13 +3,16 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use editor_core::media_path;
+use editor_core::{ProjectId, SaveQueue, StorageError, load_project, media_path};
 use thiserror::Error;
 
 const BUFFER_BYTES: usize = 1024 * 1024;
 const BLOCK_BYTES: u64 = 8 * 1024 * 1024;
 /// Marks a half-written copy as ours, so only our own leftovers are ever removed.
 const PART_EXTENSION: &str = "video-editor-part";
+const PROJECT_FILE: &str = "project.json";
+/// What a copy of a project does without: it is made again, or belongs to the original.
+const NOT_COPIED: [&str; 3] = ["cache", "renders", "project.lock"];
 
 #[derive(Debug, Error)]
 pub enum CopyError {
@@ -63,12 +66,12 @@ pub fn copy_out(
 
 /// Copies `source` into `folder` under `name`, or a numbered one, through a part file. So a killed
 /// app leaves no half file under a real name, and the next copy into the folder removes the rest.
-/// `on_bytes` hears every copied block.
+/// `on_bytes` hears every copied block and returns `false` to cancel, which leaves nothing behind.
 pub fn copy_in(
     source: &Path,
     folder: &Path,
     name: &OsStr,
-    mut on_bytes: impl FnMut(u64),
+    mut on_bytes: impl FnMut(u64) -> bool,
 ) -> io::Result<PathBuf> {
     remove_leftovers(folder);
     let (temporary, mut part) = reserve(folder, &temporary_name(name))?;
@@ -85,7 +88,83 @@ pub fn copy_in(
     copied
 }
 
-fn copy_blocks(source: &Path, part: &mut File, on_bytes: &mut impl FnMut(u64)) -> io::Result<()> {
+/// Copies the project in `source` into the new folder `target`, as a project of its own with a new
+/// id and `name`. `on_progress` hears the copied and the whole size and returns `false` to cancel.
+/// A cancel or a failure leaves nothing.
+pub fn copy_project(
+    source: &Path,
+    target: &Path,
+    name: &str,
+    mut on_progress: impl FnMut(u64, u64) -> bool,
+) -> Result<(), StorageError> {
+    let mut files = files_inside(source)?;
+    let total: u64 = files
+        .iter()
+        .filter_map(|file| fs::metadata(source.join(file)).ok())
+        .map(|metadata| metadata.len())
+        .sum();
+    let mut done = 0;
+    // Last, so that a copy cut short by closing the app is not listed as a project.
+    files.sort_by_key(|file| file == Path::new(PROJECT_FILE));
+    fs::create_dir(target)?;
+
+    let copied = files
+        .iter()
+        .try_for_each(|file| {
+            let inside = target.join(file.parent().unwrap_or(Path::new("")));
+            fs::create_dir_all(&inside)?;
+            let name = file.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            copy_in(&source.join(file), &inside, name, |count| {
+                done += count;
+                on_progress(done, total)
+            })
+            .map(|_| ())
+        })
+        .map_err(StorageError::from)
+        .and_then(|()| {
+            let project_id = load_project(target)?.project_id.to_string();
+            // The queue carries the undo history over to the new id too.
+            SaveQueue::new().change(target, &project_id, |project| {
+                project.project_id = ProjectId::new();
+                project.name = name.to_owned();
+            })
+        });
+
+    if copied.is_err() {
+        // Made by this call, so only its own files go.
+        let _ = fs::remove_dir_all(target);
+    }
+    copied
+}
+
+/// Every plain file under `folder`, as paths inside it. Links stay behind: they lead elsewhere.
+fn files_inside(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(inside) = folders.pop() {
+        for entry in fs::read_dir(folder.join(&inside))? {
+            let entry = entry?;
+            let path = inside.join(entry.file_name());
+            if NOT_COPIED.iter().any(|skipped| path == Path::new(skipped)) {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+fn copy_blocks(
+    source: &Path,
+    part: &mut File,
+    on_bytes: &mut impl FnMut(u64) -> bool,
+) -> io::Result<()> {
     let source = File::open(source)?;
     if !source.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -96,7 +175,9 @@ fn copy_blocks(source: &Path, part: &mut File, on_bytes: &mut impl FnMut(u64)) -
         if count == 0 {
             return Ok(());
         }
-        on_bytes(count);
+        if !on_bytes(count) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
     }
 }
 

@@ -19,6 +19,7 @@ fn project_with_a_video() -> (Project, MediaId) {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
 
     (project, media_id)

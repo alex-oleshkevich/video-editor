@@ -55,7 +55,7 @@ pub use permission::{
     FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, PermissionFile, PermissionKind, PermissionRequest,
     Refused,
 };
-pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes};
+pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
 pub use requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
     SourceVideo, Submission, VideoRequest,
