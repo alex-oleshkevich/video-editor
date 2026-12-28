@@ -265,7 +265,10 @@ impl TimelineView {
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
             play_controls: cx.new(|cx| PlayControls::new(playback, cx)),
-            _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, _, cx| {
+            _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, echo, cx| {
+                if echo.read(cx).is_look_only {
+                    return;
+                }
                 timeline.drag_blocks = None;
                 timeline.read_beats(cx);
                 cx.notify();

@@ -547,7 +547,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<SuggestShots>(
             "suggest_shots",
             "Shows a card of one to three shots the video still lacks. From it the person adds \
-             their own footage or has the shot made for money. Buys and changes nothing by itself.",
+             their own footage or has the shot made for money. Buys and changes nothing by itself. \
+             A shot cannot be placed before the first clip: if it belongs there, say so in why.",
         ),
         tool::<SetCover>(
             "set_cover",

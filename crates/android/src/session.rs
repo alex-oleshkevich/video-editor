@@ -10,7 +10,7 @@ use editor_core::{
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, Output, OverlayFrame, RenderedFrame, SceneFrames,
     ScreenColor, clip_ticks, frame_scene, needs_surround, overlay_ticks, screen_color, shown_clip,
-    shown_overlays,
+    shown_overlays, sticker_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +142,17 @@ impl Session {
             overlays: shown_overlays(video, frame)
                 .into_iter()
                 .filter_map(|overlay| {
+                    if let Some(sticker) = overlay.sticker {
+                        let frames_in = frame - overlay.start;
+                        let drawing =
+                            sticker_frame(overlay, sticker, frames_in, (width, height)).ok()?;
+                        return Some(OverlayFrame {
+                            overlay,
+                            frame: Arc::new(drawing),
+                            screen: ScreenColor::default(),
+                            mask: None,
+                        });
+                    }
                     let media = self.project.media(overlay.media_id)?;
                     let ticks = overlay_ticks(video, media, overlay, frame - overlay.start);
                     let picture = self.pictures.get(&of_overlay(media, ticks))?;
@@ -232,6 +243,10 @@ fn needed(project: &Project, frame: i64) -> Result<Needed> {
         }
     }
     for overlay in shown_overlays(video, frame) {
+        // A sticker is drawn here, not decoded.
+        if overlay.sticker.is_some() {
+            continue;
+        }
         let media = media(project, overlay.media_id)?;
         let ticks = overlay_ticks(video, media, overlay, frame - overlay.start);
         needed.pictures.push(of_overlay(media, ticks));
