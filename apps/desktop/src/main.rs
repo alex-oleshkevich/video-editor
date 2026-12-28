@@ -73,7 +73,22 @@ fn main() -> Result<()> {
             }
         });
 
+    // libEGL can abort in its own exit handler once the window system is gone, so the handlers of
+    // the libraries are not run. GPUI may stop waiting for the quit handlers: finish their work here.
+    #[cfg(target_os = "linux")]
+    {
+        settings::flush();
+        session::write_waiting();
+        account::flush_ledger();
+        _exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    safe fn _exit(status: i32) -> !;
 }
 
 fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
