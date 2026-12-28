@@ -228,7 +228,11 @@ pub fn bind_keys(cx: &mut App) {
         // On a row of the video list these win over the keys of the timeline.
         KeyBinding::new("f2", video_list::RenameListed, Some(video_list::KEYS)),
         KeyBinding::new(
-            "secondary-d",
+            if cfg!(target_os = "macos") {
+                "cmd-d"
+            } else {
+                "ctrl-d"
+            },
             video_list::DuplicateListed,
             Some(video_list::KEYS),
         ),
