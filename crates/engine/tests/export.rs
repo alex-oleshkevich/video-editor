@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
@@ -22,6 +23,8 @@ use editor_render::{Output, RenderedFrame};
 const SECONDS: i64 = 4;
 // The source is quiet with a loud spike each second, so leveling needs gain and a limiter.
 const QUIET_WITH_SPIKES: &str = "0.03*sin(2*PI*440*t)+0.8*lt(mod(t\\,1)\\,0.004)";
+// The same, with the spikes half a second later from the third second on.
+const SPIKES_THAT_MOVE: &str = "0.03*sin(2*PI*440*t)+0.8*lt(mod(t+0.5*gte(t\\,2)\\,1)\\,0.004)";
 
 struct TempDir(PathBuf);
 
@@ -42,6 +45,10 @@ impl Drop for TempDir {
 
 /// A 30 fps project of one noisy vertical clip with sound.
 fn project(dir: &Path) -> Arc<Project> {
+    project_with_sound(dir, QUIET_WITH_SPIKES)
+}
+
+fn project_with_sound(dir: &Path, sound: &str) -> Arc<Project> {
     let status = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -56,7 +63,7 @@ fn project(dir: &Path) -> Arc<Project> {
             "testsrc2=s=540x960:r=30:d={SECONDS},noise=alls=40:allf=t"
         ))
         .args(["-f", "lavfi", "-i"])
-        .arg(format!("aevalsrc={QUIET_WITH_SPIKES}:s=48000:d={SECONDS}"))
+        .arg(format!("aevalsrc={sound}:s=48000:d={SECONDS}"))
         .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"])
         .arg(dir.join("clip.mp4"))
         .status()
@@ -132,15 +139,16 @@ fn export(dir: &Path, project: &Arc<Project>, name: &str, settings: ExportSettin
     let path = dir.join(format!("{name}.{}", settings.file_extension()));
     let job =
         ExportJob::start(dir.to_owned(), project, video_id, settings, path.clone()).expect("start");
-    loop {
-        match job.status() {
-            ExportStatus::Running { .. } => std::thread::sleep(Duration::from_millis(20)),
-            status => {
-                assert_eq!(status, ExportStatus::Finished, "{name}");
-                return path;
-            }
-        }
+    wait_until_finished(&job, name);
+
+    path
+}
+
+fn wait_until_finished(job: &ExportJob, name: &str) {
+    while matches!(job.status(), ExportStatus::Running { .. }) {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(job.status(), ExportStatus::Finished, "{name}");
 }
 
 fn ffprobe(path: &Path, entries: &str) -> Vec<String> {
@@ -228,6 +236,30 @@ fn a_chosen_bit_rate_is_held() {
     );
 }
 
+/// Integrated loudness in LUFS and true peak in dBTP, as FFmpeg measures the file.
+fn loudness_and_peak(path: &Path) -> (f64, f64) {
+    let report = Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"])
+        .output()
+        .expect("the ffmpeg command");
+    let report = String::from_utf8_lossy(&report.stderr);
+    let summary = &report[report.rfind("Summary:").expect("a summary")..];
+    let value = |name: &str| -> f64 {
+        let line = summary
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name))
+            .expect("a value");
+        line.split_whitespace()
+            .next()
+            .and_then(|number| number.parse().ok())
+            .expect("a number")
+    };
+
+    (value("I:"), value("Peak:"))
+}
+
 // Even loudness reaches -14 LUFS without going over -1 dBTP.
 // GIVEN a quiet tone with loud spikes
 // WHEN it is exported with even loudness, as sound and as video
@@ -244,25 +276,7 @@ fn even_loudness_reaches_the_target() {
         };
         let path = export(&dir.0, &project, &format!("{content:?}"), even);
 
-        let report = Command::new("ffmpeg")
-            .args(["-hide_banner", "-nostats", "-i"])
-            .arg(&path)
-            .args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"])
-            .output()
-            .expect("the ffmpeg command");
-        let report = String::from_utf8_lossy(&report.stderr);
-        let summary = &report[report.rfind("Summary:").expect("a summary")..];
-        let value = |name: &str| -> f64 {
-            let line = summary
-                .lines()
-                .find_map(|line| line.trim().strip_prefix(name))
-                .expect("a value");
-            line.split_whitespace()
-                .next()
-                .and_then(|number| number.parse().ok())
-                .expect("a number")
-        };
-        let (loudness, peak) = (value("I:"), value("Peak:"));
+        let (loudness, peak) = loudness_and_peak(&path);
 
         assert!(
             (loudness + 14.0).abs() <= 1.0,
@@ -270,6 +284,40 @@ fn even_loudness_reaches_the_target() {
         );
         assert!(peak <= -1.0, "{content:?}: true peak {peak} dBTP");
     }
+}
+
+// Even loudness of a later part is measured on that part.
+// GIVEN a 4 s quiet tone at 200 % volume whose loud spikes move half a second at 2 s
+// WHEN frames 60 to 120, and the 0.2 s from frame 104, are exported as sound with even loudness
+// THEN the first file measures within 1 LU of -14 LUFS
+// AND both have a true peak of at most -1 dBTP, though the second is too short to measure
+#[test]
+fn even_loudness_holds_in_a_later_part() {
+    let dir = TempDir::new("loudness-part");
+    let mut project = project_with_sound(&dir.0, SPIKES_THAT_MOVE);
+    Arc::make_mut(&mut project).videos[0].clips[0].volume_percent = 200;
+    let video_id = project.videos[0].video_id;
+    let even = ExportSettings {
+        is_loudness_even: true,
+        ..settings(Content::SoundOnly, 30)
+    };
+    let part = |frames: Range<i64>| {
+        let name = format!("part-{}", frames.start);
+        let path = dir.0.join(format!("{name}.{}", even.file_extension()));
+        let folder = dir.0.clone();
+        let (project, even, to) = (project.clone(), even.clone(), path.clone());
+        let job =
+            ExportJob::start_part(folder, project, video_id, even, to, frames).expect("start");
+        wait_until_finished(&job, &name);
+        loudness_and_peak(&path)
+    };
+
+    let (loudness, peak) = part(60..120);
+    let (_, short_peak) = part(104..110);
+
+    assert!((loudness + 14.0).abs() <= 1.0, "{loudness} LUFS");
+    assert!(peak <= -1.0, "true peak {peak} dBTP");
+    assert!(short_peak <= -1.0, "true peak {short_peak} dBTP");
 }
 
 // An export never replaces a file.
