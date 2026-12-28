@@ -4,9 +4,10 @@ use editor_core::{
     Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
     ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
     Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
-    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target, TimeBase,
-    Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
-    can_replace, split_screen, swap_clip, value_at,
+    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target,
+    TextAnimation, TextLook, TimeBase, Title, TitleId, TitleStyle, Track, TrackKind, Transition,
+    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, can_replace, split_screen,
+    swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -344,6 +345,79 @@ fn effect_keys_at_a_border_and_short_effects_survive() {
         .unwrap();
     let effects = &editor.project().videos[0].effects;
     assert_eq!((effects[1].start, effects[1].duration), (0, 1));
+}
+
+// Titles and silent overlays get shorter by what is cut under them, and what is heard does not.
+// GIVEN two clips of 9 seconds, a title and an overlay with sound at 0-10 s, and a silent overlay at
+//       4-10 s with keys at its start and 4 s later
+// WHEN 2-5 s is cut out
+// THEN the title is 7 s long and the overlay with sound still 10 s
+// AND the silent overlay plays at 2-7 s from the second of its source it had at the end of the cut
+// AND its keys are on the same pictures of it, and one undo restores the project
+#[test]
+fn a_cut_shortens_titles_and_silent_overlays() {
+    let (mut editor, video_id) = project_with_clips(&[270, 270]);
+    let media_id = editor.project().media[0].media_id;
+    let key = |at| Keyframe {
+        at,
+        property: Property::ScalePercent,
+        value: 50,
+    };
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 300,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let heard = Overlay {
+        volume_percent: 100,
+        ..Overlay::new(media_id, 0, 300, false)
+    };
+    let silent = Overlay {
+        volume_percent: 0,
+        keyframes: vec![key(0), key(120)],
+        ..Overlay::new(media_id, 120, 180, false)
+    };
+    for operation in [
+        Operation::AddTitle { video_id, title },
+        Operation::AddOverlay {
+            video_id,
+            overlay: heard,
+        },
+        Operation::AddOverlay {
+            video_id,
+            overlay: silent,
+        },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(60, 150)],
+        })
+        .unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!((video.titles[0].start, video.titles[0].duration), (0, 210));
+    let [heard, silent] = &video.overlays[..] else {
+        panic!("two overlays");
+    };
+    assert_eq!((heard.start, heard.duration), (0, 300));
+    assert_eq!((silent.start, silent.duration), (60, 150));
+    assert_eq!(silent.source_start, 1_000_000);
+    assert_eq!(silent.keyframes, [key(-30), key(90)]);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
 }
 
 fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
