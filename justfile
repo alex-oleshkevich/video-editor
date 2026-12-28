@@ -30,6 +30,29 @@ package-linux-in-container directory:
 build-linux-release:
     cargo rustc --locked --release -p editor-desktop --bin video-editor -- -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib'
 
+[group("setup")]
+[doc("Build the macOS FFmpeg libraries and their dependencies")]
+ffmpeg-macos directory:
+    bash scripts/macos-env.sh "$1" bash scripts/ffmpeg-macos.sh "$1"
+
+[group("setup")]
+[doc("Build the macOS app bundle and its archive with the FFmpeg libraries")]
+package-macos directory:
+    bash scripts/macos-env.sh "$1" bash scripts/package-macos.sh "$1"
+
+build-macos-release:
+    cargo rustc --locked --release -p editor-desktop --bin video-editor -- -C 'link-arg=-Wl,-rpath,@executable_path/../Frameworks'
+
+[group("setup")]
+[doc("Run a command against the macOS FFmpeg build: just with-ffmpeg-macos ffmpeg-dir just test")]
+with-ffmpeg-macos directory *command:
+    bash scripts/macos-env.sh "$@"
+
+[group("check")]
+[doc("Start a macOS app bundle and look for its window")]
+smoke-macos app output:
+    bash scripts/smoke-macos.sh "$1" "$2"
+
 [group("dev")]
 [doc("Run the desktop app: just run, or just run path/to/project")]
 run *args:
@@ -47,8 +70,8 @@ fmt:
 
 [group("check")]
 [doc("Type-check everything")]
-check:
-    cargo check --workspace --all-targets
+check *args:
+    cargo check --workspace --all-targets "$@"
 
 [group("check")]
 [doc("Lint everything; a warning is an error")]
