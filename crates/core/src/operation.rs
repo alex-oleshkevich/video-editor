@@ -1575,8 +1575,8 @@ fn edit_clips(video: &mut Video, edit: impl FnOnce(&mut Vec<Clip>)) {
     edit_clips_with_head_trim(video, None, edit);
 }
 
-/// Captions, titles and overlays stay on the picture they were put on: they move with their clip and go
-/// away with it.
+/// Captions, titles, overlays and effects stay on the picture they were put on: they move with their
+/// clip and go away with it.
 fn edit_clips_with_head_trim(
     video: &mut Video,
     head_trim: Option<(ClipId, i64)>,
@@ -1640,7 +1640,74 @@ fn edit_clips_with_head_trim(
         move_keyframes(&mut overlay.keyframes, (numerator, denominator), cut);
         true
     });
+    move_effects(video, &before, &after, head_trim);
     move_anchored(video, &before, &after, head_trim);
+}
+
+/// An effect can lie on several clips. It keeps all their pictures that are left, so when the clips
+/// are moved apart it covers what is between them too.
+fn move_effects(
+    video: &mut Video,
+    before: &[ClipSpan],
+    after: &[ClipSpan],
+    head_trim: Option<(ClipId, i64)>,
+) {
+    let landed = |old: &ClipSpan, new: &ClipSpan, frame: i64| {
+        let mut offset = frame - old.start;
+        if old.speed_percent != new.speed_percent {
+            offset = offset * new.duration / old.duration;
+        }
+        if let Some((_, by)) = head_trim.filter(|(clip_id, _)| *clip_id == old.clip_id) {
+            offset -= by;
+        }
+
+        new.start + offset.clamp(0, new.duration)
+    };
+
+    video.effects.retain_mut(|layer| {
+        let under: Vec<(&ClipSpan, &ClipSpan)> = before
+            .iter()
+            .filter(|old| layer.start < old.end() && old.start < layer.end())
+            .filter_map(|old| {
+                let new = after.iter().find(|new| new.clip_id == old.clip_id)?;
+                Some((old, new))
+            })
+            .collect();
+        let spans = under.iter().map(|(old, new)| {
+            let start = landed(old, new, layer.start);
+            let end = landed(old, new, layer.end());
+            let shortest = i64::from(old.speed_percent != new.speed_percent);
+            (start, end.max(start + shortest))
+        });
+        let Some((start, end)) = spans
+            .filter(|(start, end)| start < end)
+            .reduce(|all, span| (all.0.min(span.0), all.1.max(span.1)))
+        else {
+            return false;
+        };
+
+        let duration = end - start;
+        for point in &mut layer.keyframes {
+            // A split leaves keys before and after the layer, and they shape its strength too.
+            if point.at < 0 {
+                continue;
+            }
+            if point.at > layer.duration {
+                point.at += duration - layer.duration;
+                continue;
+            }
+
+            let frame = layer.start + point.at;
+            let clip = under.iter().find(|(old, _)| frame < old.end());
+            if let Some((old, new)) = clip.or(under.last()) {
+                point.at = landed(old, new, frame) - start;
+            }
+        }
+        layer.start = start;
+        layer.duration = duration;
+        true
+    });
+    video.effects.sort_by_key(|layer| layer.start);
 }
 
 /// An anchored sound keeps its length and its distance from the start of its clip.
@@ -1832,8 +1899,12 @@ struct ClipSpan {
 }
 
 impl ClipSpan {
+    fn end(&self) -> i64 {
+        self.start + self.duration
+    }
+
     fn contains(&self, frame: i64) -> bool {
-        (self.start..self.start + self.duration).contains(&frame)
+        (self.start..self.end()).contains(&frame)
     }
 }
 
