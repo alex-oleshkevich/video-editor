@@ -3,10 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use editor_android::{Chroma, Luma, Session, pack_nv12, rgba_as_nv12};
+use editor_android::{
+    Chroma, Luma, Session, Source, create_project, pack_nv12, rgba_as_nv12, save, ticks_per_second,
+};
 use editor_core::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipBackground, GreenScreen, Media, MediaId, MediaKind,
-    Overlay, Placement, Project, Transition, TransitionKind, save_project,
+    Caption, CaptionId, CaptionStyle, Clip, ClipBackground, Edge, GreenScreen, Media, MediaId,
+    MediaKind, Operation, Overlay, Placement, Project, Transition, TransitionKind, load_project,
+    save_project,
 };
 use editor_engine::video_pictures;
 use editor_media::{Decoder, probe};
@@ -15,6 +18,7 @@ use editor_render::{Output, RenderedFrame};
 const WIDTH: u32 = 180;
 const HEIGHT: u32 = 320;
 const CLIP_FRAMES: i64 = 24;
+const SOURCE_FRAMES: i64 = 30;
 const TRANSITION_FRAMES: i64 = 8;
 
 struct TempDir(PathBuf);
@@ -227,4 +231,144 @@ fn a_photo_becomes_a_video_picture() {
     assert_eq!(chroma, [128, 128, 102, 240, 128, 128, 102, 240]);
 
     assert!(rgba_as_nv12(&photo, 3, 4).is_err());
+}
+
+#[test]
+fn a_new_project_counts_time_as_the_desktop_does() {
+    let dir = TempDir::new("create");
+    let mut scratch = Project::new("scratch");
+    let mut sources = Vec::new();
+    for (file, options) in [
+        ("first.mp4", ["-t", "2", "-pix_fmt", "yuv420p"]),
+        ("second.mov", ["-t", "1", "-video_track_timescale", "90000"]),
+    ] {
+        let source = "testsrc2=size=180x320:rate=30";
+        add_media(
+            &mut scratch,
+            &dir.0,
+            (file, MediaKind::Video),
+            source,
+            &options,
+        );
+        let probed = probe(&dir.0.join(file)).expect("probe");
+        sources.push(Source {
+            file: file.into(),
+            name: file.into(),
+            is_image: false,
+            micros: probed.time_base.ticks_to_micros(probed.duration),
+            ticks_per_second: ticks_per_second(&dir.0.join(file)).expect("the clock"),
+            width: probed.width,
+            height: probed.height,
+            has_audio: probed.has_audio,
+            is_hdr: probed.is_hdr,
+        });
+    }
+
+    create_project(&dir.0, "New video", sources).expect("create");
+
+    let project = load_project(&dir.0).expect("load");
+    for media in &project.media {
+        let probed = probe(&dir.0.join(&media.file)).expect("probe");
+        assert_eq!(
+            (media.time_base, media.duration),
+            (probed.time_base, probed.duration)
+        );
+    }
+    let lengths: Vec<i64> = project.videos[0]
+        .clips
+        .iter()
+        .map(|clip| clip.duration)
+        .collect();
+    assert_eq!(lengths, [60, 30]);
+}
+
+// GIVEN an open project
+// WHEN a clip is cut in two, its end is dragged past the source and back, and the drag is undone
+// THEN the end stopped where the source ends, and the whole drag was one step
+// AND after a save the project opens as it was left, with the undone step to redo
+#[test]
+fn edits_are_undone_and_saved() {
+    let dir = TempDir::new("edits");
+    let project = project(&dir.0);
+    save_project(&dir.0, &project).expect("save");
+    let mut session = Session::open(&dir.0).expect("open");
+    let lengths = |session: &Session| -> Vec<i64> {
+        let clips = session.info().expect("info").clips;
+        clips.iter().map(|clip| clip.duration).collect()
+    };
+
+    let info = session.info().expect("info");
+    let (video_id, clip_id) = (info.video_id, info.clips[0].clip_id);
+    session
+        .apply(
+            Operation::SplitClip {
+                video_id,
+                clip_id,
+                at: 10,
+            },
+            false,
+        )
+        .expect("split");
+    session.trim(clip_id, Edge::End, -1, false).expect("trim");
+    session.trim(clip_id, Edge::End, 1000, true).expect("trim");
+    assert_eq!(lengths(&session), [SOURCE_FRAMES, 14, 24, 24]);
+    session.trim(clip_id, Edge::End, -4, true).expect("trim");
+    assert_eq!(lengths(&session), [6, 14, 24, 24]);
+
+    session.undo().expect("undo");
+    assert_eq!(lengths(&session), [10, 14, 24, 24]);
+
+    save().expect("save");
+    drop(session);
+    let mut session = Session::open(&dir.0).expect("open again");
+    assert_eq!(lengths(&session), [10, 14, 24, 24]);
+    session.redo().expect("redo");
+    assert_eq!(lengths(&session), [6, 14, 24, 24]);
+}
+
+// A video from outside is hostile, and one from a camera can have more behind it.
+// GIVEN a video with bytes behind it that are no box
+// WHEN its clock is read
+// THEN the clock is found
+// AND a file of empty boxes, one that ends inside a box and one with a short header are refused
+#[test]
+fn the_clock_of_a_hostile_video_is_refused() {
+    let dir = TempDir::new("clock");
+    let mut project = Project::new("clock");
+    let options = [
+        "-t",
+        "0.2",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "faststart",
+        "-video_track_timescale",
+        "90000",
+    ];
+    add_media(
+        &mut project,
+        &dir.0,
+        ("video.mp4", MediaKind::Video),
+        "testsrc2=s=180x320:r=30",
+        &options,
+    );
+    let video = fs::read(dir.0.join("video.mp4")).expect("read");
+    let clock = |bytes: &[u8]| {
+        let path = dir.0.join("changed.mp4");
+        fs::write(&path, bytes).expect("write");
+        ticks_per_second(&path)
+    };
+    let find = |name: &[u8]| video.windows(4).position(|it| it == name).expect("the box");
+
+    assert_eq!(
+        clock(&[&video[..], &[0xFF; 100]].concat()).expect("the clock"),
+        90_000
+    );
+
+    let empty = [0, 0, 0, 8, b'f', b'r', b'e', b'e'].repeat(20_000);
+    assert!(clock(&[&empty[..], &video].concat()).is_err());
+    assert!(clock(&video[..find(b"mdhd") + 8]).is_err());
+    let mut short = video.clone();
+    short[find(b"mdhd") - 1] = 12;
+    assert!(clock(&short).is_err());
 }

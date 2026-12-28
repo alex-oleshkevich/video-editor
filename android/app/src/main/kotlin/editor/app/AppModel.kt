@@ -18,13 +18,14 @@ import kotlinx.coroutines.withContext
 sealed interface Screen {
     data object Projects : Screen
 
-    class Editor(val player: Player) : Screen
+    class Editor(val projectId: String, val player: Player) : Screen
 }
 
 /** What is on the screen. Lives through a rotation and an unfolding of the phone. */
 class AppModel(app: Application) : AndroidViewModel(app) {
     private val store = ProjectStore(app)
     private var importJob: Job? = null
+    private var addJob: Job? = null
 
     var screen by mutableStateOf<Screen>(Screen.Projects)
         private set
@@ -36,6 +37,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     var projects by mutableStateOf<List<ProjectCard>?>(null)
         private set
 
+    /** How much of the files for the open project is copied. `null` when none are on their way. */
+    var addedPercent by mutableStateOf<Int?>(null)
+        private set
+
     @get:StringRes
     var problem by mutableStateOf<Int?>(null)
         private set
@@ -44,13 +49,20 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { readProjects() }
     }
 
-    fun import(tree: Uri) {
+    fun create(files: List<Uri>) {
+        val name = getApplication<Application>().getString(R.string.new_video)
+        add { onProgress -> store.create(name, files, onProgress) }
+    }
+
+    fun import(tree: Uri) = add { onProgress -> store.import(tree, onProgress) }
+
+    private fun add(work: suspend (onProgress: (ImportedProject) -> Unit) -> String) {
         if (importJob?.isActive == true) return
         problem = null
         importJob = viewModelScope.launch {
             try {
                 val projectId = withContext(Dispatchers.IO) {
-                    store.import(tree) {
+                    work {
                         ensureActive()
                         importing = it
                     }
@@ -61,6 +73,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 problem = when (error) {
                     is NotAProject -> R.string.not_a_project
                     is UnreadableProject -> R.string.project_unreadable
+                    is UnreadableFile -> R.string.file_unreadable
                     else -> R.string.project_not_copied
                 }
             } finally {
@@ -76,12 +89,36 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun open(projectId: String) {
         // Two quick taps would open two players.
         if (screen != Screen.Projects) return
-        screen = Screen.Editor(Player(store.folder(projectId), store.cover(projectId)))
+        screen = Screen.Editor(projectId, Player(store.folder(projectId), store.cover(projectId)))
     }
 
     fun back() {
-        (screen as? Screen.Editor)?.player?.close()
+        addJob?.cancel()
+        (screen as? Screen.Editor)?.player?.close(onClosed = {
+            // The cover and the place in the list can be new after an edit.
+            viewModelScope.launch { readProjects() }
+        })
         screen = Screen.Projects
+    }
+
+    /** Puts files into the open project, after the clip under the playhead. */
+    fun addMedia(projectId: String, player: Player, files: List<Uri>) {
+        if (addJob?.isActive == true) return
+        addJob = viewModelScope.launch {
+            try {
+                val sources = withContext(Dispatchers.IO) {
+                    store.copySources(files, store.folder(projectId)) {
+                        ensureActive()
+                        addedPercent = it
+                    }
+                }
+                player.insertAfterPlayhead(sources)
+            } catch (error: IOException) {
+                player.problem = if (error is UnreadableFile) R.string.file_unreadable else R.string.not_added
+            } finally {
+                addedPercent = null
+            }
+        }
     }
 
     fun forgetProblem() {

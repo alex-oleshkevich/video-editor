@@ -6,11 +6,18 @@ import android.media.Image
 import java.io.Closeable
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.roundToInt
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 private const val BYTES_PER_PIXEL = 4
+private const val COVER_SIDE = 960
+private const val COVER_QUALITY = 85
+
 /** A photo of a new phone would take 200 MB in full size. */
 private const val LARGEST_PHOTO_SIDE = 4096
 
@@ -23,6 +30,21 @@ private const val ROUNDING_MICROS = 2L
 @Serializable
 data class FrameRate(val numerator: Long, val denominator: Long)
 
+/** A clip on the timeline. Its place is in frames, the part of the source it shows in microseconds. */
+@Serializable
+data class Clip(
+    @SerialName("clip_id") val clipId: String,
+    val path: String,
+    @SerialName("is_image") val isImage: Boolean,
+    val start: Long,
+    val duration: Long,
+    @SerialName("from_micros") val fromMicros: Long,
+    @SerialName("to_micros") val toMicros: Long,
+    @SerialName("speed_percent") val speedPercent: Int,
+) {
+    val end get() = start + duration
+}
+
 /** The first video of a project. */
 @Serializable
 data class ProjectInfo(
@@ -31,7 +53,15 @@ data class ProjectInfo(
     val height: Int,
     @SerialName("frame_count") val frameCount: Long,
     @SerialName("frame_rate") val frameRate: FrameRate,
-)
+    @SerialName("video_id") val videoId: String,
+    val clips: List<Clip>,
+    @SerialName("can_undo") val canUndo: Boolean,
+    @SerialName("can_redo") val canRedo: Boolean,
+) {
+    fun clip(clipId: String?) = clips.find { it.clipId == clipId }
+
+    fun clipAt(frame: Long) = clips.find { frame in it.start..<it.end }
+}
 
 @Serializable
 private data class Moment(
@@ -60,7 +90,50 @@ class ProjectSession(folder: File) : Closeable {
     /** Overlays that this phone cannot read. They are left out, as on the desktop. */
     private val unreadable = mutableSetOf<String>()
 
-    val info: ProjectInfo = Json.decodeFromString(NativeSession.info(handle))
+    var info = readInfo()
+        private set
+
+    fun split(clip: Clip, at: Long) = apply("split_clip", clip) { put("at", at) }
+
+    fun move(clip: Clip, toIndex: Int) = apply("move_clip", clip) { put("to_index", toIndex) }
+
+    fun delete(clip: Clip) = apply("delete_clip", clip)
+
+    fun setSpeed(clip: Clip, percent: Int, isSameDrag: Boolean) =
+        apply("set_clip_speed", clip, isSameDrag) { put("speed_percent", percent) }
+
+    fun trim(clipId: String, isStart: Boolean, by: Long, isSameDrag: Boolean) =
+        edit { NativeSession.trim(handle, clipId, isStart, by, isSameDrag) }
+
+    fun insert(index: Int, sources: List<Source>) =
+        edit { NativeSession.insert(handle, index, Json.encodeToString(sources)) }
+
+    fun undo() = edit { NativeSession.undo(handle) }
+
+    fun redo() = edit { NativeSession.redo(handle) }
+
+    /** The names are those of `Operation` in `crates/core`. */
+    private fun apply(
+        operation: String,
+        clip: Clip,
+        isSameDrag: Boolean = false,
+        details: JsonObjectBuilder.() -> Unit = {},
+    ) = edit {
+        val json = buildJsonObject {
+            put("operation", operation)
+            put("video_id", info.videoId)
+            put("clip_id", clip.clipId)
+            details()
+        }
+        NativeSession.apply(handle, json.toString(), isSameDrag)
+    }
+
+    private fun edit(change: () -> Unit) {
+        change()
+        info = readInfo()
+    }
+
+    private fun readInfo() = Json.decodeFromString<ProjectInfo>(NativeSession.info(handle))
 
     /** Draws a frame over the whole of `bitmap`. */
     @Synchronized
@@ -73,6 +146,18 @@ class ProjectSession(folder: File) : Closeable {
         NativeSession.draw(handle, frame, bitmap.width, bitmap.height, pixels)
         pixels.rewind()
         bitmap.copyPixelsFromBuffer(pixels)
+    }
+
+    /** The first frame as a file. `false` when it cannot be drawn. */
+    fun saveCover(file: File): Boolean {
+        if (info.frameCount == 0L) return false
+        val scale = COVER_SIDE.toFloat() / maxOf(info.width, info.height)
+        val (width, height) = listOf(info.width, info.height).map { (it * scale).roundToInt().coerceAtLeast(1) }
+        val cover = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        if (runCatching { draw(0, cover) }.isFailure) return false
+
+        file.parentFile?.mkdirs()
+        return file.outputStream().use { cover.compress(Bitmap.CompressFormat.JPEG, COVER_QUALITY, it) }
     }
 
     private fun put(wanted: Wanted) {

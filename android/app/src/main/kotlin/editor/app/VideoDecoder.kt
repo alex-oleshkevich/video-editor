@@ -20,7 +20,8 @@ private const val CODEC_WAIT_MICROS = 10_000L
 private const val LONGEST_WAIT_SECONDS = 10L
 private const val FAR_AHEAD_MICROS = 2_000_000L
 private const val LARGEST_BT601_HEIGHT = 576
-private const val LARGEST_SIDE = 8192
+/** The same limit as in `crates/core/src/storage.rs`. */
+const val LARGEST_SIDE = 8192
 private const val UHD_LONG_SIDE = 3840
 private const val FIRST_MIXED_STANDARD = 64
 private const val MIXED_PRIMARIES = 7

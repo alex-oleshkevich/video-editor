@@ -8,11 +8,29 @@ internal object NativeSession {
         System.loadLibrary("editor_android")
     }
 
+    /** The clock of a video, which Android does not tell. */
+    external fun ticksPerSecond(path: String): Long
+
+    external fun create(folder: String, name: String, sources: String)
+
     external fun open(folder: String): Long
 
     external fun close(handle: Long)
 
     external fun info(handle: Long): String
+
+    external fun apply(handle: Long, operation: String, isSameDrag: Boolean)
+
+    external fun trim(handle: Long, clipId: String, isStart: Boolean, by: Long, isSameDrag: Boolean)
+
+    external fun insert(handle: Long, index: Int, sources: String)
+
+    external fun undo(handle: Long)
+
+    external fun redo(handle: Long)
+
+    /** Writes the edits of all projects that still wait for it. */
+    external fun save()
 
     external fun wanted(handle: Long, frame: Long): String
 

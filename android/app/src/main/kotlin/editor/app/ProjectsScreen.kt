@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -28,11 +26,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -62,7 +58,6 @@ import kotlinx.coroutines.withContext
 
 private const val COVER_RATIO = 9f / 16
 private const val COPIED_ALPHA = 0.45f
-private const val DISABLED_ALPHA = 0.4f
 
 @Composable
 fun ProjectsScreen(
@@ -70,6 +65,7 @@ fun ProjectsScreen(
     importing: ImportedProject?,
     problem: String?,
     onOpen: (String) -> Unit,
+    onCreate: () -> Unit,
     onImport: () -> Unit,
     onCancelImport: () -> Unit,
     onProblemSeen: () -> Unit,
@@ -82,9 +78,12 @@ fun ProjectsScreen(
             IconButton(Icons.more, stringResource(R.string.more), { isMenuOpen = true })
         }
         if (projects.isEmpty() && importing == null) {
-            NoProjects(onImport)
+            NoProjects(onCreate)
         } else {
-            Covers(projects, importing, onOpen, onCancelImport)
+            Box(Modifier.fillMaxSize()) {
+                Covers(projects, importing, onOpen, onCancelImport)
+                if (importing == null) NewProjectButton(onCreate, Modifier.align(Alignment.BottomEnd).padding(GUTTER))
+            }
         }
     }
 
@@ -102,16 +101,19 @@ fun ProjectsScreen(
         }
     }
     if (problem != null && !isMenuOpen) {
-        Sheet(stringResource(R.string.open_project), onProblemSeen) {
+        Sheet(stringResource(R.string.project_not_added), onProblemSeen) {
             Text(problem, style = Type.body)
             Spacer(Modifier.height(24.dp))
-            PrimaryButton(stringResource(R.string.choose_another_folder), onImport)
+            PrimaryButton(stringResource(R.string.choose_video), {
+                onProblemSeen()
+                onCreate()
+            })
         }
     }
 }
 
 @Composable
-private fun NoProjects(onImport: () -> Unit) {
+private fun NoProjects(onCreate: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(horizontal = GUTTER), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
             Modifier.weight(1f).padding(horizontal = GUTTER),
@@ -121,7 +123,18 @@ private fun NoProjects(onImport: () -> Unit) {
             Text(stringResource(R.string.no_projects), style = Type.title, textAlign = TextAlign.Center)
             Text(stringResource(R.string.no_projects_hint), style = Type.note, textAlign = TextAlign.Center)
         }
-        PrimaryButton(stringResource(R.string.open_project), onImport, Modifier.padding(bottom = 24.dp))
+        PrimaryButton(stringResource(R.string.choose_video), onCreate, Modifier.padding(bottom = 24.dp))
+    }
+}
+
+@Composable
+private fun NewProjectButton(onCreate: () -> Unit, modifier: Modifier) {
+    Box(
+        modifier.size(64.dp).clip(CircleShape).background(Color.White)
+            .clickable(role = Role.Button, onClick = onCreate),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.plus, stringResource(R.string.new_project), tint = Color.Black)
     }
 }
 
@@ -138,13 +151,14 @@ private fun Covers(
     LazyVerticalGrid(
         GridCells.Adaptive(minSize = 160.dp),
         state = grid,
-        contentPadding = PaddingValues(GUTTER),
+        // The last names stay readable above the round button.
+        contentPadding = PaddingValues(GUTTER, GUTTER, GUTTER, 96.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         if (importing != null) item { ImportTile(importing, onCancelImport) }
         items(projects, key = { it.projectId }) { project ->
-            val image by produceState<ImageBitmap?>(null, project.cover) {
+            val image by produceState<ImageBitmap?>(null, project.cover, project.changedAt) {
                 value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(project.cover.path)?.asImageBitmap() }
             }
             Column(Modifier.clickable(role = Role.Button) { onOpen(project.projectId) }) {
@@ -190,29 +204,6 @@ private fun Caption(name: String, note: String) {
 
 private fun day(time: Long): String =
     DateUtils.getRelativeTimeSpanString(time, System.currentTimeMillis(), DateUtils.DAY_IN_MILLIS).toString()
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun Sheet(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
-    ModalBottomSheet(
-        onClose,
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-        containerColor = Palette.sheet,
-        contentColor = Palette.text,
-        dragHandle = {
-            Box(Modifier.padding(top = 8.dp).size(32.dp, 4.dp).background(Palette.handle, CircleShape))
-        },
-    ) {
-        Column(Modifier.padding(horizontal = GUTTER).padding(bottom = 24.dp).navigationBarsPadding()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(title, Modifier.weight(1f).semantics { heading() }, style = Type.heading)
-                // The cross itself, not its touch area, ends at the edge of the text.
-                IconButton(Icons.close, stringResource(R.string.close), onClose, Modifier.offset(x = 12.dp))
-            }
-            content()
-        }
-    }
-}
 
 @Composable
 private fun MenuRow(icon: ImageVector, text: String, hint: String, isEnabled: Boolean, onClick: () -> Unit) {

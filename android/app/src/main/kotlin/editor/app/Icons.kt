@@ -18,12 +18,34 @@ object Icons {
     val folder = outline(
         "M3 6a1.5 1.5 0 0 1 1.5-1.5h3.3l1.7 2h6A1.5 1.5 0 0 1 17 8v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14z",
     )
+    val grip = solid(
+        listOf(7.5f, 12.5f).flatMap { x -> listOf(5, 10, 15).map { y -> x to y } }
+            .joinToString("") { (x, y) -> "M${x - 1.3f} ${y}a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0z" },
+    )
+    val media = outline(
+        "M5.25 3.75h9.5a2.5 2.5 0 0 1 2.5 2.5v7.5a2.5 2.5 0 0 1-2.5 2.5h-9.5a2.5 2.5 0 0 1-2.5-2.5v-7.5" +
+            "a2.5 2.5 0 0 1 2.5-2.5zM5.75 8a1.25 1.25 0 1 0 2.5 0a1.25 1.25 0 1 0-2.5 0z" +
+            "M4 15.5l4.5-4 3 2.5 2.5-2.25 3.25 3",
+    )
     val more = solid(
         "M2.6 10a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0-2.8 0zM8.6 10a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0-2.8 0z" +
             "M14.6 10a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0-2.8 0z",
     )
     val pause = outline("M7 5v10M13 5v10")
+    val plus = outline("M10 4v12M4 10h12")
     val play = solid("M7 4.75 16 10l-9 5.25z")
+    val redo = outline("M13 4l3.5 3.5L13 11M16.5 7.5H8a4.25 4.25 0 0 0 0 8.5h4")
+    val speed = outline("M4.2 15.5a7.5 7.5 0 1 1 11.6 0M10 11l3-3.5")
+    val split = outline(
+        "M10 3v14M7 6H4.5A1.5 1.5 0 0 0 3 7.5v5A1.5 1.5 0 0 0 4.5 14H7" +
+            "M13 6h2.5A1.5 1.5 0 0 1 17 7.5v5a1.5 1.5 0 0 1-1.5 1.5H13",
+    )
+    val swap = outline("M4 7h11M12 4l3 3-3 3M16 13H5M8 10l-3 3 3 3")
+    val trash = outline(
+        "M3.5 5.5h13M7.5 5.5V4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5M5 5.5l.7 10a1.5 1.5 0 0 0 1.5 1.4h5.6" +
+            "a1.5 1.5 0 0 0 1.5-1.4l.7-10M8.5 9v4.5M11.5 9v4.5",
+    )
+    val undo = outline("M7 4 3.5 7.5 7 11M3.5 7.5H12a4.25 4.25 0 0 1 0 8.5H8")
 
     private fun outline(path: String) = icon {
         addPath(

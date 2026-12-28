@@ -4,15 +4,20 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use editor_core::{
-    Clip, ClipBackground, FrameRate, Media, MediaId, MediaKind, PlacedClip, Project, Video,
-    VideoFrame, load_project, media_path,
+    Clip, ClipBackground, ClipId, Edge, Editor, FrameRate, Media, MediaId, MediaKind, Operation,
+    OperationError, PlacedClip, Project, ProjectHold, SaveQueue, Video, VideoFrame, VideoId,
+    media_path,
 };
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, Output, OverlayFrame, RenderedFrame, SceneFrames,
     ScreenColor, clip_ticks, frame_scene, needs_surround, overlay_ticks, screen_color, shown_clip,
-    shown_overlays,
+    shown_overlays, sticker_frame,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::create::{Source, insert_sources};
+
+static SAVES: SaveQueue = SaveQueue::new();
 
 /// One picture of a source file: the last one that is not after `ticks`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,12 +46,32 @@ pub struct ProjectInfo {
     pub height: u32,
     pub frame_count: i64,
     pub frame_rate: FrameRate,
+    pub video_id: VideoId,
+    pub clips: Vec<ShownClip>,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
-/// An open project that draws its frames from pictures it is given.
+/// A clip on the timeline of the app.
+#[derive(Debug, Serialize)]
+pub struct ShownClip {
+    pub clip_id: ClipId,
+    pub path: PathBuf,
+    pub is_image: bool,
+    pub start: i64,
+    pub duration: i64,
+    /// The part of the source it shows.
+    pub from_micros: i64,
+    pub to_micros: i64,
+    pub speed_percent: u32,
+}
+
+/// An open project that draws its frames from pictures it is given, and that can be edited.
 pub struct Session {
     folder: PathBuf,
-    project: Project,
+    editor: Editor,
+    /// Nobody else writes the project while it is open.
+    _hold: Arc<ProjectHold>,
     compositor: Compositor,
     pictures: HashMap<Moment, Arc<VideoFrame>>,
     screens: HashMap<Moment, ScreenColor>,
@@ -54,9 +79,12 @@ pub struct Session {
 
 impl Session {
     pub fn open(folder: &Path) -> Result<Self> {
+        let opened = SAVES.open(folder)?;
+
         Ok(Self {
             folder: folder.to_owned(),
-            project: load_project(folder)?,
+            editor: opened.editor,
+            _hold: opened.hold,
             compositor: Compositor::new_for_preview()?,
             pictures: HashMap::new(),
             screens: HashMap::new(),
@@ -64,21 +92,125 @@ impl Session {
     }
 
     pub fn info(&self) -> Result<ProjectInfo> {
-        let video = first_video(&self.project)?;
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let clips = video.placed_clips().map(|placed| {
+            let clip = placed.clip;
+            let media = media(project, clip.media_id)?;
+            let micros = |frames| {
+                let ticks = clip.source_ticks_at(frames, video.frame_rate, media.time_base);
+                media.time_base.ticks_to_micros(ticks)
+            };
+
+            Ok(ShownClip {
+                clip_id: clip.clip_id,
+                path: self.path(media)?,
+                is_image: media.kind == MediaKind::Image,
+                start: placed.start,
+                duration: clip.duration,
+                from_micros: micros(0),
+                to_micros: micros(clip.duration),
+                speed_percent: clip.speed_percent,
+            })
+        });
 
         Ok(ProjectInfo {
-            name: self.project.name.clone(),
+            name: project.name.clone(),
             width: video.width,
             height: video.height,
             frame_count: video.duration(),
             frame_rate: video.frame_rate,
+            video_id: video.video_id,
+            clips: clips.collect::<Result<_>>()?,
+            can_undo: self.editor.can_undo(video.video_id),
+            can_redo: self.editor.can_redo(video.video_id),
         })
+    }
+
+    /// All steps of a drag after the first come with `is_same_drag` and become one step of the
+    /// history.
+    pub fn apply(&mut self, operation: Operation, is_same_drag: bool) -> Result<()> {
+        if is_same_drag {
+            self.editor.replace_last(operation)?;
+        } else {
+            self.editor.apply(operation)?;
+        }
+        self.keep();
+        Ok(())
+    }
+
+    /// Moves an edge by so many frames from where the drag found it. The edge stops where the
+    /// source ends, also when the finger jumped over that point.
+    pub fn trim(&mut self, clip_id: ClipId, edge: Edge, by: i64, is_same_drag: bool) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        let trimmed = |by| {
+            let mut editor = self.editor.clone();
+            let operation = Operation::TrimClip {
+                video_id,
+                clip_id,
+                edge,
+                by,
+            };
+            if is_same_drag {
+                editor.replace_last(operation)?;
+            } else {
+                editor.apply(operation)?;
+            }
+            Ok(editor)
+        };
+
+        let mut nearest = trimmed(by);
+        if matches!(nearest, Err(OperationError::OutOfRange(_))) {
+            let (mut fits, mut too_far) = (0, by);
+            while (too_far - fits).abs() > 1 {
+                let middle = fits + (too_far - fits) / 2;
+                if trimmed(middle).is_ok() {
+                    fits = middle;
+                } else {
+                    too_far = middle;
+                }
+            }
+            nearest = trimmed(fits);
+        }
+        self.editor = nearest?;
+        self.keep();
+        Ok(())
+    }
+
+    /// Adds files already copied into the project, from the clip `index` on.
+    pub fn insert(&mut self, index: usize, sources: Vec<Source>) -> Result<()> {
+        insert_sources(&mut self.editor, index, sources)?;
+        self.keep();
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        self.editor.undo(video_id);
+        self.keep();
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        self.editor.redo(video_id);
+        self.keep();
+        Ok(())
+    }
+
+    /// The change waits for `save`, which is slow and needs no open session.
+    fn keep(&self) {
+        SAVES.put_editor(self.folder.clone(), self.editor.clone());
+    }
+
+    fn path(&self, media: &Media) -> Result<PathBuf> {
+        media_path(&self.folder, &media.file).context("the media path leaves the project")
     }
 
     /// The pictures that a frame needs and that were not given yet. Those it does not need are
     /// forgotten.
     pub fn wanted(&mut self, frame: i64) -> Result<Vec<Wanted>> {
-        let needed = needed(&self.project, frame)?;
+        let needed = needed(self.editor.project(), frame)?;
         self.pictures.retain(|moment, _| {
             needed.pictures.contains(moment) || needed.screens.contains(moment)
         });
@@ -97,11 +229,10 @@ impl Session {
         missing
             .into_iter()
             .map(|moment| {
-                let media = media(&self.project, moment.media_id)?;
+                let media = media(self.editor.project(), moment.media_id)?;
                 Ok(Wanted {
                     moment,
-                    path: media_path(&self.folder, &media.file)
-                        .context("the media path leaves the project")?,
+                    path: self.path(media)?,
                     is_image: media.kind == MediaKind::Image,
                     micros: media.time_base.ticks_to_micros(moment.ticks),
                 })
@@ -122,7 +253,9 @@ impl Session {
         height: u32,
         output: Output,
     ) -> Result<RenderedFrame> {
-        for moment in needed(&self.project, frame)?.screens {
+        // The project is shared, so this copies no data.
+        let project = self.editor.project().clone();
+        for moment in needed(&project, frame)?.screens {
             if let Some(picture) = self.pictures.get(&moment) {
                 self.screens
                     .entry(moment)
@@ -130,7 +263,7 @@ impl Session {
             }
         }
 
-        let video = first_video(&self.project)?;
+        let video = first_video(&project)?;
         let (shown, transition) = shown_clip(video, frame);
         let frames = SceneFrames {
             clip: shown
@@ -142,7 +275,18 @@ impl Session {
             overlays: shown_overlays(video, frame)
                 .into_iter()
                 .filter_map(|overlay| {
-                    let media = self.project.media(overlay.media_id)?;
+                    if let Some(sticker) = overlay.sticker {
+                        let frames_in = frame - overlay.start;
+                        let drawing =
+                            sticker_frame(overlay, sticker, frames_in, (width, height)).ok()?;
+                        return Some(OverlayFrame {
+                            overlay,
+                            frame: Arc::new(drawing),
+                            screen: ScreenColor::default(),
+                            mask: None,
+                        });
+                    }
+                    let media = project.media(overlay.media_id)?;
                     let ticks = overlay_ticks(video, media, overlay, frame - overlay.start);
                     let picture = self.pictures.get(&of_overlay(media, ticks))?;
                     let screen = self.screens.get(&of_overlay(media, 0));
@@ -167,7 +311,7 @@ impl Session {
         frame: i64,
     ) -> Result<ClipFrame<'a>> {
         let clip = placed.clip;
-        let media = media(&self.project, clip.media_id)?;
+        let media = media(self.editor.project(), clip.media_id)?;
         let ticks = clip_ticks(video, media, clip, frame - placed.start);
 
         Ok(ClipFrame {
@@ -203,6 +347,14 @@ impl Session {
     }
 }
 
+/// Writes the edits of all projects that still wait for it.
+pub fn save() -> Result<()> {
+    match SAVES.write().into_iter().next() {
+        Some((_, error)) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
 struct Needed {
     pictures: Vec<Moment>,
     /// Where the color of a green screen is taken from.
@@ -232,6 +384,10 @@ fn needed(project: &Project, frame: i64) -> Result<Needed> {
         }
     }
     for overlay in shown_overlays(video, frame) {
+        // A sticker is drawn here, not decoded.
+        if overlay.sticker.is_some() {
+            continue;
+        }
         let media = media(project, overlay.media_id)?;
         let ticks = overlay_ticks(video, media, overlay, frame - overlay.start);
         needed.pictures.push(of_overlay(media, ticks));
@@ -278,6 +434,6 @@ fn media(project: &Project, media_id: MediaId) -> Result<&Media> {
         .context("a media of the frame is not in the project")
 }
 
-fn first_video(project: &Project) -> Result<&Video> {
+pub(crate) fn first_video(project: &Project) -> Result<&Video> {
     project.videos.first().context("the project has no video")
 }
