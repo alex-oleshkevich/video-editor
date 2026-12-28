@@ -53,16 +53,19 @@ for project in svt opus; do
     cmake --install "$project/build"
 done
 
-rm -rf -- dav1d/build
-meson setup dav1d/build dav1d --prefix "$prefix" --libdir lib \
+meson_options=""
+[[ ! -f dav1d/build/meson-private/coredata.dat ]] || meson_options=--reconfigure
+meson setup ${meson_options:+"$meson_options"} dav1d/build dav1d --prefix "$prefix" --libdir lib \
     --buildtype release -Denable_tools=false -Denable_tests=false
 meson compile -C dav1d/build -j "$jobs"
 meson install -C dav1d/build
 
 (
     cd vpx
-    ./configure --prefix="$prefix" --enable-shared --disable-static \
-        --disable-examples --disable-tools --disable-unit-tests --disable-docs
+    # This release does not recognise macOS newer than 15, so the target is named.
+    ./configure --target=arm64-darwin24-gcc --prefix="$prefix" --enable-shared --disable-static \
+        --disable-examples --disable-tools --disable-unit-tests --disable-docs \
+        || { tail -n 100 config.log; exit 1; }
     make -j "$jobs" install
 )
 
@@ -72,7 +75,8 @@ cd ffmpeg
 ./configure --prefix="$prefix" --enable-shared --disable-static --disable-autodetect \
     --disable-doc --disable-ffplay --disable-gpl --disable-nonfree --enable-zlib \
     --enable-libopenh264 --enable-libsvtav1 --enable-libdav1d --enable-libvpx --enable-libopus \
-    --enable-videotoolbox --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib"
+    --enable-videotoolbox --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib" \
+    || { tail -n 100 ffbuild/config.log; exit 1; }
 make -j "$jobs"
 make install
 

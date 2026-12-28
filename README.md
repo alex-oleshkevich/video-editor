@@ -18,7 +18,25 @@ just run
 
 Для запуска нужны glibc 2.36 или новее, системные библиотеки ALSA, Fontconfig, Wayland и XKB, VA-API, libdrm, zlib, библиотеки C/C++ и рабочий графический сеанс с драйвером Vulkan. Точный список связанных системных библиотек лежит в `system-libraries.txt` в архиве. Если библиотеки нет, запуск из терминала покажет её имя в ошибке `error while loading shared libraries`. Для программного H.264 достаточно библиотек из архива, установленный FFmpeg и аппаратный кодировщик не требуются.
 
-Сборка архивов с собственным FFmpeg для macOS и Windows ещё не настроена.
+Сборка архивов с собственным FFmpeg для Windows ещё не настроена.
+
+## Mac с Apple Silicon
+
+Нужны macOS 14.2 или новее, полный Xcode из App Store (откройте его один раз; одних Command Line Tools мало), [Homebrew](https://brew.sh) и [Rust](https://rustup.rs) 1.100 или новее. В пути к папке проекта не должно быть пробелов.
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain  # только Xcode 26 и новее
+brew install gh just cmake meson ninja pkgconf librsvg
+gh auth login   # репозиторий закрытый
+gh repo clone alex-oleshkevich/video-editor -- --branch t3/macos-build
+cd video-editor
+just package-macos
+open "target/macos/app/Video Editor.app"
+```
+
+Программа лежит в `target/macos/app/Video Editor.app`. Подписи Apple у неё нет, но собранная на этом же Mac она открывается двойным щелчком; если macOS всё же не пускает, нажмите «Всё равно открыть» в «Системные настройки → Конфиденциальность и безопасность».
+
+Если сборка не прошла, пришлите `target/macos/build.log`; повторный `just package-macos` продолжает с того же места. Если программа собралась, но не открывается, пришлите то, что напечатает `"target/macos/app/Video Editor.app/Contents/MacOS/video-editor"`.
 
 ## Документы
 

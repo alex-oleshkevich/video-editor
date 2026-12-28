@@ -37,8 +37,8 @@ ffmpeg-macos directory:
 
 [group("setup")]
 [doc("Build the macOS app bundle and its archive with the FFmpeg libraries")]
-package-macos directory:
-    bash scripts/macos-env.sh "$1" bash scripts/package-macos.sh "$1"
+package-macos directory="target/macos":
+    bash scripts/macos-env.sh "{{directory}}" bash scripts/package-macos.sh "{{directory}}"
 
 build-macos-release:
     cargo rustc --locked --release -p editor-desktop --bin video-editor -- -C 'link-arg=-Wl,-rpath,@executable_path/../Frameworks'

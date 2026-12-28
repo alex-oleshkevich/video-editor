@@ -4,6 +4,25 @@ set -euo pipefail
 mkdir -p "$1"
 work=$(realpath "$1")
 prefix="$work/install"
+log="$work/build.log"
+exec > >(tee "$log") 2>&1
+
+stage=""
+finish() {
+    local status=$?
+    [[ -z $stage ]] || rm -rf -- "$stage"
+    ((status == 0)) || echo "the build failed; send this file: $log"
+    exit "$status"
+}
+trap finish EXIT
+
+bash scripts/macos-check.sh
+sw_vers
+xcodebuild -version
+rustc --version
+cmake --version
+git log -1 --format='commit %h' 2>/dev/null || true
+
 if [[ ! -f $prefix/share/ffmpeg-licenses/ffmpeg.txt ]]; then
     just ffmpeg-macos "$work"
 fi
@@ -11,7 +30,6 @@ fi
 just build-macos-release
 
 stage=$(mktemp -d "$work/package.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
 app="$stage/Video Editor.app"
 contents="$app/Contents"
 binary="$contents/MacOS/video-editor"
@@ -111,4 +129,4 @@ tar -C "$stage" -czf "$work/$sources.tar.gz" "$sources"
 rm -rf -- "$work/app"
 mkdir "$work/app"
 mv "$app" "$work/app/"
-printf '%s\n' "$work/video-editor-macos-arm64.zip" "$work/$sources.tar.gz"
+printf 'built: %s\n' "$work/app/Video Editor.app" "$work/video-editor-macos-arm64.zip" "$work/$sources.tar.gz"
