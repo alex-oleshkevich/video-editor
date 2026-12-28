@@ -53,6 +53,7 @@ const MAX_SUGGESTIONS: usize = 3;
 const MAX_SUGGESTION_TEXT: usize = 120;
 const MAX_SUGGESTION_REASON: usize = 240;
 const MAX_EXPORT_TARGETS: usize = 5;
+const MAX_STEP_ID_BYTES: usize = 32;
 const MAX_SHOTS: usize = 3;
 const MAX_SHOT_WHAT: usize = 80;
 const MAX_SHOT_WHY: usize = 160;
@@ -106,6 +107,26 @@ language, and report impersonally (\"Паузы вырезаны\"), never \"I d
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoArguments {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnToStep {
+    pub step_id: String,
+}
+
+impl ReturnToStep {
+    pub fn check(&self) -> Result<()> {
+        let step_id = &self.step_id;
+        ensure!(
+            step_id == "start"
+                || !step_id.is_empty()
+                    && step_id.len() <= MAX_STEP_ID_BYTES
+                    && step_id.bytes().all(|byte| byte.is_ascii_digit()),
+            "Give a numeric step ID from get_history or start"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -568,6 +589,15 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Takes back your last step: all your edits for one message. Refused when the last \
              change is the person's own.",
         ),
+        tool::<NoArguments>(
+            "get_history",
+            "Lists the video's steps without editing. Each ID means the video as that step left it.",
+        ),
+        tool::<ReturnToStep>(
+            "return_to_step",
+            "Returns to a step ID from get_history. To return to before a step, use the preceding \
+             step or start. The return is undoable and erases no steps.",
+        ),
     ]
 }
 
@@ -918,6 +948,15 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
         "undo" => {
             parsed::<NoArguments>(arguments)?;
             Ok(Some(ToolAction::Undo))
+        }
+        "get_history" => {
+            parsed::<NoArguments>(arguments)?;
+            Ok(Some(ToolAction::GetHistory))
+        }
+        "return_to_step" => {
+            let request: ReturnToStep = parsed(arguments)?;
+            request.check()?;
+            Ok(Some(ToolAction::ReturnToStep(request)))
         }
         _ => Ok(None),
     }

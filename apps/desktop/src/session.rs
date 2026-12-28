@@ -666,8 +666,8 @@ impl Session {
         self.finish_edit(Ok(()), window, cx);
     }
 
-    pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.go_to(self.video_id, applied);
+    pub fn return_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.return_to(self.video_id, index);
         self.finish_edit(Ok(()), window, cx);
     }
 

@@ -1428,6 +1428,43 @@ impl Assistant {
                     Ok((text, Vec::new(), Vec::new()))
                 });
             }
+            ToolAction::GetHistory => {
+                let editor = session.read(cx).editor().clone();
+                self.look(StepKind::Project, project, reply, cx, move || {
+                    let entries = editor.entries(video_id);
+                    let applied = editor.applied(video_id);
+                    let mut text = String::from(if entries.is_empty() {
+                        "There are no history steps."
+                    } else {
+                        "History, newest first:"
+                    });
+                    for (index, entry) in entries.iter().enumerate().rev() {
+                        let author = match entry.author {
+                            Author::Person => "Person",
+                            Author::Agent(_) => "Agent",
+                        };
+                        let status = if index + 1 == applied {
+                            "current, in effect"
+                        } else if editor.is_in_effect(video_id, index) {
+                            "in effect"
+                        } else {
+                            "not in effect"
+                        };
+                        let what: String = edit_label(&entry.operation)
+                            .chars()
+                            .take(MAX_EDIT_LABEL_CHARS)
+                            .collect();
+                        let step_id = entry.step_id();
+                        let age = age_text(entry.at);
+                        text.push_str(&format!(
+                            "\n{step_id} | {author}, {age}, {status}: {what:?}"
+                        ));
+                    }
+                    let current = if applied == 0 { " (current)" } else { "" };
+                    text.push_str(&format!("\nstart{current} | before any kept steps"));
+                    Ok((text, Vec::new(), Vec::new()))
+                });
+            }
             ToolAction::ViewFrames { at_ms } => {
                 let Some(video) = project.video(video_id).filter(|video| video.duration() > 0)
                 else {
@@ -1854,6 +1891,32 @@ impl Assistant {
                     length_text(session.read(cx).project(), video_id)
                 );
                 self.answer(StepKind::Undo, text, Vec::new(), reply, cx);
+            }
+            ToolAction::ReturnToStep(request) => {
+                let editor = session.read(cx).editor();
+                let Some(video) = editor.video_at_step(video_id, &request.step_id) else {
+                    let _ = reply.send(ToolReply::Refused(
+                        "Unknown history step. Call get_history for valid IDs.".into(),
+                    ));
+                    return;
+                };
+                if project.video(video_id) == Some(video) {
+                    let _ = reply.send(ToolReply::Refused(
+                        "The video is already in that state.".into(),
+                    ));
+                    return;
+                }
+                let operation = Operation::RestoreVideo {
+                    video: Box::new(video.clone()),
+                };
+                let applied = session.update(cx, |session, cx| {
+                    session.apply_agent_edit(message_id, operation.clone(), window, cx)
+                });
+                if let Err(error) = applied {
+                    let _ = reply.send(ToolReply::Refused(error.to_string()));
+                    return;
+                }
+                self.edited(&project, &operation, None, false, reply, cx);
             }
         }
     }
@@ -2665,7 +2728,7 @@ fn change_of(video_id: VideoId, message_id: MessageId, session: &Session) -> Cha
         .rposition(|entry| entry.author == author);
 
     match step {
-        Some(index) if index < applied => Change::Applied {
+        Some(index) if editor.is_in_effect(video_id, index) => Change::Applied {
             can_undo: index + 1 == applied,
         },
         _ => Change::Undone,

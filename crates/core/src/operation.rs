@@ -617,8 +617,20 @@ impl Operation {
                         if track.is_locked
                             && (track != video.tracks.get(kind, index)
                                 || current.frame_rate != video.frame_rate
-                                || kind == TrackKind::Main && current.clips != video.clips
-                                || kind == TrackKind::Effects && current.effects != video.effects)
+                                || kind == TrackKind::Main
+                                    && (current.clips != video.clips
+                                        || current.style != video.style
+                                        || current.style_overrides != video.style_overrides)
+                                || kind == TrackKind::Effects && current.effects != video.effects
+                                || kind == TrackKind::Captions
+                                    && (current.caption_style != video.caption_style
+                                        || current.caption_look != video.caption_look
+                                        || current.words_per_line != video.words_per_line
+                                        || current.caption_center_y != video.caption_center_y
+                                        || current.caption_key_look != video.caption_key_look)
+                                || kind == TrackKind::Text
+                                    && index == 0
+                                    && current.progress_bar != video.progress_bar)
                         {
                             return Err(OperationError::LockedTrack(kind, index));
                         }

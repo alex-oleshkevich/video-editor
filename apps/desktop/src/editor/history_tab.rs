@@ -161,7 +161,7 @@ impl HistoryTab {
                             cx.stop_propagation();
                             window.focus(&tab.focus, cx);
                             tab.session
-                                .update(cx, |session, cx| session.go_to(index + 1, window, cx));
+                                .update(cx, |session, cx| session.return_to(index, window, cx));
                         })),
                 )
             })

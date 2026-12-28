@@ -1,4 +1,4 @@
-use editor_agent::{Advice, Changes, ChangesByVideo, ToolAction};
+use editor_agent::{Advice, Changes, ChangesByVideo, ReturnToStep, ToolAction};
 use editor_core::{Platform, VideoId};
 
 // Big edits wait for the person; small ones do not.
@@ -27,6 +27,7 @@ fn a_big_edit_needs_a_plan() {
 // GIVEN the person wants advice only
 // WHEN the agent exports, undoes, looks at the project or looks for issues
 // THEN the first two count as changes and the last two do not
+// AND reading history is a look, but a return counts as a change
 #[test]
 fn advice_only_tells_a_change_from_a_look() {
     let platforms = vec![Platform::Stories];
@@ -40,6 +41,13 @@ fn advice_only_tells_a_change_from_a_look() {
     assert!(ToolAction::Undo.changes_something());
     assert!(!ToolAction::GetProject.changes_something());
     assert!(!ToolAction::Review.changes_something());
+    assert!(!ToolAction::GetHistory.changes_something());
+    assert!(
+        ToolAction::ReturnToStep(ReturnToStep {
+            step_id: "start".into()
+        })
+        .changes_something()
+    );
 }
 
 // Looking at another video does not reset what counts as a big edit.

@@ -203,7 +203,9 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::DeleteTrack { .. } => tr("Deleted a track", "Удалена дорожка"),
         Operation::UpdateMusic { .. } => tr("Changed the music", "Изменена музыка"),
         Operation::SetMarkers { .. } => tr("Changed the markers", "Изменены метки"),
-        Operation::RestoreVideo { .. } => tr("Opened a render's edit", "Открыт монтаж рендера"),
+        Operation::RestoreVideo { .. } => {
+            tr("Returned to an earlier version", "Возврат к прежней версии")
+        }
         Operation::RememberVariant { .. } => tr("Saved a variant", "Вариант сохранён"),
         Operation::SetKeyframes { .. } => tr("Changed the animation", "Изменена анимация"),
         Operation::SetClipCamera { .. } => {

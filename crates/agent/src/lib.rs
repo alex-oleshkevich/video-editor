@@ -66,7 +66,7 @@ pub use see::{
     save_notes, search, watch_messages,
 };
 pub use tools::CREATION_TIMEOUT;
-pub use tools::{Shot, Suggestion};
+pub use tools::{ReturnToStep, Shot, Suggestion};
 pub use tools::{TOOLS_ARGUMENT, run_tools_bridge};
 pub use transcript::{
     SaidWord, Spoken, Waste, cut_said, cut_waste, merged, phrase_starts, said_words, waste,
@@ -234,6 +234,8 @@ pub enum ToolAction {
     },
     MatchColor(MatchColor),
     Undo,
+    GetHistory,
+    ReturnToStep(ReturnToStep),
     Create {
         what: Creation,
         request: CreateRequest,
@@ -253,11 +255,13 @@ impl ToolAction {
             | Self::EvenLoudness { .. }
             | Self::Export { .. }
             | Self::MatchColor(_)
-            | Self::Undo => true,
+            | Self::Undo
+            | Self::ReturnToStep(_) => true,
             Self::Create { is_estimate, .. } => !is_estimate,
             Self::GetScenes { .. }
             | Self::ListCatalog { .. }
             | Self::GetProject
+            | Self::GetHistory
             | Self::GetView
             | Self::ListVideos
             | Self::SelectVideo { .. }

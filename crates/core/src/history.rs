@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,7 @@ use crate::storage::{folder_inside, validate};
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_STEPS: usize = 100;
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+const STEP_ID_INTERVAL: Duration = Duration::from_micros(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
@@ -32,6 +33,11 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    pub fn step_id(&self) -> String {
+        let since_epoch = self.at.duration_since(SystemTime::UNIX_EPOCH);
+        since_epoch.unwrap_or_default().as_micros().to_string()
+    }
+
     /// The project with the video as this step left it.
     pub fn project_in(&self, project: &Project) -> Project {
         let mut project = project.clone();
@@ -64,6 +70,43 @@ struct History {
     /// The last `apply` made a step, so a drag that started with it can replace that step.
     #[serde(skip)]
     has_open_step: bool,
+}
+
+impl History {
+    fn push(&mut self, author: Author, operation: Operation, before: &Video, after: &Video) {
+        let now = SystemTime::now();
+        let at = self
+            .entries
+            .last()
+            .and_then(|entry| entry.at.checked_add(STEP_ID_INTERVAL))
+            .map_or(now, |next| now.max(next));
+        self.entries.push(Arc::new(HistoryEntry {
+            operation,
+            author,
+            at,
+            before: before.clone(),
+            after: after.clone(),
+        }));
+        if self.entries.len() > MAX_HISTORY_STEPS {
+            self.entries.remove(0);
+        }
+        self.applied = self.entries.len();
+    }
+
+    fn keep_undone(&mut self, current: &Video) {
+        if self.applied < self.entries.len()
+            && let Some(last) = self.entries.last().cloned()
+        {
+            self.push_restore(&last.after, current);
+        }
+    }
+
+    fn push_restore(&mut self, before: &Video, after: &Video) {
+        let operation = Operation::RestoreVideo {
+            video: Box::new(after.clone()),
+        };
+        self.push(Author::Person, operation, before, after);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,6 +260,36 @@ impl Editor {
             .map_or(0, |history| history.applied)
     }
 
+    pub fn video_at_step(&self, video_id: VideoId, step_id: &str) -> Option<&Video> {
+        let entries = self.entries(video_id);
+        if step_id == "start" {
+            return entries
+                .first()
+                .map(|entry| &entry.before)
+                .or_else(|| self.project.video(video_id));
+        }
+        entries
+            .iter()
+            .find(|entry| entry.step_id() == step_id)
+            .map(|entry| &entry.after)
+    }
+
+    pub fn is_in_effect(&self, video_id: VideoId, index: usize) -> bool {
+        let entries = self.entries(video_id);
+        let mut position = self.applied(video_id);
+        while position != 0 && position - 1 > index {
+            let find_state = |video| {
+                entries[..position]
+                    .iter()
+                    .position(|entry| &entry.before == video)
+            };
+            position = restored_video(&entries[position - 1].operation)
+                .and_then(find_state)
+                .unwrap_or(position - 1);
+        }
+        position.checked_sub(1) == Some(index)
+    }
+
     pub fn can_undo(&self, video_id: VideoId) -> bool {
         self.applied(video_id) > 0
     }
@@ -276,30 +349,28 @@ impl Editor {
             history.has_open_step = is_changed && author == Author::Person;
 
             if is_changed {
-                history.entries.truncate(history.applied);
+                if author != Author::Person
+                    && history.entries[history.applied..]
+                        .iter()
+                        .any(|entry| entry.author != author)
+                {
+                    history.keep_undone(before);
+                } else {
+                    history.entries.truncate(history.applied);
+                }
                 let last = history.entries.last_mut();
                 if let Some(entry) =
                     last.filter(|entry| author != Author::Person && entry.author == author)
                 {
                     let entry = Arc::make_mut(entry);
                     entry.add(operation);
-                    entry.at = SystemTime::now();
+                    entry.at = entry.at.max(SystemTime::now());
                     entry.after = after.clone();
                     self.project = Arc::new(project);
                     return Ok(());
                 }
 
-                history.entries.push(Arc::new(HistoryEntry {
-                    operation,
-                    author,
-                    at: SystemTime::now(),
-                    before: before.clone(),
-                    after: after.clone(),
-                }));
-                if history.entries.len() > MAX_HISTORY_STEPS {
-                    history.entries.remove(0);
-                }
-                history.applied = history.entries.len();
+                history.push(author, operation, before, after);
             }
         }
         self.project = Arc::new(project);
@@ -339,7 +410,7 @@ impl Editor {
 
         entry.after = found(&project, entry.before.video_id)?.clone();
         entry.operation = operation;
-        entry.at = SystemTime::now();
+        entry.at = entry.at.max(SystemTime::now());
         self.project = Arc::new(project);
 
         Ok(true)
@@ -366,6 +437,23 @@ impl Editor {
         self.go_to(video_id, self.applied(video_id) + 1);
     }
 
+    pub fn return_to(&mut self, video_id: VideoId, index: usize) {
+        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
+            return;
+        };
+        let Some(target) = history.entries.get(index).cloned() else {
+            return;
+        };
+        history.has_open_step = false;
+        if let Some(current) = self.project.video(video_id)
+            && *current != target.after
+        {
+            history.keep_undone(current);
+            history.push_restore(current, &target.after);
+            put(Arc::make_mut(&mut self.project), &target.after);
+        }
+    }
+
     pub fn go_to(&mut self, video_id: VideoId, applied: usize) {
         let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
             return;
@@ -380,6 +468,14 @@ impl Editor {
         if let Some(video) = video {
             put(Arc::make_mut(&mut self.project), video);
         }
+    }
+}
+
+fn restored_video(operation: &Operation) -> Option<&Video> {
+    match operation {
+        Operation::RestoreVideo { video } => Some(video),
+        Operation::Batch { operations } => operations.iter().rev().find_map(restored_video),
+        _ => None,
     }
 }
 

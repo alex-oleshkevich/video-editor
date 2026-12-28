@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
 use editor_core::{
-    Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
-    ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
-    Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
-    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target, TimeBase,
-    Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
-    can_replace, split_screen, swap_clip, value_at,
+    Author, Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip,
+    ClipBackground, ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate,
+    GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
+    Operation, OperationError, Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem,
+    Split, Target, TimeBase, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video,
+    VideoId, VideoStyle, can_replace, split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -452,6 +452,120 @@ fn the_edits_of_one_agent_message_are_undone_together() {
     assert_eq!(durations(&editor), [60, 30]);
     editor.undo(video_id);
     assert_eq!(durations(&editor), [90, 60]);
+}
+
+fn rename(video_id: VideoId, name: &str) -> Operation {
+    Operation::RenameVideo {
+        video_id,
+        name: name.into(),
+    }
+}
+
+// A return and a later edit keep the newer versions.
+// GIVEN three versions named A, B and C, with C undone
+// WHEN the person returns to A
+// THEN one undo gives B and redo gives A
+// AND editing A to D keeps the steps for A, B and C
+#[test]
+fn a_return_keeps_newer_steps_and_undo_restores_the_previous_video() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    for name in ["A", "B", "C"] {
+        editor.apply(rename(video_id, name)).unwrap();
+    }
+    let original_steps = editor.entries(video_id).to_vec();
+    editor.undo(video_id);
+
+    editor.return_to(video_id, 0);
+    assert_eq!(editor.project().videos[0].name, "A");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].name, "B");
+    editor.redo(video_id);
+    assert_eq!(editor.project().videos[0].name, "A");
+    editor.apply(rename(video_id, "D")).unwrap();
+    assert_eq!(editor.entries(video_id).len(), 6);
+    for (kept, original) in editor.entries(video_id).iter().zip(original_steps) {
+        assert_eq!(kept.step_id(), original.step_id());
+    }
+}
+
+// An agent edit keeps the person's undone steps.
+// GIVEN the person named a video A, then B, and undid B
+// WHEN the agent names the video C
+// THEN B is still available and undoing C gives A
+#[test]
+fn an_agent_edit_keeps_the_steps_the_person_undid() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    editor.apply(rename(video_id, "A")).unwrap();
+    editor.apply(rename(video_id, "B")).unwrap();
+    let step_id = editor.entries(video_id)[1].step_id();
+    editor.undo(video_id);
+
+    let agent = Author::Agent(MessageId::new());
+    editor.apply_as(agent, rename(video_id, "C")).unwrap();
+    assert_eq!(editor.video_at_step(video_id, &step_id).unwrap().name, "B");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].name, "A");
+}
+
+// Returns change which edits are in effect.
+// GIVEN a video the person named A and the agent named B
+// WHEN the person returns to A, then to B
+// THEN the agent's step leaves effect and comes back into effect
+#[test]
+fn returning_to_an_agent_edit_puts_it_back_in_effect() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    editor.apply(rename(video_id, "A")).unwrap();
+    let agent = Author::Agent(MessageId::new());
+    editor.apply_as(agent, rename(video_id, "B")).unwrap();
+
+    editor.return_to(video_id, 0);
+    assert!(editor.is_in_effect(video_id, 0));
+    assert!(!editor.is_in_effect(video_id, 1));
+    editor.return_to(video_id, 1);
+    assert!(editor.is_in_effect(video_id, 1));
+    assert!(!editor.is_in_effect(video_id, 2));
+}
+
+// A locked track refuses a return from the agent.
+// GIVEN a locked caption track that had Plain style and now has Marker style
+// WHEN the agent tries to return to Plain, then the person does
+// THEN the agent is refused and the person gets Plain
+#[test]
+fn an_agent_cannot_return_to_a_different_style_on_a_locked_caption_track() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let lock = |is_locked| Operation::SetTrack {
+        video_id,
+        kind: TrackKind::Captions,
+        index: 0,
+        track: Track {
+            is_locked,
+            ..Track::default()
+        },
+    };
+    editor.apply(lock(true)).unwrap();
+    let plain = editor.project().videos[0].clone();
+    editor.apply(lock(false)).unwrap();
+    editor
+        .apply(Operation::SetCaptionStyle {
+            video_id,
+            style: CaptionStyle::Marker,
+            look: Default::default(),
+        })
+        .unwrap();
+    editor.apply(lock(true)).unwrap();
+
+    let style = |editor: &Editor| editor.project().videos[0].caption_style;
+    let restore = Operation::RestoreVideo {
+        video: Box::new(plain),
+    };
+    let result = editor.apply_as(Author::Agent(MessageId::new()), restore);
+    assert!(matches!(
+        result,
+        Err(OperationError::LockedTrack(TrackKind::Captions, 0))
+    ));
+    assert_eq!(style(&editor), CaptionStyle::Marker);
+    editor.return_to(video_id, 0);
+    assert_eq!(style(&editor), CaptionStyle::Plain);
 }
 
 // An overlay stays on the picture it was put on.
