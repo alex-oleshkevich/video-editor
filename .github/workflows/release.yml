@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      CARGO_INCREMENTAL: 0
+      # The runner has 14 GB of disk, 7 GB of memory and 3 cores.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      FFMPEG_DIRECTORY: /Users/runner/ffmpeg-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: brew install just meson librsvg
+
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/install
+            ~/ffmpeg-macos/sources
+          key: macos-ffmpeg-${{ hashFiles('scripts/ffmpeg-macos.sh', 'scripts/macos-env.sh') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: just ffmpeg-macos "$FFMPEG_DIRECTORY"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/install
+            ~/ffmpeg-macos/sources
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      - name: Restore the Rust build
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/cargo-home/registry
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            macos-cargo-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}-
+            macos-cargo-
+
+      - name: Check
+        run: just with-ffmpeg-macos "$FFMPEG_DIRECTORY" just check --release --locked
+
+      - name: Package
+        run: just package-macos "$FFMPEG_DIRECTORY"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-editor-macos-arm64
+          path: |
+            ~/ffmpeg-macos/video-editor-macos-arm64.dmg
+            ~/ffmpeg-macos/video-editor-macos-arm64-sources.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Start the app
+        run: just smoke-macos "$FFMPEG_DIRECTORY/app/Video Editor.app" smoke
+
+      - name: Upload what the start showed
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke
+          path: smoke
+          if-no-files-found: ignore
+          retention-days: 3
+
+      # The tests make their footage with the ffmpeg command and libx264; the app ships neither.
+      - name: Test
+        run: |
+          brew install ffmpeg
+          just with-ffmpeg-macos "$FFMPEG_DIRECTORY" just test --release --locked --no-fail-fast
+
+      - name: Disk
+        if: always()
+        run: df -h /
+
+      - name: Save the Rust build
+        if: always() && steps.cargo.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/cargo-home/registry
+            target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: pipx install rust-just==1.59.0
+
+      - name: Package
+        run: just package-linux "$RUNNER_TEMP/linux"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-editor-linux-x86_64
+          path: ${{ runner.temp }}/linux/video-editor-linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Disk
+        if: always()
+        run: df -h /
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: video-editor-*
+          path: files
+          merge-multiple: true
+
+      - name: Attest the files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: files/*
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
