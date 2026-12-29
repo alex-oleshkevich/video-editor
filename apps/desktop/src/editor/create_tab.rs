@@ -980,7 +980,10 @@ impl CreateTab {
                     }
                     _ => None,
                 };
-                let other = quote.as_ref().and_then(|quote| job.other_model(quote));
+                let other = quote
+                    .as_ref()
+                    .and_then(|quote| job.other_model(quote))
+                    .map(str::to_owned);
                 // A retry that buys anew says what it costs.
                 let again = quote.as_ref().map_or_else(
                     || tr("Retry", "Повторить").to_owned(),
