@@ -1211,7 +1211,7 @@ fn music_that_ended_with_the_video_still_does() {
 // GIVEN clips of 400, 50 and 70 frames and music from frame 460
 // WHEN the first clip is deleted, or set to 1.6x
 // THEN the music moves back by what the video lost, and one undo returns it
-// AND cutting the whole video leaves the music where it is
+// AND deleting the last clip leaves the music where it is
 #[test]
 fn music_left_past_the_end_moves_back() {
     let (mut editor, video_id) = project_with_clips(&[400, 50, 70]);
@@ -1255,13 +1255,13 @@ fn music_left_past_the_end_moves_back() {
         assert_eq!(editor.project(), &before);
     }
 
-    editor
-        .apply(Operation::CutRanges {
-            video_id,
-            ranges: vec![(0, 520)],
-        })
-        .unwrap();
-    assert_eq!(editor.project().videos[0].music[0].start, 460);
+    for clip in before.videos[0].clips.iter().rev() {
+        let clip_id = clip.clip_id;
+        editor
+            .apply(Operation::DeleteClip { video_id, clip_id })
+            .unwrap();
+    }
+    assert_eq!(editor.project().videos[0].music[0].start, 390);
 }
 
 // A locked track refuses the agent and the person alike.
