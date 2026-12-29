@@ -117,7 +117,7 @@ impl Assistant {
                         message_id,
                         yes: Some(settings::advice().yes()),
                         // The person pressed a price: a dearer one asks.
-                        skips_questions: false,
+                        skips_questions: None,
                     };
                     creation::jobs(cx).update(cx, |jobs, cx| {
                         let job_id = jobs.start_for_task(

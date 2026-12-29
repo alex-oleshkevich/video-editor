@@ -205,7 +205,9 @@ async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgent
     let program = match command {
         AgentCommand::Codex { program } => program,
         AgentCommand::ClaudeCode { program, arguments }
-        | AgentCommand::Outside { program, arguments } => {
+        | AgentCommand::Outside {
+            program, arguments, ..
+        } => {
             return Ok(launch_of(program).args(arguments));
         }
     };
@@ -299,6 +301,10 @@ async fn session(
 ) -> Result<(), Error> {
     let is_claude_code = matches!(command, AgentCommand::ClaudeCode { .. });
     let is_codex = matches!(command, AgentCommand::Codex { .. });
+    let started_as = match &command {
+        AgentCommand::Outside { naming, .. } => *naming,
+        _ => None,
+    };
     let process = AcpAgent::new(program_config(command, &folder).await?);
     let server = ToolServer::start(events.clone())
         .await
@@ -394,7 +400,9 @@ async fn session(
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
             let known = initialized
                 .agent_info
-                .and_then(|info| Naming::of(&info.name));
+                .and_then(|info| Naming::of(&info.name))
+                // The name the process gives itself counts only with what the app started.
+                .filter(|said| Some(*said) == started_as);
             if let Some(known) = known {
                 let _ = naming.set(known);
             }

@@ -232,8 +232,8 @@ pub struct Exchange {
     pub permissions: Vec<PermissionRequest>,
     /// Why the app said no to a request of the agent by itself.
     pub refused: Option<Refused>,
-    /// The switch was off when the message was sent; turned on since, it asks again.
-    skips_questions: bool,
+    /// The switch when the message was sent; turned on since, it asks again for good.
+    skips_questions: Option<u64>,
     /// The first of the requests refused without a question, and how many there were.
     pub turned_down: Vec<PermissionRequest>,
     pub turned_down_count: u64,
@@ -451,7 +451,7 @@ impl Assistant {
         {
             let exchange = self.exchanges.last();
             agent.set_questions_off(
-                exchange.is_some_and(|exchange| settings::spends_unasked(exchange.skips_questions)),
+                exchange.is_some_and(|exchange| settings::is_unasked(exchange.skips_questions)),
             );
         }
     }
@@ -759,8 +759,8 @@ impl Assistant {
             steps: Vec::new(),
             permissions: Vec::new(),
             refused: None,
-            skips_questions: !matches!(consent, Consent::AsksQuestions)
-                && cx.global::<Settings>().skips_questions,
+            skips_questions: settings::questions_off_now()
+                .filter(|_| !matches!(consent, Consent::AsksQuestions)),
             turned_down: Vec::new(),
             turned_down_count: 0,
             state: TurnState::Running,
@@ -799,7 +799,7 @@ impl Assistant {
         let spends_unasked = self
             .exchanges
             .last()
-            .is_some_and(|exchange| settings::spends_unasked(exchange.skips_questions));
+            .is_some_and(|exchange| settings::is_unasked(exchange.skips_questions));
         let platforms = cx.global::<Settings>().platforms.clone();
         self.preparing = Some(cx.spawn_in(window, async move |assistant, cx| {
             let prepared = cx.background_spawn(async move {
@@ -1333,11 +1333,9 @@ impl Assistant {
                 let _ = request.reply.send(false);
             }
             AgentEvent::Permission(request) => {
-                let skips_questions = cx.global::<Settings>().skips_questions;
                 if let Some(exchange) = self.exchange_in(TurnState::Running) {
                     // The question whether to use an agent that never asks is always the person's.
-                    if skips_questions
-                        && exchange.skips_questions
+                    if settings::is_unasked(exchange.skips_questions)
                         && request.kind != PermissionKind::StartWithoutAsking
                     {
                         if let Some(refused) = request.answer_unasked() {

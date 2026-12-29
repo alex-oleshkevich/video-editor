@@ -83,8 +83,8 @@ impl PermissionRequest {
 
 /// How an agent names a tool of an MCP server in a question, as its source code writes it. An
 /// agent that is not here gets no yes without the person.
-#[derive(Clone, Copy)]
-pub(crate) enum Naming {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Naming {
     GeminiCli,
     Goose,
 }

@@ -7,8 +7,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, FilePlace, Message, PermissionKind, Refused,
-    TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, FilePlace, Message, Naming, PermissionKind,
+    Refused, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
 use serde_json::{Value, json};
 
@@ -188,6 +188,7 @@ fn codex_and_custom_commands_require_a_warning() {
         let command = AgentCommand::Outside {
             program: program.into(),
             arguments: Vec::new(),
+            naming: None,
         };
         assert!(command.needs_start_warning());
     }
@@ -221,7 +222,16 @@ fn codex_starts_with_editor_tools() {
 }
 
 fn start(program: PathBuf, arguments: &[&str]) -> (Agent, Receiver<AgentEvent>) {
+    start_as(None, program, arguments)
+}
+
+fn start_as(
+    naming: Option<Naming>,
+    program: PathBuf,
+    arguments: &[&str],
+) -> (Agent, Receiver<AgentEvent>) {
     let command = AgentCommand::Outside {
+        naming,
         program: program.to_string_lossy().into_owned(),
         arguments: arguments.iter().map(|&text| text.to_owned()).collect(),
     };
@@ -417,6 +427,7 @@ fn a_missing_program_and_a_signed_out_agent_say_why_they_stopped() {
 // THEN the editor tool is allowed once
 // AND a command under the tool's title, a field the tool does not have, a kind that runs,
 //     a file, a title without the server and an unknown agent are refused and given back
+// AND so is a name the app did not start: the person's own command, or another of its agents
 fn without_questions_only_an_editor_tool_is_allowed() {
     let goose = |kind: &str, title: &str, input: Value| json!({ "toolCallId": "call", "kind": kind, "title": title, "rawInput": input });
     let gemini = |server: &str| {
@@ -432,23 +443,41 @@ fn without_questions_only_an_editor_tool_is_allowed() {
     let mut with_file = goose("other", title, query.clone());
     with_file["locations"] = json!([{ "path": "/etc/passwd" }]);
 
-    for (agent_name, asked, is_allowed) in [
-        ("goose", goose("other", title, query.clone()), true),
-        ("gemini-cli", gemini("video-editor"), true),
-        ("gemini-cli", gemini("other-server"), false),
+    let (as_goose, as_gemini) = (Some(Naming::Goose), Some(Naming::GeminiCli));
+    for (started_as, agent_name, asked, is_allowed) in [
         (
+            as_goose,
+            "goose",
+            goose("other", title, query.clone()),
+            true,
+        ),
+        (as_gemini, "gemini-cli", gemini("video-editor"), true),
+        // A command of the person, or another agent, that gives itself a known name.
+        (None, "gemini-cli", gemini("video-editor"), false),
+        (None, "goose", goose("other", title, query.clone()), false),
+        (as_goose, "gemini-cli", gemini("video-editor"), false),
+        (as_gemini, "gemini-cli", gemini("other-server"), false),
+        (
+            as_goose,
             "goose",
             goose("other", title, json!({ "command": "rm -rf ." })),
             false,
         ),
         (
+            as_goose,
             "goose",
             goose("other", title, json!({ "query": "cat", "also": 1 })),
             false,
         ),
-        ("goose", goose("execute", title, query.clone()), false),
-        ("goose", with_file, false),
         (
+            as_goose,
+            "goose",
+            goose("execute", title, query.clone()),
+            false,
+        ),
+        (as_goose, "goose", with_file, false),
+        (
+            as_goose,
             "goose",
             goose(
                 "other",
@@ -457,10 +486,16 @@ fn without_questions_only_an_editor_tool_is_allowed() {
             ),
             false,
         ),
-        ("someone", goose("other", title, query.clone()), false),
+        (
+            as_goose,
+            "someone",
+            goose("other", title, query.clone()),
+            false,
+        ),
     ] {
         let asked = asked.to_string();
-        let (agent, events) = start(
+        let (agent, events) = start_as(
+            started_as,
             std::env::current_exe().unwrap(),
             &[FAKE_AGENT, "raw", "", &asked, agent_name],
         );
@@ -489,7 +524,8 @@ fn an_editor_tool_waits_for_the_person_who_is_asked() {
         "rawInput": {},
     })
     .to_string();
-    let (agent, events) = start(
+    let (agent, events) = start_as(
+        Some(Naming::Goose),
         std::env::current_exe().unwrap(),
         &[FAKE_AGENT, "raw", "", &asked, "goose"],
     );

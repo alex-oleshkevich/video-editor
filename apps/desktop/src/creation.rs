@@ -397,7 +397,7 @@ pub struct AskedBy {
     pub message_id: MessageId,
     /// The person's last yes to what this job does, for advice only.
     pub yes: Option<Yes>,
-    pub skips_questions: bool,
+    pub skips_questions: Option<u64>,
 }
 
 impl Job {
@@ -1209,8 +1209,7 @@ impl Jobs {
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let is_unasked =
-            asked_by.is_some_and(|asked| settings::spends_unasked(asked.skips_questions));
+        let is_unasked = asked_by.is_some_and(|asked| settings::is_unasked(asked.skips_questions));
         let needs_approval = !is_unasked
             && previous.is_some_and(|previous| {
                 !previous.covers(&quote.model_id, quote.estimate, variants)
@@ -1259,7 +1258,7 @@ impl Jobs {
     pub fn stopped_unasked(&self, job_id: u64) -> Option<&'static str> {
         let job = self.list.iter().find(|job| job.job_id == job_id)?;
         let asked = job.asked_by?;
-        if !settings::spends_unasked(asked.skips_questions) {
+        if !settings::is_unasked(asked.skips_questions) {
             return None;
         }
         match job.state {
@@ -1860,7 +1859,7 @@ impl Jobs {
                         job.asked_by = record.asked_by.map(|message_id| AskedBy {
                             message_id,
                             yes: None,
-                            skips_questions: false,
+                            skips_questions: None,
                         });
                         set_called(&job.call_id, &record.call_id);
                         job.submission.start();
@@ -2101,7 +2100,7 @@ impl Call {
     // Read right before the money is held: the switch works at once.
     fn unasked(&self) -> Option<Confirmation> {
         self.asked_by
-            .is_some_and(|asked| settings::spends_unasked(asked.skips_questions))
+            .is_some_and(|asked| settings::is_unasked(asked.skips_questions))
             .then(|| Confirmation::questions_turned_off(&self.task_id))
     }
 

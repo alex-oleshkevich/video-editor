@@ -803,7 +803,7 @@ pub async fn watch(
     task_id: String,
     submission: Submission,
     is_confirmed: bool,
-    message_skips_questions: bool,
+    message_skips_questions: Option<u64>,
 ) -> (i64, Option<i64>, Result<(), Problem>) {
     let paid = Arc::new(AtomicI64::new(0));
     let total = paid.clone();
@@ -819,7 +819,7 @@ pub async fn watch(
             Ok::<_, Problem>((client, ledger))
         })?;
         // The ledger asks about one call, and the person is asked about the whole watch.
-        if !is_confirmed && !settings::spends_unasked(message_skips_questions) {
+        if !is_confirmed && !settings::is_unasked(message_skips_questions) {
             let total = off_runtime(|| {
                 offer
                     .media
@@ -854,7 +854,7 @@ pub async fn watch(
                     threshold_micro_dollars: 0,
                 });
             }
-            let mut yes = if settings::spends_unasked(message_skips_questions) {
+            let mut yes = if settings::is_unasked(message_skips_questions) {
                 Some(Confirmation::questions_turned_off(&task_id))
             } else {
                 price

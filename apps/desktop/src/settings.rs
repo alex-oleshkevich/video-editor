@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context, Result};
-use editor_agent::{Advice, AgentCommand, AgentModel};
+use editor_agent::{Advice, AgentCommand, AgentModel, Naming};
 use editor_core::{Platform, PlatformTable, ProjectId, VideoId};
 use gpui::{
     AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FontWeight, Global,
@@ -176,6 +176,11 @@ impl AgentChoice {
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
                     arguments: split_command(setup.arguments),
+                    naming: match self.kind {
+                        AgentKind::Gemini => Some(Naming::GeminiCli),
+                        AgentKind::Goose => Some(Naming::Goose),
+                        _ => None,
+                    },
                 })
             }
             AgentKind::Other => {
@@ -183,6 +188,7 @@ impl AgentChoice {
                 Some(AgentCommand::Outside {
                     program: parts.next()?,
                     arguments: parts.collect(),
+                    naming: None,
                 })
             }
         }
@@ -225,7 +231,7 @@ impl Settings {
         };
         cap_last_videos(&mut settings.last_videos);
         set_advice(settings.advises_only);
-        QUESTIONS_OFF.store(settings.skips_questions, Ordering::Relaxed);
+        set_questions_off(settings.skips_questions);
 
         settings
     }
@@ -288,7 +294,7 @@ impl Settings {
         let before = serde_json::to_value(&*settings);
         let advised = settings.advises_only;
         change(settings);
-        QUESTIONS_OFF.store(settings.skips_questions, Ordering::Relaxed);
+        set_questions_off(settings.skips_questions);
         if settings.advises_only != advised {
             settings.was_unreadable = false;
             set_advice(settings.advises_only);
@@ -300,11 +306,26 @@ impl Settings {
 }
 
 static QUESTIONS_OFF: AtomicBool = AtomicBool::new(false);
+// Counts the times the switch went on: what was sent without questions before stays asked.
+static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
 
-/// Whether money is spent without a question for a message sent with this value of the switch.
-/// Turning the switch on, or "advice only", works at once. Also off the UI thread.
-pub fn spends_unasked(message_skips_questions: bool) -> bool {
-    message_skips_questions && QUESTIONS_OFF.load(Ordering::Relaxed) && !advice().refuses(None)
+/// What a message keeps of the switch when it is sent.
+pub fn questions_off_now() -> Option<u64> {
+    QUESTIONS_OFF
+        .load(Ordering::Relaxed)
+        .then(|| ASKED_AGAIN.load(Ordering::Relaxed))
+}
+
+/// Whether that message still goes on without questions. Turning the switch on, or "advice
+/// only", works at once. Also off the UI thread.
+pub fn is_unasked(sent: Option<u64>) -> bool {
+    sent.is_some() && sent == questions_off_now() && !advice().refuses(None)
+}
+
+fn set_questions_off(is_off: bool) {
+    if QUESTIONS_OFF.swap(is_off, Ordering::Relaxed) && !is_off {
+        ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn set_advice(is_on: bool) {
