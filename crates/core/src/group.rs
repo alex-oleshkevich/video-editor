@@ -292,12 +292,15 @@ impl Video {
         }
         for title in &copied.titles {
             let (start, duration) = place(title.start, title.duration);
+            let track = shifted.free_track(TrackKind::Text, title.track, (start, duration), &[]);
             let title = Title {
                 title_id: TitleId::new(),
                 start,
                 duration,
+                track,
                 ..title.clone()
             };
+            shifted.titles.push(title.clone());
             added.push(Item::Title(title.title_id));
             operations.push(Operation::AddTitle { video_id, title });
         }
@@ -314,13 +317,16 @@ impl Video {
         }
         for music in &copied.music {
             let (start, duration) = place(music.start, music.duration);
+            let track = shifted.free_track(TrackKind::Music, music.track, (start, duration), &[]);
             let music = MusicClip {
                 music_id: MusicId::new(),
                 start,
                 duration,
+                track,
                 anchor_clip_id: None,
                 ..music.clone()
             };
+            shifted.music.push(music.clone());
             added.push(Item::Music(music.music_id));
             operations.push(Operation::AddMusic { video_id, music });
         }
