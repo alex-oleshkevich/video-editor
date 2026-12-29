@@ -1804,7 +1804,8 @@ impl Session {
         let (ready, pictures) = std::sync::mpsc::channel();
         let work = cx.background_spawn(async move {
             editor_media::thumbnails(&path, &positions, THUMBNAIL_HEIGHT, |index, thumbnail| {
-                let _ = ready.send((index, thumbnail));
+                // Nobody waits for the pictures of a closed project.
+                Ok(ready.send((index, thumbnail))?)
             })
         });
 
