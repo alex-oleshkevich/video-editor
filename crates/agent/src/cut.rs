@@ -331,7 +331,7 @@ pub fn beat_cut(
             .iter()
             .filter(|&&beat| beat >= first)
             .map(|&beat| music_start + rate.nearest_frame(beat - first))
-            .filter(|&frame| frame < music_start + music.duration)
+            .filter(|&frame| frame <= music_start + music.duration)
             .filter(|&frame| frame >= (start + min_length).max(spoken_until) && frame <= end)
             .max();
 

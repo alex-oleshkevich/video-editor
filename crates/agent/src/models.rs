@@ -14,7 +14,7 @@ use crate::openrouter::{ApiError, Client, block_on};
 const MICRO_DIGITS: u32 = 6;
 const PICO_DIGITS: u32 = 12;
 const PICO_DIGITS_OF_A_CENT: u32 = 10;
-const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
+pub(crate) const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 // $1,000,000: no real call costs more, and sums of such values stay far from overflow.
 pub(crate) const MAX_CALL_MICRO_DOLLARS: i64 = 1_000_000_000_000;
 const PICO_PER_MICRO: u128 = 1_000_000;
@@ -77,6 +77,17 @@ pub(crate) fn micro_from_text(text: &str) -> Option<i64> {
 
 pub(crate) fn micro_dollars(number: &RawValue) -> Option<i64> {
     micro_from_text(number.get())
+}
+
+/// Whether a charge shows as more than its estimate. Both are shown rounded up to cents.
+pub fn reads_higher(cost_micro_dollars: i64, estimate_micro_dollars: i64) -> bool {
+    let cents = |micro_dollars: i64| {
+        micro_dollars
+            .saturating_add(MICRO_DOLLARS_PER_CENT - 1)
+            .div_euclid(MICRO_DOLLARS_PER_CENT)
+    };
+
+    cents(cost_micro_dollars) > cents(estimate_micro_dollars)
 }
 
 /// For the person, in whole cents, rounded down.
@@ -251,28 +262,38 @@ impl Model {
         is_made.then(|| self.price_of(usage)).flatten()
     }
 
+    pub(crate) fn token_prices(&self, input_tokens: u64) -> Option<(Pico, Pico)> {
+        let Price::Tokens {
+            input,
+            output,
+            long,
+            ..
+        } = &self.price
+        else {
+            return None;
+        };
+
+        Some(
+            long.iter()
+                .filter(|(from, ..)| input_tokens >= *from)
+                .fold((*input, *output), |(input, output), (_, more, most)| {
+                    (input.max(*more), output.max(*most))
+                }),
+        )
+    }
+
     // Also for a length the model does not list: the picker compares all models on one.
     pub fn price_of(&self, usage: Usage) -> Option<i64> {
         let times = |count: u64, price: Pico| u128::from(count) * u128::from(price);
         let pico = match (&self.price, usage) {
             (
-                Price::Tokens {
-                    input,
-                    output,
-                    request,
-                    long,
-                },
+                Price::Tokens { request, .. },
                 Usage::Tokens {
                     input: input_tokens,
                     output: output_tokens,
                 },
             ) => {
-                let (input, output) = long
-                    .iter()
-                    .filter(|(from, ..)| input_tokens >= *from)
-                    .fold((*input, *output), |(input, output), (_, more, most)| {
-                        (input.max(*more), output.max(*most))
-                    });
+                let (input, output) = self.token_prices(input_tokens)?;
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),

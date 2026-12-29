@@ -279,20 +279,20 @@ pub struct Session {
 }
 
 impl Session {
-    /// `playback` shows the first video. The caller makes it away from the UI thread.
+    /// `playback` shows `video_id`. The caller makes it away from the UI thread.
     pub fn open(
         folder: PathBuf,
         opened: OpenedProject,
+        video_id: VideoId,
         playback: Playback,
         cx: &mut App,
     ) -> Entity<Self> {
         let OpenedProject {
-            project,
             editor,
             hold,
             is_saved,
+            ..
         } = opened;
-        let video_id = project.videos[0].video_id;
         let playback = cx.new(|_| playback);
 
         let swept = folder.clone();
@@ -768,7 +768,17 @@ impl Session {
     }
 
     pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.go_to(self.video_id, applied);
+        self.go_to_video(self.video_id, applied, window, cx);
+    }
+
+    pub fn go_to_video(
+        &mut self,
+        video_id: VideoId,
+        applied: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.go_to(video_id, applied);
         self.finish_edit(Ok(()), window, cx);
     }
 
@@ -838,6 +848,7 @@ impl Session {
         if self.has_selection() {
             self.left = self.left.deselected();
         }
+        Settings::remember_video(self.project().project_id, video_id, cx);
         self.selected_clip = None;
         self.selected_title = None;
         self.selected_captions = None;

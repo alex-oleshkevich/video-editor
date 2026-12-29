@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use editor_core::{MediaId, media_path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Deserializer, Value, json};
 
 use crate::tools::base64;
 
@@ -177,8 +177,12 @@ pub fn notes_from_reply(reply: &str, spans: &[(i64, i64)]) -> Option<Vec<SceneNo
         #[serde(default)]
         action: String,
     }
-    let list = reply.get(reply.find('[')?..=reply.rfind(']')?)?;
-    let said: Vec<Said> = serde_json::from_str(list).ok()?;
+    // A model can send its list twice: only the first one is read.
+    let list = reply.get(reply.find('[')?..)?;
+    let said = Deserializer::from_str(list)
+        .into_iter::<Vec<Said>>()
+        .next()?
+        .ok()?;
     let mut notes: Vec<Option<SceneNote>> = vec![None; spans.len()];
     for said in said {
         let Some(index) = said.scene.checked_sub(1) else {

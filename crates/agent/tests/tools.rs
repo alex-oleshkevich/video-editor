@@ -988,6 +988,40 @@ fn a_clip_is_cut_to_a_beat_after_its_words() {
     assert!(late.is_err());
 }
 
+// The music ends with the video after a cut, and a beat on that last frame still counts.
+// GIVEN one clip of 90 frames, a music of the same length with a beat every 0.8 s
+// WHEN the clip is cut to the beat twice
+// THEN the second time nothing is cut
+#[test]
+fn a_second_cut_to_the_beat_changes_nothing() {
+    let Sample {
+        mut project,
+        music_id,
+        first,
+        ..
+    } = sample();
+    let video_id = project.videos[0].video_id;
+    project.videos[0].clips.truncate(1);
+    let request = CutToBeat {
+        music_id,
+        clip_ids: vec![first],
+    };
+    let beats: Vec<i64> = (0..10).map(|beat| beat * 800_000).collect();
+
+    let (cut, _) = beat_cut(&project, video_id, &beats, &request, &HashMap::new()).unwrap();
+    let mut editor = Editor::new(project);
+    editor.apply(cut).unwrap();
+    let again = beat_cut(
+        editor.project(),
+        video_id,
+        &beats,
+        &request,
+        &HashMap::new(),
+    );
+
+    assert!(again.is_err());
+}
+
 // GIVEN the catalog of transitions, camera moves and title styles
 // WHEN it is listed
 // THEN each name is one that the tool for it accepts

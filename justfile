@@ -115,4 +115,9 @@ android-native *args:
 [group("android")]
 [doc("Build the debug APK; extra arguments go to Gradle")]
 android-build *args:
-    bash scripts/android-build.sh "$@"
+    bash scripts/android-build.sh Debug "$@"
+
+[group("android")]
+[doc("Build the unsigned release APK; extra arguments go to Gradle")]
+android-release *args:
+    bash scripts/android-build.sh Release "$@"

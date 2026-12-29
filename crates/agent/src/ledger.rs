@@ -16,7 +16,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
-use crate::models::{MAX_CALL_MICRO_DOLLARS, Model, Work};
+use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Usage, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
 const SCHEMA_VERSION: i64 = 4;
@@ -93,7 +93,11 @@ pub enum LedgerError {
         offer: Box<AllowanceOffer>,
     },
     #[error("the provider charged more than the estimate")]
-    CostIncreased { call_id: String, cost: i64 },
+    CostIncreased {
+        call_id: String,
+        cost: i64,
+        estimate: i64,
+    },
     #[error("the model has no price for this request")]
     NoPrice,
     #[error("the person must confirm {estimate_micro_dollars} micro-dollars")]
@@ -211,6 +215,8 @@ pub struct Reservation {
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
+    /// Pico-dollars per input and output token that the estimate used.
+    pub(crate) token_prices: Option<(u64, u64)>,
     pub(crate) submission: Option<Submission>,
     pub(crate) catalog_fetched_at: Option<u64>,
     /// The lock of a running video job. The system ends it when the process dies.
@@ -995,9 +1001,12 @@ impl Ledger {
         request: R,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reserved<R>, LedgerError> {
-        let estimate = model
-            .estimate(request.usage())
-            .ok_or(LedgerError::NoPrice)?;
+        let usage = request.usage();
+        let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
+        let token_prices = match usage {
+            Usage::Tokens { input, .. } => model.token_prices(input),
+            _ => None,
+        };
         let charge = Charge {
             task_id: task_id.to_owned(),
             project_id: project_id.to_owned(),
@@ -1005,7 +1014,8 @@ impl Ledger {
             model: model.model_id.clone(),
             estimate_micro_dollars: estimate,
         };
-        let reservation = self.reserve(charge, confirmation)?;
+        let mut reservation = self.reserve(charge, confirmation)?;
+        reservation.token_prices = token_prices;
 
         Ok(Reserved {
             reservation,
@@ -1059,6 +1069,7 @@ impl Ledger {
                             call_id: call_id.to_owned(),
                             model,
                             estimate_micro_dollars: row.get(3)?,
+                            token_prices: None,
                             submission: None,
                             catalog_fetched_at: None,
                             claim: Some(claim),
@@ -1234,6 +1245,7 @@ impl Ledger {
                 call_id: call_id.clone(),
                 model: charge.model.clone(),
                 estimate_micro_dollars: each,
+                token_prices: None,
                 submission: None,
                 catalog_fetched_at: None,
                 claim: None,
@@ -1572,15 +1584,21 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 fn check_cost_hold(connection: &Connection) -> Result<(), LedgerError> {
     let increased = connection
         .query_row(
-            "SELECT call_id, cost FROM calls WHERE cost > estimate
+            "SELECT call_id, cost, estimate FROM calls
+            WHERE (cost + ?1 - 1) / ?1 > (estimate + ?1 - 1) / ?1
             AND cost > COALESCE(accepted_cost, 0)
             ORDER BY at, call_id LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            // Both are shown rounded up to cents: equal there, there is nothing to ask.
+            [MICRO_DOLLARS_PER_CENT],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((call_id, cost)) = increased {
-        return Err(LedgerError::CostIncreased { call_id, cost });
+    if let Some((call_id, cost, estimate)) = increased {
+        return Err(LedgerError::CostIncreased {
+            call_id,
+            cost,
+            estimate,
+        });
     }
     Ok(())
 }

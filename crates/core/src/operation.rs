@@ -586,11 +586,15 @@ impl Operation {
                 )
             })
             .and_then(|video_id| project.video(video_id))
-            .map(|video| (video.video_id, video.duration(), music_at_end(video)));
+            .map(|video| {
+                let end = video.duration();
+                (video.video_id, end, music_at_end(video), heard_music(video))
+            });
 
         self.apply_edit(project)?;
-        if let Some((video_id, end, music_ids)) = ending {
-            end_with_video(project, video_id, end, &music_ids)?;
+        if let Some((video_id, end, ending_ids, heard_ids)) = ending {
+            keep_music_in_video(project, video_id, end, &heard_ids)?;
+            end_with_video(project, video_id, end, &ending_ids)?;
         }
         if let Some(before) = before {
             let after = video(project, before.video_id)?;
@@ -2293,20 +2297,85 @@ pub(crate) fn bad_volume_points(points: &[Keyframe]) -> Option<&'static str> {
     (!points.iter().all(fits)).then_some("volume point")
 }
 
-/// Music that stops where the video stops, on a track that can change.
-fn music_at_end(video: &Video) -> Vec<MusicId> {
-    let end = video.duration();
-
+/// Music an edit of the video may move: not the sound of a clip, not on a locked track.
+fn free_music(video: &Video) -> impl Iterator<Item = &MusicClip> {
     video
         .music
         .iter()
-        .filter(|music| music.anchor_clip_id.is_none() && music.start + music.duration == end)
+        .filter(|music| music.anchor_clip_id.is_none())
         .filter(|music| {
             let track = video.tracks.music.get(music.track as usize);
             !track.is_some_and(|track| track.is_locked)
         })
+}
+
+fn music_at_end(video: &Video) -> Vec<MusicId> {
+    let end = video.duration();
+
+    free_music(video)
+        .filter(|music| music.start + music.duration == end)
         .map(|music| music.music_id)
         .collect()
+}
+
+/// Music that starts inside the video, the earliest first.
+fn heard_music(video: &Video) -> Vec<MusicId> {
+    let end = video.duration();
+    let mut heard: Vec<_> = free_music(video)
+        .filter(|music| music.start < end)
+        .collect();
+    heard.sort_by_key(|music| music.start);
+
+    heard.iter().map(|music| music.music_id).collect()
+}
+
+/// Heard music that a shorter video leaves past its end moves back by what the video lost, or to
+/// the nearest free place of its track.
+fn keep_music_in_video(
+    project: &mut Project,
+    video_id: VideoId,
+    old_end: i64,
+    music_ids: &[MusicId],
+) -> Result<(), OperationError> {
+    let video = video_mut(project, video_id)?;
+    let end = video.duration();
+
+    for &music_id in music_ids {
+        let Some(index) = video
+            .music
+            .iter()
+            .position(|music| music.music_id == music_id && end < old_end && music.start >= end)
+        else {
+            continue;
+        };
+        let music = &video.music[index];
+        let (length, wanted) = (music.duration, (music.start - (old_end - end)).max(0));
+
+        let mut taken: Vec<_> = video
+            .music
+            .iter()
+            .filter(|other| other.track == music.track && other.music_id != music_id)
+            .map(|other| (other.start, other.start + other.duration))
+            .collect();
+        taken.sort_unstable();
+        let froms = std::iter::once(0).chain(taken.iter().map(|&(_, to)| to));
+        let tos = taken.iter().map(|&(from, _)| from).chain([i64::MAX]);
+        let place = froms
+            .zip(tos)
+            .filter(|&(from, to)| from < to && from < end)
+            .map(|(from, to)| (wanted.min(to - length).max(from), to))
+            .min_by_key(|&(start, to)| (to - start < length, start.abs_diff(wanted)));
+
+        if let Some((start, to)) = place {
+            let music = &mut video.music[index];
+            music.start = start;
+            music.duration = length.min(to - start);
+            music.fade_in = music.fade_in.min(music.duration);
+            music.fade_out = music.fade_out.min(music.duration);
+        }
+    }
+
+    Ok(())
 }
 
 /// After the length of the video changed, the music that ended with it ends with it again, with

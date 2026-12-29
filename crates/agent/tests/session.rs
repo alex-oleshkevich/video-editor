@@ -156,6 +156,7 @@ fn main() {
             a_question_that_says_nothing_or_too_much_is_refused();
             an_agent_that_never_asks_waits_for_the_persons_yes();
             an_agent_that_leaves_its_asking_mode_is_stopped();
+            an_agent_with_a_saved_sign_in_is_signed_in_before_the_session();
             #[cfg(unix)]
             codex_starts_with_editor_tools();
             #[cfg(unix)]
@@ -566,16 +567,19 @@ fn a_question_that_says_nothing_or_too_much_is_refused() {
     }
 }
 
-// An agent with no asking mode gets no message without the person's yes.
-// GIVEN an agent that offers no modes
-// WHEN a message is sent, refused, sent again and allowed
-// THEN the refused one ends as cancelled and never reaches the agent
-// AND the allowed one does
+// An agent with no asking mode gets no message and no editor tool without the person's yes.
+// GIVEN an agent that offers no modes and calls get_project as its session starts
+// WHEN a message is sent, refused, sent again and allowed, and another with a new model
+// THEN that call is refused and no tool call reaches the app
+// AND the refused message ends as cancelled and never reaches the agent
+// AND the allowed one does, and the same call now reaches the app
+// AND a call between the two turns is refused, and one in the second turn reaches the app
 fn an_agent_that_never_asks_waits_for_the_persons_yes() {
     let (agent, events) = start(
         std::env::current_exe().unwrap(),
         &[FAKE_AGENT, "never-asks"],
     );
+    assert!(matches!(next(&events), AgentEvent::Models(_)));
     let answer = |is_allowed| {
         agent.send(message("cut the pauses"));
         let AgentEvent::Permission(question) = next(&events) else {
@@ -590,21 +594,66 @@ fn an_agent_that_never_asks_waits_for_the_persons_yes() {
         next(&events),
         AgentEvent::TurnEnded(TurnEnd::Cancelled)
     ));
+    let refusal = "the editor tools answer only during a turn the person allowed";
+    let give_the_project = || {
+        let AgentEvent::Tool(call) = next(&events) else {
+            panic!("expected a tool call");
+        };
+        assert_eq!(call.action, ToolAction::GetProject);
+        let done = ToolReply::Done {
+            text: "the project".to_owned(),
+            frames_png: Vec::new(),
+        };
+        assert!(call.reply.send(done).is_ok());
+    };
+    let said = || serde_json::from_str::<Value>(&next_text(&events)).unwrap();
+
     answer(true);
-    assert_eq!(next_text(&events), "Done.");
-}
-
-// GIVEN an agent that switches itself to a mode that does not ask
-// WHEN it does so in the middle of a turn
-// THEN the session stops
-fn an_agent_that_leaves_its_asking_mode_is_stopped() {
-    let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, "leaves"]);
-    agent.send(message("cut the pauses"));
-
+    give_the_project();
+    assert_eq!(said(), json!([refusal, null, "the project"]));
     assert!(matches!(
         next(&events),
-        AgentEvent::Stopped(AgentFailure::NotAsking)
+        AgentEvent::TurnEnded(TurnEnd::Done)
     ));
+
+    agent.choose_model(Some("b".into()));
+    agent.send(message("cut the pauses"));
+    give_the_project();
+    assert_eq!(said(), json!([refusal, refusal, "the project"]));
+}
+
+// GIVEN agents that leave the asking mode: by a notice, and in the reply to a settings request
+// WHEN one does so in a turn, one as it is asked to change mode, and one as it gets a model
+// THEN each session stops
+fn an_agent_that_leaves_its_asking_mode_is_stopped() {
+    for mode in ["leaves", "keeps-auto", "leaves-in-reply"] {
+        let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, mode]);
+        agent.choose_model(Some("b".into()));
+        agent.send(message("cut the pauses"));
+
+        let stopped = loop {
+            match next(&events) {
+                AgentEvent::Models(_) => {}
+                event => break event,
+            }
+        };
+        assert!(
+            matches!(stopped, AgentEvent::Stopped(AgentFailure::NotAsking)),
+            "{mode}"
+        );
+    }
+}
+
+// GIVEN an agent that offers a browser sign-in and a saved one ("cached_token")
+// AND it opens no session before the saved one is used
+// WHEN the person sends a message
+// THEN the agent replies
+fn an_agent_with_a_saved_sign_in_is_signed_in_before_the_session() {
+    let this_program = std::env::current_exe().unwrap();
+    let (agent, events) = start(this_program, &[FAKE_AGENT, "saved-sign-in"]);
+    agent.send(message("cut the pauses"));
+
+    assert_eq!(next_text(&events), "Done.");
 }
 
 // GIVEN a Codex that took another mode than "read-only"
@@ -728,7 +777,18 @@ fn mode_option(current: &str) -> Value {
         "type": "select",
         "currentValue": current,
         "options": [{ "value": "auto", "name": "Auto" }, { "value": "approve", "name": "Approve" }],
-    }])
+    }, model_option()])
+}
+
+fn model_option() -> Value {
+    json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "a",
+        "options": [{ "value": "a", "name": "A" }, { "value": "b", "name": "B" }],
+    })
 }
 
 fn say(text: &str) {
@@ -754,6 +814,10 @@ fn fake_agent(mode: Option<&str>) {
     let mut client = Value::Null;
     let mut session = Value::Null;
     let mut asking_mode = Value::Null;
+    let mut early_call = None;
+    let mut call_between_turns = Value::Null;
+    let get_project = json!({ "name": "get_project", "arguments": {} });
+    let mut is_signed_in = false;
 
     loop {
         let request = read(&mut input);
@@ -762,13 +826,26 @@ fn fake_agent(mode: Option<&str>) {
         match request["method"].as_str() {
             Some("initialize") => {
                 client = params["clientCapabilities"].clone();
-                let result = json!({
+                let mut result = json!({
                     "protocolVersion": 1,
                     "agentCapabilities": { "promptCapabilities": { "image": true } },
                 });
+                if mode == Some("saved-sign-in") {
+                    result["authMethods"] = json!([
+                        { "id": "grok.com", "name": "Browser" },
+                        { "id": "cached_token", "name": "Saved" },
+                    ]);
+                }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
-            Some("session/new") if mode == Some("signed-out") => {
+            Some("authenticate") => {
+                is_signed_in = params["methodId"] == "cached_token";
+                write(&mut output, json!({ "id": id, "result": {} }));
+            }
+            Some("session/new")
+                if mode == Some("signed-out")
+                    || (mode == Some("saved-sign-in") && !is_signed_in) =>
+            {
                 let error = json!({ "code": -32000, "message": "Authentication required" });
                 write(&mut output, json!({ "id": id, "error": error }));
             }
@@ -777,7 +854,9 @@ fn fake_agent(mode: Option<&str>) {
                 let mut result = json!({ "sessionId": "session" });
                 let (current, offered): (&str, &[&str]) = match mode {
                     Some("goose") => ("auto", &["auto", "approve"]),
-                    Some("never-asks" | "config-mode") => ("", &[]),
+                    Some("never-asks" | "config-mode" | "keeps-auto" | "leaves-in-reply") => {
+                        ("", &[])
+                    }
                     Some("locked") => ("read-only", &["read-only", "agent"]),
                     // What codex-acp falls back to when "read-only" is forbidden.
                     Some("forbidden") => ("agent", &["agent"]),
@@ -790,14 +869,38 @@ fn fake_agent(mode: Option<&str>) {
                         .collect();
                     result["modes"] = json!({ "currentModeId": current, "availableModes": modes });
                 }
-                if mode == Some("config-mode") {
+                if matches!(mode, Some("config-mode" | "keeps-auto" | "leaves-in-reply")) {
                     result["configOptions"] = mode_option("auto");
+                }
+                if mode == Some("never-asks") {
+                    result["configOptions"] = json!([model_option()]);
+                    let mut tools = bridge(&params["mcpServers"][0], None);
+                    tools.initialize();
+                    let answer = tools.request("tools/call", get_project.clone());
+                    early_call = Some((tools, answer));
                 }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
             Some("session/set_config_option") => {
-                asking_mode = params["value"].clone();
-                let result = json!({ "configOptions": mode_option("approve") });
+                let sets_mode = params["configId"] == "mode";
+                if sets_mode {
+                    asking_mode = params["value"].clone();
+                } else if let Some((tools, _)) = early_call.as_mut() {
+                    // No turn runs while the model is set.
+                    let answer = tools.request("tools/call", get_project.clone());
+                    call_between_turns = answer["content"][0]["text"].clone();
+                }
+                let leaving = if sets_mode {
+                    "keeps-auto"
+                } else {
+                    "leaves-in-reply"
+                };
+                let current = if mode == Some(leaving) {
+                    "auto"
+                } else {
+                    "approve"
+                };
+                let result = json!({ "configOptions": mode_option(current) });
                 write(&mut output, json!({ "id": id, "result": result }));
             }
             Some("session/set_mode") => {
@@ -815,8 +918,23 @@ fn fake_agent(mode: Option<&str>) {
                     ask_raw(&announced, &asked, &mut input);
                     continue;
                 }
-                if mode == Some("never-asks") {
+                if mode == Some("saved-sign-in") {
                     say("Done.");
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("never-asks") {
+                    let (tools, early) = early_call.as_mut().unwrap();
+                    let late = tools.request("tools/call", get_project.clone());
+                    let texts = [
+                        &early["content"][0]["text"],
+                        &call_between_turns,
+                        &late["content"][0]["text"],
+                    ];
+                    say(&json!(texts).to_string());
                     write(
                         &mut output,
                         json!({"id": id, "result": {"stopReason": "end_turn"}}),

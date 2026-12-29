@@ -8,7 +8,7 @@ use editor_agent::{
     AllowanceOffer, ApiError, Catalog, Checked, Client, Confirmation, CreateRequest, Creation,
     Hold, ImageRequest, Ledger, LedgerError, Model, MusicRequest, PaidRequest, Reserved, Scope,
     SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes, dollars,
-    in_background, off_runtime, read_key,
+    in_background, off_runtime, read_key, reads_higher,
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
@@ -271,7 +271,7 @@ impl Order {
         }
     }
 
-    fn fits_frames(&self, model: &Model) -> bool {
+    pub fn fits_frames(&self, model: &Model) -> bool {
         // A picture request starts from a reference, not from the frames of a video.
         self.kind != Kind::Video
             || model.accepts_frames(self.first_frame.is_some(), self.last_frame.is_some())
@@ -282,6 +282,7 @@ impl Order {
             estimate: self.estimate(model)?,
             model_id: model.model_id.clone(),
             model_name: model.name.clone(),
+            variants: 1,
         })
     }
 }
@@ -350,6 +351,7 @@ pub enum State {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     /// Waiting for the person's approval before sending.
     Ask {
@@ -425,6 +427,8 @@ pub struct Quote {
     pub model_id: String,
     pub model_name: String,
     pub estimate: i64,
+    /// How many videos at this price were named to the person or the agent.
+    pub variants: u32,
 }
 
 impl Job {
@@ -447,6 +451,18 @@ impl Job {
 }
 
 impl Job {
+    /// The name of the model a new purchase would go to, when it is not the one agreed to.
+    pub fn other_model<'a>(&self, quote: &'a Quote) -> Option<&'a str> {
+        let agreed = self.quote.as_ref()?;
+        (agreed.model_id != quote.model_id).then_some(quote.model_name.as_str())
+    }
+
+    /// What was agreed to for all the videos the job is still to buy.
+    pub fn agreed_price(&self) -> Option<i64> {
+        let quote = self.quote.as_ref()?;
+        Some(quote.estimate * i64::from(self.variants))
+    }
+
     fn outcome(&self) -> Option<Result<(), String>> {
         match &self.state {
             State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
@@ -458,8 +474,11 @@ impl Job {
 }
 
 impl Quote {
-    fn covers(&self, model_id: &str, estimate: i64) -> bool {
-        self.model_id == model_id && estimate <= self.estimate
+    /// Neither one video nor all of them may cost more than was named.
+    fn covers(&self, model_id: &str, estimate: i64, variants: u32) -> bool {
+        self.model_id == model_id
+            && estimate <= self.estimate
+            && estimate * i64::from(variants) <= self.estimate * i64::from(self.variants)
     }
 
     fn ask(&self, previous: Option<&Self>, variants: u32) -> State {
@@ -1219,9 +1238,8 @@ impl Jobs {
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let needs_approval = previous.is_some_and(|previous| {
-            !previous.covers(&quote.model_id, quote.estimate * i64::from(variants))
-        });
+        let needs_approval = previous
+            .is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate, variants));
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
             job.variants = variants;
@@ -1486,7 +1504,15 @@ impl Jobs {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
             job.state = match stop {
-                Stop::CostIncreased { call_id, cost } => State::CostIncreased { call_id, cost },
+                Stop::CostIncreased {
+                    call_id,
+                    cost,
+                    estimate,
+                } => State::CostIncreased {
+                    call_id,
+                    cost,
+                    estimate,
+                },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
                     new_model: None,
@@ -1669,9 +1695,10 @@ impl Jobs {
         };
         let accept = match &job.state {
             State::OverLimit { offer, .. } => Ok(offer.clone()),
-            State::CostIncreased { call_id, cost } => Err((call_id.clone(), *cost)),
+            State::CostIncreased { call_id, cost, .. } => Err((call_id.clone(), *cost)),
             _ => return,
         };
+        let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
         job.say_yes();
         job.state = State::Running;
         cx.notify();
@@ -1692,7 +1719,12 @@ impl Jobs {
                 })
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
-                Ok(()) => jobs.run(job_id, None, cx),
+                Ok(()) => {
+                    jobs.run(job_id, None, cx);
+                    if let Some(call_id) = accepted_call {
+                        jobs.cost_accepted(&call_id, cx);
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "cannot raise the limit");
                     jobs.stop(job_id, Stop::Failed(Problem::NoBudget, 0), false, cx);
@@ -1700,6 +1732,19 @@ impl Jobs {
             });
         })
         .detach();
+    }
+
+    /// The other jobs that charge stopped now ask for their own price: nothing is bought for
+    /// them without a press.
+    pub fn cost_accepted(&mut self, accepted_call_id: &str, cx: &mut Context<Self>) {
+        for job in &mut self.list {
+            if matches!(&job.state, State::CostIncreased { call_id, .. } if call_id == accepted_call_id)
+                && let Some(quote) = &job.quote
+            {
+                job.state = quote.ask(None, job.variants);
+            }
+        }
+        cx.notify();
     }
 
     pub fn use_cheaper_model(&mut self, job_id: u64, cx: &mut Context<Self>) {
@@ -1855,6 +1900,7 @@ enum Stop {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     Ask(i64),
     QuoteChanged(Quote),
@@ -1873,7 +1919,15 @@ enum Stop {
 impl From<LedgerError> for Stop {
     fn from(error: LedgerError) -> Self {
         match error {
-            LedgerError::CostIncreased { call_id, cost } => Self::CostIncreased { call_id, cost },
+            LedgerError::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            } => Self::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
                 ..
@@ -2070,7 +2124,7 @@ impl Call {
         if !self
             .quote
             .as_ref()
-            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate))
+            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
         {
             return Err(Stop::QuoteChanged(current));
         }
@@ -2239,7 +2293,7 @@ fn finished(
         price_increased: ledger
             .estimate_of(&call_id)
             .ok()
-            .filter(|&estimate| cost_micro_dollars > estimate)
+            .filter(|&estimate| reads_higher(cost_micro_dollars, estimate))
             .map(|_| cost_micro_dollars),
         call_id,
     })
@@ -2604,10 +2658,11 @@ mod tests {
             model_id: "one".into(),
             model_name: "Model One".into(),
             estimate: 200_000,
+            variants: 1,
         };
-        assert!(quote.covers("one", 200_000));
-        assert!(quote.covers("one", 190_000));
-        assert!(!quote.covers("one", 210_000));
+        assert!(quote.covers("one", 200_000, 1));
+        assert!(quote.covers("one", 190_000, 1));
+        assert!(!quote.covers("one", 210_000, 1));
         assert!(matches!(
             quote.ask(Some(&quote), 1),
             State::Ask {
@@ -2622,7 +2677,7 @@ mod tests {
         assert!(
             matches!(quote.ask(Some(&previous), 1), State::Ask { new_model: Some(name), .. } if name == "Model One")
         );
-        assert!(!quote.covers("two", 190_000));
+        assert!(!quote.covers("two", 190_000, 1));
     }
 
     #[test]

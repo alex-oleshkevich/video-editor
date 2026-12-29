@@ -30,7 +30,7 @@ use crate::creation::{
     self, Access, Change, Job, Jobs, Kind, Order, Problem, SOURCE_EDGE, State, aspect_ratio,
     model_for,
 };
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, spinner, switch,
     wide_button,
@@ -320,7 +320,7 @@ impl CreateTab {
         cx: &mut Context<Self>,
     ) {
         let order = self.order(cx);
-        if self.is_change() && order.change.is_none() {
+        if self.is_waiting_for_frame() || (self.is_change() && order.change.is_none()) {
             return;
         }
         if order.prompt.is_empty() {
@@ -334,6 +334,11 @@ impl CreateTab {
             return;
         }
         self.start(order, quote, cx);
+    }
+
+    // A frame on its way belongs to the order: without it another video would be bought.
+    fn is_waiting_for_frame(&self) -> bool {
+        !self.is_change() && self.is_taking.contains(&true)
     }
 
     // Only a new video comes in variants.
@@ -686,15 +691,37 @@ impl CreateTab {
 
     fn price_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let order = self.order(cx);
-        let price = match &self.jobs.read(cx).access {
+        let model = match &self.jobs.read(cx).access {
             Access::Ready(catalog) => {
                 let chosen = &cx.global::<Settings>().models;
                 model_for(catalog, chosen, &order, Thoroughness::Normal)
-                    .and_then(|model| order.quote(model))
             }
             _ => None,
         };
-        let Some(price) = price else {
+        // Said before the press: what the chosen model cannot start without, or cannot take.
+        if let Some(model) = model.filter(|model| !order.fits_frames(model)) {
+            let name = &model.name;
+            let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+            let text = match (has_no_frame, Language::current()) {
+                (true, Language::English) => format!(
+                    "{name} needs a first frame. Add one, or choose another model in Settings"
+                ),
+                (true, Language::Russian) => format!(
+                    "Модели {name} нужен первый кадр. Добавьте его или выберите другую модель \
+                     в настройках"
+                ),
+                (false, Language::English) => format!(
+                    "{name} does not take these frames. Remove one, or choose another model in \
+                     Settings"
+                ),
+                (false, Language::Russian) => format!(
+                    "Модель {name} не принимает такие кадры. Уберите лишний или выберите другую \
+                     модель в настройках"
+                ),
+            };
+            return muted(text).into_any_element();
+        }
+        let Some(price) = model.and_then(|model| order.quote(model)) else {
             let text = match &order.change {
                 Some(change) if !change.is_extension => tr(
                     "No model can change this clip. A shorter clip may work",
@@ -709,12 +736,15 @@ impl CreateTab {
         };
         let variants = self.variants_of(&order);
         let label = create_label(variants, price.estimate * i64::from(variants));
+        let is_waiting = self.is_waiting_for_frame();
 
         primary_button("create", label)
             .w_full()
             .h(px(28.0))
             .text_size(px(12.0))
-            .when(order.prompt.is_empty(), |button| button.opacity(0.4))
+            .when(order.prompt.is_empty() || is_waiting, |button| {
+                button.opacity(0.4)
+            })
             .on_click(cx.listener(move |tab, event: &ClickEvent, window, cx| {
                 if event.click_count() <= 1 {
                     tab.create(price.clone(), window, cx);
@@ -942,14 +972,22 @@ impl CreateTab {
                 is_kept,
             } => {
                 let is_kept = *is_kept;
-                let quote = match &self.jobs.read(cx).access {
+                let model = match &self.jobs.read(cx).access {
                     Access::Ready(catalog) if !is_kept => {
                         let chosen = &cx.global::<Settings>().models;
                         model_for(catalog, chosen, &job.order, job.thoroughness)
-                            .and_then(|model| job.order.quote(model))
                     }
                     _ => None,
                 };
+                // Money that may be gone is said first, whatever the model can start from.
+                let misfit = model.filter(|model| {
+                    !matches!(problem, Problem::Lost) && !job.order.fits_frames(model)
+                });
+                let quote = model.and_then(|model| job.order.quote(model));
+                let other = quote
+                    .as_ref()
+                    .and_then(|quote| job.other_model(quote))
+                    .map(str::to_owned);
                 // A retry that buys anew says what it costs.
                 let again = quote.as_ref().map_or_else(
                     || tr("Retry", "Повторить").to_owned(),
@@ -983,7 +1021,7 @@ impl CreateTab {
                 } else {
                     remove()
                 }];
-                if !matches!(problem, Problem::Lost) {
+                if !matches!(problem, Problem::Lost) && misfit.is_none() {
                     actions.insert(
                         0,
                         act_button(("job-retry", job_id as usize), again).on_click(cx.listener(
@@ -996,17 +1034,26 @@ impl CreateTab {
                         )),
                     );
                 }
-                if matches!(
-                    problem,
-                    Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
-                ) {
+                if misfit.is_some()
+                    || matches!(
+                        problem,
+                        Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
+                    )
+                {
                     actions.push(self.settings_button(("job-settings", job_id as usize), cx));
                 }
-                (
-                    "warning",
-                    format!("{}{cost}{kept}", problem_text(*problem)),
-                    actions,
-                )
+                let text = match (misfit, other) {
+                    (Some(model), _) => {
+                        format!("{}{cost}", frames_needed(&job.order, &model.name))
+                    }
+                    (None, Some(model)) => format!(
+                        "{}{cost}{kept}\n{} {model}",
+                        problem_text(*problem),
+                        tr("Another model now:", "Теперь другая модель:")
+                    ),
+                    (None, None) => format!("{}{cost}{kept}", problem_text(*problem)),
+                };
+                ("warning", text, actions)
             }
             State::Ask { .. }
             | State::OverLimit { .. }
@@ -1479,6 +1526,28 @@ fn problem_text(problem: Problem) -> &'static str {
         Problem::Lost => tr(
             "The result cannot be fetched and may have been charged. Check OpenRouter before creating it again",
             "Результат недоступен. Деньги могли списаться. Проверьте расходы в OpenRouter перед новым запросом",
+        ),
+    }
+}
+
+/// Why a failed job cannot be bought again from the model that would take it now.
+fn frames_needed(order: &Order, model_name: &str) -> String {
+    let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+    match (has_no_frame, Language::current()) {
+        (true, Language::English) => format!(
+            "{model_name} needs a first frame, and this request has none. Choose another video \
+             model in Settings"
+        ),
+        (true, Language::Russian) => format!(
+            "Модели {model_name} нужен первый кадр, а в этом запросе его нет. Выберите другую \
+             модель видео в настройках"
+        ),
+        (false, Language::English) => format!(
+            "{model_name} does not take these frames. Choose another video model in Settings"
+        ),
+        (false, Language::Russian) => format!(
+            "Модель {model_name} не принимает такие кадры. Выберите другую модель видео в \
+             настройках"
         ),
     }
 }

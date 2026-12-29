@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+*.dec.*
+*.keystore
+*.jks
+*.p12
 
 # Rust
 /target/

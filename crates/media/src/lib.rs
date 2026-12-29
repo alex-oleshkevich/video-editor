@@ -33,7 +33,7 @@ pub use export::{
     can_encode_audio, can_encode_video, forget_failed_trials, is_software_av1, save_still,
     tried_video,
 };
-pub use loudness::{Evened, Leveler, even_loudness, loudness, meme_volume};
+pub use loudness::{Balance, Evened, Leveler, balance, even_loudness, loudness, meme_volume};
 pub use memory::give_memory_back;
 pub use mixer::AudioMixer;
 pub use part_file::PartFile;
