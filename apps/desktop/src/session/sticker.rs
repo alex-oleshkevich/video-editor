@@ -1,9 +1,10 @@
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
 use editor_core::{
     Media, Operation, Overlay, STICKER_CANVAS_FILE, STICKER_CANVAS_SVG, Sticker, StickerKind,
+    folder_inside,
 };
 use gpui::{AppContext, Context, Window};
 
@@ -18,12 +19,10 @@ const CANVAS_SIZE: (u32, u32) = (1000, 1000);
 
 /// The empty picture the stickers of a project stand on.
 fn write_canvas(folder: &Path) -> io::Result<()> {
-    let path = folder.join(STICKER_CANVAS_FILE);
-    if let Some(sources) = path.parent() {
-        fs::create_dir_all(sources)?;
-    }
+    folder_inside(folder, "sources")?;
 
     // A file that is already there is left alone, and a link is not followed.
+    let path = folder.join(STICKER_CANVAS_FILE);
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => file.write_all(STICKER_CANVAS_SVG.as_bytes()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -34,6 +33,12 @@ fn write_canvas(folder: &Path) -> io::Result<()> {
 impl Session {
     /// Puts a sticker at the playhead and selects it.
     pub fn add_sticker(&mut self, kind: StickerKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video().duration() == 0 {
+            self.message = Some(tr("Add a video first", "Сначала добавьте видео").into());
+            cx.notify();
+            return;
+        }
+
         let playhead = self.playback.read(cx).frame();
         let folder = self.folder.clone();
         cx.spawn_in(window, async move |session, cx| {
