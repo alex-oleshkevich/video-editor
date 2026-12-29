@@ -161,6 +161,8 @@ pub enum Price {
         request: Pico,
         /// From this many input tokens on, the two prices are these.
         long: Vec<(u64, Pico, Pico)>,
+        /// From this many input tokens on, a write to the cache costs this for each token.
+        cache_writes: Vec<(u64, Pico)>,
     },
     Song(Pico),
     AudioSecond(Pico),
@@ -287,13 +289,22 @@ impl Model {
         let times = |count: u64, price: Pico| u128::from(count) * u128::from(price);
         let pico = match (&self.price, usage) {
             (
-                Price::Tokens { request, .. },
+                Price::Tokens {
+                    request,
+                    cache_writes,
+                    ..
+                },
                 Usage::Tokens {
                     input: input_tokens,
                     output: output_tokens,
                 },
             ) => {
                 let (input, output) = self.token_prices(input_tokens)?;
+                // A call may write its whole input to the cache.
+                let input = cache_writes
+                    .iter()
+                    .filter(|(from, _)| input_tokens >= *from)
+                    .fold(input, |most, (_, write)| most.max(*write));
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),
@@ -687,12 +698,26 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
             Some((from, at("prompt", input)?, at("completion", output)?))
         })
         .collect::<Option<_>>()?;
+    let base_write = listed
+        .pricing
+        .get("input_cache_write")
+        .map(|write| (0, write));
+    let long_writes = overrides.iter().filter_map(|more| {
+        let from = more.get("min_prompt_tokens").and_then(Value::as_u64);
+        Some((from.unwrap_or(0), more.get("input_cache_write")?))
+    });
+    let cache_writes = base_write
+        .into_iter()
+        .chain(long_writes)
+        .map(|(from, write)| Some((from, price(write)?)))
+        .collect::<Option<_>>()?;
 
     Some(Price::Tokens {
         input,
         output,
         request,
         long,
+        cache_writes,
     })
 }
 

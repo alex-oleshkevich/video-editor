@@ -413,6 +413,11 @@ impl Client {
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools);
         }
+        // Claude caches only when asked; the other chat models cache by themselves.
+        let model_id = reservation.model().trim_start_matches('~');
+        if !request.is_watching && model_id.starts_with("anthropic/") {
+            body["cache_control"] = json!({ "type": "ephemeral" });
+        }
         // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
         if request.is_watching {
             body["reasoning"] = json!({ "effort": "minimal" });

@@ -307,23 +307,25 @@ impl Session {
 
     async fn step(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         confirmation: Option<&mut Confirmation>,
         tools: &[Value],
     ) -> Result<Reply, Halt> {
-        // The budget line is read before every call, so the model sees what earlier steps left.
-        let mut system = INSTRUCTIONS.to_owned();
+        // The budget is read before every call, so the model sees what earlier steps left.
         let left = self
             .settings
             .ledger
             .left(&task.task_id, &self.settings.project_id);
-        if let Ok(left) = left {
+        // It goes last and stays: a change to an earlier message would end the cache.
+        let budget = left.ok().map(|left| {
             let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
-            system.push_str(&format!("\nBudget left for this task: {left}."));
-        }
-        let mut messages = vec![json!({ "role": "system", "content": system })];
+            let content = format!("From the editor: budget left for this task: {left}.");
+            json!({ "role": "user", "content": content })
+        });
+        let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
         messages.extend(self.history.iter().flatten().cloned());
         messages.extend_from_slice(&task.turn);
+        messages.extend(budget.clone());
 
         let model = &task.model;
         let request = |model: &Model| ChatRequest {
@@ -363,6 +365,7 @@ impl Session {
                 };
                 Halt::Budget(refusal, cheaper)
             })?;
+        task.turn.extend(budget);
         let estimate = reserved.estimate_micro_dollars();
         let call_id = reserved.call_id().to_owned();
 
