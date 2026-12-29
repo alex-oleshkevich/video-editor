@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::{
     Chroma, Luma, Moment, Session, create_project, pack_nv12, rgba_as_nv12, save, ticks_per_second,
+    unpack_plane,
 };
 
 const MAX_SIDE: u32 = 8192;
@@ -86,6 +87,21 @@ pub extern "system" fn Java_editor_app_NativeSession_close<'local>(
             // SAFETY: the handle comes from `open`, and Kotlin forgets it with this call.
             drop(unsafe { Box::from_raw(handle as *mut Mutex<Session>) });
             Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// A second session with the video as it is now. It is closed like the first one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_editor_app_NativeSession_snapshot<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_| -> Result<_, Failure> {
+            let snapshot = session(handle).snapshot()?;
+            Ok(Box::into_raw(Box::new(Mutex::new(snapshot))) as jlong)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -362,15 +378,61 @@ pub extern "system" fn Java_editor_app_NativeSession_draw<'local>(
         .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// Draws a frame into an input picture of the encoder: BT.709, limited range. Both sides are even.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_editor_app_NativeSession_drawForVideo<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    frame: jlong,
+    width: jint,
+    height: jint,
+    luma: JByteBuffer<'local>,
+    luma_stride: jint,
+    blue: JByteBuffer<'local>,
+    red: JByteBuffer<'local>,
+    chroma_stride: jint,
+    chroma_pixel_stride: jint,
+) {
+    unowned_env
+        .with_env(|env| -> Result<_, Failure> {
+            let (width, height) = checked_size(width, height)?;
+            let drawn = session(handle).draw(frame, width, height, Output::Nv12)?;
+            let RenderedFrame::Yuv(picture) = drawn else {
+                return Err(anyhow::anyhow!("expected a YUV frame").into());
+            };
+
+            let (width, chroma_width) = (width as usize, width as usize / 2);
+            unpack_plane(
+                &picture.luma,
+                1,
+                width,
+                bytes_mut(env, &luma)?,
+                luma_stride as usize,
+                1,
+            )?;
+            // Both colors can lie in the same memory by turns, so only one is borrowed at a time.
+            for (first, plane) in [&blue, &red].into_iter().enumerate() {
+                unpack_plane(
+                    &picture.chroma[first..],
+                    2,
+                    chroma_width,
+                    bytes_mut(env, plane)?,
+                    chroma_stride as usize,
+                    chroma_pixel_stride as usize,
+                )?;
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// Android bitmaps are RGBA, the compositor draws BGRA.
 fn copy_as_rgba(env: &Env, bgra: &[u8], pixels: &JByteBuffer) -> Result<()> {
-    let address = env.get_direct_buffer_address(pixels)?;
-    let capacity = env.get_direct_buffer_capacity(pixels)?;
-    ensure!(capacity == bgra.len(), "the buffer has another size");
+    let into = bytes_mut(env, pixels)?;
+    ensure!(into.len() == bgra.len(), "the buffer has another size");
 
-    // SAFETY: a writable direct buffer of this capacity that Kotlin, its only owner, does not
-    // touch during the call.
-    let into = unsafe { slice::from_raw_parts_mut(address, capacity) };
     let targets = into.as_chunks_mut::<4>().0;
     for (target, &[blue, green, red, alpha]) in targets.iter_mut().zip(bgra.as_chunks::<4>().0) {
         *target = [red, green, blue, alpha];
@@ -392,6 +454,16 @@ fn bytes<'a>(env: &Env, buffer: &'a JByteBuffer) -> Result<&'a [u8]> {
     // SAFETY: a direct buffer lives as long as its reference, and Kotlin does not change it during
     // the call.
     Ok(unsafe { slice::from_raw_parts(address, capacity) })
+}
+
+#[allow(clippy::mut_from_ref)]
+fn bytes_mut<'a>(env: &Env, buffer: &'a JByteBuffer) -> Result<&'a mut [u8]> {
+    let address = env.get_direct_buffer_address(buffer)?;
+    let capacity = env.get_direct_buffer_capacity(buffer)?;
+
+    // SAFETY: a writable direct buffer of this capacity that Kotlin, its only owner, does not
+    // touch during the call.
+    Ok(unsafe { slice::from_raw_parts_mut(address, capacity) })
 }
 
 fn read_moment(env: &Env, moment: &JString) -> Result<Moment> {

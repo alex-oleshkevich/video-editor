@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use editor_android::{
     Block, BlockDecoder, BlockSound, Chroma, Luma, Session, Source, create_project, pack_nv12,
-    rgba_as_nv12, save, ticks_per_second,
+    rgba_as_nv12, save, ticks_per_second, unpack_plane,
 };
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipBackground, Edge, GreenScreen, Media, MediaId,
@@ -225,6 +225,23 @@ fn planes_are_packed_without_their_gaps() {
     assert!(pack_nv12(&luma, [&blue, &red], 3, 4).is_err());
 }
 
+// An encoder can keep both colors in one memory by turns, in rows with gaps.
+// GIVEN the colors of a 4x4 picture
+// WHEN each is put into such a memory
+// THEN both are whole and the gaps are untouched
+// AND a memory that ends too early is refused
+#[test]
+fn an_encoder_gets_planes_with_its_own_gaps() {
+    let chroma = [10, 20, 11, 21, 12, 22, 13, 23];
+    let mut memory = [0; 10];
+
+    unpack_plane(&chroma, 2, 2, &mut memory, 6, 2).expect("blue");
+    unpack_plane(&chroma[1..], 2, 2, &mut memory[1..], 6, 2).expect("red");
+    assert_eq!(memory, [10, 20, 11, 21, 0, 0, 12, 22, 13, 23]);
+
+    assert!(unpack_plane(&chroma, 2, 2, &mut memory[..8], 6, 2).is_err());
+}
+
 // GIVEN a 3x3 photo: two white columns and a red one
 // WHEN it becomes a video picture
 // THEN its samples are those of BT.709 in the limited range
@@ -299,6 +316,7 @@ fn edits_are_undone_and_saved() {
     let project = project(&dir.0);
     save_project(&dir.0, &project).expect("save");
     let mut session = Session::open(&dir.0).expect("open");
+    let snapshot = session.snapshot().expect("snapshot");
     let lengths = |session: &Session| -> Vec<i64> {
         let clips = session.info().expect("info").clips;
         clips.iter().map(|clip| clip.duration).collect()
@@ -321,6 +339,7 @@ fn edits_are_undone_and_saved() {
     assert_eq!(lengths(&session), [SOURCE_FRAMES, 14, 24, 24]);
     session.trim(clip_id, Edge::End, -4, true).expect("trim");
     assert_eq!(lengths(&session), [6, 14, 24, 24]);
+    assert_eq!(lengths(&snapshot), [CLIP_FRAMES; 3]);
 
     session.undo().expect("undo");
     assert_eq!(lengths(&session), [10, 14, 24, 24]);
@@ -444,8 +463,19 @@ fn the_sound_is_the_one_of_the_desktop() {
         let loudest = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, it| peak.max(it.abs()));
         let difference: Vec<f32> = samples.iter().zip(&expected).map(|(a, b)| a - b).collect();
         assert!(loudest(&expected) > 0.1);
+        // A seek starts on a whole sample, up to half a sample away from the exact place.
+        let steps: Vec<f32> = expected
+            .iter()
+            .zip(&expected[2..])
+            .map(|(a, b)| b - a)
+            .collect();
+        let allowed = if from == 0 {
+            HEARD
+        } else {
+            HEARD + loudest(&steps) / 2.0
+        };
         assert!(
-            loudest(&difference) < HEARD,
+            loudest(&difference) < allowed,
             "from {from}: {}",
             loudest(&difference)
         );

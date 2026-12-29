@@ -58,4 +58,48 @@
     <string name="muted">Mute this clip</string>
     <string name="seconds">%s s</string>
     <string name="percent">%d%%</string>
+    <string name="export">Export</string>
+    <string name="export_none">Choose where to publish</string>
+    <plurals name="export_videos">
+        <item quantity="one">Export %d video</item>
+        <item quantity="other">Export %d videos</item>
+    </plurals>
+    <plurals name="not_longer">
+        <item quantity="one">%d minute at most</item>
+        <item quantity="other">%d minutes at most</item>
+    </plurals>
+    <plurals name="parts">
+        <item quantity="one">%d part</item>
+        <item quantity="other">%d parts</item>
+    </plurals>
+    <string name="about">%1$s, about %2$s</string>
+    <string name="megabytes">%d\u00A0MB</string>
+    <plurals name="seconds_left">
+        <item quantity="one">%d second left</item>
+        <item quantity="other">%d seconds left</item>
+    </plurals>
+    <plurals name="minutes_left">
+        <item quantity="one">%d minute left</item>
+        <item quantity="other">%d minutes left</item>
+    </plurals>
+    <string name="export_hint">You can go on editing: the files get the video as it was at the start</string>
+    <string name="export_running">Exporting</string>
+    <string name="export_not_started">The export did not start. Try once more.</string>
+    <string name="in_queue">Waiting</string>
+    <string name="cancel_all">Cancel all</string>
+    <string name="video_ready">Your video is ready</string>
+    <string name="in_gallery">Saved to the gallery</string>
+    <string name="share">Share</string>
+    <string name="share_file">Share %s</string>
+    <string name="back_to_editor">Back to editing</string>
+    <string name="try_again">Try again</string>
+    <string name="export_failed">The export is not finished</string>
+    <string name="export_failed_short">Failed</string>
+    <string name="export_stopped">The phone stopped the recording at %s. Your edits are safe, and we deleted the unfinished file</string>
+    <string name="export_no_frame">The moment at %s cannot be read: the video file is gone or the phone does not read it. Your edits are safe, and we deleted the unfinished file</string>
+    <string name="export_no_space">The phone ran out of space at %s. Your edits are safe, and we deleted the unfinished file</string>
+    <string name="no_space">Not enough space</string>
+    <string name="space_needed">The export needs %1$s, and the phone has %2$s free</string>
+    <string name="free_space">Free up space</string>
+    <string name="free_space_hint">Opens the settings of the phone</string>
 </resources>

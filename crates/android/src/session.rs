@@ -5,8 +5,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use editor_core::{
     Clip, ClipBackground, ClipId, Edge, Editor, FrameRate, Media, MediaId, MediaKind, Operation,
-    OperationError, PlacedClip, Project, ProjectHold, SaveQueue, Video, VideoFrame, VideoId,
-    media_path,
+    OperationError, PlacedClip, Platform, PlatformTable, Project, ProjectHold, SaveQueue, Video,
+    VideoFrame, VideoId, media_path, parts,
 };
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, Output, OverlayFrame, RenderedFrame, SceneFrames,
@@ -17,6 +17,9 @@ use editor_sound::{AudioMixer, SoundFile};
 use serde::{Deserialize, Serialize};
 
 use crate::create::{Source, insert_sources};
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const YOUTUBE: &str = "YouTube";
 
 static SAVES: SaveQueue = SaveQueue::new();
 
@@ -51,6 +54,25 @@ pub struct ProjectInfo {
     pub clips: Vec<ShownClip>,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub platforms: Vec<ShownPlatform>,
+}
+
+/// A place to publish the video.
+#[derive(Debug, Serialize)]
+pub struct ShownPlatform {
+    pub name: &'static str,
+    /// The project was made for it.
+    pub is_own: bool,
+    /// The longest video it takes, when this one is longer.
+    pub exceeded_seconds: Option<u32>,
+    pub parts: Vec<ShownPart>,
+}
+
+/// The frames of one file.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ShownPart {
+    pub start: i64,
+    pub end: i64,
 }
 
 /// A clip on the timeline of the app.
@@ -79,7 +101,7 @@ pub struct Session {
     folder: PathBuf,
     editor: Editor,
     /// Nobody else writes the project while it is open.
-    _hold: Arc<ProjectHold>,
+    hold: Arc<ProjectHold>,
     compositor: Compositor,
     pictures: HashMap<Moment, Arc<VideoFrame>>,
     screens: HashMap<Moment, ScreenColor>,
@@ -92,7 +114,7 @@ impl Session {
         Ok(Self {
             folder: folder.to_owned(),
             editor: opened.editor,
-            _hold: opened.hold,
+            hold: opened.hold,
             compositor: Compositor::new_for_preview()?,
             pictures: HashMap::new(),
             screens: HashMap::new(),
@@ -148,6 +170,19 @@ impl Session {
             clips: clips.collect::<Result<_>>()?,
             can_undo: self.editor.can_undo(video.video_id),
             can_redo: self.editor.can_redo(video.video_id),
+            platforms: platforms(video),
+        })
+    }
+
+    /// The video as it is now, for an export. Later edits do not change it.
+    pub fn snapshot(&self) -> Result<Self> {
+        Ok(Self {
+            folder: self.folder.clone(),
+            editor: self.editor.clone(),
+            hold: self.hold.clone(),
+            compositor: Compositor::new()?,
+            pictures: HashMap::new(),
+            screens: HashMap::new(),
         })
     }
 
@@ -377,6 +412,61 @@ pub fn save() -> Result<()> {
         Some((_, error)) => Err(error.into()),
         None => Ok(()),
     }
+}
+
+/// A wide video is for YouTube only, as on the desktop.
+fn platforms(video: &Video) -> Vec<ShownPlatform> {
+    let whole = vec![ShownPart {
+        start: 0,
+        end: video.duration(),
+    }];
+    let youtube = ShownPlatform {
+        name: YOUTUBE,
+        is_own: video.is_wide(),
+        exceeded_seconds: None,
+        parts: whole.clone(),
+    };
+    if video.is_wide() {
+        return vec![youtube];
+    }
+
+    let table = PlatformTable::default();
+    let mut platforms: Vec<_> = Platform::ALL
+        .into_iter()
+        .map(|platform| ShownPlatform {
+            name: platform.name(),
+            is_own: video.active_platform() == Some(platform),
+            exceeded_seconds: table.exceeded_export_limit(platform, video),
+            parts: match platform {
+                Platform::Stories => story_parts(video, table.rules(platform).max_seconds),
+                _ => whole.clone(),
+            },
+        })
+        .collect();
+    platforms.push(youtube);
+
+    platforms
+}
+
+/// Stories take a long video in parts.
+fn story_parts(video: &Video, max_seconds: u32) -> Vec<ShownPart> {
+    let longest = i64::from(max_seconds) * MICROS_PER_SECOND;
+    let boundaries: Vec<i64> = video.placed_clips().map(|placed| placed.start).collect();
+    let parts = parts(
+        video.duration(),
+        video.frame_rate.micros_to_frames(longest),
+        &[],
+        &[],
+        &boundaries,
+    );
+
+    parts
+        .into_iter()
+        .map(|part| ShownPart {
+            start: part.start,
+            end: part.end,
+        })
+        .collect()
 }
 
 struct Needed {

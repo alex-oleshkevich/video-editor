@@ -13,7 +13,7 @@ import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
-private const val SAMPLE_RATE = 48_000
+const val SAMPLE_RATE = 48_000
 private const val PAIR_BYTES = 2 * Float.SIZE_BYTES
 private const val BLOCK_BYTES = 1024 * PAIR_BYTES
 

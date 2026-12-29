@@ -15,6 +15,9 @@ internal object NativeSession {
 
     external fun open(folder: String): Long
 
+    /** A second session with the video as it is now. Later edits do not change it. */
+    external fun snapshot(handle: Long): Long
+
     external fun close(handle: Long)
 
     external fun info(handle: Long): String
@@ -63,4 +66,18 @@ internal object NativeSession {
     external fun putImage(handle: Long, moment: String, width: Int, height: Int, pixels: ByteBuffer)
 
     external fun draw(handle: Long, frame: Long, width: Int, height: Int, pixels: ByteBuffer)
+
+    /** Draws a frame into the planes of an input picture of the encoder. */
+    external fun drawForVideo(
+        handle: Long,
+        frame: Long,
+        width: Int,
+        height: Int,
+        luma: ByteBuffer,
+        lumaStride: Int,
+        blue: ByteBuffer,
+        red: ByteBuffer,
+        chromaStride: Int,
+        chromaPixelStride: Int,
+    )
 }

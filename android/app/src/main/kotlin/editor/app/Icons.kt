@@ -39,6 +39,7 @@ object Icons {
     val plus = outline("M10 4v12M4 10h12")
     val play = solid("M7 4.75 16 10l-9 5.25z")
     val redo = outline("M13 4l3.5 3.5L13 11M16.5 7.5H8a4.25 4.25 0 0 0 0 8.5h4")
+    val share = outline("M10 12.5V3.5M6.75 6.5 10 3.25l3.25 3.25M4 10.5V15a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 16 15v-4.5")
     val speed = outline("M4.2 15.5a7.5 7.5 0 1 1 11.6 0M10 11l3-3.5")
     val split = outline(
         "M10 3v14M7 6H4.5A1.5 1.5 0 0 0 3 7.5v5A1.5 1.5 0 0 0 4.5 14H7" +
@@ -50,10 +51,11 @@ object Icons {
             "a1.5 1.5 0 0 0 1.5-1.4l.7-10M8.5 9v4.5M11.5 9v4.5",
     )
     val undo = outline("M7 4 3.5 7.5 7 11M3.5 7.5H12a4.25 4.25 0 0 1 0 8.5H8")
-
     val volume = outline(
         "M3 7.75h2.75L10 4.25v11.5l-4.25-3.5H3zM13 7.5a3.5 3.5 0 0 1 0 5M15.25 5.25a6.75 6.75 0 0 1 0 9.5",
     )
+
+    val warning = outline("M10 3.75 17 16H3zM10 8.5v3.5M10 14v0.1")
 
     private fun outline(path: String) = icon {
         addPath(

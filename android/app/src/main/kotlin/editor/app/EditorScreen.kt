@@ -83,10 +83,19 @@ class EditorParts(
     val onPanel: (ClipPanel?) -> Unit,
     val onBack: () -> Unit,
     val onAddMedia: () -> Unit,
+    val export: Export?,
+    val onExport: () -> Unit,
 )
 
 @Composable
-fun EditorScreen(player: Player, addedPercent: Int?, onBack: () -> Unit, onAddMedia: () -> Unit) {
+fun EditorScreen(
+    player: Player,
+    addedPercent: Int?,
+    export: Export?,
+    onBack: () -> Unit,
+    onAddMedia: () -> Unit,
+    onExport: () -> Unit,
+) {
     val order = remember(player) { ClipOrder() }
     val filmHeight = with(LocalDensity.current) { FILM_HEIGHT.roundToPx() }
     val thumbnails = remember(player, filmHeight) { Thumbnails(filmHeight) }
@@ -97,7 +106,9 @@ fun EditorScreen(player: Player, addedPercent: Int?, onBack: () -> Unit, onAddMe
     BackHandler(order.isOpen) { order.isOpen = false }
     BackHandler(panel != null) { panel = null }
 
-    val parts = EditorParts(player, order, thumbnails, waves, panel, addedPercent, { panel = it }, onBack, onAddMedia)
+    val parts = EditorParts(
+        player, order, thumbnails, waves, panel, addedPercent, { panel = it }, onBack, onAddMedia, export, onExport,
+    )
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // `maxWidth` stays old when only the density changes.
         val (width, height) = with(LocalDensity.current) { constraints.maxWidth.toDp() to constraints.maxHeight.toDp() }
@@ -121,7 +132,7 @@ private fun PhoneEditor(parts: EditorParts) {
     // A panel is drawn down to the edge of the screen, so each bottom part keeps off that edge itself.
     val edges = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
     Column(Modifier.fillMaxSize().windowInsetsPadding(edges)) {
-        if (parts.panel == null) TopBar(player, parts.onBack) else Spacer(Modifier.height(8.dp))
+        if (parts.panel == null) TopBar(parts) else Spacer(Modifier.height(8.dp))
         Preview(player, Modifier.weight(1f).fillMaxWidth().padding(horizontal = GUTTER))
         if (parts.panel == null) Transport(player, parts.order) else Spacer(Modifier.height(8.dp))
         TimelineOrOrder(player, parts.order, parts.thumbnails, parts.waves, Modifier.fillMaxWidth())
@@ -142,7 +153,10 @@ private fun PhoneOnSideEditor(parts: EditorParts) {
             Preview(player, Modifier.width(videoWidth).fillMaxHeight().navigationBarsPadding().padding(vertical = GUTTER))
             Column(Modifier.weight(1f).padding(start = GUTTER)) {
                 if (parts.panel == null) {
-                    Transport(player, parts.order) { UndoRedo(player) }
+                    Transport(player, parts.order) {
+                        UndoRedo(player)
+                        ExportButton(parts)
+                    }
                 } else {
                     Spacer(Modifier.height(GUTTER))
                 }
@@ -173,10 +187,11 @@ fun ClipSettings(panel: ClipPanel, player: Player, clip: Clip) = when (panel) {
 }
 
 @Composable
-private fun TopBar(player: Player, onBack: () -> Unit) {
+private fun TopBar(parts: EditorParts) {
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-        IconButton(Icons.back, stringResource(R.string.back_to_projects), onBack)
-        UndoRedo(player, Modifier.align(Alignment.Center))
+        IconButton(Icons.back, stringResource(R.string.back_to_projects), parts.onBack)
+        UndoRedo(parts.player, Modifier.align(Alignment.Center))
+        ExportButton(parts, Modifier.align(Alignment.CenterEnd).padding(end = GUTTER))
     }
 }
 

@@ -52,6 +52,20 @@ data class Clip(
     val end get() = start + duration
 }
 
+/** A place to publish the video. */
+@Serializable
+data class Platform(
+    val name: String,
+    @SerialName("is_own") val isOwn: Boolean,
+    /** The longest video it takes, when this one is longer. */
+    @SerialName("exceeded_seconds") val exceededSeconds: Int?,
+    val parts: List<Part>,
+)
+
+/** The frames of one file. */
+@Serializable
+data class Part(val start: Long, val end: Long)
+
 /** The first video of a project. */
 @Serializable
 data class ProjectInfo(
@@ -64,6 +78,7 @@ data class ProjectInfo(
     val clips: List<Clip>,
     @SerialName("can_undo") val canUndo: Boolean,
     @SerialName("can_redo") val canRedo: Boolean,
+    val platforms: List<Platform>,
 ) {
     fun clip(clipId: String?) = clips.find { it.clipId == clipId }
 
@@ -86,8 +101,8 @@ private data class Wanted(
 )
 
 /** An open project: decodes what a frame needs and lets Rust draw it. */
-class ProjectSession(folder: File) : Closeable {
-    private var handle = NativeSession.open(folder.path)
+class ProjectSession private constructor(private var handle: Long) : Closeable {
+    constructor(folder: File) : this(NativeSession.open(folder.path))
 
     /** The one used longest ago is first. */
     private val decoders = LinkedHashMap<String, VideoDecoder>(MAX_OPEN_DECODERS, 1f, true)
@@ -163,31 +178,62 @@ class ProjectSession(folder: File) : Closeable {
     private fun readInfo() = Json.decodeFromString<ProjectInfo>(NativeSession.info(handle))
 
     fun playSound(fromFrame: Long, onFailed: () -> Unit) =
-        SoundRun(NativeSession.openSound(handle, fromFrame), onFailed)
+        SoundRun(openSound(fromFrame), onFailed)
+
+    /** The video as it is now, for an export. */
+    fun snapshot() = ProjectSession(NativeSession.snapshot(handle))
+
+    fun openSound(fromFrame: Long) = NativeSession.openSound(handle, fromFrame)
 
     /** Draws a frame over the whole of `bitmap`. */
     @Synchronized
     fun draw(frame: Long, bitmap: Bitmap) {
-        check(handle != 0L) { "the project is closed" }
-        val wanted = Json.decodeFromString<List<Wanted>>(NativeSession.wanted(handle, frame))
-        wanted.filterNot { it.moment.keepsAlpha && it.moment.mediaId in unreadable }.forEach(::put)
-
+        decode(frame)
         if (pixels.capacity() != bitmap.byteCount) pixels = ByteBuffer.allocateDirect(bitmap.byteCount)
         NativeSession.draw(handle, frame, bitmap.width, bitmap.height, pixels)
         pixels.rewind()
         bitmap.copyPixelsFromBuffer(pixels)
     }
 
-    /** The first frame as a file. `false` when there is none or it cannot be drawn. */
-    fun saveCover(file: File): Boolean {
-        if (info.frameCount == 0L) {
-            file.delete()
-            return false
-        }
+    /** Draws a frame into an input picture of the encoder. */
+    @Synchronized
+    fun draw(frame: Long, picture: Image) {
+        decode(frame)
+        val (luma, blue, red) = picture.planes
+        NativeSession.drawForVideo(
+            handle,
+            frame,
+            picture.width,
+            picture.height,
+            luma.buffer,
+            luma.rowStride,
+            blue.buffer,
+            red.buffer,
+            blue.rowStride,
+            blue.pixelStride,
+        )
+    }
+
+    /** Gives Rust the pictures that the frame needs. */
+    private fun decode(frame: Long) {
+        check(handle != 0L) { "the project is closed" }
+        val wanted = Json.decodeFromString<List<Wanted>>(NativeSession.wanted(handle, frame))
+        wanted.filterNot { it.moment.keepsAlpha && it.moment.mediaId in unreadable }.forEach(::put)
+    }
+
+    /** The first frame in a small size. `null` when there is none or it cannot be drawn. */
+    fun cover(): Bitmap? {
+        if (info.frameCount == 0L) return null
         val scale = COVER_SIDE.toFloat() / maxOf(info.width, info.height)
         val (width, height) = listOf(info.width, info.height).map { (it * scale).roundToInt().coerceAtLeast(1) }
         val cover = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        if (runCatching { draw(0, cover) }.isFailure) return false
+        return cover.takeIf { runCatching { draw(0, it) }.isSuccess }
+    }
+
+    /** `false` when the first frame could not be saved. */
+    fun saveCover(file: File): Boolean {
+        if (info.frameCount == 0L) file.delete()
+        val cover = cover() ?: return false
 
         file.parentFile?.mkdirs()
         return file.outputStream().use { cover.compress(Bitmap.CompressFormat.JPEG, COVER_QUALITY, it) }

@@ -215,6 +215,13 @@ class Player(context: Context, folder: File, private val cover: File) {
         return inserting.await()
     }
 
+    /** The first frame of the video as it is now. */
+    suspend fun cover(): ImageBitmap? = edits.async { session?.cover()?.asImageBitmap() }.await()
+
+    /** The video as it is now, for an export. */
+    suspend fun snapshot(): ProjectSession? =
+        edits.async { runCatching { session?.snapshot() }.getOrNull() }.await()
+
     val canReorder get() = info.let { it != null && it.clips.size > 1 }
 
     fun canSplit(clip: Clip) = frame > clip.start && frame < clip.end

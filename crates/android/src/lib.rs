@@ -9,6 +9,8 @@ mod session;
 mod sound;
 
 pub use create::{Source, create_project, ticks_per_second};
-pub use planes::{Chroma, Luma, pack_nv12, rgba_as_nv12};
-pub use session::{Moment, ProjectInfo, Session, ShownClip, Wanted, save};
+pub use planes::{Chroma, Luma, pack_nv12, rgba_as_nv12, unpack_plane};
+pub use session::{
+    Moment, ProjectInfo, Session, ShownClip, ShownPart, ShownPlatform, Wanted, save,
+};
 pub use sound::{Block, BlockDecoder, BlockSound};

@@ -31,6 +31,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -107,13 +108,22 @@ fun ToolButton(icon: ImageVector, text: String, onClick: () -> Unit, modifier: M
 }
 
 @Composable
-fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, isEnabled: Boolean = true) =
+    WideButton(text, onClick, modifier, isEnabled, Color.White, Color.Black)
+
+/** The second choice beside a `PrimaryButton`. */
+@Composable
+fun PlainButton(text: String, onClick: () -> Unit, color: Color = Color.Transparent) =
+    WideButton(text, onClick, Modifier, isEnabled = true, color, Palette.text)
+
+@Composable
+private fun WideButton(text: String, onClick: () -> Unit, modifier: Modifier, isEnabled: Boolean, color: Color, textColor: Color) {
     Box(
-        modifier.fillMaxWidth().heightIn(min = 52.dp).clip(CONTROL_SHAPE).background(Color.White)
-            .clickable(role = Role.Button, onClick = onClick),
+        modifier.fillMaxWidth().alpha(if (isEnabled) 1f else DISABLED_ALPHA).heightIn(min = 52.dp).clip(CONTROL_SHAPE)
+            .background(color).clickable(isEnabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = Type.button, color = Color.Black)
+        Text(text, style = Type.button, color = textColor)
     }
 }
 
@@ -122,6 +132,8 @@ fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifi
 fun Sheet(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     ModalBottomSheet(
         onClose,
+        // Half of a sheet can hide its buttons.
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = SHEET_SHAPE,
         containerColor = Palette.sheet,
         contentColor = Palette.text,

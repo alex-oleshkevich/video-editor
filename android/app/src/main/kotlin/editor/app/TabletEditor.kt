@@ -59,6 +59,7 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
                 overflow = TextOverflow.Ellipsis,
             )
             UndoRedo(player)
+            ExportButton(parts, Modifier.padding(start = GUTTER))
         }
         Row(Modifier.weight(1f)) {
             if (!isStanding) {

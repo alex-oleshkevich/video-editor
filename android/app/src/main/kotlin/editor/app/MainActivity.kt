@@ -1,5 +1,7 @@
 package editor.app
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -29,15 +31,40 @@ class MainActivity : ComponentActivity() {
         setContent {
             EditorTheme { App(model) }
         }
+        if (savedInstanceState == null) showExport(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        showExport(intent)
+    }
+
+    private fun showExport(intent: Intent) {
+        intent.getStringExtra(PROJECT_ID)?.let(model::showExport)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Exports.isOnScreen = true
     }
 
     override fun onStop() {
         super.onStop()
+        Exports.isOnScreen = false
         if (isChangingConfigurations) return
         (model.screen as? Screen.Editor)?.player?.run {
             pause()
             save()
         }
+    }
+
+    companion object {
+        private const val PROJECT_ID = "project_id"
+
+        /** Shows the export of a project in the screen that is open already. */
+        fun intent(context: Context, projectId: String?): Intent = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(PROJECT_ID, projectId)
     }
 }
 
@@ -69,12 +96,19 @@ private fun App(model: AppModel) {
                     onProblemSeen = model::forgetProblem,
                 )
             }
-            is Screen.Editor -> EditorScreen(
-                screen.player,
-                model.addedPercent,
-                onBack = model::back,
-                onAddMedia = { addPicker.launch(request) },
-            )
+            is Screen.Editor -> {
+                EditorScreen(
+                    screen.player,
+                    model.addedPercent,
+                    Exports.of(screen.projectId),
+                    onBack = model::back,
+                    onAddMedia = { addPicker.launch(request) },
+                    onExport = {
+                        model.exportPage = if (Exports.of(screen.projectId) == null) ExportPage.Choice else ExportPage.Progress
+                    },
+                )
+                ExportPages(model, screen)
+            }
         }
     }
 }

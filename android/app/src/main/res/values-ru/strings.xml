@@ -58,4 +58,58 @@
     <string name="muted">Без звука</string>
     <string name="seconds">%s с</string>
     <string name="percent">%d %%</string>
+    <string name="export">Экспорт</string>
+    <string name="export_none">Выберите площадку</string>
+    <plurals name="export_videos">
+        <item quantity="one">Экспортировать %d видео</item>
+        <item quantity="few">Экспортировать %d видео</item>
+        <item quantity="many">Экспортировать %d видео</item>
+        <item quantity="other">Экспортировать %d видео</item>
+    </plurals>
+    <plurals name="not_longer">
+        <item quantity="one">Не длиннее %d минуты</item>
+        <item quantity="few">Не длиннее %d минут</item>
+        <item quantity="many">Не длиннее %d минут</item>
+        <item quantity="other">Не длиннее %d минуты</item>
+    </plurals>
+    <plurals name="parts">
+        <item quantity="one">%d часть</item>
+        <item quantity="few">%d части</item>
+        <item quantity="many">%d частей</item>
+        <item quantity="other">%d части</item>
+    </plurals>
+    <string name="about">%1$s, около %2$s</string>
+    <string name="megabytes">%d\u00A0МБ</string>
+    <plurals name="seconds_left">
+        <item quantity="one">осталась %d секунда</item>
+        <item quantity="few">осталось %d секунды</item>
+        <item quantity="many">осталось %d секунд</item>
+        <item quantity="other">осталось %d секунды</item>
+    </plurals>
+    <plurals name="minutes_left">
+        <item quantity="one">осталась %d минута</item>
+        <item quantity="few">осталось %d минуты</item>
+        <item quantity="many">осталось %d минут</item>
+        <item quantity="other">осталось %d минуты</item>
+    </plurals>
+    <string name="export_hint">Можно монтировать дальше: в файлы попадёт то, что было при запуске</string>
+    <string name="export_running">Экспорт идёт</string>
+    <string name="export_not_started">Экспорт не начался. Попробуйте ещё раз.</string>
+    <string name="in_queue">Ждёт очереди</string>
+    <string name="cancel_all">Отменить всё</string>
+    <string name="video_ready">Видео готово</string>
+    <string name="in_gallery">Сохранено в галерею</string>
+    <string name="share">Поделиться</string>
+    <string name="share_file">Поделиться: %s</string>
+    <string name="back_to_editor">Вернуться к монтажу</string>
+    <string name="try_again">Попробовать ещё раз</string>
+    <string name="export_failed">Экспорт не закончен</string>
+    <string name="export_failed_short">Ошибка</string>
+    <string name="export_stopped">Телефон остановил запись на %s. Монтаж цел, недописанный файл мы удалили</string>
+    <string name="export_no_frame">Момент на %s не читается: файл видео пропал или телефон его не открывает. Монтаж цел, недописанный файл мы удалили</string>
+    <string name="export_no_space">На %s на телефоне закончилось место. Монтаж цел, недописанный файл мы удалили</string>
+    <string name="no_space">Не хватает места</string>
+    <string name="space_needed">Для экспорта нужно %1$s, а на телефоне свободно %2$s</string>
+    <string name="free_space">Освободить память</string>
+    <string name="free_space_hint">Откроются настройки телефона</string>
 </resources>

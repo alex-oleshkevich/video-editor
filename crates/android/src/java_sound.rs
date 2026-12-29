@@ -6,7 +6,7 @@ use editor_sound::{AudioMixer, waveform};
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
 use jni::refs::Global;
-use jni::sys::{jint, jlong};
+use jni::sys::jlong;
 use jni::{Env, EnvUnowned, JavaVM, bind_java_type};
 
 use crate::java::{Failure, session};
