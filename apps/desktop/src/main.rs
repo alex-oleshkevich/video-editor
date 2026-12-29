@@ -7,6 +7,7 @@ mod assistant;
 mod color_match;
 mod creation;
 mod cut;
+mod cutout_model;
 mod echo;
 mod editor;
 mod files;

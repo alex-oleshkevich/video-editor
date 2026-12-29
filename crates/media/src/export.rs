@@ -13,6 +13,7 @@ use ffmpeg_next as ffmpeg;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+use crate::CutOutNotReady;
 use crate::audio::SAMPLE_RATE;
 use crate::part_file::PartFile;
 use crate::picture::to_ffmpeg;
@@ -246,6 +247,7 @@ impl std::error::Error for NoEncoder {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExportFailure {
     NoEncoder,
+    CutOutNotReady,
     /// The disk or the folder refused the file.
     Io(io::ErrorKind),
     /// The innermost cause in the words of the system or of FFmpeg. It holds no path.
@@ -256,6 +258,9 @@ impl ExportFailure {
     pub fn of(error: &anyhow::Error) -> Self {
         if error.is::<NoEncoder>() {
             return Self::NoEncoder;
+        }
+        if error.is::<CutOutNotReady>() {
+            return Self::CutOutNotReady;
         }
 
         let kind = error.chain().find_map(|cause| {

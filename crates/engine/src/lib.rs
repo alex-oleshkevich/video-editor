@@ -1,4 +1,5 @@
 mod audio;
+mod cutout;
 mod export;
 mod frames;
 mod player;
@@ -7,6 +8,7 @@ mod sample;
 mod speech;
 
 pub use audio::FileSound;
+pub use cutout::cut_out_ranges;
 pub use editor_media::ExportFailure;
 pub use editor_render::{
     Bounds, FONT_FILES, Letter, TitleRuler, caption_layer, clip_corners, clip_covers,

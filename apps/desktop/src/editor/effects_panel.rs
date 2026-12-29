@@ -12,6 +12,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
+use super::cutout_panel::CutOutPanel;
 use super::panel::{labelled_slider, panel_shell, sample_tile, slide};
 use crate::files::render_image;
 use crate::language::{Label, tr};
@@ -69,6 +70,9 @@ pub struct EffectsPanel {
     samples: Vec<Option<Arc<RenderImage>>>,
     subject: Option<ClipPicture>,
     is_style: bool,
+    is_background: bool,
+    /// Kept while another tab or panel is open: its job runs on.
+    cut_out: Entity<CutOutPanel>,
     chosen_style: Option<(VideoId, Option<VideoStyle>, VideoStyle)>,
     style_subject: Option<(Arc<Project>, VideoId, i64)>,
     style_samples: [Option<Arc<RenderImage>>; STYLES.len()],
@@ -77,10 +81,14 @@ pub struct EffectsPanel {
 }
 
 impl EffectsPanel {
-    pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let playback = session.read(cx).playback.clone();
 
+        let cut_out = cx.new(|cx| CutOutPanel::new(session.clone(), window, cx));
+
         Self {
+            is_background: false,
+            cut_out,
             scroll: gpui::ScrollHandle::new(),
             _changed: [
                 cx.observe(&session, |_, _, cx| cx.notify()),
@@ -511,12 +519,21 @@ impl Render for EffectsPanel {
         let has_layer = self.session.read(cx).selected_effect().is_some();
         let tabs = Segmented::new(
             "effects-tab",
-            [tr("Style", "Стиль"), tr("Effects", "Эффекты")],
-            usize::from(!self.is_style || has_layer),
+            [
+                tr("Style", "Стиль"),
+                tr("Effects", "Эффекты"),
+                tr("Background", "Фон"),
+            ],
+            if self.is_background && !has_layer {
+                2
+            } else {
+                usize::from(!self.is_style || has_layer)
+            },
             move |index, _, cx| {
                 let _ = panel.update(cx, |panel, cx| {
                     panel.is_style = index == 0;
-                    if panel.is_style && panel.session.read(cx).selected_effect().is_some() {
+                    panel.is_background = index == 2;
+                    if index != 1 && panel.session.read(cx).selected_effect().is_some() {
                         panel
                             .session
                             .update(cx, |session, cx| session.select(None, cx));
@@ -526,6 +543,19 @@ impl Render for EffectsPanel {
             },
         );
 
+        if self.is_background && !has_layer {
+            return panel_shell(
+                tr("Effects", "Эффекты"),
+                &self.session,
+                &self.scroll,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(tabs)
+                    .child(self.cut_out.clone()),
+            );
+        }
         if self.is_style && !has_layer {
             self.make_style_samples(cx);
             return panel_shell(

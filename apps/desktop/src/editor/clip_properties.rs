@@ -1090,7 +1090,7 @@ impl ClipProperties {
         });
 
         let background = match subject {
-            Subject::Clip(clip) if has_gaps || clip.green_screen.is_some() => {
+            Subject::Clip(clip) if has_gaps || clip.green_screen.is_some() || clip.is_cut_out => {
                 Some(self.background(clip, cx))
             }
             _ => None,

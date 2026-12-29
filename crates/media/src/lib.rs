@@ -25,7 +25,9 @@ pub use analysis::{
     measure_picture, pauses, quiet_level, repeats, speech_runs_here,
 };
 pub use audio::{PEAKS_PER_SECOND, SAMPLE_RATE, levels, waveform};
-pub use cutout::{CutOutProgress, MASK_SIDE, MaskCache, Matting, UsedRange, make_masks};
+pub use cutout::{
+    CutOutNotReady, CutOutProgress, MASK_SIDE, MaskCache, Matting, UsedRange, make_masks,
+};
 pub use decoder::Decoder;
 pub use export::{
     AudioCodec, Content, ExportFailure, ExportSettings, Exporter, VideoCodec, available_codecs,

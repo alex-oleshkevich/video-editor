@@ -7,6 +7,7 @@ mod compare;
 mod create_tab;
 mod created;
 mod crop;
+mod cutout_panel;
 mod dragged;
 mod effects_panel;
 mod export_choice;
@@ -342,7 +343,7 @@ impl EditorView {
                 .new(|cx| CaptionsPanel::new(session.clone(), speech_tab, window, cx)),
             sound_panel: cx.new(|cx| SoundPanel::new(session.clone(), editor.clone(), cx)),
             color_panel: cx.new(|cx| ColorPanel::new(session.clone(), window, cx)),
-            effects_panel: cx.new(|cx| EffectsPanel::new(session.clone(), cx)),
+            effects_panel: cx.new(|cx| EffectsPanel::new(session.clone(), window, cx)),
             transitions_panel: cx.new(|cx| TransitionsPanel::new(session.clone(), cx)),
             overlay: None,
             recent_commands: Vec::new(),

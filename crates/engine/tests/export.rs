@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -11,11 +12,11 @@ use editor_core::{
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportStatus, FrameMaker, PreviewFrame, clean_video_pictures,
-    free_path, video_parts, video_pictures,
+    cut_out_ranges, free_path, video_parts, video_pictures,
 };
 use editor_media::{
     Analysis, AudioCodec, AudioMixer, Content, Decoder, ExportSettings, MASK_SIDE, MaskCache,
-    SAMPLE_RATE, Transcript, VideoCodec, Word, can_encode_video, probe,
+    Matting, SAMPLE_RATE, Transcript, VideoCodec, Word, can_encode_video, make_masks, probe,
 };
 use editor_render::{Output, RenderedFrame};
 
@@ -426,8 +427,19 @@ fn a_hidden_main_track_leaves_the_frame_black() {
     );
 }
 
+/// Keeps the left half of every picture.
+struct LeftHalf;
+
+impl Matting for LeftHalf {
+    fn mask(&mut self, _rgb: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok((0..MASK_SIDE * MASK_SIDE)
+            .map(|at| u8::from(at % MASK_SIDE < MASK_SIDE / 2) * u8::MAX)
+            .collect())
+    }
+}
+
 // GIVEN a cut-out clip of one second
-// WHEN it is exported without its masks, and again with masks that keep the left half
+// WHEN it is exported without its masks, and again once a model that keeps the left half made them
 // THEN the first export fails, and the second shows the left half as the preview does
 #[test]
 fn a_cut_out_clip_is_never_exported_without_its_masks() {
@@ -435,7 +447,6 @@ fn a_cut_out_clip_is_never_exported_without_its_masks() {
     let mut cut = Project::clone(&project(&dir.0));
     cut.videos[0].clips[0].is_cut_out = true;
     cut.videos[0].clips[0].duration = 30;
-    let media_id = cut.media[0].media_id;
     let video_id = cut.videos[0].video_id;
     let cut = Arc::new(cut);
     let path = dir.0.join("cut.mp4");
@@ -452,21 +463,17 @@ fn a_cut_out_clip_is_never_exported_without_its_masks() {
     while matches!(job.status(), ExportStatus::Running { .. }) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(matches!(job.status(), ExportStatus::Failed(_)));
+    assert!(matches!(
+        job.status(),
+        ExportStatus::Failed(ExportFailure::CutOutNotReady)
+    ));
     assert!(!path.exists());
 
-    let masks = MaskCache::of_project(&dir.0);
-    let left_half: Vec<u8> = (0..MASK_SIDE * MASK_SIDE)
-        .map(|at| u8::from(at % MASK_SIDE < MASK_SIDE / 2) * u8::MAX)
-        .collect();
-    let mut source = Decoder::open(&dir.0.join("clip.mp4")).expect("source");
-    for frame in 0..30 {
-        let ticks = source
-            .frame_at(decoder_ticks(&dir.0.join("clip.mp4"), frame))
-            .expect("frame")
-            .ticks;
-        masks.save(media_id, ticks, &left_half).expect("mask");
-    }
+    let ranges = cut_out_ranges(&dir.0, &cut, video_id);
+    let cache = MaskCache::of_project(&dir.0);
+    let is_cancelled = AtomicBool::new(false);
+    let made = make_masks(&cache, &ranges, &mut LeftHalf, &is_cancelled, &mut |_| {});
+    assert!(made.expect("masks"));
 
     let shown = video_pictures(dir.0.clone(), cut.clone(), video_id, &[15], 540, 960)
         .expect("preview")

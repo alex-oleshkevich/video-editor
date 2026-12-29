@@ -9,7 +9,7 @@ use editor_core::{
     Clip, ClipBackground, ClipId, ColorAdjustment, Effect, Filter, Mask, Media, MediaId, Overlay,
     OverlayId, PlacedClip, Project, TransitionKind, Video, VideoFrame, VideoId, media_path,
 };
-use editor_media::{Decoder, MaskCache};
+use editor_media::{CutOutNotReady, Decoder, MaskCache};
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, FrameScene, Incoming, MAX_SHOWN_OVERLAYS, Output,
     OverlayFrame, Picture, RenderedFrame, SceneFrames, ScreenColor, clip_ticks, frame_scene,
@@ -158,10 +158,7 @@ impl FrameMaker {
             return Ok(None);
         }
         let mask = self.masks.load(media_id, ticks);
-        ensure!(
-            mask.is_some() || !self.requires_masks,
-            "the cut-out is not ready"
-        );
+        ensure!(mask.is_some() || !self.requires_masks, CutOutNotReady);
 
         Ok(mask.map(Arc::new))
     }

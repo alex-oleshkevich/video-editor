@@ -34,6 +34,7 @@ use super::export_fields::{
 use super::{
     CloseTop, DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, move_dialog_focus,
 };
+use crate::cutout_model;
 use crate::files::{self, render_image};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
@@ -2285,6 +2286,20 @@ fn cause_text(cause: Option<&ExportFailure>, settings: &ExportSettings) -> Share
             "{}. {}",
             cannot_write(settings),
             tr("Choose another format.", "Выберите другой формат.")
+        )
+        .into(),
+        Some(ExportFailure::CutOutNotReady) if cutout_model::model().is_none() => tr(
+            "This build cannot cut a person out. Open Effects, Background, return the \
+             background, then export again.",
+            "Эта сборка не умеет вырезать человека. Откройте «Эффекты», «Фон», верните фон и \
+             повторите экспорт.",
+        )
+        .into(),
+        Some(ExportFailure::CutOutNotReady) => tr(
+            "A person is not cut out yet. Open Effects, Background, wait for it to finish, \
+             then export again.",
+            "Человек ещё не вырезан. Откройте «Эффекты», «Фон», дождитесь конца и повторите \
+             экспорт.",
         )
         .into(),
         Some(ExportFailure::Io(

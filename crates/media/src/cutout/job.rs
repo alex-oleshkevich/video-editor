@@ -98,13 +98,21 @@ fn take_turn(
     progress: &mut dyn FnMut(CutOutProgress),
 ) -> Result<bool> {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let started = Instant::now();
+    // Pictures from the cache and the loading of the model say nothing about the speed.
+    let mut measured = None;
     cache.trim(MAX_CACHE_BYTES);
 
     for (at, range) in ranges.iter().enumerate() {
-        let mut report = |share_of_range: f32| {
+        let mut report = |share_of_range: f32, has_modelled: bool| {
             let share = (at as f32 + share_of_range) / ranges.len() as f32;
-            let left = (share > 0.0).then(|| started.elapsed().mul_f32((1.0 - share) / share));
+            if has_modelled {
+                measured.get_or_insert_with(|| (Instant::now(), share));
+            }
+            let left = measured
+                .filter(|&(_, from)| share > from)
+                .map(|(since, from): (Instant, f32)| {
+                    since.elapsed().mul_f32((1.0 - share) / (share - from))
+                });
             progress(CutOutProgress { share, left });
         };
         let (sender, stretches) = mpsc::sync_channel(FILL_QUEUE);
@@ -118,6 +126,7 @@ fn take_turn(
                 last: None,
                 waiting: Vec::new(),
                 filler: sender,
+                has_modelled: false,
             };
             let walked = run.walk(range, cancel, &mut report);
             // Closes the channel, so the filler ends once it has emptied it.
@@ -131,7 +140,7 @@ fn take_turn(
         if !is_walked || cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        report(1.0);
+        report(1.0, false);
     }
 
     Ok(true)
@@ -145,6 +154,7 @@ struct Run<'a> {
     filler: SyncSender<Stretch>,
     /// Pictures after the last key, waiting for the next one.
     waiting: Vec<Small>,
+    has_modelled: bool,
 }
 
 impl Run<'_> {
@@ -152,7 +162,7 @@ impl Run<'_> {
         &mut self,
         range: &UsedRange,
         cancel: &AtomicBool,
-        report: &mut dyn FnMut(f32),
+        report: &mut dyn FnMut(f32, bool),
     ) -> Result<bool> {
         let mut decoder = Decoder::open(&range.path)?;
         let step = range
@@ -178,7 +188,7 @@ impl Run<'_> {
                     self.waiting.push(small);
                 }
                 count += 1;
-                report((position - range.from) as f32 / length);
+                report((position - range.from) as f32 / length, self.has_modelled);
             }
             if position >= range.to {
                 break;
@@ -199,6 +209,7 @@ impl Run<'_> {
             Some(mask) => mask.values,
             None => {
                 let mask = self.model.mask(&picture.rgb)?;
+                self.has_modelled = true;
                 ensure!(
                     mask.len() == PIXELS,
                     "the model gave a mask of another size"
