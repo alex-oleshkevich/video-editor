@@ -93,7 +93,11 @@ pub enum LedgerError {
         offer: Box<AllowanceOffer>,
     },
     #[error("the provider charged more than the estimate")]
-    CostIncreased { call_id: String, cost: i64 },
+    CostIncreased {
+        call_id: String,
+        cost: i64,
+        estimate: i64,
+    },
     #[error("the model has no price for this request")]
     NoPrice,
     #[error("the person must confirm {estimate_micro_dollars} micro-dollars")]
@@ -1580,17 +1584,21 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 fn check_cost_hold(connection: &Connection) -> Result<(), LedgerError> {
     let increased = connection
         .query_row(
-            "SELECT call_id, cost FROM calls
+            "SELECT call_id, cost, estimate FROM calls
             WHERE (cost + ?1 - 1) / ?1 > (estimate + ?1 - 1) / ?1
             AND cost > COALESCE(accepted_cost, 0)
             ORDER BY at, call_id LIMIT 1",
             // Both are shown rounded up to cents: equal there, there is nothing to ask.
             [MICRO_DOLLARS_PER_CENT],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((call_id, cost)) = increased {
-        return Err(LedgerError::CostIncreased { call_id, cost });
+    if let Some((call_id, cost, estimate)) = increased {
+        return Err(LedgerError::CostIncreased {
+            call_id,
+            cost,
+            estimate,
+        });
     }
     Ok(())
 }

@@ -1,5 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -89,12 +91,15 @@ A vague request (livelier, like TikTok, expensive, set to music) asks for a fini
 one fix. Look at every clip with view_frames and read the notes of get_project, then treat the \
 whole timeline: remove black, dark, shaky and repeated shots; move the strongest image or line \
 to the start; tighten every shot; make the sound audible, speech above music; match exposure and \
-color; end on a payoff. Guides, not laws: a 1-2 s hook, shots without speech of 1-3 s in uneven \
-lengths, the longest on the best one; 10-30 s in all if the material allows. What the person \
+color; end on a payoff. Ducked music is already a quarter as loud under speech: leave its \
+volume_percent at 60, never under 40. Guides, not laws: a 1-2 s hook, shots without speech of \
+1-3 s in uneven lengths, the longest on the best one; 10-30 s in all if the material allows. What the person \
 asked for wins.\n\
 Speech, also in a cleanup: start on the first whole sentence, cut fillers, repeats, pauses and \
 idle sentences so that cuts fall between sentences, hide jump cuts by alternating scale, and \
 caption it.\n\
+A call to action names the action and the place, using what the person said about their \
+account; if nothing is known, \"write to us in direct\" in the video's language.\n\
 Keep what the person made by hand and what is locked. Do not shrink the work to avoid approval: \
 propose_plan the whole pass, then finish all of it. Send independent edits together. Use \
 existing media and the library, within paid limits. Ask only if the answer changes the result. A \
@@ -947,6 +952,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
 #[derive(Clone)]
 struct EditorTools {
     events: Sender<AgentEvent>,
+    is_open: Arc<AtomicBool>,
 }
 
 impl EditorTools {
@@ -997,6 +1003,12 @@ impl ServerHandler for EditorTools {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if !self.is_open.load(Ordering::Acquire) {
+            return Ok(
+                refused("the editor tools answer only during a turn the person allowed").into(),
+            );
+        }
+
         let arguments = request.arguments.unwrap_or_default();
         let result = match action(&request.name, arguments) {
             Ok(Some(action)) => self.ask_app(action).await,
@@ -1012,6 +1024,8 @@ impl ServerHandler for EditorTools {
 pub(crate) struct ToolServer {
     pub address: String,
     pub token: String,
+    /// Tool calls are refused unless an [`OpenTools`] lives.
+    pub is_open: Arc<AtomicBool>,
 }
 
 impl ToolServer {
@@ -1021,7 +1035,11 @@ impl ToolServer {
         // `Ulid::generate` draws from `rand::rng`, a CSPRNG: two give 160 random bits.
         let token = format!("{}{}", Ulid::generate(), Ulid::generate());
 
-        let tools = EditorTools { events };
+        let is_open = Arc::new(AtomicBool::new(false));
+        let tools = EditorTools {
+            events,
+            is_open: Arc::clone(&is_open),
+        };
         let expected = format!("{token}\n");
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -1029,7 +1047,27 @@ impl ToolServer {
             }
         });
 
-        Ok(Self { address, token })
+        Ok(Self {
+            address,
+            token,
+            is_open,
+        })
+    }
+}
+
+/// Lets the editor tools answer for one turn of the agent, however that turn ends.
+pub(crate) struct OpenTools<'a>(&'a AtomicBool);
+
+impl<'a> OpenTools<'a> {
+    pub(crate) fn new(is_open: &'a AtomicBool) -> Self {
+        is_open.store(true, Ordering::Release);
+        Self(is_open)
+    }
+}
+
+impl Drop for OpenTools<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

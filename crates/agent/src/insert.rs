@@ -92,7 +92,10 @@ pub struct AddSound {
     pub media_id: Option<MediaId>,
     #[schemars(description = "Starts at, ms from the start of the video")]
     pub from_ms: i64,
-    #[schemars(range(min = 0, max = 200))]
+    #[schemars(
+        range(min = 0, max = 200),
+        description = "Music is ducked under speech by itself: leave out for 60, never under 40"
+    )]
     pub volume_percent: Option<u32>,
 }
 

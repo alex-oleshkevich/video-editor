@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
 use crate::ledger::{Confirmation, Ledger, LedgerError};
-use crate::models::{Catalog, Model, Work, dollars};
+use crate::models::{Catalog, Model, Work, dollars, reads_higher};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
@@ -395,7 +395,7 @@ impl Session {
             .unwrap_or(Err(ApiError::Network));
         if !task.submission.is_stopped()
             && let Ok(micro_dollars) = self.settings.ledger.cost_of(&call_id)
-            && micro_dollars > estimate
+            && reads_higher(micro_dollars, estimate)
         {
             let _ = self
                 .events

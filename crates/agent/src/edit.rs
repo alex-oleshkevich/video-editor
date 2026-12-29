@@ -542,7 +542,9 @@ pub struct SetAudio {
     pub fade_in_ms: Option<i64>,
     #[schemars(description = "The sound dies away over this long, ms; 0 is at once")]
     pub fade_out_ms: Option<i64>,
-    #[schemars(description = "Music only: quieter while somebody speaks")]
+    #[schemars(
+        description = "Music only: a quarter as loud while somebody speaks, so keep its volume at 40 or more"
+    )]
     pub is_ducked: Option<bool>,
     #[schemars(
         description = "Music only: somebody speaks in it, so ducked music gets quieter under it"

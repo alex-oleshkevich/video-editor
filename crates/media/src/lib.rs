@@ -31,7 +31,7 @@ pub use export::{
     AudioCodec, Content, ExportFailure, ExportSettings, Exporter, VideoCodec, available_codecs,
     can_encode_audio, can_encode_video, forget_failed_trials, save_still, tried_video,
 };
-pub use loudness::{Evened, Leveler, even_loudness, loudness, meme_volume};
+pub use loudness::{Balance, Evened, Leveler, balance, even_loudness, loudness, meme_volume};
 pub use mixer::AudioMixer;
 pub use part_file::PartFile;
 pub use picture::{Thumbnail, thumbnails};

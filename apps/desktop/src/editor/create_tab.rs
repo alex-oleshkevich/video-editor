@@ -972,14 +972,18 @@ impl CreateTab {
                 is_kept,
             } => {
                 let is_kept = *is_kept;
-                let quote = match &self.jobs.read(cx).access {
+                let model = match &self.jobs.read(cx).access {
                     Access::Ready(catalog) if !is_kept => {
                         let chosen = &cx.global::<Settings>().models;
                         model_for(catalog, chosen, &job.order, job.thoroughness)
-                            .and_then(|model| job.order.quote(model))
                     }
                     _ => None,
                 };
+                // Money that may be gone is said first, whatever the model can start from.
+                let misfit = model.filter(|model| {
+                    !matches!(problem, Problem::Lost) && !job.order.fits_frames(model)
+                });
+                let quote = model.and_then(|model| job.order.quote(model));
                 let other = quote
                     .as_ref()
                     .and_then(|quote| job.other_model(quote))
@@ -1017,7 +1021,7 @@ impl CreateTab {
                 } else {
                     remove()
                 }];
-                if !matches!(problem, Problem::Lost) {
+                if !matches!(problem, Problem::Lost) && misfit.is_none() {
                     actions.insert(
                         0,
                         act_button(("job-retry", job_id as usize), again).on_click(cx.listener(
@@ -1030,24 +1034,26 @@ impl CreateTab {
                         )),
                     );
                 }
-                if matches!(
-                    problem,
-                    Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
-                ) {
+                if misfit.is_some()
+                    || matches!(
+                        problem,
+                        Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
+                    )
+                {
                     actions.push(self.settings_button(("job-settings", job_id as usize), cx));
                 }
-                (
-                    "warning",
-                    match other {
-                        Some(model) => format!(
-                            "{}{cost}{kept}\n{} {model}",
-                            problem_text(*problem),
-                            tr("Another model now:", "Теперь другая модель:")
-                        ),
-                        None => format!("{}{cost}{kept}", problem_text(*problem)),
-                    },
-                    actions,
-                )
+                let text = match (misfit, other) {
+                    (Some(model), _) => {
+                        format!("{}{cost}", frames_needed(&job.order, &model.name))
+                    }
+                    (None, Some(model)) => format!(
+                        "{}{cost}{kept}\n{} {model}",
+                        problem_text(*problem),
+                        tr("Another model now:", "Теперь другая модель:")
+                    ),
+                    (None, None) => format!("{}{cost}{kept}", problem_text(*problem)),
+                };
+                ("warning", text, actions)
             }
             State::Ask { .. }
             | State::OverLimit { .. }
@@ -1524,6 +1530,28 @@ fn problem_text(problem: Problem) -> &'static str {
         Problem::Lost => tr(
             "The result cannot be fetched and may have been charged. Check OpenRouter before creating it again",
             "Результат недоступен. Деньги могли списаться. Проверьте расходы в OpenRouter перед новым запросом",
+        ),
+    }
+}
+
+/// Why a failed job cannot be bought again from the model that would take it now.
+fn frames_needed(order: &Order, model_name: &str) -> String {
+    let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+    match (has_no_frame, Language::current()) {
+        (true, Language::English) => format!(
+            "{model_name} needs a first frame, and this request has none. Choose another video \
+             model in Settings"
+        ),
+        (true, Language::Russian) => format!(
+            "Модели {model_name} нужен первый кадр, а в этом запросе его нет. Выберите другую \
+             модель видео в настройках"
+        ),
+        (false, Language::English) => format!(
+            "{model_name} does not take these frames. Choose another video model in Settings"
+        ),
+        (false, Language::Russian) => format!(
+            "Модель {model_name} не принимает такие кадры. Выберите другую модель видео в \
+             настройках"
         ),
     }
 }

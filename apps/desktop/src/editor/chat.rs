@@ -21,8 +21,8 @@ use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Sizable, Size};
 
 use super::created::{
-    act_button, aside_note, cost_increased, question, show_clip, show_version, use_variant,
-    variant_picture,
+    act_button, aside_note, cost_increased, earlier_charge, question, show_clip, show_version,
+    use_variant, variant_picture,
 };
 use super::history_text::EditKind;
 use crate::app::Workspace;
@@ -747,8 +747,15 @@ impl ChatView {
                 .gap_x(px(8.0))
                 .text_size(px(13.0))
                 .text_color(theme::muted())
-                .child(icon(mark, px(16.0), theme::muted()))
-                .child(text)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .max_w_full()
+                        .child(icon(mark, px(16.0), theme::muted()))
+                        .child(div().min_w_0().child(text)),
+                )
                 .children(undo),
         )
     }
@@ -1073,7 +1080,15 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
-        Problem::CostIncreased { cost, .. } => return cost_increased(*cost),
+        Problem::CostIncreased { cost, estimate, .. } => {
+            let buttons = tr(
+                "Continue accepts that charge and goes on. Finish without this buys nothing, \
+                 and the next paid request asks again",
+                "«Продолжить» принимает то списание и идёт дальше. «Закончить без этого» ничего \
+                 не покупает, а следующий платный запрос спросит снова",
+            );
+            return format!("{} {buttons}.", earlier_charge(*cost, *estimate));
+        }
         Problem::OverLimit {
             scope,
             left_micro_dollars,
@@ -1342,8 +1357,8 @@ fn problem(exchange: &Exchange) -> Option<Div> {
         TurnState::Running | TurnState::Cancelling | TurnState::Done => return None,
         TurnState::Cancelled => tr("Stopped", "Остановлено"),
         TurnState::Failed => tr(
-            "The assistant could not finish",
-            "Помощник не смог закончить",
+            "The assistant could not finish. Send the request again",
+            "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
         TurnState::Stopped(AgentFailure::Crashed) => {
             tr("The assistant stopped", "Помощник остановился")

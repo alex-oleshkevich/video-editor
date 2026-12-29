@@ -1009,6 +1009,13 @@ impl Project {
         project
     }
 
+    /// The video to open: this one, or the first when the project no longer has it.
+    pub fn video_or_first(&self, video_id: Option<VideoId>) -> &Video {
+        video_id
+            .and_then(|video_id| self.video(video_id))
+            .unwrap_or(&self.videos[0])
+    }
+
     pub fn video(&self, video_id: VideoId) -> Option<&Video> {
         self.videos.iter().find(|video| video.video_id == video_id)
     }
