@@ -38,7 +38,7 @@ use crate::editor::is_cropping;
 use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer};
-use crate::session::{CaptionSelection, ExportState, Panel, Session, write_canvas};
+use crate::session::{CaptionSelection, ExportState, LibrarySave, Panel, Session, write_canvas};
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
 pub use shots::ShotCard;
@@ -1932,6 +1932,80 @@ impl Assistant {
                     count => format!("Stopped exports: {count}"),
                 };
                 self.answer(StepKind::Project, text, Vec::new(), reply, cx);
+            }
+            ToolAction::CancelCreation { job_id } => {
+                let folder = session.read(cx).folder().to_owned();
+                let jobs = creation::jobs(cx);
+                let cancelled = jobs.update(cx, |jobs, cx| jobs.cancel(job_id, &folder, cx));
+                let (is_sent, saved) = match cancelled {
+                    Ok(cancelled) => cancelled,
+                    Err(why) => {
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    }
+                };
+                let text = if is_sent {
+                    "The request was sent already and may be charged. The result will be in the \
+                     media, not in the video"
+                } else {
+                    "Stopped before it was sent: nothing was bought"
+                };
+                cx.spawn(async move |assistant, cx| {
+                    if let Some(saved) = saved
+                        && saved.await.is_err()
+                    {
+                        let why = "The job was stopped, but this could not be saved: after a \
+                                   restart its result may still go into the video";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    }
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        assistant.answer(StepKind::Create, text.into(), Vec::new(), reply, cx);
+                    });
+                })
+                .detach();
+            }
+            ToolAction::SaveToLibrary { media_id } => {
+                let found = project
+                    .media(media_id)
+                    .filter(|media| !media.is_sticker_canvas())
+                    .context("the project has no such file")
+                    .and_then(|media| {
+                        let path = session.read(cx).media_file(media);
+                        Ok((media, path.context("the file is outside the project")?))
+                    });
+                let (media, path) = match found {
+                    Ok(found) => found,
+                    Err(error) => {
+                        let _ = reply.send(ToolReply::Refused(format!("{error:#}")));
+                        return;
+                    }
+                };
+                let saving =
+                    session.update(cx, |session, cx| session.save_to_library(media, path, cx));
+                let Some(saving) = saving else {
+                    if session.read(cx).library_saves.get(&media_id) == Some(&LibrarySave::Saved) {
+                        let text = "It is in the library already".into();
+                        self.answer(StepKind::Media, text, Vec::new(), reply, cx);
+                    } else {
+                        let why = "It is being saved to the library now";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                    }
+                    return;
+                };
+                cx.spawn(async move |assistant, cx| {
+                    if !saving.await {
+                        let why = "Could not save to the library: the file may be missing or the \
+                                   disk full";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    }
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        let text = "Saved to the library".into();
+                        assistant.answer(StepKind::Media, text, Vec::new(), reply, cx);
+                    });
+                })
+                .detach();
             }
             ToolAction::SuggestShots { shots } => {
                 self.suggest_shots(project, video_id, shots, reply, cx);

@@ -303,6 +303,20 @@ struct AddVideo {
     name: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CancelCreation {
+    #[schemars(description = "Number of the job, as get_project lists it")]
+    job_id: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SaveToLibrary {
+    #[schemars(with = "String")]
+    media_id: MediaId,
+}
+
 fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
     let schema = schema_for!(T).as_object().cloned().unwrap_or_default();
     Tool::new(name, description, schema)
@@ -630,6 +644,16 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<NoArguments>(
             "cancel_export",
             "Stops the queued and running exports of the current video.",
+        ),
+        tool::<CancelCreation>(
+            "cancel_creation",
+            "Stops one paid creation job, as Stop does: one not sent yet is not bought; one \
+             already sent may be charged and its result only joins the media. Giving up a paid \
+             result stays with the person.",
+        ),
+        tool::<SaveToLibrary>(
+            "save_to_library",
+            "Saves a file of the project to the person's media library.",
         ),
         tool::<Suggest>(
             "suggest",
@@ -1037,6 +1061,14 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
                     subtitles,
                 },
             }))
+        }
+        "cancel_creation" => {
+            let CancelCreation { job_id } = parsed(arguments)?;
+            Ok(Some(ToolAction::CancelCreation { job_id }))
+        }
+        "save_to_library" => {
+            let SaveToLibrary { media_id } = parsed(arguments)?;
+            Ok(Some(ToolAction::SaveToLibrary { media_id }))
         }
         "cancel_export" => {
             parsed::<NoArguments>(arguments)?;

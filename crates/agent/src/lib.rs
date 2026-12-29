@@ -254,6 +254,12 @@ pub enum ToolAction {
         options: ExportOptions,
     },
     CancelExport,
+    CancelCreation {
+        job_id: u64,
+    },
+    SaveToLibrary {
+        media_id: MediaId,
+    },
     Suggest {
         suggestions: Vec<Suggestion>,
     },
@@ -283,6 +289,8 @@ impl ToolAction {
             | Self::EvenLoudness { .. }
             | Self::Export { .. }
             | Self::CancelExport
+            | Self::CancelCreation { .. }
+            | Self::SaveToLibrary { .. }
             | Self::MatchColor(_)
             | Self::Undo => true,
             Self::Create { is_estimate, .. } => !is_estimate,

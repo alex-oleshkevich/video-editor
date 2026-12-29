@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 81] = [
+const TOOL_NAMES: [&str; 83] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -90,6 +90,8 @@ const TOOL_NAMES: [&str; 81] = [
     "review",
     "export",
     "cancel_export",
+    "cancel_creation",
+    "save_to_library",
     "suggest",
     "suggest_shots",
     "set_cover",

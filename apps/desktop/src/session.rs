@@ -139,6 +139,12 @@ impl Filmstrip {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySave {
+    Saving,
+    Saved,
+}
+
 pub struct Export {
     pub name: SharedString,
     /// The person's folder for a custom export; `None` saves into the project.
@@ -260,6 +266,8 @@ pub struct Session {
     /// The file and the source time of `source_picture`.
     pub source_moment: Option<(MediaId, i64)>,
     pub chosen_media_id: Option<MediaId>,
+    /// The files of the project that went to the library since it was opened.
+    pub library_saves: HashMap<MediaId, LibrarySave>,
     /// What the person asked for when making the project, for the chat to take.
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
@@ -346,6 +354,7 @@ impl Session {
                 source_picture: None,
                 source_moment: None,
                 chosen_media_id: None,
+                library_saves: HashMap::new(),
                 starting_idea: String::new(),
                 restored_chat: Vec::new(),
                 screen_pick: None,
@@ -518,6 +527,50 @@ impl Session {
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// Copies a file of the project into the library; the task says whether it is there. `None`
+    /// when it is there or on its way already.
+    pub fn save_to_library(
+        &mut self,
+        media: &Media,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
+        let media_id = media.media_id;
+        let name = media.name.clone();
+        let is_generated = media.is_generated;
+        if self.library_saves.contains_key(&media_id) {
+            return None;
+        }
+        self.library_saves.insert(media_id, LibrarySave::Saving);
+        cx.notify();
+
+        Some(cx.spawn(async move |session, cx| {
+            let saved = cx
+                .background_spawn(async move {
+                    files::save_to_library(&path, name, false, is_generated)
+                })
+                .await;
+            let is_saved = saved.is_ok();
+            let _ = session.update(cx, |session, cx| {
+                if is_saved {
+                    session.library_saves.insert(media_id, LibrarySave::Saved);
+                } else {
+                    tracing::warn!(%media_id, "cannot save to the library");
+                    session.library_saves.remove(&media_id);
+                    session.message = Some(
+                        tr(
+                            "Could not save to the library. Check the free disk space",
+                            "Не удалось сохранить в библиотеку. Проверьте место на диске",
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+            });
+            is_saved
+        }))
     }
 
     pub fn media_file(&self, media: &Media) -> Option<PathBuf> {

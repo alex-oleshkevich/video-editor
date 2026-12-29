@@ -456,6 +456,10 @@ impl Job {
         (agreed.model_id != quote.model_id).then_some(quote.model_name.as_str())
     }
 
+    fn is_over(&self) -> bool {
+        matches!(self.state, State::Done { .. } | State::Failed { .. })
+    }
+
     fn outcome(&self) -> Option<Result<(), String>> {
         match &self.state {
             State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
@@ -1170,7 +1174,9 @@ impl Jobs {
         let count = results.len();
         let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
         match failed.first() {
-            None if count == 0 => Some(Err("The person said no. Nothing was made".into())),
+            None if count == 0 => Some(Err(
+                "The person said no or the job was stopped. Nothing was made".into(),
+            )),
             None => Some(Ok(String::new())),
             Some(why) if failed.len() == count => Some(Err(why.clone())),
             Some(why) => Some(Ok(format!(
@@ -1761,10 +1767,39 @@ impl Jobs {
         task_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<Task<std::io::Result<()>>> {
+        self.stop_jobs(|job| job.task_id == task_id, cx)
+    }
+
+    /// Stops one job of this project by the same rule. The first value says that it was sent
+    /// already, so it is still on its way.
+    pub fn cancel(
+        &mut self,
+        job_id: u64,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(bool, Option<Task<std::io::Result<()>>>), &'static str> {
+        let job = self
+            .list
+            .iter()
+            .find(|job| job.job_id == job_id && job.folder == folder)
+            .ok_or("This project has no such job; get_project lists them")?;
+        if job.is_over() {
+            return Err("The job is over already; nothing was changed");
+        }
+        let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
+        let is_sent = self.list.iter().any(|job| job.job_id == job_id);
+
+        Ok((is_sent, saved))
+    }
+
+    fn stop_jobs(
+        &mut self,
+        is_chosen: impl Fn(&Job) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<std::io::Result<()>>> {
         let mut placements = Vec::new();
         self.list.retain_mut(|job| {
-            let is_over = matches!(job.state, State::Done { .. } | State::Failed { .. });
-            if job.task_id != task_id || is_over {
+            if !is_chosen(job) || job.is_over() {
                 return true;
             }
             job.submission.stop();

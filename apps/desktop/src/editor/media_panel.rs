@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
@@ -20,7 +19,6 @@ use super::media_match::{self, Moment};
 use super::panel::panel_header;
 use super::scene_dialog;
 use super::{EditorView, PlaceOverVideo, ReplaceSource};
-use crate::files;
 use crate::language::tr;
 use crate::library::LibraryView;
 use crate::parts::{
@@ -49,7 +47,6 @@ pub struct MediaPanel {
     library: Option<Entity<LibraryView>>,
     shown: usize,
     create: Option<Entity<CreateTab>>,
-    saved: HashSet<MediaId>,
     search: Entity<InputState>,
     hits: Arc<Vec<Moment>>,
     query: Option<Task<()>>,
@@ -97,7 +94,6 @@ impl MediaPanel {
             library: None,
             shown: PROJECT_TAB,
             create: None,
-            saved: HashSet::new(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -282,41 +278,14 @@ impl MediaPanel {
     }
 
     fn save_to_library(&mut self, media: &Media, cx: &mut Context<Self>) {
-        let Some(path) = self.session.read(cx).media_file(media) else {
-            return;
-        };
-        let media_id = media.media_id;
-        let name = media.name.clone();
-        let is_generated = media.is_generated;
-        if !self.saved.insert(media_id) {
-            return;
-        }
-        cx.notify();
-
-        cx.spawn(async move |panel, cx| {
-            let saved = cx
-                .background_spawn(async move {
-                    files::save_to_library(&path, name, false, is_generated)
-                })
-                .await;
-            if saved.is_err() {
-                tracing::warn!(%media_id, "cannot save to the library");
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.saved.remove(&media_id);
-                    panel.session.update(cx, |session, cx| {
-                        session.message = Some(
-                            tr(
-                                "Could not save to the library. Check the free disk space",
-                                "Не удалось сохранить в библиотеку. Проверьте место на диске",
-                            )
-                            .into(),
-                        );
-                        cx.notify();
-                    });
-                });
+        self.session.update(cx, |session, cx| {
+            let Some(path) = session.media_file(media) else {
+                return;
+            };
+            if let Some(saving) = session.save_to_library(media, path, cx) {
+                saving.detach();
             }
-        })
-        .detach();
+        });
     }
 
     fn insert(&mut self, media: &Media, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,7 +306,7 @@ impl MediaPanel {
         let dragged = DraggedMedia(media.clone(), None);
         let panel = cx.weak_entity();
         let saved = media.clone();
-        let is_saved = self.saved.contains(&media.media_id);
+        let is_saved = session.library_saves.contains_key(&media.media_id);
 
         let tile = button(("media", index), media.name.clone())
             .relative()
