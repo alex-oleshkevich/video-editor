@@ -313,6 +313,41 @@ fn a_speed_change_keeps_the_pitch_and_a_seek_changes_nothing() {
     }
 }
 
+// A clip slowed to 0.1x that reaches the end of its source keeps its tone to the last sample.
+// GIVEN a 0.6 second clip of a 440 Hz tone at 10 %, the whole of its source
+// WHEN its last 0.2 seconds are mixed
+// THEN each 10 ms of them reaches the loudness of the tone AND no two samples jump apart
+#[test]
+fn a_slowed_clip_keeps_its_tone_to_the_end_of_the_source() {
+    let dir = TempDir::new("slowed-end");
+    ffmpeg(
+        "-f lavfi -i aevalsrc=0.5*sin(440*2*PI*t):s=48000:d=0.6",
+        &dir.file("tone.wav"),
+    );
+    let mut project = project_with(PathBuf::from("tone.wav"));
+    project.media[0].duration = 600_000;
+    project.videos[0].clips[0].duration = 180;
+    project.videos[0].clips[0].speed_percent = 10;
+    let video_id = project.videos[0].video_id;
+    let mut mixer = AudioMixer::new(&dir.0, Arc::new(project), video_id).expect("mixer");
+
+    let mut samples = vec![0.0; SAMPLE_RATE as usize / 5 * 2];
+    mixer.seek(174).expect("seek");
+    mixer.fill(&mut samples).expect("fill");
+
+    let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
+    let quietest = left
+        .chunks(SAMPLE_RATE as usize / 100)
+        .map(|part| {
+            part.iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        })
+        .fold(f32::MAX, f32::min);
+    assert!(quietest > 0.45, "{quietest}");
+    // A 440 Hz tone of this loudness moves by 0.029 between two samples.
+    assert!(left.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 0.04));
+}
+
 // Muting the main track takes the sound of every clip and leaves the music.
 // GIVEN a clip and music of a loud tone and the main track muted
 // WHEN the first second is mixed
