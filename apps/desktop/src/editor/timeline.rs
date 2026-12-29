@@ -2123,9 +2123,12 @@ impl Render for TimelineView {
             let session = self.session.read(cx);
             (session.project().clone(), session.video_id())
         };
+        // A track that is not there yet has no head of its own, only its name.
+        let coming = self.coming_row(&rows, self.session.read(cx));
         let heads: Vec<_> = rows
             .list
             .iter()
+            .filter(|row| coming.is_none_or(|new| (new.kind, new.track) != (row.kind, row.track)))
             .filter_map(|row| {
                 let top = row.top - scroll_y;
                 if top + row.height < 0.0 || top > self.height {
