@@ -132,9 +132,6 @@ pub enum AgentEvent {
         task_id: String,
         micro_dollars: i64,
     },
-    PriceIncreased {
-        micro_dollars: i64,
-    },
     /// The app said no to a question of the agent by itself.
     Refused(Refused),
     /// The person pays for the agent by the month, so its cost is not money spent.

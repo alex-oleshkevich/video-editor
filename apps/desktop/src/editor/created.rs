@@ -41,8 +41,11 @@ pub(super) fn may_stop_asking(cx: &App) -> bool {
     !settings.skips_questions && !settings.advises_only
 }
 
-pub(super) fn stop_asking_label() -> &'static str {
-    tr("Do not ask again", "Больше не спрашивать")
+/// The quiet line under the answers of a card that asks.
+pub(super) fn stop_asking_line(id: impl Into<ElementId>) -> Stateful<Div> {
+    quiet_button(id, tr("Do not ask again", "Больше не спрашивать"))
+        .self_start()
+        .text_color(theme::muted())
 }
 
 /// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
@@ -80,8 +83,8 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
             ];
             // The switch is for the agent's requests, not for the Create tab.
             if job.is_asked_by_agent() && may_stop_asking(cx) {
-                let stop = act_button(("job-stop-asking", job_id as usize), stop_asking_label())
-                    .on_click(|_, _, cx| {
+                let stop =
+                    stop_asking_line(("job-stop-asking", job_id as usize)).on_click(|_, _, cx| {
                         Settings::change(|settings| settings.skips_questions = true, cx);
                     });
                 actions.push(stop);
@@ -128,28 +131,12 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
             ..
         } => {
             // With no price to show, the run that follows asks for one and buys nothing.
-            let (go_on, explained) = match job.agreed_price() {
-                Some(price) => (
-                    create_label(job.variants, price),
-                    tr(
-                        "The Create button accepts that charge and buys this. Remove drops this \
-                         request, and the next paid request asks again",
-                        "Кнопка «Создать» принимает то списание и покупает это. «Убрать» снимает \
-                         этот запрос, а следующий платный спросит снова",
-                    ),
-                ),
-                None => (
-                    tr("Continue", "Продолжить").to_owned(),
-                    tr(
-                        "Continue accepts that charge and asks for the price of this. Remove \
-                         drops this request, and the next paid request asks again",
-                        "«Продолжить» принимает то списание и спрашивает цену этого. «Убрать» \
-                         снимает этот запрос, а следующий платный спросит снова",
-                    ),
-                ),
+            let go_on = match job.agreed_price() {
+                Some(price) => create_label(job.variants, price),
+                None => tr("Continue", "Продолжить").to_owned(),
             };
             (
-                format!("{} {explained}", earlier_charge(*cost, *estimate, *is_sum)),
+                earlier_charge(*cost, *estimate, *is_sum),
                 vec![
                     act("accept-cost", go_on, Jobs::raise_limit),
                     act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),

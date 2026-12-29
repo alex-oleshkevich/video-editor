@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use editor_agent::{
     ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
     Submission, Thoroughness, Work, Yes, in_background, load_notes, notes_from_reply, off_runtime,
-    read_key, reads_higher, save_notes, search, watch_messages,
+    read_key, save_notes, search, watch_messages,
 };
 use editor_core::{
     Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
@@ -815,11 +815,9 @@ pub async fn watch(
     task_id: String,
     submission: Submission,
     consent: WatchConsent,
-) -> (i64, Option<i64>, Result<(), Problem>) {
+) -> (i64, Result<(), Problem>) {
     let paid = Arc::new(AtomicI64::new(0));
     let total = paid.clone();
-    let increased = Arc::new(AtomicI64::new(0));
-    let overage = increased.clone();
     let watched = in_background(async move {
         let (client, ledger) = off_runtime(|| {
             let key = read_key()
@@ -896,9 +894,6 @@ pub async fn watch(
                 .map_err(|error| problem(Halt::Api(error)))?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
-            if reads_higher(cost, estimate) {
-                overage.fetch_max(cost, Ordering::Relaxed);
-            }
 
             let notes: Vec<SceneNote> =
                 notes_from_reply(&reply.text, &to_watch.spans).ok_or(Problem::Model)?;
@@ -912,12 +907,7 @@ pub async fn watch(
     });
     let watched = watched.await.unwrap_or(Err(Problem::Model));
 
-    let increased = increased.load(Ordering::Relaxed);
-    (
-        paid.load(Ordering::Relaxed),
-        (increased > 0).then_some(increased),
-        watched,
-    )
+    (paid.load(Ordering::Relaxed), watched)
 }
 
 #[cfg(test)]

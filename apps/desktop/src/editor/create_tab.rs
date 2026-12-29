@@ -1465,7 +1465,7 @@ fn stack() -> gpui::Div {
     div().flex().flex_col().gap(px(8.0))
 }
 
-fn problem_text(problem: Problem) -> &'static str {
+pub(super) fn problem_text(problem: Problem) -> &'static str {
     match problem {
         Problem::NoKey => tr(
             "No OpenRouter key. Add it in Settings",

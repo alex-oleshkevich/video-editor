@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
 use crate::ledger::{Confirmation, Ledger, LedgerError};
-use crate::models::{Catalog, Model, Work, dollars, reads_higher};
+use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
@@ -382,7 +382,6 @@ impl Session {
                 Halt::Budget(refusal, cheaper)
             })?;
         let estimate = reserved.estimate_micro_dollars();
-        let call_id = reserved.call_id().to_owned();
 
         let Ok(runtime) = RUNTIME.as_ref() else {
             reserved.release();
@@ -411,14 +410,6 @@ impl Session {
             })
             .await
             .unwrap_or(Err(ApiError::Network));
-        if !task.submission.is_stopped()
-            && let Ok(micro_dollars) = self.settings.ledger.cost_of(&call_id)
-            && reads_higher(micro_dollars, estimate)
-        {
-            let _ = self
-                .events
-                .send(AgentEvent::PriceIncreased { micro_dollars });
-        }
         let reply = reply.map_err(Halt::Api)?;
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);

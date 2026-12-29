@@ -62,7 +62,7 @@ pub fn tr(english: &'static str, russian: &'static str) -> &'static str {
 /// Money that was spent: below a cent it does not read as nothing.
 pub fn spent_dollars(micro_dollars: i64) -> String {
     if (1..MICRO_DOLLARS_PER_CENT).contains(&micro_dollars) {
-        return tr("<$0.01", "<$0,01").to_owned();
+        return "<$0.01".to_owned();
     }
     dollars(micro_dollars)
 }

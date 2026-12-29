@@ -20,14 +20,15 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Sizable, Size};
 
+use super::create_tab::problem_text as creation_problem_text;
 use super::created::{
-    act_button, add_label, aside_note, cost_increased, earlier_charge, may_stop_asking, question,
-    show_clip, show_version, stop_asking_label, use_variant, variant_picture,
+    act_button, add_label, aside_note, earlier_charge, may_stop_asking, question, show_clip,
+    show_version, stop_asking_line, use_variant, variant_picture,
 };
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{Assistant, Exchange, Problem, StepKind, THOROUGHNESS, TurnState, Watching};
-use crate::creation::{self, Change as ClipChange, Jobs, State};
+use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
     Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
@@ -50,7 +51,6 @@ enum Answer {
     Finish,
     Allow,
     Refuse,
-    StopAsking,
     Settings,
     Models,
     Continue,
@@ -255,6 +255,47 @@ impl ChatView {
             .collect()
     }
 
+    /// What the agent's creations are doing, when no card asks about them.
+    fn job_rows(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
+        let exchanges = &self.assistant.read(cx).exchanges;
+        let task_id = exchanges[index].task_id();
+        // A request sent again shows them once, under the newest reply.
+        if exchanges[index + 1..]
+            .iter()
+            .any(|later| later.task_id() == task_id)
+        {
+            return Vec::new();
+        }
+        let folder = self.session.read(cx).folder();
+
+        self.jobs
+            .read(cx)
+            .list
+            .iter()
+            .filter(|job| job.folder == folder && job.task_id == task_id)
+            .filter_map(|job| match job.state {
+                State::Running => {
+                    let text = creating_text(job.order.kind).into();
+                    Some(step_row(job.job_id as usize, text, true))
+                }
+                State::Failed { problem, .. } => Some(
+                    div()
+                        .flex()
+                        .gap(px(12.0))
+                        .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(creation_problem_text(problem)),
+                        )
+                        .into_any_element(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn variants(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
         let (asked_by, changes) = self.changes(cx);
         if asked_by != Some(index) {
@@ -354,6 +395,7 @@ impl ChatView {
                 .child(selectable(exchange.question.clone())),
         );
         let questions = self.questions(exchange, cx);
+        let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
         let steps = (exchange.is_busy() && questions.is_empty()).then(|| steps(exchange));
         let reply = (!exchange.reply.is_empty()).then(|| {
@@ -423,14 +465,13 @@ impl ChatView {
             .flex_none()
             .child(question)
             .children(reply)
-            .children(
-                exchange
-                    .price_increased
-                    .map(|cost| div().child(cost_increased(cost))),
-            )
             .children(self.variants(index, cx))
             .children(self.new_variants(index, exchange, cx))
             .children(steps)
+            .children(
+                (!job_rows.is_empty())
+                    .then(|| div().mt(px(16.0)).flex().flex_col().children(job_rows)),
+            )
             .children(questions)
             .children(self.aside_notes(exchange, cx))
             .children(self.change_row(index, exchange, cx))
@@ -609,12 +650,12 @@ impl ChatView {
                                 .child(decline),
                         )
                         .children(may_stop_asking(cx).then(|| {
-                            choice(("watch-stop-asking", index), stop_asking_label())
-                                .on_click(cx.listener(|chat, _, _, cx| {
+                            stop_asking_line(("watch-stop-asking", index)).on_click(cx.listener(
+                                |chat, _, _, cx| {
                                     chat.assistant
                                         .update(cx, |assistant, cx| assistant.stop_asking(cx));
-                                }))
-                                .child(stop_asking_label())
+                                },
+                            ))
                         })),
                 )
             }
@@ -883,18 +924,10 @@ impl ChatView {
                     tr("Finish without this", "Закончить без этого").to_owned(),
                 ),
             ],
-            Problem::Ask { .. } => {
-                let stop_asking = may_stop_asking(cx)
-                    .then(|| (Answer::StopAsking, stop_asking_label().to_owned()));
-                [
-                    Some((Answer::Allow, tr("Allow", "Разрешить").to_owned())),
-                    Some((Answer::Refuse, tr("Do not", "Не разрешать").to_owned())),
-                    stop_asking,
-                ]
-                .into_iter()
-                .flatten()
-                .collect()
-            }
+            Problem::Ask { .. } => vec![
+                (Answer::Allow, tr("Allow", "Разрешить").to_owned()),
+                (Answer::Refuse, tr("Do not", "Не разрешать").to_owned()),
+            ],
             Problem::NoKey | Problem::NoKeychain | Problem::KeyRefused => {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
@@ -929,6 +962,17 @@ impl ChatView {
                                 }))
                                 .child(label)
                         }),
+                )
+                .children(
+                    (is_last && matches!(problem, Problem::Ask { .. }) && may_stop_asking(cx))
+                        .then(|| {
+                            stop_asking_line(("ask-stop-asking", index)).on_click(cx.listener(
+                                |chat, _, _, cx| {
+                                    chat.assistant
+                                        .update(cx, |assistant, cx| assistant.stop_asking(cx));
+                                },
+                            ))
+                        }),
                 ),
         )
     }
@@ -941,7 +985,6 @@ impl ChatView {
             Answer::Cheaper => assistant.use_cheaper_model(window, cx),
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
-            Answer::StopAsking => assistant.stop_asking(cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
             Answer::Settings | Answer::Models => {
                 let page = match answer {
@@ -1141,15 +1184,7 @@ fn problem_text(problem: &Problem) -> String {
             estimate,
             is_sum,
             ..
-        } => {
-            let buttons = tr(
-                "Continue accepts that charge and goes on. Finish without this buys nothing, \
-                 and the next paid request asks again",
-                "«Продолжить» принимает то списание и идёт дальше. «Закончить без этого» ничего \
-                 не покупает, а следующий платный запрос спросит снова",
-            );
-            return format!("{} {buttons}.", earlier_charge(*cost, *estimate, *is_sum));
-        }
+        } => return earlier_charge(*cost, *estimate, *is_sum),
         Problem::OverLimit {
             scope,
             left_micro_dollars,
@@ -1315,6 +1350,15 @@ fn steps(exchange: &Exchange) -> Div {
     }
 
     div().mt(px(16.0)).flex().flex_col().children(rows)
+}
+
+fn creating_text(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => tr("Creating video", "Создаю видео"),
+        Kind::Image => tr("Creating image", "Создаю картинку"),
+        Kind::Music => tr("Creating music", "Создаю музыку"),
+        Kind::Effect => tr("Creating sound", "Создаю звук"),
+    }
 }
 
 fn watching_text(is_running: bool) -> &'static str {
@@ -1493,7 +1537,7 @@ impl Render for ChatView {
             .exchanges
             .last()
             .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
-        let below = if let Some(exchange) = task {
+        let below = if let Some(exchange) = task.filter(|task| task.spent_micro_dollars > 0) {
             let spent = format!(
                 "{} {}",
                 tr("Spent", "Потрачено"),
@@ -1507,7 +1551,7 @@ impl Render for ChatView {
                 }
                 None => spent,
             }
-        } else if assistant.spent_micro_dollars() > 0 {
+        } else if task.is_none() && assistant.spent_micro_dollars() > 0 {
             let spent = tr("Spent", "Потрачено");
             if cents > 0 {
                 format!("{spent} ${}.{:02}", cents / 100, cents % 100)

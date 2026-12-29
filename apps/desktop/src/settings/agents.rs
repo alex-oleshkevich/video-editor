@@ -364,6 +364,8 @@ impl SettingsView {
 
         div()
             .mt(px(32.0))
+            // As far right as the rows above, which reach past the page.
+            .mr(px(-16.0))
             .pr(px(12.0))
             .flex()
             .items_center()

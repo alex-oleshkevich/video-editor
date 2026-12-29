@@ -4,7 +4,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::{ChatView, choice};
+use super::{ChatView, choice, stop_asking_line};
 use crate::assistant::Exchange;
 use crate::language::{Language, tr};
 use crate::parts::{icon, plain_button, quiet_button};
@@ -51,14 +51,12 @@ impl ChatView {
                 let can_stop_asking = request.kind != PermissionKind::StartWithoutAsking
                     && !cx.global::<Settings>().skips_questions;
                 let stop_asking = can_stop_asking.then(|| {
-                    let label = tr("Do not ask again", "Больше не спрашивать");
-                    quiet_button(("stop-asking", card), label)
-                        .self_start()
-                        .text_color(theme::muted())
-                        .on_click(cx.listener(|chat, _, _, cx| {
+                    stop_asking_line(("stop-asking", card)).on_click(cx.listener(
+                        |chat, _, _, cx| {
                             chat.assistant
                                 .update(cx, |assistant, cx| assistant.stop_asking(cx));
-                        }))
+                        },
+                    ))
                 });
 
                 self.permission_facts(request, cx)

@@ -244,7 +244,6 @@ pub struct Exchange {
     pub state: TurnState,
     pub problem: Option<Problem>,
     pub spent_micro_dollars: i64,
-    pub price_increased: Option<i64>,
     /// What an outside agent had spent before this turn.
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
@@ -770,7 +769,6 @@ impl Assistant {
             state: TurnState::Running,
             problem: None,
             spent_micro_dollars: 0,
-            price_increased: None,
             // The row of the task holds its whole cost, so what it had counts on.
             cost_before: cost_now - outside_cost,
             edited: Vec::new(),
@@ -1293,12 +1291,6 @@ impl Assistant {
                     .find(|exchange| exchange.task_id == task_id)
                 {
                     exchange.spent_micro_dollars = micro_dollars;
-                    cx.notify();
-                }
-            }
-            AgentEvent::PriceIncreased { micro_dollars } => {
-                if let Some(exchange) = self.exchanges.last_mut() {
-                    exchange.price_increased = Some(micro_dollars);
                     cx.notify();
                 }
             }
@@ -2474,7 +2466,7 @@ impl Assistant {
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
-            let (spent, increased, looked) = see::watch(
+            let (spent, looked) = see::watch(
                 offer.clone(),
                 folder,
                 project_id,
@@ -2489,9 +2481,6 @@ impl Assistant {
                     // The line under the input counts the whole task, so the look too.
                     exchange.spent_micro_dollars =
                         exchange.spent_micro_dollars.saturating_add(spent);
-                    if let Some(cost) = increased {
-                        exchange.price_increased = Some(cost);
-                    }
                     if !matches!(exchange.watching, Some(Watching::Looking(_))) {
                         cx.notify();
                         return;
