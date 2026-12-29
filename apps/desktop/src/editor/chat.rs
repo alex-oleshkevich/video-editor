@@ -1259,8 +1259,8 @@ fn problem(exchange: &Exchange) -> Option<Div> {
         TurnState::Running | TurnState::Cancelling | TurnState::Done => return None,
         TurnState::Cancelled => tr("Stopped", "Остановлено"),
         TurnState::Failed => tr(
-            "The assistant could not finish",
-            "Помощник не смог закончить",
+            "The assistant could not finish. Send the request again",
+            "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
         TurnState::Stopped(AgentFailure::Crashed) => {
             tr("The assistant stopped", "Помощник остановился")
