@@ -28,7 +28,7 @@ use crate::account::KEY_CHANGES;
 use crate::assistant::frames_png;
 use crate::creation::{
     self, Access, Change, Job, Jobs, Kind, Order, Problem, SOURCE_EDGE, State, aspect_ratio,
-    model_for,
+    model_for, total_price,
 };
 use crate::language::{Language, tr};
 use crate::parts::{
@@ -735,7 +735,7 @@ impl CreateTab {
             return muted(text).into_any_element();
         };
         let variants = self.variants_of(&order);
-        let label = create_label(variants, price.estimate * i64::from(variants));
+        let label = create_label(variants, total_price(price.estimate, variants));
         let is_waiting = self.is_waiting_for_frame();
 
         primary_button("create", label)
@@ -995,7 +995,7 @@ impl CreateTab {
                         format!(
                             "{} · {}",
                             tr("Retry", "Повторить"),
-                            price_up(quote.estimate * i64::from(job.variants))
+                            price_up(total_price(quote.estimate, job.variants))
                         )
                     },
                 );

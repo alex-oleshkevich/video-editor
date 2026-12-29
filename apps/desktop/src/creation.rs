@@ -449,7 +449,7 @@ impl Job {
     /// What was agreed to for all the videos the job is still to buy.
     pub fn agreed_price(&self) -> Option<i64> {
         let quote = self.quote.as_ref()?;
-        Some(quote.estimate * i64::from(self.variants))
+        Some(total_price(quote.estimate, self.variants))
     }
 
     fn outcome(&self) -> Option<Result<(), String>> {
@@ -462,17 +462,22 @@ impl Job {
     }
 }
 
+/// The sum that is held for `videos` videos at one price.
+pub fn total_price(each_micro_dollars: i64, videos: u32) -> i64 {
+    each_micro_dollars.saturating_mul(i64::from(videos))
+}
+
 impl Quote {
     /// Neither one video nor all of them may cost more than was named.
     fn covers(&self, model_id: &str, estimate: i64, variants: u32) -> bool {
         self.model_id == model_id
             && estimate <= self.estimate
-            && estimate * i64::from(variants) <= self.estimate * i64::from(self.variants)
+            && total_price(estimate, variants) <= total_price(self.estimate, self.variants)
     }
 
     fn ask(&self, previous: Option<&Self>, variants: u32) -> State {
         State::Ask {
-            estimate_micro_dollars: self.estimate * i64::from(variants),
+            estimate_micro_dollars: total_price(self.estimate, variants),
             new_model: previous
                 .filter(|previous| previous.model_id != self.model_id)
                 .map(|_| self.model_name.clone()),
@@ -658,17 +663,28 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
             let slack = time_base
                 .micros_to_ticks(SAME_CLIP_MS * MICROS_PER_MS)
                 .unsigned_abs();
+            let is_range = |clip: &&Clip| {
+                clip.media_id == media_id
+                    && clip.source_start.abs_diff(ticks) <= slack
+                    && (clip.duration * i64::from(clip.speed_percent) / 100).abs_diff(frames) <= 1
+            };
+            // A variant of this range may fill its clip by now; the clip is still the one meant.
+            let replaced = || {
+                video
+                    .generated_variants
+                    .iter()
+                    .filter(|saved| !saved.is_extension)
+                    .map(|saved| &saved.original)
+                    .find(|original| {
+                        is_range(original)
+                            && video
+                                .clips
+                                .iter()
+                                .any(|clip| clip.clip_id == original.clip_id)
+                    })
+            };
             // The range of a clip of the video is that clip, with its place and color.
-            let clip = video
-                .clips
-                .iter()
-                .find(|clip| {
-                    clip.media_id == media_id
-                        && clip.source_start.abs_diff(ticks) <= slack
-                        && (clip.duration * i64::from(clip.speed_percent) / 100).abs_diff(frames)
-                            <= 1
-                })
-                .cloned();
+            let clip = video.clips.iter().find(is_range).or_else(replaced).cloned();
             let is_placed = clip.is_some();
             let clip = clip.unwrap_or_else(|| Clip::new(media_id, ticks, frames));
             let longer_ms = duration_ms.map_or(0, |duration_ms| duration_ms - range_ms);
@@ -761,11 +777,11 @@ pub fn aspect_ratio(width: u32, height: u32) -> &'static str {
 }
 
 /// What the agent is told about a job it started.
-pub fn started(job_id: u64, estimate_micro_dollars: i64, variants: u32) -> String {
+pub fn started(job_id: u64, total_micro_dollars: i64, variants: u32) -> String {
     let mut text = format!(
         "Job {job_id} started, estimated {}. It runs in the background and the app asks the person \
          first when the price is high. get_project shows its state.",
-        dollars(estimate_micro_dollars * i64::from(variants))
+        dollars(total_micro_dollars)
     );
     if variants > 1 {
         text.push_str(&format!(
@@ -1152,6 +1168,12 @@ impl Jobs {
         }
     }
 
+    /// What was agreed to for all the variants of one order, which a new model can change.
+    pub fn order_price(&self, job_id: u64) -> Option<i64> {
+        let jobs = self.list.iter().filter(|job| job.group == job_id);
+        jobs.map(Job::agreed_price).sum()
+    }
+
     /// The editor on the screen: its project takes finished files through its history.
     pub fn opened(&mut self, session: &Entity<Session>, window: &Window) {
         self.open = Some((session.downgrade(), window.window_handle()));
@@ -1242,6 +1264,22 @@ impl Jobs {
         });
 
         self.next_job_id
+    }
+
+    /// The new files of one request that were ordered as variants of each other.
+    pub fn new_variants(&self, folder: &Path, task_id: &str) -> Vec<MediaId> {
+        let is_one_of_several =
+            |group: u64| self.list.iter().filter(|job| job.group == group).count() > 1;
+
+        self.list
+            .iter()
+            .filter(|job| job.folder == folder && job.task_id == task_id)
+            .filter(|job| job.order.change.is_none() && is_one_of_several(job.group))
+            .filter_map(|job| match job.state {
+                State::Done { media_id, .. } => Some(media_id),
+                _ => None,
+            })
+            .collect()
     }
 
     fn job_mut(&mut self, job_id: u64) -> Option<&mut Job> {
@@ -2528,6 +2566,13 @@ mod tests {
             matches!(quote.ask(Some(&previous), 1), State::Ask { new_model: Some(name), .. } if name == "Model One")
         );
         assert!(!quote.covers("two", 190_000, 1));
+        assert!(matches!(
+            quote.ask(Some(&previous), 3),
+            State::Ask {
+                estimate_micro_dollars: 600_000,
+                new_model: Some(_),
+            }
+        ));
     }
 
     #[test]
