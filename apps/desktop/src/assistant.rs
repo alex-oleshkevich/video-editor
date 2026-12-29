@@ -42,6 +42,7 @@ use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, setting
 
 pub use shots::ShotCard;
 
+const MAX_SHOWN_REFUSALS: usize = 50;
 const BIG_EDIT: &str = "This is a big edit and nothing was changed. Call propose_plan \
                         with the steps, then stop.";
 const STOPPED: &str = "The person stopped the turn";
@@ -212,6 +213,11 @@ pub struct Exchange {
     pub permissions: Vec<PermissionRequest>,
     /// Why the app said no to a request of the agent by itself.
     pub refused: Option<Refused>,
+    /// The switch was off when the message was sent; turned on since, it asks again.
+    skips_questions: bool,
+    /// The first of the requests refused without a question, and how many there were.
+    pub turned_down: Vec<PermissionRequest>,
+    pub turned_down_count: u64,
     pub state: TurnState,
     pub problem: Option<Problem>,
     pub spent_micro_dollars: i64,
@@ -312,6 +318,8 @@ enum Consent {
     Unasked,
     Suggestion,
     Plan(Thoroughness),
+    /// "Repeat with questions": no consent, and this message asks whatever the switch says.
+    AsksQuestions,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -509,8 +517,27 @@ impl Assistant {
         .then_some(index)
     }
 
-    /// The same request once more, on the budget it already has.
     pub fn send_again(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_once_more(index, Consent::Unasked, window, cx);
+    }
+
+    pub fn repeat_with_questions(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_once_more(index, Consent::AsksQuestions, window, cx);
+    }
+
+    /// The same request once more, on the budget it already has.
+    fn send_once_more(
+        &mut self,
+        index: usize,
+        consent: Consent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(exchange) = self.exchanges.get(index) else {
             return;
         };
@@ -540,7 +567,7 @@ impl Assistant {
                             assistant.send_as(
                                 question.clone(),
                                 text.clone(),
-                                Consent::Unasked,
+                                consent,
                                 Some(index),
                                 window,
                                 cx,
@@ -551,7 +578,7 @@ impl Assistant {
             });
             return;
         }
-        self.send_as(question, text, Consent::Unasked, Some(index), window, cx);
+        self.send_as(question, text, consent, Some(index), window, cx);
     }
 
     /// `consent` is what the person pressed, and `same_request` the exchange this one goes on with.
@@ -570,7 +597,7 @@ impl Assistant {
         self.handle_events(window, cx);
         let agreed = match consent {
             Consent::Plan(thoroughness) => Some(thoroughness),
-            Consent::Unasked | Consent::Suggestion => None,
+            Consent::Unasked | Consent::Suggestion | Consent::AsksQuestions => None,
         };
 
         let settings = cx.global::<Settings>();
@@ -694,6 +721,10 @@ impl Assistant {
             steps: Vec::new(),
             permissions: Vec::new(),
             refused: None,
+            skips_questions: !matches!(consent, Consent::AsksQuestions)
+                && cx.global::<Settings>().skips_questions,
+            turned_down: Vec::new(),
+            turned_down_count: 0,
             state: TurnState::Running,
             problem: None,
             spent_micro_dollars: 0,
@@ -717,7 +748,8 @@ impl Assistant {
             ),
             plan_waits: false,
             is_agreed: agreed.is_some(),
-            yes: (!matches!(consent, Consent::Unasked)).then(|| settings::advice().yes()),
+            yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
+                .then(|| settings::advice().yes()),
             screen: screen.clone(),
         });
         self.heard_at = Instant::now();
@@ -1033,6 +1065,19 @@ impl Assistant {
         }
     }
 
+    /// "Do not ask again" on a card: for the next messages. No waiting card is answered by it.
+    pub fn stop_asking(&mut self, cx: &mut Context<Self>) {
+        // A second click of a pair can land here when the card above goes away.
+        if self
+            .answered_at
+            .is_some_and(|answered| answered.elapsed() < ANSWER_PAUSE)
+        {
+            return;
+        }
+        Settings::change(|settings| settings.skips_questions = true, cx);
+        cx.notify();
+    }
+
     /// What became of the edits of a message, in all the videos it changed.
     pub fn change(&self, exchange: &Exchange, session: &Session) -> Option<Change> {
         videos_changed(exchange, session)
@@ -1232,8 +1277,22 @@ impl Assistant {
                 let _ = request.reply.send(false);
             }
             AgentEvent::Permission(request) => {
+                let skips_questions = cx.global::<Settings>().skips_questions;
                 if let Some(exchange) = self.exchange_in(TurnState::Running) {
-                    exchange.permissions.push(request);
+                    // The question whether to use an agent that never asks is always the person's.
+                    if skips_questions
+                        && exchange.skips_questions
+                        && request.kind != PermissionKind::StartWithoutAsking
+                    {
+                        if let Some(refused) = request.answer_unasked() {
+                            exchange.turned_down_count += 1;
+                            if exchange.turned_down.len() < MAX_SHOWN_REFUSALS {
+                                exchange.turned_down.push(refused);
+                            }
+                        }
+                    } else {
+                        exchange.permissions.push(request);
+                    }
                     cx.notify();
                 }
             }

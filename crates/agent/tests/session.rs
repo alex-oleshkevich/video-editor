@@ -154,6 +154,8 @@ fn main() {
             a_question_names_every_file_and_one_with_too_many_is_refused();
             a_question_shows_all_that_the_call_would_do();
             a_question_that_says_nothing_or_too_much_is_refused();
+            without_questions_only_an_editor_tool_is_allowed();
+            an_editor_tool_waits_for_the_person_who_is_asked();
             an_agent_that_never_asks_waits_for_the_persons_yes();
             an_agent_that_leaves_its_asking_mode_is_stopped();
             #[cfg(unix)]
@@ -408,6 +410,97 @@ fn a_missing_program_and_a_signed_out_agent_say_why_they_stopped() {
     ));
 }
 
+// A person who asked not to be asked gets a yes for the editor's own tools and for nothing else.
+// GIVEN Goose and Gemini CLI, which each name an editor tool in their own way, and another agent
+// WHEN each asks and the app answers without the person
+// THEN the editor tool is allowed once
+// AND a command under the tool's title, a field the tool does not have, a kind that runs,
+//     a file, a title without the server and an unknown agent are refused and given back
+fn without_questions_only_an_editor_tool_is_allowed() {
+    let goose = |kind: &str, title: &str, input: Value| json!({ "toolCallId": "call", "kind": kind, "title": title, "rawInput": input });
+    let gemini = |server: &str| {
+        json!({
+            "toolCallId": "call",
+            "kind": "other",
+            "title": "{\"query\":\"cat\"}",
+            "_meta": { "gemini-cli": { "mcp": { "server_name": server, "tool_name": "search_media" } } },
+        })
+    };
+    let title = "video-editor: search media · cat";
+    let query = json!({ "query": "cat" });
+    let mut with_file = goose("other", title, query.clone());
+    with_file["locations"] = json!([{ "path": "/etc/passwd" }]);
+
+    for (agent_name, asked, is_allowed) in [
+        ("goose", goose("other", title, query.clone()), true),
+        ("gemini-cli", gemini("video-editor"), true),
+        ("gemini-cli", gemini("other-server"), false),
+        (
+            "goose",
+            goose("other", title, json!({ "command": "rm -rf ." })),
+            false,
+        ),
+        (
+            "goose",
+            goose("other", title, json!({ "query": "cat", "also": 1 })),
+            false,
+        ),
+        ("goose", goose("execute", title, query.clone()), false),
+        ("goose", with_file, false),
+        (
+            "goose",
+            goose(
+                "other",
+                "developer: shell · video-editor: search media",
+                query.clone(),
+            ),
+            false,
+        ),
+        ("someone", goose("other", title, query.clone()), false),
+    ] {
+        let asked = asked.to_string();
+        let (agent, events) = start(
+            std::env::current_exe().unwrap(),
+            &[FAKE_AGENT, "raw", "", &asked, agent_name],
+        );
+        agent.send(message("search"));
+        let AgentEvent::Permission(question) = next(&events) else {
+            panic!("expected a permission request");
+        };
+
+        assert_eq!(question.answer_unasked().is_none(), is_allowed, "{asked}");
+        assert_eq!(
+            next_text(&events),
+            if is_allowed { "yes" } else { "no" },
+            "{asked}"
+        );
+    }
+}
+
+// With questions on, the app answers nothing by itself.
+// GIVEN an agent that asks to use an editor tool
+// WHEN the question reaches the app and the person says no
+// THEN the agent gets that no
+fn an_editor_tool_waits_for_the_person_who_is_asked() {
+    let asked = json!({
+        "toolCallId": "call",
+        "title": "video-editor: get project",
+        "rawInput": {},
+    })
+    .to_string();
+    let (agent, events) = start(
+        std::env::current_exe().unwrap(),
+        &[FAKE_AGENT, "raw", "", &asked, "goose"],
+    );
+    agent.send(message("look"));
+    let AgentEvent::Permission(question) = next(&events) else {
+        panic!("expected a permission request");
+    };
+
+    question.reply.send(false).unwrap();
+    assert_eq!(next_text(&events), "no");
+}
+
 // The person sees what an edit would change and where.
 // GIVEN an agent that announces an edit of a note, the project file and a file outside the project
 // AND the outside change is 1000 lines with a direction character in one of them
@@ -642,7 +735,10 @@ fn ask_raw(announced: &str, asked: &str, input: &mut Input) {
     let params = json!({
         "sessionId": "session",
         "toolCall": call,
-        "options": [{ "optionId": "no", "name": "no", "kind": "reject_once" }],
+        "options": [
+            { "optionId": "yes", "name": "yes", "kind": "allow_once" },
+            { "optionId": "no", "name": "no", "kind": "reject_once" },
+        ],
     });
     write(
         &mut std::io::stdout(),
@@ -762,10 +858,13 @@ fn fake_agent(mode: Option<&str>) {
         match request["method"].as_str() {
             Some("initialize") => {
                 client = params["clientCapabilities"].clone();
-                let result = json!({
+                let mut result = json!({
                     "protocolVersion": 1,
                     "agentCapabilities": { "promptCapabilities": { "image": true } },
                 });
+                if let Some(name) = std::env::args().nth(5) {
+                    result["agentInfo"] = json!({ "name": name, "version": "1" });
+                }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
             Some("session/new") if mode == Some("signed-out") => {

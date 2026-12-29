@@ -44,7 +44,6 @@ const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
-const MODE_MENU_WIDTH: f32 = 230.0;
 
 #[derive(Clone, Copy)]
 enum Answer {
@@ -413,6 +412,7 @@ impl ChatView {
                     .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
                     .child(div().flex_1().min_w_0().child(refusal_text(why)))
             }))
+            .children(self.turned_down(index, exchange, cx))
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
             .children(problem(exchange))
@@ -786,7 +786,9 @@ impl ChatView {
         );
         // While spending is paused only the pause card has a way forward.
         let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
-        if !is_last || !has_failed || is_question || is_paused {
+        // Sending the same again cannot help when no provider takes the model.
+        let needs_another_model = matches!(exchange.problem, Some(Problem::NoProvider));
+        if !is_last || !has_failed || is_question || is_paused || needs_another_model {
             return None;
         }
 
@@ -1000,17 +1002,6 @@ impl Mode {
             Self::AdvisesOnly => tr("Advice only", "Только советует"),
         }
     }
-
-    fn explanation(self) -> &'static str {
-        match self {
-            Self::ActsAtOnce => tr("Every edit can be undone", "Любую правку можно отменить"),
-            Self::PlansFirst => tr(
-                "Shows the steps and waits for a yes",
-                "Покажет шаги и подождёт «да»",
-            ),
-            Self::AdvisesOnly => tr("Does not change the video", "Видео не меняет"),
-        }
-    }
 }
 
 fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
@@ -1028,28 +1019,12 @@ fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
         .dropdown_caret(true)
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             Mode::ALL.into_iter().fold(menu, |menu, mode| {
-                let item = PopupMenuItem::element(move |_, _| {
-                    div()
-                        .w(px(MODE_MENU_WIDTH))
-                        .py(px(4.0))
-                        .child(mode.name())
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .text_color(theme::muted())
-                                .child(mode.explanation()),
-                        )
-                });
+                let item = PopupMenuItem::new(mode.name()).checked(mode == current);
 
-                menu.item(
-                    item.checked(mode == current)
-                        .accessibility_label(format!("{}. {}", mode.name(), mode.explanation()))
-                        .on_click(move |_, window, cx| {
-                            Settings::change(|settings| mode.choose(settings), cx);
-                            window.refresh();
-                        }),
-                )
+                menu.item(item.on_click(move |_, window, cx| {
+                    Settings::change(|settings| mode.choose(settings), cx);
+                    window.refresh();
+                }))
             })
         })
 }

@@ -12,7 +12,7 @@ use gpui_component::{ActiveTheme, Sizable, Size};
 
 use super::{AgentKind, Settings, SettingsView, page_title, radio_row};
 use crate::language::{Language, tr};
-use crate::parts::{field_ring, plain_button, primary_button};
+use crate::parts::{field_ring, plain_button, primary_button, switch};
 use crate::theme;
 
 const KINDS: [AgentKind; 8] = [
@@ -331,6 +331,29 @@ impl SettingsView {
                     .children(rows),
             )
             .children(can_add)
+            .child(self.questions_switch(cx))
+    }
+
+    fn questions_switch(&self, cx: &mut Context<Self>) -> Div {
+        let is_on = !cx.global::<Settings>().skips_questions;
+        let label = tr("Ask for permission", "Спрашивать разрешения");
+
+        div()
+            .mt(px(32.0))
+            .pr(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(15.0))
+            .child(label)
+            .child(
+                switch("asks-permission", label, is_on).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        Settings::change(|settings| settings.skips_questions = is_on, cx);
+                        cx.notify();
+                    },
+                )),
+            )
     }
 
     fn agent_row(&self, kind: AgentKind, is_current: bool, cx: &mut Context<Self>) -> AnyElement {

@@ -60,7 +60,9 @@ pub struct Settings {
     pub plans_first: bool,
     /// The assistant only advises: the app refuses what would change the project or cost money.
     pub advises_only: bool,
-    /// The file was there and could not be read, so the switch above is on.
+    /// Outside agents are not asked about: what goes beyond the editor is refused.
+    pub skips_questions: bool,
+    /// The file was there and could not be read, so "advice only" is on.
     #[serde(skip)]
     pub was_unreadable: bool,
     /// The height of the timeline once the person has dragged its edge.

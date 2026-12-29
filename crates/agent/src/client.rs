@@ -25,7 +25,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, mpsc as commands, oneshot};
 
 use crate::models::micro_from_text;
-use crate::permission::Announced;
+use crate::permission::{Announced, Naming};
 use crate::tools::{
     ADDRESS_VARIABLE, CREATION_TIMEOUT, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT, ToolServer,
     base64,
@@ -302,6 +302,8 @@ async fn session(
     let announced = Arc::new(Mutex::new(Announced::default()));
     let asked = Arc::clone(&announced);
     let session_folder = folder.clone();
+    let naming = Arc::new(OnceLock::<Naming>::new());
+    let asked_naming = Arc::clone(&naming);
     // The mode the agent must stay in, once it is in one.
     let held = Arc::new(OnceLock::<String>::new());
     let held_by_agent = Arc::clone(&held);
@@ -339,7 +341,11 @@ async fn session(
                 let describe = asked
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .describe(&request.tool_call, &session_folder);
+                    .describe(
+                        &request.tool_call,
+                        &session_folder,
+                        asked_naming.get().copied(),
+                    );
                 let project = project
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -372,6 +378,12 @@ async fn session(
                 .block_task()
                 .await?;
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let known = initialized
+                .agent_info
+                .and_then(|info| Naming::of(&info.name));
+            if let Some(known) = known {
+                let _ = naming.set(known);
+            }
 
             let request = NewSessionRequest::new(folder)
                 .mcp_servers(vec![McpServer::Stdio(tools)])
