@@ -1557,16 +1557,17 @@ impl Session {
         }
 
         // An animation loops, so it stays as long as a picture does.
+        let picture_length = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
         let length = if media.is_loop() {
-            video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS)
+            picture_length
         } else {
             media_frames(media, video.frame_rate)
         };
         let start = if is_dropped {
             playhead.clamp(0, end - 1)
         } else {
-            // Near the end it starts earlier and keeps its length.
-            playhead.min(end - length).max(0)
+            // At the very end it starts earlier, long enough to be seen and grabbed.
+            playhead.min(end - length.min(picture_length)).max(0)
         };
         let mut overlay = Overlay::new(media.media_id, start, length.min(end - start), has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
