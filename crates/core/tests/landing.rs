@@ -63,7 +63,9 @@ fn a_dropped_sound_lands_where_there_is_room() {
 // AND above it lies over the video from frame 90
 #[test]
 fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
-    let project = project_with_clips(&[100, 100]);
+    let mut project = project_with_clips(&[100, 100]);
+    // The second clip goes on where the first ends, so there is no jump to cover.
+    project.videos[0].clips[1].source_start = 4_333_333;
     let picture = Dropped::Picture {
         length: 60,
         is_loop: false,
