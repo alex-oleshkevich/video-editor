@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use editor_core::{Media, MediaId, MediaKind, Operation, can_replace_source};
+use editor_core::{Media, MediaKind, Operation, can_replace_source};
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, KeyboardButton, ObjectFit, ParentElement, Render,

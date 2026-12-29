@@ -540,6 +540,8 @@ struct Creations(Entity<Jobs>);
 
 impl Global for Creations {}
 
+type Stopping = Option<Task<std::io::Result<()>>>;
+
 pub struct Jobs {
     pub list: Vec<Job>,
     pub access: Access,
@@ -1762,11 +1764,7 @@ impl Jobs {
 
     /// The person stopped a request: what is not sent yet is not bought, and what is on its way
     /// does not change the video.
-    pub fn stop_request(
-        &mut self,
-        task_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<Task<std::io::Result<()>>> {
+    pub fn stop_request(&mut self, task_id: &str, cx: &mut Context<Self>) -> Stopping {
         self.stop_jobs(|job| job.task_id == task_id, cx)
     }
 
@@ -1777,7 +1775,7 @@ impl Jobs {
         job_id: u64,
         folder: &Path,
         cx: &mut Context<Self>,
-    ) -> Result<(bool, Option<Task<std::io::Result<()>>>), &'static str> {
+    ) -> Result<(bool, Stopping), &'static str> {
         let job = self
             .list
             .iter()
@@ -1792,11 +1790,7 @@ impl Jobs {
         Ok((is_sent, saved))
     }
 
-    fn stop_jobs(
-        &mut self,
-        is_chosen: impl Fn(&Job) -> bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Task<std::io::Result<()>>> {
+    fn stop_jobs(&mut self, is_chosen: impl Fn(&Job) -> bool, cx: &mut Context<Self>) -> Stopping {
         let mut placements = Vec::new();
         self.list.retain_mut(|job| {
             if !is_chosen(job) || job.is_over() {
