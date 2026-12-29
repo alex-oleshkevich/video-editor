@@ -9,10 +9,11 @@ use anyhow::Result;
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
     Author, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
-    DEFAULT_PICTURE_MICROS, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS,
-    Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
-    OperationError, Overlay, OverlayId, PlacedClip, Project, ProjectHold, SaveQueue, StorageError,
-    Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
+    DEFAULT_PICTURE_MICROS, Dropped, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe,
+    MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
+    OperationError, Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold, Refused,
+    SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
+    load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -36,10 +37,6 @@ use crate::settings::Settings;
 mod selection;
 mod sticker;
 
-pub use selection::DropPlace;
-
-// A shot dropped over a jump lasts this long around it.
-const DROPPED_COVER_MICROS: i64 = 2_000_000;
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
 const MIN_THUMBNAIL_MICROS: i64 = 500_000;
@@ -586,6 +583,14 @@ impl Session {
                 cx.notify();
             }
             result => self.finish_edit(result.map_err(|error| error.to_string()), window, cx),
+        }
+    }
+
+    /// Why nothing can be let go at that place of the timeline.
+    pub fn refused_drop(&self, refused: Refused) -> String {
+        match refused {
+            Refused::NoVideo => tr("Add a video first", "Сначала добавьте видео").to_owned(),
+            Refused::Locked(kind, index) => self.locked_message(kind, index),
         }
     }
 
@@ -1274,7 +1279,7 @@ impl Session {
     ) {
         let index = match self.selected_clip() {
             Some(placed) => placed.index + 1,
-            None => cut_near(self.video(), self.playback.read(cx).frame()),
+            None => self.video().cut_near(self.playback.read(cx).frame()),
         };
         self.add_source(media, window, cx);
         let count = self.video().clips.len();
@@ -1426,6 +1431,17 @@ impl Session {
         self.add_source_range(media, index, None, window, cx);
     }
 
+    /// Where a source starts and what it is to the timeline.
+    pub fn dropped(media: &Media, rate: FrameRate, range: Option<&Range<i64>>) -> (i64, Dropped) {
+        let (source_start, length) = Self::source_range(media, rate, range);
+        let dropped = match Dropped::file(media.kind, &media.file, length) {
+            Dropped::Picture { .. } if range.is_some() => Dropped::Moment { length },
+            dropped => dropped,
+        };
+
+        (source_start, dropped)
+    }
+
     fn source_range(media: &Media, rate: FrameRate, range: Option<&Range<i64>>) -> (i64, i64) {
         if media.kind == MediaKind::Image {
             return (0, media_frames(media, rate));
@@ -1563,27 +1579,29 @@ impl Session {
         } else {
             media_frames(media, video.frame_rate)
         };
-        let start = if is_dropped {
-            playhead.clamp(0, end - 1)
+        let (start, duration, is_cover) = if is_dropped {
+            let pointed = Pointed {
+                frame: playhead,
+                track: None,
+                is_over_the_video: true,
+            };
+            let (_, dropped) = Self::dropped(media, video.frame_rate, None);
+            match self.project().landing(video, dropped, pointed) {
+                Ok(landing) => (landing.start, landing.duration, landing.is_cover),
+                Err(refused) => {
+                    self.message = Some(self.refused_drop(refused));
+                    cx.notify();
+                    return;
+                }
+            }
         } else {
             // At the very end it starts earlier, long enough to be seen and grabbed.
-            playhead.min(end - length.min(picture_length)).max(0)
+            let start = playhead.min(end - length.min(picture_length)).max(0);
+            (start, length.min(end - start), false)
         };
-        let mut overlay = Overlay::new(media.media_id, start, length.min(end - start), has_screen);
+        let mut overlay = Overlay::new(media.media_id, start, duration, has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
-        let cover = length.min(video.frame_rate.micros_to_frames(DROPPED_COVER_MICROS));
-        let join = self
-            .project()
-            .joins(video)
-            .into_iter()
-            .find(|join| (join - start).abs() <= cover / 2);
-        if let Some(join) = join
-            && is_dropped
-            && media.is_footage()
-            && !has_screen
-        {
-            overlay.start = (join - cover / 2).max(0);
-            overlay.duration = cover.min(end - overlay.start);
+        if is_cover && !has_screen {
             overlay.make_cover(video, media);
         } else {
             let size = (media.width, media.height);
@@ -2330,9 +2348,15 @@ impl Export {
 }
 
 fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
-    let micros = match media.kind {
+    let micros = media.time_base.ticks_to_micros(media.duration);
+    source_frames(media.kind, micros, frame_rate)
+}
+
+/// How long a whole file of this kind is on the timeline.
+pub fn source_frames(kind: MediaKind, micros: i64, frame_rate: FrameRate) -> i64 {
+    let micros = match kind {
         MediaKind::Image => DEFAULT_PICTURE_MICROS,
-        MediaKind::Video | MediaKind::Audio => media.time_base.ticks_to_micros(media.duration),
+        MediaKind::Video | MediaKind::Audio => micros,
     };
     frame_rate.micros_to_frames(micros).max(1)
 }
@@ -2466,14 +2490,6 @@ pub fn lost_source(project: &Project, video_id: VideoId, folder: &Path) -> Optio
         .filter_map(|(at, media_id)| Some((at, project.media(media_id)?)))
         .find(|(_, media)| !folder.join(&media.file).exists())
         .map(|(at, media)| (at, files::source_name(media)))
-}
-
-/// The place in the main track of the cut nearest to `frame`.
-fn cut_near(video: &Video, frame: i64) -> usize {
-    video
-        .placed_clips()
-        .take_while(|placed| placed.start + placed.clip.duration / 2 < frame)
-        .count()
 }
 
 pub fn source_too_short() -> &'static str {

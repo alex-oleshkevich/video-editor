@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
-use editor_core::Media;
-use gpui::{Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px};
+use editor_core::{Media, MediaKind};
+use gpui::{
+    App, Context, CursorStyle, IntoElement, ParentElement, Render, SharedString, Styled, Window,
+    div, px,
+};
 
 use crate::theme;
 
@@ -15,6 +18,21 @@ pub struct DraggedFile {
     pub path: PathBuf,
     pub name: String,
     pub is_generated: bool,
+    pub kind: MediaKind,
+    pub micros: i64,
+}
+
+/// Shows on the pointer whether what is held can be let go here. `was_refused` is what the caller
+/// showed last, so that the window is drawn again only on a change.
+pub fn show_refused(is_refused: bool, was_refused: bool, window: &mut Window, cx: &mut App) {
+    if is_refused != was_refused {
+        let cursor = if is_refused {
+            CursorStyle::OperationNotAllowed
+        } else {
+            CursorStyle::PointingHand
+        };
+        cx.set_active_drag_cursor_style(cursor, window);
+    }
 }
 
 /// What follows the pointer while something is dragged.

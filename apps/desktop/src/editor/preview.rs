@@ -8,11 +8,11 @@ use editor_core::{
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
 use gpui::{
-    App, Bounds, Context, Corners, CursorStyle, Div, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString, Size,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, point,
-    prelude::FluentBuilder, px, size,
+    App, Bounds, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString,
+    Size, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
+    point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::menu::ContextMenuExt;
 
@@ -20,6 +20,7 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
+use super::dragged::{DraggedFile, DraggedMedia, show_refused};
 use super::menus;
 use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
@@ -135,6 +136,8 @@ pub struct PreviewView {
     pub(super) compare: Compare,
     loading: Option<Task<()>>,
     show_loading: bool,
+    /// A sound is held over the video, which cannot take it.
+    is_refusing: bool,
     _changed: [Subscription; 2],
 }
 
@@ -159,7 +162,20 @@ impl PreviewView {
             compare: Compare::default(),
             loading: None,
             show_loading: false,
+            is_refusing: false,
         }
+    }
+
+    fn refuse_sound(
+        &mut self,
+        (position, bounds): (Point<Pixels>, Bounds<Pixels>),
+        kind: MediaKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_refused = kind == MediaKind::Audio && bounds.contains(&position);
+        show_refused(is_refused, self.is_refusing, window, cx);
+        self.is_refusing = is_refused;
     }
 
     fn update_loading(&mut self, waiting: bool, cx: &mut Context<Self>) {
@@ -516,6 +532,9 @@ fn follow_mouse(preview: &WeakEntity<PreviewView>, window: &mut Window) {
 
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.is_refusing = false;
+        }
         let session = self.session.read(cx);
         let source_picture = session.source_picture.clone();
         let screen_pick = session.screen_pick;
@@ -700,6 +719,20 @@ impl Render for PreviewView {
         div()
             .size_full()
             .relative()
+            .on_drag_move(cx.listener(
+                |preview, event: &DragMoveEvent<DraggedMedia>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    let kind = event.drag(cx).0.kind;
+                    preview.refuse_sound(over, kind, window, cx);
+                },
+            ))
+            .on_drag_move(
+                cx.listener(|preview, event: &DragMoveEvent<DraggedFile>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    let kind = event.drag(cx).kind;
+                    preview.refuse_sound(over, kind, window, cx);
+                }),
+            )
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
                 MouseButton::Left,

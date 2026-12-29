@@ -7,6 +7,7 @@ mod frame;
 mod framing;
 mod group;
 mod history;
+mod landing;
 mod look;
 mod operation;
 mod placement;
@@ -39,6 +40,7 @@ pub use frame::{
 pub use framing::{Framing, framed};
 pub use group::{Copied, Item};
 pub use history::{Author, Editor, HistoryEntry};
+pub use landing::{Dropped, Landing, Pointed, Refused};
 pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,
     TextLook, Units,

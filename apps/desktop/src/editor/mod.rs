@@ -634,6 +634,10 @@ impl EditorView {
     }
 
     fn close_top(&mut self, _: &CloseTop, window: &mut Window, cx: &mut Context<Self>) {
+        // Something held is let go first, and what is open stays.
+        if cx.stop_active_drag(window) {
+            return;
+        }
         if self.full_screen.is_some() {
             self.toggle_full_screen(window, cx);
             return;

@@ -5,21 +5,12 @@ use std::time::SystemTime;
 
 use editor_core::{
     Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip,
-    MusicId, Operation, Split, TrackKind, VideoId, split_screen,
+    MusicId, Operation, Pointed, Split, TrackKind, VideoId, split_screen,
 };
 use gpui::{Context, Window};
 
-use super::{CaptionSelection, Session, copy_into_project, cut_near, media_frames, refused_text};
+use super::{CaptionSelection, Session, copy_into_project, media_frames, refused_text};
 use crate::language::tr;
-
-/// Where a dragged file is let go on the timeline.
-#[derive(Clone, Copy)]
-pub struct DropPlace {
-    pub frame: i64,
-    pub is_over_the_video: bool,
-    /// The sound track under the pointer.
-    pub track: Option<u32>,
-}
 
 impl Session {
     /// Everything selected: the one the properties show, then the others.
@@ -276,41 +267,47 @@ impl Session {
         &mut self,
         media: Media,
         range: Option<Range<i64>>,
-        place: DropPlace,
+        place: Pointed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let video = self.video();
         let video_id = video.video_id;
-        let (source_start, length) = Self::source_range(&media, video.frame_rate, range.as_ref());
+        let (source_start, dropped) = Self::dropped(&media, video.frame_rate, range.as_ref());
+        let landing = match self.project().landing(video, dropped, place) {
+            Ok(landing) => landing,
+            Err(refused) => {
+                self.message = Some(self.refused_drop(refused));
+                cx.notify();
+                return;
+            }
+        };
 
-        if media.kind == MediaKind::Audio {
-            let (start, duration, track) = video.place_for_music(place.frame, length);
-            let track = place.track.map_or(track, |wanted| {
-                video.free_track(TrackKind::Music, wanted, (start, duration), &[])
-            });
-            let music = MusicClip {
-                music_id: MusicId::new(),
-                media_id: media.media_id,
-                start,
-                duration,
-                source_start,
-                volume_percent: DEFAULT_MUSIC_VOLUME,
-                fade_in: 0,
-                fade_out: 0,
-                track,
-                is_ducked: true,
-                is_voice: false,
-                is_denoised: false,
-                keyframes: Vec::new(),
-                anchor_clip_id: None,
-            };
-            self.apply(Operation::AddMusic { video_id, music }, window, cx);
-        } else if range.is_none() && place.is_over_the_video && video.duration() > 0 {
-            self.add_overlay_at(media, place.frame, true, window, cx);
-        } else {
-            let index = cut_near(video, place.frame);
-            self.add_source_range(&media, index, range.as_ref(), window, cx);
+        match landing.kind {
+            TrackKind::Music => {
+                let music = MusicClip {
+                    music_id: MusicId::new(),
+                    media_id: media.media_id,
+                    start: landing.start,
+                    duration: landing.duration,
+                    source_start,
+                    volume_percent: DEFAULT_MUSIC_VOLUME,
+                    fade_in: 0,
+                    fade_out: 0,
+                    track: landing.track,
+                    is_ducked: true,
+                    is_voice: false,
+                    is_denoised: false,
+                    keyframes: Vec::new(),
+                    anchor_clip_id: None,
+                };
+                self.apply(Operation::AddMusic { video_id, music }, window, cx);
+            }
+            TrackKind::Overlays => self.add_overlay_at(media, place.frame, true, window, cx),
+            _ => {
+                let index = video.cut_near(place.frame);
+                self.add_source_range(&media, index, range.as_ref(), window, cx);
+            }
         }
     }
 
@@ -318,7 +315,7 @@ impl Session {
     pub fn drop_files(
         &mut self,
         files_dropped: Vec<(PathBuf, Option<(String, bool)>)>,
-        place: DropPlace,
+        place: Pointed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -346,7 +343,6 @@ impl Session {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let is_from_library = name.is_some();
                 let (name, is_generated) = match name {
                     Some((name, is_generated)) => (Some(name), is_generated),
                     None => (None, false),
@@ -362,13 +358,7 @@ impl Session {
                             continue;
                         }
                         let _ = session.update_in(cx, |session, window, cx| {
-                            // A library meme lies over the video, as its insert button does.
-                            let landing = DropPlace {
-                                is_over_the_video: place.is_over_the_video || is_from_library,
-                                ..place
-                            };
-                            match session.drop_file(media, video_id, landing, &mut step, window, cx)
-                            {
+                            match session.drop_file(media, video_id, place, &mut step, window, cx) {
                                 // The next file follows this one.
                                 Some(length) => place.frame += length,
                                 None => is_left_in_media = true,
@@ -416,7 +406,7 @@ impl Session {
         &mut self,
         media: Media,
         video_id: VideoId,
-        place: DropPlace,
+        place: Pointed,
         step: &mut Option<SystemTime>,
         window: &mut Window,
         cx: &mut Context<Self>,

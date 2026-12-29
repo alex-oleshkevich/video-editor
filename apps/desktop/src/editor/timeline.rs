@@ -2,6 +2,7 @@ mod beats;
 mod blocks;
 mod clip_waves;
 mod drag;
+mod dropping;
 mod fade;
 mod pointing;
 mod rows;
@@ -9,6 +10,7 @@ mod volume;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use editor_core::{
     ClipId, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation, Overlay, Target, TimeBase,
@@ -43,6 +45,7 @@ use beats::BeatMarks;
 pub(super) use beats::CutBy;
 use clip_waves::{ClipWaves, Picture as WavePicture, Sampling};
 use drag::Dragged;
+use dropping::{Dropping, Held};
 pub(super) use fade::toggled_fade;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
@@ -248,8 +251,9 @@ pub struct TimelineView {
     selected_keyframe: Option<(Target, i64)>,
     /// A press on one of several selected, with where it was.
     pressed: Option<(Item, f32)>,
-    /// Where a dragged file would land.
-    dropping: Option<f32>,
+    /// What is held over the timeline, and where it would land.
+    dropping: Option<Dropping>,
+    edge_scrolled_at: Option<Instant>,
     is_snapping: bool,
     beats: BeatMarks,
     clip_waves: ClipWaves,
@@ -290,6 +294,7 @@ impl TimelineView {
             selected_keyframe: None,
             pressed: None,
             dropping: None,
+            edge_scrolled_at: None,
             is_snapping: true,
             beats: BeatMarks::default(),
             clip_waves: ClipWaves::default(),
@@ -349,7 +354,7 @@ impl TimelineView {
     }
 
     fn rows(&self, cx: &App) -> Rows {
-        Rows::of(self.session.read(cx).video())
+        self.rows_of(self.session.read(cx).video())
     }
 
     /// From a point of the timeline to the rows.
@@ -1399,7 +1404,7 @@ impl TimelineView {
             })
             .collect();
 
-        let landing = self.dropping;
+        let landing = self.drop_line(scale);
         let drop_x = dragged.and_then(|(clip_id, _)| {
             let Some(Drag::Clip { x, .. }) = &self.drag else {
                 return None;
@@ -1975,6 +1980,10 @@ fn dragged_overlay(
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.width = window_room(window).width.into();
+        if !cx.has_active_drag() {
+            self.dropping = None;
+        }
+        self.scroll_held(window, cx);
         let session = self.session.read(cx);
         let video = session.video();
         let (clips, frames) = (video.clips.len(), video.duration());
@@ -1989,19 +1998,22 @@ impl Render for TimelineView {
             self.fitted = Fitted { clips, frames };
         }
         self.scroll = self.scroll.min(self.max_scroll(video));
-        if !cx.has_active_drag() {
-            self.dropping = None;
-        }
-        let rows = Rows::of(video);
+        let rows = self.rows_of(video);
         self.rows_scroll.content.set(rows.height);
         // Once when the project opens and again for a new track; in between the person scrolls.
-        if self.height > 0.0 && rows.list.len() != self.rows_shown {
+        // A row that is there only while something is held does not count.
+        if self.height > 0.0 && self.dropping.is_none() && rows.list.len() != self.rows_shown {
             if rows.list.len() > self.rows_shown {
                 self.rows_scroll.offset.set(rows.main_top());
             }
             self.rows_shown = rows.list.len();
         }
-        let scroll_y = self.rows_scroll.offset.get().min(self.max_scroll_y(&rows));
+        let mut scroll_y = self.rows_scroll.offset.get();
+        if let Some(row) = self.coming_row(&rows, video) {
+            let lowest = row.top + row.height - (self.height - ROWS_TOP);
+            scroll_y = scroll_y.max(lowest).min(row.top);
+        }
+        let scroll_y = scroll_y.min(self.max_scroll_y(&rows));
         self.rows_scroll.offset.set(scroll_y);
 
         let scale = self.scale(video);
@@ -2083,6 +2095,9 @@ impl Render for TimelineView {
                 .collect()
         };
         let session = self.session.read(cx);
+        let drop_block = self.drop_block(session, &scale, &rows);
+        let drop_head = self.drop_head(&rows, session.video());
+        let drop_label = self.drop_label(session, &scale, &rows);
         let fade_dots: Vec<_> = self
             .fade_handles(session)
             .into_iter()
@@ -2148,21 +2163,26 @@ impl Render for TimelineView {
             .relative()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::point_menu))
-            .on_drag_move(
-                cx.listener(|timeline, event: &DragMoveEvent<DraggedMedia>, _, cx| {
-                    timeline.point_drop(event.event.position, event.bounds, cx);
-                }),
-            )
-            .on_drag_move(
-                cx.listener(|timeline, event: &DragMoveEvent<DraggedFile>, _, cx| {
-                    timeline.point_drop(event.event.position, event.bounds, cx);
-                }),
-            )
-            .on_drag_move(
-                cx.listener(|timeline, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    timeline.point_drop(event.event.position, event.bounds, cx);
-                }),
-            )
+            .on_drag_move(cx.listener(
+                |timeline, event: &DragMoveEvent<DraggedMedia>, window, cx| {
+                    let rate = timeline.session.read(cx).video().frame_rate;
+                    let held = Held::media(event.drag(cx), rate);
+                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
+                },
+            ))
+            .on_drag_move(cx.listener(
+                |timeline, event: &DragMoveEvent<DraggedFile>, window, cx| {
+                    let rate = timeline.session.read(cx).video().frame_rate;
+                    let held = Held::file(event.drag(cx), rate);
+                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
+                },
+            ))
+            .on_drag_move(cx.listener(
+                |timeline, event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    let (position, bounds) = (event.event.position, event.bounds);
+                    timeline.point_drop(position, bounds, Held::Files, window, cx);
+                },
+            ))
             .on_drop(cx.listener(Self::drop_media))
             .on_drop(cx.listener(Self::drop_library_file))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
@@ -2226,6 +2246,7 @@ impl Render for TimelineView {
                     .children(labels_of_clips)
                     .children(unreadable)
                     .children(block_elements)
+                    .children(drop_block)
                     .children(fade_dots)
                     .children(marks)
                     .children(keyframe_marks)
@@ -2239,7 +2260,8 @@ impl Render for TimelineView {
                             .w(px(HEADS_WIDTH))
                             .bg(theme::background()),
                     )
-                    .children(heads),
+                    .children(heads)
+                    .children(drop_head),
             )
             .child(
                 div()
@@ -2259,6 +2281,7 @@ impl Render for TimelineView {
             )
             .child(self.tools(has_picked, can_split, cx))
             .child(self.zoom_controls(cx))
+            .children(drop_label)
             .context_menu(move |menu, _, cx| menus::on_timeline(menu, &menu_session, cx))
     }
 }

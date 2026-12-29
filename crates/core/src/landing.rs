@@ -1,0 +1,151 @@
+use std::path::Path;
+
+use crate::project::{is_footage_file, is_loop_file};
+use crate::{DEFAULT_PICTURE_MICROS, MediaKind, Project, TrackKind, Video};
+
+// A shot dropped over a jump lasts this long around it.
+const COVER_MICROS: i64 = 2_000_000;
+
+/// What is dragged to the timeline, as far as its place there depends on it. Lengths are frames.
+#[derive(Clone, Copy)]
+pub enum Dropped {
+    Sound {
+        length: i64,
+    },
+    Picture {
+        length: i64,
+        is_loop: bool,
+        is_footage: bool,
+    },
+    /// A found moment of a video. It always joins the video itself.
+    Moment {
+        length: i64,
+    },
+}
+
+impl Dropped {
+    /// A whole file of this kind.
+    pub fn file(kind: MediaKind, file: &Path, length: i64) -> Self {
+        match kind {
+            MediaKind::Audio => Self::Sound { length },
+            MediaKind::Video | MediaKind::Image => Self::Picture {
+                length,
+                is_loop: is_loop_file(file),
+                is_footage: is_footage_file(kind, file),
+            },
+        }
+    }
+}
+
+/// Where the pointer is on the timeline.
+#[derive(Clone, Copy)]
+pub struct Pointed {
+    pub frame: i64,
+    /// The track of the row under the pointer.
+    pub track: Option<(TrackKind, u32)>,
+    pub is_over_the_video: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing {
+    pub kind: TrackKind,
+    pub track: u32,
+    pub start: i64,
+    pub duration: i64,
+    /// A picture over a jump, which it hides.
+    pub is_cover: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    NoVideo,
+    Locked(TrackKind, u32),
+}
+
+impl Project {
+    /// Where `dropped` goes when it is let go at `pointed`. The block drawn during a drag and the
+    /// edit of the drop both take it from here.
+    pub fn landing(
+        &self,
+        video: &Video,
+        dropped: Dropped,
+        pointed: Pointed,
+    ) -> Result<Landing, Refused> {
+        let end = video.duration();
+        let rate = video.frame_rate;
+        let wanted = |kind: TrackKind| {
+            let track = pointed.track.filter(|(of, _)| *of == kind);
+            track.map(|(_, track)| track)
+        };
+
+        let landing = match dropped {
+            Dropped::Picture {
+                length,
+                is_loop,
+                is_footage,
+            } if pointed.is_over_the_video && end > 0 => {
+                let length = if is_loop {
+                    rate.micros_to_frames(DEFAULT_PICTURE_MICROS)
+                } else {
+                    length
+                };
+                let mut start = pointed.frame.clamp(0, end - 1);
+                let cover = length.min(rate.micros_to_frames(COVER_MICROS));
+                let joins = is_footage.then(|| self.joins(video)).unwrap_or_default();
+                let join = joins
+                    .into_iter()
+                    .find(|join| (join - start).abs() <= cover / 2);
+                let mut duration = length;
+                if let Some(join) = join {
+                    start = (join - cover / 2).max(0);
+                    duration = cover;
+                }
+
+                Landing {
+                    kind: TrackKind::Overlays,
+                    track: 0,
+                    start,
+                    duration: duration.min(end - start),
+                    is_cover: join.is_some(),
+                }
+            }
+            Dropped::Picture { length, .. } | Dropped::Moment { length } => {
+                let index = video.cut_near(pointed.frame);
+                Landing {
+                    kind: TrackKind::Main,
+                    track: 0,
+                    start: video
+                        .placed_clips()
+                        .nth(index)
+                        .map_or(end, |placed| placed.start),
+                    duration: length,
+                    is_cover: false,
+                }
+            }
+            Dropped::Sound { .. } if end == 0 => return Err(Refused::NoVideo),
+            Dropped::Sound { length } => {
+                let (start, duration, free) = video.place_for_music(pointed.frame, length);
+                let track = wanted(TrackKind::Music).map_or(free, |wanted| {
+                    video.free_track(TrackKind::Music, wanted, (start, duration), &[])
+                });
+                Landing {
+                    kind: TrackKind::Music,
+                    track,
+                    start,
+                    duration,
+                    is_cover: false,
+                }
+            }
+        };
+
+        // A locked track under the pointer refuses, though a free one could be found.
+        let pointed_at = wanted(landing.kind).unwrap_or(landing.track);
+        match [pointed_at, landing.track]
+            .into_iter()
+            .find(|track| video.tracks.get(landing.kind, *track).is_locked)
+        {
+            Some(track) => Err(Refused::Locked(landing.kind, track)),
+            None => Ok(landing),
+        }
+    }
+}

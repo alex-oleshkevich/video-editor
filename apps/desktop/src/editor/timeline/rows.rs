@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use editor_core::{Item, Overlay, Track, TrackKind, Video};
+use editor_core::{Item, Landing, Overlay, Track, TrackKind, Video};
 use gpui::{Bounds, Pixels, Point, Size, point, px, size};
 use gpui_component::scroll::ScrollbarHandle;
 
@@ -71,22 +71,46 @@ pub struct Rows {
     pub height: f32,
     /// The lane of each overlay, counted from the bottom of their row.
     lanes: Vec<u32>,
+    /// The lane of an overlay that is being dragged in.
+    coming_lane: u32,
 }
 
 impl Rows {
     pub fn of(video: &Video) -> Self {
+        Self::with(video, None)
+    }
+
+    /// The rows with room for what is being dragged in, also on a track that is not there yet.
+    pub fn with(video: &Video, coming: Option<&Landing>) -> Self {
         let tracks = &video.tracks;
-        let has_text = !video.titles.is_empty() || !tracks.text.is_empty();
+        let coming_on = |kind| coming.filter(|landing| landing.kind == kind);
+        let count = |kind| {
+            let coming = coming_on(kind).map_or(0, |landing| landing.track + 1);
+            video.track_count(kind).max(coming)
+        };
+        let has_text = !video.titles.is_empty()
+            || !tracks.text.is_empty()
+            || coming_on(TrackKind::Text).is_some();
         let has_captions = !video.captions.is_empty() || tracks.captions != Track::default();
-        let has_overlays = !video.overlays.is_empty() || tracks.overlays != Track::default();
-        let has_music = !video.music.is_empty() || !tracks.music.is_empty();
+        let has_overlays = !video.overlays.is_empty()
+            || tracks.overlays != Track::default()
+            || coming_on(TrackKind::Overlays).is_some();
+        let has_music = !video.music.is_empty()
+            || !tracks.music.is_empty()
+            || coming_on(TrackKind::Music).is_some();
+        let lanes = lanes(&video.overlays);
+        let coming_lane = coming_on(TrackKind::Overlays).map_or(0, |landing| {
+            let end = landing.start + landing.duration;
+            lane_over(&video.overlays, &lanes, (landing.start, end))
+        });
         let mut rows = Self {
-            lanes: lanes(&video.overlays),
+            lanes,
+            coming_lane,
             ..Self::default()
         };
 
         if has_text {
-            for track in (0..video.track_count(TrackKind::Text)).rev() {
+            for track in (0..count(TrackKind::Text)).rev() {
                 rows.push(TrackKind::Text, track, TEXT_HEIGHT);
             }
         }
@@ -98,12 +122,13 @@ impl Rows {
         }
         if has_overlays {
             let above = rows.lanes.iter().copied().max().unwrap_or(0);
+            let above = above.max(rows.coming_lane);
             let height = OVERLAY_HEIGHT + above as f32 * (OVERLAY_HEIGHT + LANE_GAP);
             rows.push(TrackKind::Overlays, 0, height);
         }
         rows.push(TrackKind::Main, 0, FILM_HEIGHT);
         if has_music {
-            for track in 0..video.track_count(TrackKind::Music) {
+            for track in 0..count(TrackKind::Music) {
                 rows.push(TrackKind::Music, track, SOUND_HEIGHT);
             }
         }
@@ -172,6 +197,25 @@ impl Rows {
             .map(|(.., item)| *item)
     }
 
+    /// Where what is being dragged in is drawn.
+    pub fn of_landing(&self, landing: &Landing) -> Option<Row> {
+        match landing.kind {
+            TrackKind::Overlays => self.lane(self.coming_lane),
+            kind => self.get(kind, landing.track),
+        }
+    }
+
+    fn lane(&self, from_bottom: u32) -> Option<Row> {
+        let row = self.get(TrackKind::Overlays, 0)?;
+        let from_bottom = from_bottom as f32 * (OVERLAY_HEIGHT + LANE_GAP);
+
+        Some(Row {
+            top: row.top + row.height - OVERLAY_HEIGHT - from_bottom,
+            height: OVERLAY_HEIGHT,
+            ..row
+        })
+    }
+
     /// Where the item is: its track's row, and for an overlay its own lane of that row.
     pub fn of_item(&self, video: &Video, item: Item) -> Option<Row> {
         match item {
@@ -181,13 +225,7 @@ impl Rows {
                     .overlays
                     .iter()
                     .position(|overlay| overlay.overlay_id == overlay_id)?;
-                let from_bottom = *self.lanes.get(at)? as f32 * (OVERLAY_HEIGHT + LANE_GAP);
-                let row = self.get(TrackKind::Overlays, 0)?;
-                Some(Row {
-                    top: row.top + row.height - OVERLAY_HEIGHT - from_bottom,
-                    height: OVERLAY_HEIGHT,
-                    ..row
-                })
+                self.lane(*self.lanes.get(at)?)
             }
             Item::Caption(_) => self.get(TrackKind::Captions, 0),
             Item::Effect(_) => self.get(TrackKind::Effects, 0),
@@ -214,15 +252,20 @@ impl Rows {
 fn lanes(overlays: &[Overlay]) -> Vec<u32> {
     let mut lanes: Vec<u32> = Vec::with_capacity(overlays.len());
     for overlay in overlays {
-        let end = overlay.start + overlay.duration;
-        let lane = overlays
-            .iter()
-            .zip(&lanes)
-            .filter(|(below, _)| below.start < end && overlay.start < below.start + below.duration)
-            .map(|(_, lane)| lane + 1)
-            .max();
-        lanes.push(lane.unwrap_or(0));
+        let span = (overlay.start, overlay.start + overlay.duration);
+        lanes.push(lane_over(overlays, &lanes, span));
     }
 
     lanes
+}
+
+/// The lane above those of the overlays that already have one and share a moment with these frames.
+fn lane_over(overlays: &[Overlay], lanes: &[u32], (start, end): (i64, i64)) -> u32 {
+    overlays
+        .iter()
+        .zip(lanes)
+        .filter(|(below, _)| below.start < end && start < below.start + below.duration)
+        .map(|(_, lane)| lane + 1)
+        .max()
+        .unwrap_or(0)
 }

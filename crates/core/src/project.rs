@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ulid::Ulid;
@@ -900,23 +900,30 @@ fn is_zero(frames: &i64) -> bool {
 impl Media {
     /// An animation that starts over when it ends.
     pub fn is_loop(&self) -> bool {
-        self.file
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+        is_loop_file(&self.file)
     }
 
     /// Whether it was filmed, and so may cover a jump. A sticker or an animated meme was not: a
     /// photo counts only in a format a camera writes, which has nothing to see through.
     pub fn is_footage(&self) -> bool {
-        match self.kind {
-            MediaKind::Video => !self.is_loop(),
-            MediaKind::Image => self.file.extension().is_some_and(|extension| {
-                ["jpg", "jpeg", "heic", "heif"]
-                    .iter()
-                    .any(|photo| extension.eq_ignore_ascii_case(photo))
-            }),
-            MediaKind::Audio => false,
-        }
+        is_footage_file(self.kind, &self.file)
+    }
+}
+
+pub(crate) fn is_loop_file(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+}
+
+pub(crate) fn is_footage_file(kind: MediaKind, file: &Path) -> bool {
+    match kind {
+        MediaKind::Video => !is_loop_file(file),
+        MediaKind::Image => file.extension().is_some_and(|extension| {
+            ["jpg", "jpeg", "heic", "heif"]
+                .iter()
+                .any(|photo| extension.eq_ignore_ascii_case(photo))
+        }),
+        MediaKind::Audio => false,
     }
 }
 
@@ -1120,6 +1127,13 @@ impl Video {
         titles.sort_by_key(|title| title.track);
 
         titles
+    }
+
+    /// The place in the main track of the cut nearest to `frame`.
+    pub fn cut_near(&self, frame: i64) -> usize {
+        self.placed_clips()
+            .take_while(|placed| placed.start + placed.clip.duration / 2 < frame)
+            .count()
     }
 
     /// Where new music of `length` frames goes from `from`: its start, its length cut to the
