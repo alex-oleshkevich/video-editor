@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: pipx install rust-just==1.59.0
+
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/linux/install
+            ${{ runner.temp }}/linux/sources
+          key: linux-ffmpeg-${{ hashFiles('scripts/ffmpeg-linux.sh', 'scripts/package-linux.Dockerfile') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: just ci-linux "$RUNNER_TEMP/linux" true
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/linux/install
+            ${{ runner.temp }}/linux/sources
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      # The key holds no run id: the whole repository has 10 GB of cache.
+      - name: Restore the Rust build
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/linux/cargo/registry
+            ${{ runner.temp }}/linux/target
+          key: ci-linux-cargo-${{ hashFiles('scripts/package-linux.Dockerfile') }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: ci-linux-cargo-${{ hashFiles('scripts/package-linux.Dockerfile') }}-
+
+      - name: Check the format
+        run: just ci-linux "$RUNNER_TEMP/linux" just fmt-check
+
+      - name: Lint
+        id: lint
+        run: just ci-linux "$RUNNER_TEMP/linux" just lint --locked --keep-going
+
+      - name: Build the tests
+        id: build
+        if: success() || failure()
+        run: just ci-linux "$RUNNER_TEMP/linux" just test --locked --no-run
+
+      - name: Save the Rust build
+        if: steps.lint.outcome == 'success' && steps.build.outcome == 'success' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/linux/cargo/registry
+            ${{ runner.temp }}/linux/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      - name: Test
+        if: (success() || failure()) && steps.build.outcome == 'success'
+        run: just ci-linux "$RUNNER_TEMP/linux" just test --locked --no-fail-fast
+
+      - name: Disk
+        if: always()
+        run: df -h /
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      FFMPEG_DIRECTORY: /Users/runner/ffmpeg-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: brew install just meson
+
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/install
+            ~/ffmpeg-macos/sources
+          key: macos-ffmpeg-${{ hashFiles('scripts/ffmpeg-macos.sh', 'scripts/macos-env.sh') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: just ffmpeg-macos "$FFMPEG_DIRECTORY"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/install
+            ~/ffmpeg-macos/sources
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      # After the FFmpeg build, which release.yml shares: it must not see the Homebrew libraries.
+      - name: Install the test tools
+        run: brew install ffmpeg
+
+      - name: Name the compiler
+        run: rustc --version > rustc-version.txt
+
+      - name: Restore the Rust build
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/cargo-home/registry
+            target
+          key: ci-macos-cargo-${{ hashFiles('rustc-version.txt') }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: ci-macos-cargo-${{ hashFiles('rustc-version.txt') }}-
+
+      - name: Lint
+        id: lint
+        run: just with-ffmpeg-macos "$FFMPEG_DIRECTORY" just lint --locked --keep-going
+
+      - name: Build the tests
+        id: build
+        if: success() || failure()
+        run: just with-ffmpeg-macos "$FFMPEG_DIRECTORY" just test --locked --no-run
+
+      - name: Save the Rust build
+        if: steps.lint.outcome == 'success' && steps.build.outcome == 'success' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ffmpeg-macos/cargo-home/registry
+            target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      - name: Test
+        if: (success() || failure()) && steps.build.outcome == 'success'
+        run: just with-ffmpeg-macos "$FFMPEG_DIRECTORY" just test --locked --no-fail-fast
+
+      - name: Disk
+        if: always()
+        run: df -h /

@@ -48,6 +48,16 @@ build-macos-release:
 with-ffmpeg-macos directory *command:
     bash scripts/macos-env.sh "$@"
 
+[group("setup")]
+[doc("Run a command against the Linux FFmpeg build: just with-ffmpeg-linux ffmpeg-dir just test")]
+with-ffmpeg-linux directory *command:
+    bash scripts/linux-env.sh "$@"
+
+[group("check")]
+[doc("Run a command in the Linux container of CI: just ci-linux build-dir just test")]
+ci-linux directory *command:
+    bash scripts/ci-linux.sh "$@"
+
 [group("check")]
 [doc("Start a macOS app bundle and look for its window")]
 smoke-macos app output:
@@ -75,8 +85,8 @@ check *args:
 
 [group("check")]
 [doc("Lint everything; a warning is an error")]
-lint:
-    cargo clippy --workspace --all-targets -- -D warnings
+lint *args:
+    cargo clippy --workspace --all-targets "$@" -- -D warnings
 
 [group("check")]
 [doc("Run the tests")]
