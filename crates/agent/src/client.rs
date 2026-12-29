@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -30,8 +29,8 @@ use crate::login_path::login_path;
 use crate::models::micro_from_text;
 use crate::permission::Announced;
 use crate::tools::{
-    ADDRESS_VARIABLE, CREATION_TIMEOUT, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT, ToolServer,
-    base64,
+    ADDRESS_VARIABLE, CREATION_TIMEOUT, OpenTools, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT,
+    ToolServer, base64,
 };
 use crate::{
     AgentCommand, AgentEvent, AgentFailure, AgentModel, Message, PermissionRequest, TurnEnd,
@@ -438,7 +437,10 @@ async fn session(
                     config_id,
                     SessionConfigValueId::new(value.clone()),
                 );
-                connection.send_request(ask).block_task().await?;
+                let reply = connection.send_request(ask).block_task().await?;
+                if has_another_mode(&reply.config_options, &value) {
+                    return Err(Error::internal_error().data(NOT_ASKING_FAILURE));
+                }
                 let _ = held.set(value);
                 true
             } else {
@@ -506,13 +508,22 @@ async fn session(
                             SessionConfigValueId::new(wanted.clone()),
                         );
                         match connection.send_request(request).block_task().await {
-                            Ok(_) => setting.current = wanted,
+                            Ok(reply) => {
+                                let options = &reply.config_options;
+                                if held
+                                    .get()
+                                    .is_some_and(|held| has_another_mode(options, held))
+                                {
+                                    return Err(Error::internal_error().data(NOT_ASKING_FAILURE));
+                                }
+                                setting.current = wanted;
+                            }
                             Err(_) => tracing::warn!("the agent refused the model"),
                         }
                     }
                 }
 
-                server.is_open.store(true, Ordering::Release);
+                let open_tools = OpenTools::new(&server.is_open);
                 let prompt = prompt(session_id.clone(), message, takes_images);
                 let turn = connection.send_request(prompt).block_task();
                 tokio::pin!(turn);
@@ -533,6 +544,8 @@ async fn session(
                         },
                     }
                 };
+
+                drop(open_tools);
 
                 let end = match response {
                     Ok(response) => turn_end(response.stop_reason),
@@ -578,11 +591,13 @@ fn mode_setting(options: &[SessionConfigOption]) -> Option<ModeSetting> {
 fn is_another_mode(update: &SessionUpdate, held: &str) -> bool {
     match update {
         SessionUpdate::CurrentModeUpdate(update) => update.current_mode_id.0.as_ref() != held,
-        SessionUpdate::ConfigOptionUpdate(update) => {
-            mode_setting(&update.config_options).is_some_and(|setting| setting.current != held)
-        }
+        SessionUpdate::ConfigOptionUpdate(update) => has_another_mode(&update.config_options, held),
         _ => false,
     }
+}
+
+fn has_another_mode(options: &[SessionConfigOption], held: &str) -> bool {
+    mode_setting(options).is_some_and(|setting| setting.current != held)
 }
 
 /// The option of one category that is a choice, its value now, and all it offers.

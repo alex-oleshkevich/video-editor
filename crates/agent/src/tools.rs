@@ -87,8 +87,9 @@ A vague request (livelier, like TikTok, expensive, set to music) asks for a fini
 one fix. Look at every clip with view_frames and read the notes of get_project, then treat the \
 whole timeline: remove black, dark, shaky and repeated shots; move the strongest image or line \
 to the start; tighten every shot; make the sound audible, speech above music; match exposure and \
-color; end on a payoff. Guides, not laws: a 1-2 s hook, shots without speech of 1-3 s in uneven \
-lengths, the longest on the best one; 10-30 s in all if the material allows. What the person \
+color; end on a payoff. Ducked music is already a quarter as loud under speech: leave its \
+volume_percent at 60, never under 40. Guides, not laws: a 1-2 s hook, shots without speech of \
+1-3 s in uneven lengths, the longest on the best one; 10-30 s in all if the material allows. What the person \
 asked for wins.\n\
 Speech, also in a cleanup: start on the first whole sentence, cut fillers, repeats, pauses and \
 idle sentences so that cuts fall between sentences, hide jump cuts by alternating scale, and \
@@ -997,7 +998,9 @@ impl ServerHandler for EditorTools {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if !self.is_open.load(Ordering::Acquire) {
-            return Ok(refused("the person has not allowed this agent to work yet").into());
+            return Ok(
+                refused("the editor tools answer only during a turn the person allowed").into(),
+            );
         }
 
         let arguments = request.arguments.unwrap_or_default();
@@ -1015,7 +1018,7 @@ impl ServerHandler for EditorTools {
 pub(crate) struct ToolServer {
     pub address: String,
     pub token: String,
-    /// Tool calls are refused until the session sets this, before the agent's first prompt.
+    /// Tool calls are refused unless an [`OpenTools`] lives.
     pub is_open: Arc<AtomicBool>,
 }
 
@@ -1043,6 +1046,22 @@ impl ToolServer {
             token,
             is_open,
         })
+    }
+}
+
+/// Lets the editor tools answer for one turn of the agent, however that turn ends.
+pub(crate) struct OpenTools<'a>(&'a AtomicBool);
+
+impl<'a> OpenTools<'a> {
+    pub(crate) fn new(is_open: &'a AtomicBool) -> Self {
+        is_open.store(true, Ordering::Release);
+        Self(is_open)
+    }
+}
+
+impl Drop for OpenTools<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
