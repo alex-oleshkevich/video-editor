@@ -87,6 +87,9 @@ pub(super) struct Dropping {
     pointed: Pointed,
     /// `None` for what is not known until it is read.
     landing: Option<Result<Landing, Refused>>,
+    /// The landing that needed a new track. Its row stays while the drag is over the timeline, so
+    /// that the tracks do not move away from under the pointer.
+    room: Option<Landing>,
 }
 
 impl Dropping {
@@ -108,9 +111,15 @@ impl TimelineView {
         }
     }
 
+    /// What the rows have to hold besides the tracks of the video.
+    fn made_room_for(&self, session: &Session) -> Option<Landing> {
+        let room = self.dropping.as_ref().and_then(|dropping| dropping.room);
+        room.or_else(|| self.coming(session))
+    }
+
     /// The rows of the video, with room for what is held.
     pub(super) fn rows_of(&self, session: &Session) -> Rows {
-        Rows::with(session.video(), self.coming(session).as_ref())
+        Rows::with(session.video(), self.made_room_for(session).as_ref())
     }
 
     pub(super) fn point_drop(
@@ -179,11 +188,17 @@ impl TimelineView {
             }
         }
 
+        let room = landing
+            .and_then(Result::ok)
+            .filter(|landing| Rows::of(video).get(landing.kind, landing.track).is_none())
+            .or_else(|| self.dropping.as_ref().and_then(|dropping| dropping.room));
+
         Dropping {
             held,
             position,
             pointed,
             landing,
+            room,
         }
     }
 
@@ -324,7 +339,7 @@ impl TimelineView {
 
     /// The row of a track that the drop would add.
     pub(super) fn coming_row(&self, rows: &Rows, session: &Session) -> Option<Row> {
-        let landing = self.coming(session)?;
+        let landing = self.made_room_for(session)?;
         Rows::of(session.video())
             .get(landing.kind, landing.track)
             .is_none()
