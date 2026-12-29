@@ -104,6 +104,8 @@ const MIN_LABEL_GAP: f32 = 150.0;
 const LABEL_WIDTH: f32 = 32.0;
 const LABEL_SECONDS: [i64; 10] = [1, 2, 5, 10, 15, 30, 60, 300, 600, 1800];
 const FIT_ZOOM: f32 = 0.42;
+// A video this many times shorter than what is shown is fitted again.
+const MUCH_SHORTER: i64 = 2;
 const ZOOM_RANGE: f32 = 64.0;
 const ZOOM_STEP: f32 = 0.05;
 const DEFAULT_SECONDS: f32 = 24.0;
@@ -145,7 +147,7 @@ impl Scale {
 }
 
 /// The video that filled the window at the default zoom. An edit does not change the scale under
-/// the mouse, only a new clip that does not fit does.
+/// the mouse, only a new clip that does not fit or a video left much shorter does.
 #[derive(Default)]
 struct Fitted {
     clips: usize,
@@ -2037,13 +2039,16 @@ impl Render for TimelineView {
         let video = session.video();
         let (clips, frames) = (video.clips.len(), video.duration());
         let has_grown = clips > self.fitted.clips && frames > self.fitted.frames;
+        // Not during a drag, which would lose the cut it holds.
+        let has_shrunk = self.drag.is_none() && frames * MUCH_SHORTER < self.fitted.frames;
         // Each video opens fitted to its own length.
         let is_other_video = self.video_shown.replace(video.video_id) != Some(video.video_id);
         if is_other_video {
             self.zoom = FIT_ZOOM;
             self.scroll = 0.0;
         }
-        if is_other_video || clips == 0 || (has_grown && self.zoom == FIT_ZOOM) {
+        let is_refit = (has_grown || has_shrunk) && self.zoom == FIT_ZOOM;
+        if is_other_video || clips == 0 || is_refit {
             self.fitted = Fitted { clips, frames };
         }
         self.scroll = self.scroll.min(self.max_scroll(video));

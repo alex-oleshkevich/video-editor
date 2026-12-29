@@ -12,7 +12,9 @@ use editor_engine::{
     ExportFailure, ExportReadFailure, ExportStatus, PartsCut, PictureSize, VideoParts,
     cover_picture, sample_picture_size, timed_parts, video_pictures,
 };
-use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec};
+use editor_media::{
+    AudioCodec, Content, ExportSettings, VideoCodec, give_memory_back, is_software_av1,
+};
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString, Stateful,
@@ -793,6 +795,11 @@ impl ExportDialog {
     /// Starts a new sample when the video or the settings are not those of the last one.
     fn sample_size(&mut self, cx: &mut Context<Self>) {
         let settings = self.settings(cx);
+        if !is_sampled(&settings) {
+            // The sample of other settings must not stand for these.
+            self.size_sample = None;
+            return;
+        }
         let short_side = self.shown_choice().short_side;
         let is_possible = settings.content.has_video()
             && !settings.content.is_still()
@@ -831,7 +838,10 @@ impl ExportDialog {
             cx.background_executor().timer(SAMPLE_DELAY).await;
             let measured = cx
                 .background_spawn(async move {
-                    sample_picture_size(&folder, project, video_id, &settings, &wanted)
+                    let measured =
+                        sample_picture_size(&folder, project, video_id, &settings, &wanted);
+                    give_memory_back();
+                    measured
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
@@ -862,7 +872,7 @@ impl ExportDialog {
 
     /// No size is shown yet: a figure worked out now would change by itself a moment later.
     fn is_measuring(&self, settings: &ExportSettings, cx: &App) -> bool {
-        if !settings.content.has_video() || settings.content.is_still() {
+        if !settings.content.has_video() || settings.content.is_still() || !is_sampled(settings) {
             return false;
         }
         let short_side = self.shown_choice().short_side;
@@ -1973,6 +1983,11 @@ impl ExportDialog {
     }
 }
 
+/// A chosen bit rate says the size by itself, and a sample in SVT-AV1 takes gigabytes.
+fn is_sampled(settings: &ExportSettings) -> bool {
+    settings.video_bit_rate.is_none() && !is_software_av1(settings)
+}
+
 fn column(title: &'static str) -> Div {
     div().flex().flex_col().child(
         div()
@@ -2255,13 +2270,21 @@ impl ExportQueue {
         state: QueueRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // One failure can stop several files: their names wrap, so none is cut off.
+        let is_failed = matches!(state, QueueRow::Failed(_));
         let line = div()
             .relative()
-            .h(px(48.0))
+            .min_h(px(48.0))
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(div().min_w_0().truncate().text_size(px(15.0)).child(name));
+            .child(
+                div()
+                    .min_w_0()
+                    .when(!is_failed, |name| name.truncate())
+                    .text_size(px(15.0))
+                    .child(name),
+            );
         let status = |text: SharedString| div().ml_auto().text_color(theme::muted()).child(text);
 
         match state {
