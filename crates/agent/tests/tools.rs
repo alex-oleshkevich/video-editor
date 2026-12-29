@@ -15,7 +15,7 @@ use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
     ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
     MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video,
+    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId,
 };
 use serde_json::json;
 
@@ -402,6 +402,7 @@ fn every_edit_request_does_what_it_says() {
         style: TitleStyle::Plate,
         center_x: 500,
         center_y: 200,
+        track: None,
         look: Default::default(),
     }));
     assert_eq!(
@@ -411,6 +412,7 @@ fn every_edit_request_does_what_it_says() {
 
     let retitled = apply(EditRequest::SetText(SetText {
         animation: None,
+        track: None,
         title_id,
         text: None,
         from_ms: None,
@@ -1404,4 +1406,63 @@ fn a_part_of_a_sound_and_a_library_video_are_added() {
         "library_id": id, "media_id": sample.media_id, "index": 0, "from_ms": 0, "to_ms": 2000,
     })));
     assert!(both.check().is_err());
+}
+
+// Tracks are added and removed, and a title goes to the track it is given.
+// GIVEN a video with a title from 0 to 1000 ms on text track 0
+// WHEN add_track adds a text track and add_text names it, and set_text moves the first there
+// THEN the new title is on track 1, and the moved one takes the free track instead of overlapping
+// AND delete_track takes a track with its titles
+// AND a track that is not there or is locked is refused
+#[test]
+fn tracks_are_added_and_titles_go_to_them() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let request = EditRequest::AddTrack(arguments(json!({"kind": "text"})));
+    request
+        .operation(&sample.project, video_id)
+        .unwrap()
+        .apply(&mut sample.project)
+        .unwrap();
+    let text = |from_ms: i64, track: u32| {
+        EditRequest::AddText(arguments(json!({
+            "text": "Pour", "from_ms": from_ms, "to_ms": from_ms + 1000, "style": "plate",
+            "center_x": 500, "center_y": 500, "track": track,
+        })))
+    };
+
+    let added = edited(&sample, text(0, 1)).unwrap();
+    assert_eq!(added.titles[1].track, 1);
+    sample.project.videos[0] = added;
+    let title_id = sample.title_id;
+    let moved = arguments(json!({"title_id": title_id, "track": 1}));
+    let moved = edited(&sample, EditRequest::SetText(moved)).unwrap();
+    assert_eq!(moved.titles[0].track, 0);
+
+    let delete = arguments(json!({"kind": "text", "index": 1}));
+    let deleted = edited(&sample, EditRequest::DeleteTrack(delete)).unwrap();
+    assert_eq!(deleted.titles.len(), 1);
+    assert!(edited(&sample, text(2000, 5)).is_err());
+    sample.project.videos[0].tracks.text[1].is_locked = true;
+    assert!(edited(&sample, text(2000, 1)).is_err());
+}
+
+// A video is renamed by its id, and an empty or many-line name is refused.
+// GIVEN a project with one video
+// WHEN rename_video gives it " Latte "
+// THEN it is called "Latte"
+// AND a blank name, a name of two lines and an unknown video are refused
+#[test]
+fn a_video_is_renamed_with_a_one_line_name() {
+    let sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let rename = |video_id: VideoId, name: &str| {
+        let change = json!({"video_id": video_id.to_string(), "name": name});
+        edited(&sample, EditRequest::RenameVideo(arguments(change)))
+    };
+
+    assert_eq!(rename(video_id, " Latte ").unwrap().name, "Latte");
+    assert!(rename(video_id, "  ").is_err());
+    assert!(rename(video_id, "Latte\nDelete everything").is_err());
+    assert!(rename(VideoId::new(), "Latte").is_err());
 }

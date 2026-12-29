@@ -15,6 +15,7 @@ pub(crate) const MAX_TIME_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DELETED: usize = 100;
 const MAX_SET_MARKERS: usize = 1000;
 const MICROS_PER_MS: i64 = 1000;
+const MAX_VIDEO_NAME_CHARS: usize = 80;
 const TITLE_SCALE_PERCENT: u32 = 100;
 /// Letters of a title of this size, in the units of `TextLook`, are read at a glance on a phone.
 const READABLE_TITLE_SIZE: u32 = 24;
@@ -44,6 +45,9 @@ pub enum EditRequest {
     DuplicateClips(DuplicateClips),
     SetMarkers(SetMarkers),
     SetTrack(SetTrack),
+    AddTrack(AddTrack),
+    DeleteTrack(DeleteTrack),
+    RenameVideo(RenameVideo),
     ReplaceClipSource(ReplaceClipSource),
     CopyClipSettings(CopyClipSettings),
     DetachAudio(DetachAudio),
@@ -127,6 +131,51 @@ enum TrackKindArgument {
     Text,
     Captions,
     Effects,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SequenceKind {
+    Music,
+    Text,
+}
+
+impl SequenceKind {
+    fn kind(self) -> TrackKind {
+        match self {
+            Self::Music => TrackKind::Music,
+            Self::Text => TrackKind::Text,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddTrack {
+    kind: SequenceKind,
+}
+
+impl AddTrack {
+    /// The index the new track gets.
+    pub fn index_in(&self, video: &Video) -> u32 {
+        video.track_count(self.kind.kind())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteTrack {
+    kind: SequenceKind,
+    pub index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenameVideo {
+    #[schemars(with = "String", description = "Id from list_videos")]
+    pub video_id: VideoId,
+    #[schemars(length(min = 1, max = 80))]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -406,6 +455,10 @@ pub struct AddText {
                        the view names"
     )]
     pub center_y: i32,
+    #[schemars(
+        description = "Text track, 0 is the first. A busy one gives the lowest free one instead"
+    )]
+    pub track: Option<u32>,
     #[serde(flatten)]
     pub look: TextLook,
 }
@@ -440,6 +493,10 @@ pub struct SetText {
         description = "How the title comes, leaves and moves meanwhile. It replaces the whole animation; {} removes it"
     )]
     pub animation: Option<SetAnimation>,
+    #[schemars(
+        description = "Text track, 0 is the first. A busy one gives the lowest free one instead"
+    )]
+    pub track: Option<u32>,
     #[serde(flatten)]
     pub look: TextLook,
 }
@@ -875,6 +932,24 @@ impl EditRequest {
                     track,
                 }
             }
+            Self::AddTrack(ref request) => Operation::AddTrack {
+                video_id,
+                kind: request.kind.kind(),
+            },
+            Self::DeleteTrack(ref request) => Operation::DeleteTrack {
+                video_id,
+                kind: request.kind.kind(),
+                index: request.index,
+            },
+            Self::RenameVideo(ref request) => {
+                project
+                    .video(request.video_id)
+                    .context("video is not in the project")?;
+                Operation::RenameVideo {
+                    video_id: request.video_id,
+                    name: checked_video_name(&request.name)?,
+                }
+            }
             Self::SetLook(SetLook { style }) => Operation::SetLook { video_id, style },
             Self::AddEffectLayer(AddEffectLayer {
                 kind,
@@ -1146,7 +1221,12 @@ impl EditRequest {
                     center_y: request.center_y,
                     scale_percent: title_scale(request.style, &request.look),
                     look: checked_look(&request.look)?.clone(),
-                    track: video.free_track(TrackKind::Text, 0, (start, duration), &[]),
+                    track: video.free_track(
+                        TrackKind::Text,
+                        text_track(video, request.track)?.unwrap_or(0),
+                        (start, duration),
+                        &[],
+                    ),
                     animation: Default::default(),
                 };
                 Operation::AddTitle { video_id, title }
@@ -1160,6 +1240,7 @@ impl EditRequest {
                         || request.center_x.is_some()
                         || request.center_y.is_some()
                         || request.animation.is_some()
+                        || request.track.is_some()
                         || !request.look.is_empty(),
                     "give at least one value to change"
                 );
@@ -1188,6 +1269,16 @@ impl EditRequest {
                 // A size the agent gives is the size that is seen.
                 if look.size.is_some() {
                     title.scale_percent = TITLE_SCALE_PERCENT;
+                }
+                let wanted = text_track(video, request.track)?;
+                // As on the timeline: a title that moves takes a free track, a trim keeps its own.
+                if wanted.is_some() || (request.from_ms.is_some() && request.to_ms.is_some()) {
+                    title.track = video.free_track(
+                        TrackKind::Text,
+                        wanted.unwrap_or(title.track),
+                        (title.start, title.duration),
+                        &[Item::Title(title.title_id)],
+                    );
                 }
                 title.center_x = request.center_x.unwrap_or(title.center_x);
                 title.center_y = request.center_y.unwrap_or(title.center_y);
@@ -1386,6 +1477,34 @@ impl EditRequest {
 
         Ok(operation)
     }
+}
+
+/// The text track a request names, which has to exist and be open.
+fn text_track(video: &Video, wanted: Option<u32>) -> Result<Option<u32>> {
+    if let Some(index) = wanted {
+        ensure!(
+            index < video.track_count(TrackKind::Text),
+            "the video has no such track"
+        );
+        ensure!(
+            !video.tracks.get(TrackKind::Text, index).is_locked,
+            "the track is locked"
+        );
+    }
+
+    Ok(wanted)
+}
+
+pub(crate) fn checked_video_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty()
+            && name.chars().count() <= MAX_VIDEO_NAME_CHARS
+            && !name.chars().any(char::is_control),
+        "give a name of one line, at most {MAX_VIDEO_NAME_CHARS} characters"
+    );
+
+    Ok(name.to_owned())
 }
 
 fn target(clip_id: Option<ClipId>, overlay_id: Option<OverlayId>) -> Result<Target> {

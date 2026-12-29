@@ -25,9 +25,9 @@ use crate::catalog::CatalogKind;
 use crate::create::{CreateRequest, Creation};
 use crate::cut::{CutRequest, CutSilence, CutToBeat, CutWords};
 use crate::edit::{
-    AddEffectLayer, CopyClipSettings, DeleteEffectLayer, DuplicateClips, EditRequest, MAX_TIME_MS,
-    ReplaceClipSource, SetCover, SetEffectLayer, SetLook, SetMarkers, SetProgressBar, SetTrack,
-    WritePost,
+    AddEffectLayer, AddTrack, CopyClipSettings, DeleteEffectLayer, DeleteTrack, DuplicateClips,
+    EditRequest, MAX_TIME_MS, RenameVideo, ReplaceClipSource, SetCover, SetEffectLayer, SetLook,
+    SetMarkers, SetProgressBar, SetTrack, WritePost, checked_video_name,
 };
 use crate::insert::{AddOverlay, InsertRequest, SearchLibrary};
 use crate::plan::ProposePlan;
@@ -286,6 +286,13 @@ struct SelectVideo {
     video_id: VideoId,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddVideo {
+    #[schemars(length(min = 1, max = 80))]
+    name: String,
+}
+
 fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
     let schema = schema_for!(T).as_object().cloned().unwrap_or_default();
     Tool::new(name, description, schema)
@@ -348,6 +355,16 @@ pub(crate) fn tools() -> Vec<Tool> {
             "set_track",
             "Edits an unlocked track by kind and zero-based index (music-only volume).",
         ),
+        tool::<AddTrack>("add_track", "Adds a track of music or of text."),
+        tool::<DeleteTrack>(
+            "delete_track",
+            "Removes a track of music or of text with all that is on it, by kind and zero-based index.",
+        ),
+        tool::<AddVideo>(
+            "add_video",
+            "Makes a new vertical video in the project and opens it.",
+        ),
+        tool::<RenameVideo>("rename_video", "Renames a video of the project."),
         tool::<DuplicateClips>(
             "duplicate_clips",
             "Duplicates clips together after the last original.",
@@ -730,6 +747,14 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
         "get_export_status" => {
             parsed::<NoArguments>(arguments)?;
             Ok(Some(ToolAction::GetExportStatus))
+        }
+        "add_track" => edit(EditRequest::AddTrack(parsed(arguments)?)),
+        "delete_track" => edit(EditRequest::DeleteTrack(parsed(arguments)?)),
+        "rename_video" => edit(EditRequest::RenameVideo(parsed(arguments)?)),
+        "add_video" => {
+            let AddVideo { name } = parsed(arguments)?;
+            let name = checked_video_name(&name)?;
+            Ok(Some(ToolAction::AddVideo { name }))
         }
         "set_markers" => edit(EditRequest::SetMarkers(parsed(arguments)?)),
         "set_track" => edit(EditRequest::SetTrack(parsed(arguments)?)),

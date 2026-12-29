@@ -1304,6 +1304,17 @@ impl Assistant {
         })
     }
 
+    /// The message goes on in another video, with no consent carried over.
+    fn follow_video(&mut self, video_id: VideoId, cx: &mut Context<Self>) {
+        let screen = screen_of(self.session.read(cx), cx);
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange.video_id = video_id;
+            exchange.is_agreed = false;
+            exchange.yes = None;
+            exchange.screen = screen;
+        }
+    }
+
     fn run_tool(&mut self, call: ToolCall, window: &mut Window, cx: &mut Context<Self>) {
         let ToolCall { action, reply } = call;
         let Some(exchange) = self.exchange_in(TurnState::Running) else {
@@ -1368,12 +1379,7 @@ impl Assistant {
                 }
                 if chosen != video_id {
                     session.update(cx, |session, cx| session.open_video(chosen, window, cx));
-                    if let Some(exchange) = self.exchanges.last_mut() {
-                        exchange.video_id = chosen;
-                        exchange.is_agreed = false;
-                        exchange.yes = None;
-                        exchange.screen = screen_of(session.read(cx), cx);
-                    }
+                    self.follow_video(chosen, cx);
                 }
                 self.answer(
                     StepKind::Project,
@@ -1382,6 +1388,16 @@ impl Assistant {
                     reply,
                     cx,
                 );
+            }
+            ToolAction::AddVideo { name } => {
+                let added =
+                    session.update(cx, |session, cx| session.add_named_video(name, window, cx));
+                if let Some(exchange) = self.exchanges.last_mut() {
+                    exchange.changes.add_video(added);
+                }
+                self.follow_video(added, cx);
+                let text = format!("Added and opened video {added}");
+                self.answer(StepKind::Project, text, Vec::new(), reply, cx);
             }
             ToolAction::GetExportStatus => {
                 let session = session.read(cx);
@@ -1731,7 +1747,15 @@ impl Assistant {
                         | EditRequest::SetCover(_)
                         | EditRequest::WritePost(_)
                         | EditRequest::SetMarkers(_)
+                        | EditRequest::AddTrack(_)
+                        | EditRequest::RenameVideo(_)
                 );
+                let note = match &request {
+                    EditRequest::AddTrack(add) => project
+                        .video(video_id)
+                        .map(|video| format!("The new track is index {}", add.index_in(video))),
+                    _ => None,
+                };
                 let gate = (!is_agreed && !cx.global::<Settings>().skips_plans).then_some(changes);
                 let applied = request
                     .operation(&project, video_id)
@@ -1767,7 +1791,7 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.add_clips(video_id, added_clips);
                 }
-                self.edited(&project, &operation, None, shows_frame, reply, cx);
+                self.edited(&project, &operation, note, shows_frame, reply, cx);
             }
             ToolAction::SearchMemes(search) => {
                 self.look(StepKind::Memes, project, reply, cx, move || {
@@ -2012,8 +2036,10 @@ impl Assistant {
             return;
         };
         let video_id = exchange.video_id;
-        if !exchange.edited.contains(&video_id) {
-            exchange.edited.push(video_id);
+        // A rename may touch a video that is not the open one.
+        let touched = operation.video_id().ok().flatten().unwrap_or(video_id);
+        if !exchange.edited.contains(&touched) {
+            exchange.edited.push(touched);
         }
 
         let edited = self.session.read(cx).project().clone();

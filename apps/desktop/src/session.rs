@@ -756,7 +756,18 @@ impl Session {
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let number = self.project().videos.len() + 1;
-        let video = Video::vertical(format!("{} {number}", tr("Video", "Видео")));
+        let name = format!("{} {number}", tr("Video", "Видео"));
+        self.add_named_video(name, window, cx);
+    }
+
+    /// An empty video of this name, opened.
+    pub fn add_named_video(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> VideoId {
+        let video = Video::vertical(name);
         let video_id = video.video_id;
 
         self.apply(
@@ -768,6 +779,7 @@ impl Session {
             cx,
         );
         self.open_video(video_id, window, cx);
+        video_id
     }
 
     /// The copy lands after its original and opens.

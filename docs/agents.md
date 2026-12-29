@@ -73,6 +73,7 @@
 Один набор для ACP, встроенного агента и программ снаружи. Все правки проходят через операции `core`.
 
 - **Смотреть:** `get_project`, `get_scenes`, `get_transcript`, `view_frames`, `view_media`, `search_media`, `list_catalog`
+- **Дорожки и видео:** `add_track`, `delete_track`, `add_video`, `rename_video`
 - **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
 - **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `add_caption`, `set_caption`, `delete_captions`
 - **Звук:** `set_audio`, `add_sound`, `detach_audio`, `even_loudness`
@@ -109,8 +110,12 @@
 | `match_color` | `clip_id`, `like_clip_id` |
 | `set_effect` | `clip_id`, `kind` или `null`, `strength_percent` |
 | `set_transition` | `clip_id`, `kind` или `null`, `duration_ms`, `sound` (необязателен: `none` или вид перехода) |
-| `add_text` | `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y` |
-| `set_text` | `title_id`, `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, `animation` (`in`, `out` — `kind` и `duration_ms`; `loop` — только `kind`; `{}` убирает) |
+| `add_text` | `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, необязательный `track` |
+| `set_text` | `title_id`, `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, `animation` (`in`, `out` — `kind` и `duration_ms`; `loop` — только `kind`; `{}` убирает), `track`. Дорожка считается с нуля и должна быть; занятая заменяется самой нижней свободной, как при перетаскивании |
+| `add_track` | `kind`: `music` или `text`. Ответ называет номер новой дорожки |
+| `delete_track` | `kind`, `index` с нуля; дорожка уходит вместе с тем, что на ней |
+| `add_video` | `name`: новое вертикальное видео, оно открывается |
+| `rename_video` | `video_id`, `name` (одна строка до 80 знаков) |
 | `delete_text` | `title_id` |
 | `set_captions` | `style` |
 | `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке, необязательный `language`: `ru`, `uk`, `be` или `en`; без него язык определяется сам. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |

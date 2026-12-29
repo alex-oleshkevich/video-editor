@@ -40,7 +40,7 @@ pub use edit::{
     SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip,
     freeze_frame,
 };
-pub use edit::{CopyClipSettings, ReplaceClipSource};
+pub use edit::{AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource};
 pub use insert::{
     AddMeme, AddOverlay, AddSound, InsertRequest, LibraryKind, SearchLibrary, SearchMemes,
     same_media,
@@ -185,6 +185,9 @@ pub enum ToolAction {
     SelectVideo {
         video_id: VideoId,
     },
+    AddVideo {
+        name: String,
+    },
     GetExportStatus,
     ViewFrames {
         at_ms: Vec<i64>,
@@ -252,6 +255,7 @@ impl ToolAction {
             | Self::AutoColor { .. }
             | Self::Insert(_)
             | Self::Edit(_)
+            | Self::AddVideo { .. }
             | Self::MakeCaptions { .. }
             | Self::EvenLoudness { .. }
             | Self::Export { .. }
