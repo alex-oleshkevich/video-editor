@@ -212,3 +212,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
+
+  # Its own job: a failed run can be repeated after the GitHub release exists. The log is public.
+  denrei:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Record the release in Denrei
+        env:
+          DENREI_API_KEY: ${{ secrets.DENREI_API_KEY }}
+          DENREI_WORKSPACE: ${{ vars.DENREI_WORKSPACE }}
+        run: |
+          if [ -z "$DENREI_API_KEY" ] || [ -z "$DENREI_WORKSPACE" ]; then
+            echo "::notice::Set the secret DENREI_API_KEY and the variable DENREI_WORKSPACE to record releases."
+            exit 0
+          fi
+          set -o pipefail
+          releases="https://denrei.dev/api/workspaces/$DENREI_WORKSPACE/projects/01a2ad3b-c67c-7052-91e9-4b13a2383f72/releases"
+          auth="Authorization: Bearer $DENREI_API_KEY"
+          tag=${GITHUB_REF_NAME#v}
+          for version in "$tag" "$tag+android"; do
+            id=$(curl --fail --silent --show-error --header "$auth" \
+              --get --data-urlencode "version=$version" "$releases" |
+              jq -r 'if length == 1 then .[0].release_id else empty end')
+            if [ -z "$id" ]; then
+              [[ $version == *+android ]] && continue
+              echo "::error::Denrei has no release $version."
+              exit 1
+            fi
+            curl --fail --silent --show-error --output /dev/null --header "$auth" \
+              --header 'Content-Type: application/json' --data '{}' "$releases/$id/ship"
+          done

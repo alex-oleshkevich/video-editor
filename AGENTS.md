@@ -126,6 +126,17 @@ Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skil
 4. File issues for remaining work; update the status of what was worked on.
 5. Hand off: changed files, what was verified, issue status, git commands left for the user.
 
+## Pull requests and releases
+
+- A branch is `t3/<topic>`; its pull request goes to `master`, titled `VID-12 What changes`.
+  The author merges it when a reviewer approved its current commit and the checks are green.
+- CI runs Linux on every push. A Mac runs only for `master`, for the merge train `t3/train` and by
+  hand (`gh workflow run ci.yml --ref <branch>`).
+- A tag `v<version in Cargo.toml>`, with an optional `-suffix`, runs `release.yml`: it builds
+  macOS, Linux and Android, publishes them and ships the `VID` release of the same version, and
+  `<version>+android` if there is one. Create the Denrei release before the tag. A tag needs the
+  user's word.
+
 ## Tracking
 
 Track work as Denrei issues and epics in project `VID`, through the `mcp__denrei__*` tools: no
