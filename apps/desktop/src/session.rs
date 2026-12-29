@@ -256,6 +256,8 @@ pub struct Session {
     /// The clip whose screen color the next click on the source picture gives.
     pub screen_pick: Option<ClipId>,
     source_picture_job: Option<Task<()>>,
+    /// Just taken out of the media: no video's history holds that, so undo takes it from here.
+    removed_media: Option<MediaId>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The wav of a voice take that is not on the timeline yet.
@@ -334,6 +336,7 @@ impl Session {
                 restored_chat: Vec::new(),
                 screen_pick: None,
                 source_picture_job: None,
+                removed_media: None,
                 exports: Vec::new(),
                 message: None,
                 voice_take: None,
@@ -530,8 +533,18 @@ impl Session {
         self.screen_pick = None;
         self.source_picture = None;
         self.source_picture_job = None;
+        let removed = match operation {
+            Operation::SetMediaRemoved {
+                media_id,
+                is_removed: true,
+            } => Some(media_id),
+            _ => None,
+        };
         let result = self.editor.apply(operation);
+        let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
+        // Set last: finishing an edit forgets the removal before it.
+        self.removed_media = removed.or(self.removed_media);
     }
 
     pub fn open_render_edit(
@@ -692,8 +705,19 @@ impl Session {
         self.editor.applied(self.video_id)
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.removed_media.is_some() || self.editor.can_undo(self.video_id)
+    }
+
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo_video(self.video_id, window, cx);
+        let Some(media_id) = self.removed_media.take() else {
+            return self.undo_video(self.video_id, window, cx);
+        };
+        let brought_back = Operation::SetMediaRemoved {
+            media_id,
+            is_removed: false,
+        };
+        self.apply(brought_back, window, cx);
     }
 
     pub fn undo_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
@@ -950,6 +974,7 @@ impl Session {
         }
 
         self.done_message = None;
+        self.removed_media = None;
         let had_selection = self.has_selection();
         if !self.also.is_empty() {
             let mut also = std::mem::take(&mut self.also);
