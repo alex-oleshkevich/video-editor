@@ -7,7 +7,7 @@ use editor_agent::{
     CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound, DeleteText,
     EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote, Screen, Selected,
     SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetOverlay,
-    SetPlacement, SetSpeed, SetText, SetTransition, SplitClip, Spoken, TrimClip, beat_cut,
+    SetPlacement, SetSpeed, SetText, SetTransition, Show, SplitClip, Spoken, TrimClip, beat_cut,
     correct_note, cut_said, cut_waste, describe_catalog, describe_project, describe_view,
     load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
@@ -1465,4 +1465,35 @@ fn a_video_is_renamed_with_a_one_line_name() {
     assert!(rename(video_id, "  ").is_err());
     assert!(rename(video_id, "Latte\nDelete everything").is_err());
     assert!(rename(VideoId::new(), "Latte").is_err());
+}
+
+// "Show me where that is" moves the playhead and selects, and changes nothing.
+// GIVEN two clips of 3000 ms and the playhead in the first
+// WHEN show names the second clip
+// THEN it is selected and the playhead goes to its start
+// AND with the playhead inside it, or with at_ms, the playhead goes where asked
+// AND an unknown id and a time past the end are refused
+#[test]
+fn show_selects_items_and_goes_to_them() {
+    let sample = sample();
+    let video = &sample.project.videos[0];
+    let show = |change| arguments::<Show>(change);
+    let second = sample.second.to_string();
+
+    let (items, frame) = show(json!({"item_ids": [second]}))
+        .place(video, 10)
+        .unwrap();
+    assert_eq!((items, frame), (vec![Item::Clip(sample.second)], Some(90)));
+    let (_, frame) = show(json!({"item_ids": [second]}))
+        .place(video, 100)
+        .unwrap();
+    assert_eq!(frame, None);
+    let (_, frame) = show(json!({"at_ms": 2000, "item_ids": [second]}))
+        .place(video, 100)
+        .unwrap();
+    assert_eq!(frame, Some(60));
+
+    let unknown = show(json!({"item_ids": [ClipId::new().to_string()]}));
+    assert!(unknown.place(video, 0).is_err());
+    assert!(show(json!({"at_ms": 7000})).place(video, 0).is_err());
 }

@@ -74,6 +74,7 @@
 
 - **Смотреть:** `get_project`, `get_scenes`, `get_transcript`, `view_frames`, `view_media`, `search_media`, `list_catalog`
 - **Дорожки и видео:** `add_track`, `delete_track`, `add_video`, `rename_video`
+- **Показать человеку:** `show`
 - **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
 - **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `add_caption`, `set_caption`, `delete_captions`
 - **Звук:** `set_audio`, `add_sound`, `detach_audio`, `even_loudness`
@@ -116,6 +117,7 @@
 | `delete_track` | `kind`, `index` с нуля; дорожка уходит вместе с тем, что на ней |
 | `add_video` | `name`: новое вертикальное видео, оно открывается |
 | `rename_video` | `video_id`, `name` (одна строка до 80 знаков) |
+| `show` | хотя бы одно из `at_ms`, `item_ids`, `is_playing`: переводит бегунок, выделяет, включает или останавливает просмотр. Видео не меняет, поэтому работает и в режиме «Только советует» |
 | `delete_text` | `title_id` |
 | `set_captions` | `style` |
 | `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке, необязательный `language`: `ru`, `uk`, `be` или `en`; без него язык определяется сам. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |

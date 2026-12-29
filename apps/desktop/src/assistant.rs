@@ -1399,6 +1399,30 @@ impl Assistant {
                 let text = format!("Added and opened video {added}");
                 self.answer(StepKind::Project, text, Vec::new(), reply, cx);
             }
+            ToolAction::Show(show) => {
+                let open = session.read(cx);
+                if open.video_id() != video_id {
+                    let _ =
+                        reply.send(ToolReply::Refused("The person opened another video".into()));
+                    return;
+                }
+                let playhead = open.playback.read(cx).frame();
+                let placed = project
+                    .video(video_id)
+                    .context("video is not in the project")
+                    .and_then(|video| show.place(video, playhead));
+                let (items, frame) = match placed {
+                    Ok(placed) => placed,
+                    Err(error) => {
+                        let _ = reply.send(ToolReply::Refused(format!("{error:#}")));
+                        return;
+                    }
+                };
+                session.update(cx, |session, cx| {
+                    session.show(items, frame, show.is_playing, window, cx);
+                });
+                self.answer(StepKind::Project, "Shown".into(), Vec::new(), reply, cx);
+            }
             ToolAction::GetExportStatus => {
                 let session = session.read(cx);
                 let text = session

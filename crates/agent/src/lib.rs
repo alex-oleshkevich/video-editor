@@ -31,7 +31,7 @@ pub use cut::{
     CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut, shake_times,
     silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{Screen, Selected, describe_project, describe_transcript, describe_view};
+pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
 pub use edit::{
     AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
@@ -188,6 +188,7 @@ pub enum ToolAction {
     AddVideo {
         name: String,
     },
+    Show(Show),
     GetExportStatus,
     ViewFrames {
         at_ms: Vec<i64>,
@@ -268,6 +269,7 @@ impl ToolAction {
             | Self::GetView
             | Self::ListVideos
             | Self::SelectVideo { .. }
+            | Self::Show(_)
             | Self::GetExportStatus
             | Self::ViewFrames { .. }
             | Self::GetTranscript { .. }

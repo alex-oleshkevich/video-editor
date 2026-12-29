@@ -782,6 +782,32 @@ impl Session {
         video_id
     }
 
+    /// Points the person at a place of the open video.
+    pub fn show(
+        &mut self,
+        items: Vec<Item>,
+        frame: Option<i64>,
+        is_playing: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_source_preview(cx);
+        if !items.is_empty() {
+            // A pick opens the properties; the person asked in the chat and stays there.
+            let tab = self.tab;
+            self.pick(items, cx);
+            self.tab = tab;
+        }
+        self.playback.update(cx, |playback, cx| {
+            if let Some(frame) = frame {
+                playback.seek(frame, window, cx);
+            }
+            if is_playing.is_some_and(|wanted| wanted != playback.is_playing()) {
+                playback.toggle(window, cx);
+            }
+        });
+    }
+
     /// The copy lands after its original and opens.
     pub fn duplicate_video(
         &mut self,

@@ -1,10 +1,14 @@
 use std::ops::Range;
 
 use crate::cut::word_id;
+use crate::edit::checked_micros;
+use anyhow::{Context, Result, ensure};
 use editor_core::{
     Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Track, TrackKind, Video,
     VideoId,
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MICROS_PER_MS: i64 = 1000;
@@ -61,6 +65,68 @@ impl Screen {
         spans.first().map_or(self.playhead, |(start, end)| {
             ((start + end) / 2).min(video.duration() - 1).max(0)
         })
+    }
+}
+
+/// What `show` asks the editor to point at. It changes nothing.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Show {
+    #[schemars(description = "Put the playhead here, ms from the start of the video")]
+    pub at_ms: Option<i64>,
+    #[schemars(
+        length(max = 1000),
+        description = "Ids of clips, overlays, titles, captions, music or effect layers to select"
+    )]
+    pub item_ids: Option<Vec<String>>,
+    #[schemars(description = "true plays from there, false stops")]
+    pub is_playing: Option<bool>,
+}
+
+impl Show {
+    /// The items to select and the frame to go to, when the playhead has to move.
+    pub fn place(&self, video: &Video, playhead: i64) -> Result<(Vec<Item>, Option<i64>)> {
+        let known = video.items();
+        let items = self
+            .item_ids
+            .iter()
+            .flatten()
+            .map(|wanted| {
+                known
+                    .iter()
+                    .copied()
+                    .find(|&item| item_id(item) == *wanted)
+                    .context("an id is not of this video")
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let frame = if let Some(at_ms) = self.at_ms {
+            let frame = video.frame_rate.nearest_frame(checked_micros(at_ms)?);
+            ensure!(
+                (0..=video.duration()).contains(&frame),
+                "at_ms is outside the video"
+            );
+            Some(frame)
+        } else {
+            items
+                .first()
+                .and_then(|&item| video.span(item))
+                .filter(|(start, end)| !(*start..*end).contains(&playhead))
+                .map(|(start, _)| start)
+        };
+
+        Ok((items, frame))
+    }
+}
+
+fn item_id(item: Item) -> String {
+    match item {
+        Item::Clip(clip_id) => clip_id.to_string(),
+        Item::Overlay(overlay_id) => overlay_id.to_string(),
+        Item::Effect(effect_id) => effect_id.to_string(),
+        Item::Title(title_id) => title_id.to_string(),
+        Item::Caption(caption_id) => caption_id.to_string(),
+        Item::Music(music_id) => music_id.to_string(),
     }
 }
 

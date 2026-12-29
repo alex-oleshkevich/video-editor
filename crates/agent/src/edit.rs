@@ -2012,7 +2012,7 @@ fn checked_look(look: &TextLook) -> Result<&TextLook> {
     Ok(look)
 }
 
-fn checked_micros(ms: i64) -> Result<i64> {
+pub(crate) fn checked_micros(ms: i64) -> Result<i64> {
     ensure!(
         (-MAX_TIME_MS..=MAX_TIME_MS).contains(&ms),
         "the time is too large"

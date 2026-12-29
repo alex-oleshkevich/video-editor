@@ -24,6 +24,7 @@ use ulid::Ulid;
 use crate::catalog::CatalogKind;
 use crate::create::{CreateRequest, Creation};
 use crate::cut::{CutRequest, CutSilence, CutToBeat, CutWords};
+use crate::describe::Show;
 use crate::edit::{
     AddEffectLayer, AddTrack, CopyClipSettings, DeleteEffectLayer, DeleteTrack, DuplicateClips,
     EditRequest, MAX_TIME_MS, RenameVideo, ReplaceClipSource, SetCover, SetEffectLayer, SetLook,
@@ -49,6 +50,7 @@ pub(crate) const TOKEN_VARIABLE: &str = "EDITOR_TOOLS_TOKEN";
 const MAX_VIEWED_FRAMES: usize = 8;
 const MAX_CAPTIONED_MEDIA: usize = 100;
 const MAX_EVENED_CLIPS: usize = 100;
+const MAX_SHOWN_ITEMS: usize = 1000;
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_SUGGESTION_TEXT: usize = 120;
 const MAX_SUGGESTION_REASON: usize = 240;
@@ -365,6 +367,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Makes a new vertical video in the project and opens it.",
         ),
         tool::<RenameVideo>("rename_video", "Renames a video of the project."),
+        tool::<Show>(
+            "show",
+            "Points the person at a place: moves the playhead, selects items, plays or stops. \
+             Use it when asked to show, find or play a place. It changes nothing in the video.",
+        ),
         tool::<DuplicateClips>(
             "duplicate_clips",
             "Duplicates clips together after the last original.",
@@ -755,6 +762,19 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             let AddVideo { name } = parsed(arguments)?;
             let name = checked_video_name(&name)?;
             Ok(Some(ToolAction::AddVideo { name }))
+        }
+        "show" => {
+            let show: Show = parsed(arguments)?;
+            let items = show.item_ids.as_ref().map_or(0, Vec::len);
+            ensure!(
+                show.at_ms.is_some() || items > 0 || show.is_playing.is_some(),
+                "give at_ms, item_ids or is_playing"
+            );
+            ensure!(
+                items <= MAX_SHOWN_ITEMS,
+                "give at most {MAX_SHOWN_ITEMS} ids"
+            );
+            Ok(Some(ToolAction::Show(show)))
         }
         "set_markers" => edit(EditRequest::SetMarkers(parsed(arguments)?)),
         "set_track" => edit(EditRequest::SetTrack(parsed(arguments)?)),
