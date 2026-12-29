@@ -8,7 +8,7 @@ use std::sync::Arc;
 use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::MediaId;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window, div, img,
     prelude::FluentBuilder as _, px,
@@ -25,8 +25,7 @@ use super::created::{
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Change, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState,
-    Watching,
+    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
