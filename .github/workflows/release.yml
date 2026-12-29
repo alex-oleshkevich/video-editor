@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: [t3/public-repo-ci-push]
+    paths: [.github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
@@ -139,7 +141,7 @@ jobs:
         run: df -h /
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/t3/public-repo-ci-push'
     needs: [macos, linux]
     runs-on: ubuntu-24.04
     permissions:
@@ -163,6 +165,7 @@ jobs:
           subject-path: files/*
 
       - name: Publish
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
