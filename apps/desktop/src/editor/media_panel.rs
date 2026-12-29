@@ -19,7 +19,7 @@ use super::dragged::{DragGhost, DraggedMedia};
 use super::media_match::{self, Moment};
 use super::panel::panel_header;
 use super::scene_dialog;
-use super::{EditorView, ReplaceSource};
+use super::{EditorView, PlaceOverVideo, ReplaceSource};
 use crate::files;
 use crate::language::tr;
 use crate::library::LibraryView;
@@ -349,11 +349,19 @@ impl MediaPanel {
             .bg(theme::raised())
             .aria_selected(is_selected)
             .when(media.kind != MediaKind::Audio, |tile| {
+                let over = media.clone();
                 tile.on_action(cx.listener(move |panel, _: &ReplaceSource, window, cx| {
                     panel.session.update(cx, |session, cx| {
                         session.replace_source(media_id, window, cx);
                     });
                 }))
+                .on_action(cx.listener(
+                    move |panel, _: &PlaceOverVideo, window, cx| {
+                        panel.session.update(cx, |session, cx| {
+                            session.add_overlay(over.clone(), window, cx);
+                        });
+                    },
+                ))
             })
             // A click only selects, so that nothing lands on the timeline by accident.
             .on_click(cx.listener(move |panel, event: &ClickEvent, window, cx| {
@@ -446,15 +454,28 @@ impl MediaPanel {
             .context_menu(move |menu, _, cx| {
                 let replacement = inserted.media_id;
                 let (described, described_panel) = (inserted.clone(), panel.clone());
-                let can_replace = inserted.kind != MediaKind::Audio;
+                let is_visual = inserted.kind != MediaKind::Audio;
                 let inserted_media = inserted.clone();
                 let (replace_panel, remove_panel) = (panel.clone(), panel.clone());
+                let (over_panel, over_media) = (panel.clone(), inserted.clone());
                 let (panel, inserted) = (panel.clone(), inserted.clone());
                 let name = tr("Add to the timeline", "Добавить на таймлайн");
                 let menu = menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
                     let _ = panel.update(cx, |panel, cx| panel.insert(&inserted, window, cx));
                 }));
-                let menu = if can_replace {
+                let menu = if is_visual {
+                    let is_empty = over_panel.upgrade().is_some_and(|panel| {
+                        panel.read(cx).session.read(cx).video().duration() == 0
+                    });
+                    let name = tr("Over the video", "Поверх видео");
+                    let item = PopupMenuItem::new(name).disabled(is_empty);
+                    let menu = menu.item(item.on_click(move |_, window, cx| {
+                        let _ = over_panel.update(cx, |panel, cx| {
+                            panel.session.update(cx, |session, cx| {
+                                session.add_overlay(over_media.clone(), window, cx);
+                            });
+                        });
+                    }));
                     let is_too_short = replace_panel.upgrade().is_some_and(|panel| {
                         let session = panel.read(cx).session.read(cx);
                         session.selected_clip().is_some_and(|placed| {

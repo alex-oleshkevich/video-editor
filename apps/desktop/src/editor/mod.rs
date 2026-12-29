@@ -165,6 +165,7 @@ actions!(
         DuplicateItems,
         CopySettings,
         ReplaceSource,
+        PlaceOverVideo,
         MuteItems,
         SplitStacked,
         SplitSideBySide,

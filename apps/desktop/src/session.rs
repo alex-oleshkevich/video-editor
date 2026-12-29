@@ -1514,7 +1514,7 @@ impl Session {
         let Some(path) = self.media_file(&media) else {
             return;
         };
-        // Only a meme comes in without a drag.
+        // Without a drag it comes in as a meme does, with its sound under the voice.
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
 
@@ -1556,12 +1556,17 @@ impl Session {
             return;
         }
 
-        let start = playhead.clamp(0, end - 1);
         // An animation loops, so it stays as long as a picture does.
         let length = if media.is_loop() {
             video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS)
         } else {
             media_frames(media, video.frame_rate)
+        };
+        let start = if is_dropped {
+            playhead.clamp(0, end - 1)
+        } else {
+            // Near the end it starts earlier and keeps its length.
+            playhead.min(end - length).max(0)
         };
         let mut overlay = Overlay::new(media.media_id, start, length.min(end - start), has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
