@@ -25,7 +25,8 @@ use super::created::{
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, PlanState, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS,
+    TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
@@ -452,7 +453,11 @@ impl ChatView {
             .gap(px(8.0))
             .children(steps);
         if self.assistant.read(cx).shown_plan(cx) != Some(index) {
-            return Some(card);
+            let was_not_run = plan.state == PlanState::Declined
+                || (exchange.is_restored && plan.state == PlanState::Shown);
+            let note = tr("This plan was not run", "Этот план не запускали");
+            let note = div().text_color(theme::muted()).child(note);
+            return Some(card.children(was_not_run.then_some(note)));
         }
 
         let chosen = THOROUGHNESS
