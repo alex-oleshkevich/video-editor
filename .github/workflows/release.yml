@@ -3,7 +3,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: [t3/macos-build]
   workflow_dispatch:
 
 permissions:
@@ -28,18 +27,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: TEMPORARY font probe
-        run: |
-          cat > /tmp/probe.swift <<'SWIFT'
-          import CoreGraphics
-          import Foundation
-          for path in CommandLine.arguments.dropFirst() {
-              let provider = CGDataProvider(data: NSData(contentsOfFile: path)!)!
-              print(CGFont(provider) == nil ? "REFUSED" : "ok", path)
-          }
-          SWIFT
-          find assets/fonts -name '*.ttf' -print0 | xargs -0 swift /tmp/probe.swift
 
       - name: Install tools
         run: brew install just meson librsvg
@@ -108,7 +95,6 @@ jobs:
 
       # The tests make their footage with the ffmpeg command and libx264; the app ships neither.
       - name: Test
-        if: ${{ !cancelled() }}
         run: |
           brew install ffmpeg
           just with-ffmpeg-macos "$FFMPEG_DIRECTORY" just test --release --locked --no-fail-fast
