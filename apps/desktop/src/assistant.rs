@@ -1450,7 +1450,15 @@ impl Assistant {
                     video_id,
                     frame: session.read(cx).playback.read(cx).frame(),
                 };
-                let quote_key = (video_id, what, request.clone());
+                // One estimate counts for any number of variants: its total is what is compared.
+                let quote_key = (
+                    video_id,
+                    what,
+                    CreateRequest {
+                        variant_count: None,
+                        ..request.clone()
+                    },
+                );
                 let variants = request.variant_count.unwrap_or(1);
                 let asked = Asked {
                     folder: folder.clone(),
@@ -1478,7 +1486,10 @@ impl Assistant {
                                 exchange
                                     .creation_quotes
                                     .retain(|(key, _)| key != &quote_key);
-                                exchange.creation_quotes.push((quote_key, quote));
+                                let estimate = quote.estimate * i64::from(variants);
+                                exchange
+                                    .creation_quotes
+                                    .push((quote_key, Quote { estimate, ..quote }));
                             }
                             assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
                         }
@@ -2271,7 +2282,7 @@ impl Assistant {
                         return true;
                     }
                     let text = match outcome {
-                        Some(Ok(())) => text.clone(),
+                        Some(Ok(failed)) => format!("{text}{failed}"),
                         Some(Err(why)) => {
                             let _ = reply.send(ToolReply::Refused(why));
                             return true;

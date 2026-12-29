@@ -6,7 +6,8 @@ use editor_core::{
     Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
     Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
     StickerAppearance, StickerKind, Target, TimeBase, Track, TrackKind, Transition, TransitionKind,
-    TransitionSound, Video, VideoId, VideoStyle, can_replace, split_screen, swap_clip, value_at,
+    TransitionSound, Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip,
+    value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -1748,4 +1749,29 @@ fn a_caption_typed_and_erased_again_keeps_its_words() {
     editor.replace_last(typed(&editor, "grind fresh")).unwrap();
 
     assert_eq!(editor.project().videos[0].captions[0].words, spoken);
+}
+
+// Muted speech never leaves the computer with the range.
+// GIVEN a clip
+// WHEN it or the main track is muted
+// THEN the range a model gets is not heard, and the copy of it is not muted
+#[test]
+fn a_muted_range_goes_to_a_model_without_its_sound() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let is_heard = |project: &Project| {
+        let clip = &project.videos[0].clips[1];
+        sent_range(project, video_id, clip).unwrap().is_heard
+    };
+    assert!(is_heard(&project));
+
+    project.videos[0].clips[1].is_muted = true;
+    assert!(!is_heard(&project));
+    let range = sent_range(&project, video_id, &project.videos[0].clips[1]).unwrap();
+    assert_eq!(range.project.videos[0].clips.len(), 1);
+    assert!(!range.project.videos[0].clips[0].is_muted);
+
+    project.videos[0].clips[1].is_muted = false;
+    project.videos[0].tracks.main.is_muted = true;
+    assert!(!is_heard(&project));
 }

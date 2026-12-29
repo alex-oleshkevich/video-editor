@@ -12,7 +12,7 @@ use editor_agent::{
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
-    Project, StorageError, Track, VideoId, can_replace, load_project, swap_clip,
+    Project, StorageError, VideoId, can_replace, load_project, sent_range, swap_clip,
 };
 use editor_engine::{ExportJob, ExportStatus, clean_video_pictures};
 use editor_library::{Library, NewItem, Origin};
@@ -121,6 +121,9 @@ pub struct Change {
     /// The cut range; it lives only as long as the job.
     #[serde(skip)]
     source: Option<Arc<Vec<u8>>>,
+    /// The sound of a range that went without it, for the result on this computer.
+    #[serde(skip)]
+    kept_sound: Option<Arc<Vec<u8>>>,
 }
 
 impl Change {
@@ -139,6 +142,7 @@ impl Change {
             told: String::new(),
             before: None,
             source: None,
+            kept_sound: None,
         }
     }
 
@@ -166,6 +170,7 @@ impl Change {
             told: format!("{prompt}. Keep faces and speech unchanged."),
             before: Some(project),
             source: None,
+            kept_sound: None,
         })
     }
 }
@@ -410,6 +415,8 @@ pub struct Job {
     /// Videos this job is still to buy; above one, their money is held as a whole first.
     pub variants: u32,
     held: Option<Hold>,
+    /// The first job of the order this one is a variant of; its own id otherwise.
+    group: u64,
 }
 
 #[derive(Clone)]
@@ -424,6 +431,17 @@ impl Job {
     fn say_yes(&mut self) {
         if let Some(asked) = &mut self.asked_by {
             asked.yes = Some(settings::advice().yes());
+        }
+    }
+}
+
+impl Job {
+    fn outcome(&self) -> Option<Result<(), String>> {
+        match &self.state {
+            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
+            State::Running => self.submission.has_started().then_some(Ok(())),
+            State::Done { .. } => Some(Ok(())),
+            State::Failed { problem, .. } => Some(Err(problem.told())),
         }
     }
 }
@@ -738,44 +756,23 @@ pub fn started(job_id: u64, estimate_micro_dollars: i64, variants: u32) -> Strin
     text
 }
 
-/// The project with nothing over the picture: what a model may see.
-fn clean(project: &Project, video_id: VideoId) -> Project {
-    let mut project = project.clone();
-    for video in &mut project.videos {
-        if video.video_id == video_id {
-            video.captions.clear();
-            video.titles.clear();
-            video.overlays.clear();
-            video.music.clear();
-        }
-    }
-
-    project
-}
-
-// Only this range leaves the computer, with its place and color. It waits for the render.
-fn cut(folder: &Path, change: &Change, to: &Path) -> Result<Vec<u8>> {
+// Only this range leaves the computer, with its place and color, and with its sound only if the
+// timeline plays it. The second result is the sound of a silent range: it never leaves.
+fn cut(folder: &Path, change: &Change, to: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let before = change.before.as_deref().context("the clip is gone")?;
-    let mut project = clean(before, change.video_id);
-    let video = project
-        .videos
-        .iter_mut()
-        .find(|video| video.video_id == change.video_id)
+    let range = sent_range(before, change.video_id, &change.clip).context("the video is gone")?;
+    let video = range
+        .project
+        .video(change.video_id)
         .context("the video is gone")?;
-    // The result takes the mutes of the timeline, so the range itself is sent with its sound.
-    video.tracks.main = Track::default();
-    video.clips = vec![Clip {
-        is_muted: false,
-        volume_percent: 100,
-        fade_in: 0,
-        fade_out: 0,
-        transition: None,
-        ..change.clip.clone()
-    }];
     let longest = video.width.max(video.height).max(SOURCE_EDGE);
     let side = |length: u32| length * SOURCE_EDGE / longest / 2 * 2;
     let settings = ExportSettings {
-        content: Content::VideoWithSound,
+        content: if range.is_heard {
+            Content::VideoWithSound
+        } else {
+            Content::VideoOnly
+        },
         width: side(video.width),
         height: side(video.height),
         frame_rate: video.frame_rate,
@@ -789,10 +786,30 @@ fn cut(folder: &Path, change: &Change, to: &Path) -> Result<Vec<u8>> {
         still_frame: 0,
     };
 
+    let project = Arc::new(range.project);
+    let sent = render(folder, &project, change.video_id, settings.clone(), to)?;
+    let kept = (!range.is_heard && !change.is_extension).then(|| {
+        let settings = ExportSettings {
+            content: Content::SoundOnly,
+            ..settings
+        };
+        render(folder, &project, change.video_id, settings, to)
+    });
+
+    Ok((sent, kept.transpose()?))
+}
+
+fn render(
+    folder: &Path,
+    project: &Arc<Project>,
+    video_id: VideoId,
+    settings: ExportSettings,
+    to: &Path,
+) -> Result<Vec<u8>> {
     let export = ExportJob::start(
         folder.to_owned(),
-        Arc::new(project),
-        change.video_id,
+        project.clone(),
+        video_id,
         settings,
         to.to_owned(),
     )?;
@@ -802,13 +819,13 @@ fn cut(folder: &Path, change: &Change, to: &Path) -> Result<Vec<u8>> {
             status => break status,
         }
     };
-    let cut = match status {
+    let rendered = match status {
         ExportStatus::Finished => std::fs::read(to).map_err(anyhow::Error::from),
         _ => Err(anyhow::anyhow!("cannot cut the range")),
     };
     let _ = std::fs::remove_file(to);
 
-    cut
+    rendered
 }
 
 /// The clip that shows the result of a change, in the place of the one that was sent.
@@ -1097,16 +1114,22 @@ impl Jobs {
         format!("\nCreation jobs:\n{}", lines.join("\n"))
     }
 
-    /// What became of the request of a job; none while it waits for the person or the send.
-    pub fn outcome(&self, job_id: u64) -> Option<Result<(), String>> {
-        let Some(job) = self.list.iter().find(|job| job.job_id == job_id) else {
-            return Some(Err("The person said no. Nothing was made".into()));
-        };
-        match &job.state {
-            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
-            State::Running => job.submission.has_started().then_some(Ok(())),
-            State::Done { .. } => Some(Ok(())),
-            State::Failed { problem, .. } => Some(Err(problem.told())),
+    /// What became of an order; none while a job of it waits for the person or the send. The
+    /// text of a success names the variants that failed.
+    pub fn outcome(&self, job_id: u64) -> Option<Result<String, String>> {
+        let jobs = self.list.iter().filter(|job| job.group == job_id);
+        let results = jobs.map(Job::outcome).collect::<Option<Vec<_>>>()?;
+        let count = results.len();
+        let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+        match failed.first() {
+            None if count == 0 => Some(Err("The person said no. Nothing was made".into())),
+            None => Some(Ok(String::new())),
+            Some(why) if failed.len() == count => Some(Err(why.clone())),
+            Some(why) => Some(Ok(format!(
+                " {} of {count} variants were not made: {why} The others were sent: do not \
+                 order them again.",
+                failed.len()
+            ))),
         }
     }
 
@@ -1160,8 +1183,9 @@ impl Jobs {
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let needs_approval =
-            previous.is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate));
+        let needs_approval = previous.is_some_and(|previous| {
+            !previous.covers(&quote.model_id, quote.estimate * i64::from(variants))
+        });
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
             job.variants = variants;
@@ -1196,6 +1220,7 @@ impl Jobs {
             quote: None,
             variants: 1,
             held: None,
+            group: self.next_job_id,
         });
 
         self.next_job_id
@@ -1398,6 +1423,7 @@ impl Jobs {
                 task_id.clone(),
             );
             if let Some(job) = self.job_mut(sibling) {
+                job.group = job_id;
                 job.asked_by = asked_by;
                 job.quote = quote.clone();
                 job.thoroughness = thoroughness;
@@ -1864,11 +1890,12 @@ impl Call {
         let downloads = downloads_folder().ok_or(Problem::BadFile)?;
         std::fs::create_dir_all(&downloads).map_err(|_| Problem::BadFile)?;
         let to = downloads.join(format!("{}-{}-source.mp4", std::process::id(), self.job_id));
-        let source = cut(&self.folder, change, &to).map_err(|error| {
+        let (source, kept_sound) = cut(&self.folder, change, &to).map_err(|error| {
             tracing::warn!(error = format!("{error:#}"), "cannot cut the range");
             Problem::BadFile
         })?;
         change.source = Some(Arc::new(source));
+        change.kept_sound = kept_sound.map(Arc::new);
 
         Ok(())
     }
@@ -2029,7 +2056,8 @@ impl Call {
             .filter(|change| !change.is_extension);
         let written = source
             .map_or(Ok(()), |change| {
-                let source = change.source.as_deref().map_or(&[][..], Vec::as_slice);
+                let sound = change.kept_sound.as_ref().or(change.source.as_ref());
+                let source = sound.map_or(&[][..], |bytes| bytes.as_slice());
                 write_private(&source_file, source)
             })
             .and_then(|()| {
