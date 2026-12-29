@@ -108,7 +108,7 @@ language, and report impersonally (\"Паузы вырезаны\"), never \"I d
 #[serde(deny_unknown_fields)]
 struct NoArguments {}
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReturnToStep {
     pub step_id: String,
