@@ -817,6 +817,27 @@ pub async fn watch(
             let ledger = account::ledger().map_err(|_| Problem::NoBudget)?;
             Ok::<_, Problem>((client, ledger))
         })?;
+        // The ledger asks about one call, and the person is asked about the whole watch.
+        if !is_confirmed {
+            let total = off_runtime(|| {
+                offer
+                    .media
+                    .iter()
+                    .filter(|to_watch| load_notes(&folder, to_watch.media_id).is_none())
+                    .filter_map(|to_watch| offer.model.estimate(request(to_watch).usage()))
+                    .fold(0, i64::saturating_add)
+            });
+            let limits = off_runtime(|| ledger.limits()).map_err(|_| Problem::NoBudget)?;
+            if let Some(threshold) = limits.confirm_above
+                && total > threshold
+            {
+                return Err(Problem::Ask {
+                    task_id: task_id.clone(),
+                    estimate_micro_dollars: total,
+                    threshold_micro_dollars: threshold,
+                });
+            }
+        }
         for to_watch in &offer.media {
             // A retry after a part was paid does not pay for that part again.
             if off_runtime(|| load_notes(&folder, to_watch.media_id)).is_some() {
