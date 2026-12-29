@@ -384,6 +384,8 @@ pub enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aside {
     ClipChanged,
+    /// The clip holds another variant of the same change.
+    OtherVariant,
     AdviceOnly,
 }
 
@@ -946,6 +948,36 @@ pub fn version_clip(project: &Project, change: &Change, media: &Media) -> Option
     Some(clip)
 }
 
+/// Whether the clip is as another variant of this change left it, untouched since.
+fn holds_variant(project: &Project, change: &Change) -> bool {
+    let Some(video) = project.video(change.video_id) else {
+        return false;
+    };
+    // An extension leaves the clip without its end and puts the new part after it.
+    let before = Clip {
+        fade_out: 0,
+        transition: None,
+        ..change.clip.clone()
+    };
+
+    video
+        .generated_variants
+        .iter()
+        .filter(|saved| saved.is_extension == change.is_extension)
+        .any(|saved| {
+            if change.is_extension {
+                return video
+                    .clips
+                    .windows(2)
+                    .any(|pair| pair[0] == before && pair[1].media_id == saved.media_id);
+            }
+            project
+                .media(saved.media_id)
+                .and_then(|media| version_clip(project, change, media))
+                .is_some_and(|clip| video.clips.contains(&clip))
+        })
+}
+
 /// A sound effect on the timeline where it was asked for. It does not get quieter under a voice.
 fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
     let video = project
@@ -1175,6 +1207,14 @@ impl Jobs {
                     } => format!(
                         "done, media_id {media_id}. The person wants advice only, so it is only \
                          in the media"
+                    ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::OtherVariant),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. The clip holds another variant of this \
+                         change, so this one is only in the media"
                     ),
                     State::Done { media_id, .. } => format!(
                         "done, media_id {media_id}. The clip changed or its track is locked, so \
@@ -1623,18 +1663,25 @@ impl Jobs {
         let is_video = job.order.kind == Kind::Video;
         let call_id = called(&job.call_id);
         let media_id = imported.media.media_id;
-        let is_aside = open
+        let not_placed = open
             .as_ref()
             .zip(change.as_ref().filter(|change| change.is_placed))
-            .is_some_and(|((session, _), change)| {
+            .and_then(|((session, _), change)| {
                 let project = session.read(cx).project();
-                project.media(media_id).is_none()
-                    && !can_replace(project, change.video_id, &change.clip)
+                let is_aside = project.media(media_id).is_none()
+                    && !can_replace(project, change.video_id, &change.clip);
+                is_aside.then(|| {
+                    if holds_variant(project, change) {
+                        Aside::OtherVariant
+                    } else {
+                        Aside::ClipChanged
+                    }
+                })
             });
         let aside = if is_held {
             Some(Aside::AdviceOnly)
         } else {
-            is_aside.then_some(Aside::ClipChanged)
+            not_placed
         };
         cx.spawn(async move |jobs, cx| {
             let was_open = open.is_some();

@@ -252,6 +252,11 @@ pub fn aside_note(prompt: &str, aside: Aside) -> Div {
              the media",
             "Пока создавалось, клип изменили, поэтому он не заменён. Результат добавлен в медиа",
         ),
+        Aside::OtherVariant => tr(
+            "This is another variant of the same edit. The clip already has one, so this one is \
+             kept with the media",
+            "Это ещё один вариант той же правки. В клипе уже стоит другой, а этот добавлен в медиа",
+        ),
         Aside::AdviceOnly => tr(
             "“Advice only” is on, so the video was not changed. The result is kept with the media",
             "Включено «Только советует», поэтому ролик не изменён. Результат добавлен в медиа",
