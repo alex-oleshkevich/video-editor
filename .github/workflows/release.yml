@@ -3,8 +3,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: [t3/public-repo-ci-push]
-    paths: [.github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
@@ -86,25 +84,6 @@ jobs:
       - name: Start the app
         run: just smoke-macos "$FFMPEG_DIRECTORY/app/Video Editor.app" smoke
 
-      - name: Prove the disk image, for one run only
-        shell: bash
-        run: |
-          app="/Applications/Video Editor.app"
-          mkdir "$RUNNER_TEMP/dmg"
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$FFMPEG_DIRECTORY/video-editor-macos-arm64.dmg"
-          ls -l "$RUNNER_TEMP/dmg"
-          ditto "$RUNNER_TEMP/dmg/Video Editor.app" "$app"
-          hdiutil detach "$RUNNER_TEMP/dmg"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          just smoke-macos "$app" smoke/dmg
-          xattr -rw com.apple.quarantine "0081;00000000;Safari;" "$app"
-          echo "marked before: $(xattr -r "$app" | grep -c com.apple.quarantine)"
-          xattr -dr com.apple.quarantine "/Applications/Video Editor.app"
-          echo "marked after: $(xattr -r "$app" | grep -c com.apple.quarantine || true)"
-          if xattr -r "$app" | grep com.apple.quarantine; then exit 1; fi
-          codesign --verify --deep --strict --verbose=2 "$app"
-          just smoke-macos "$app" smoke/quarantine
-
       - name: Upload what the start showed
         if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,7 +139,7 @@ jobs:
         run: df -h /
 
   publish:
-    if: github.ref_type == 'tag' || github.ref == 'refs/heads/t3/public-repo-ci-push'
+    if: github.ref_type == 'tag'
     needs: [macos, linux]
     runs-on: ubuntu-24.04
     permissions:
@@ -184,7 +163,6 @@ jobs:
           subject-path: files/*
 
       - name: Publish
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
