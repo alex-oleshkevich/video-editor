@@ -17,7 +17,9 @@ impl TimelineView {
             return None;
         }
         let video = session.video();
-        let row = Rows::of(video).at(self.content_y(y))?;
+        let rows = Rows::of(video);
+        let y = self.content_y(y);
+        let row = rows.at(y)?;
         let frame = self.scale(video).frame(x);
         let is_on = |start: i64, duration: i64| (start..start + duration).contains(&frame);
 
@@ -34,8 +36,13 @@ impl TimelineView {
             TrackKind::Overlays => video
                 .overlays
                 .iter()
-                .rev()
-                .find(|overlay| is_on(overlay.start, overlay.duration))
+                .find(|overlay| {
+                    let item = Item::Overlay(overlay.overlay_id);
+                    is_on(overlay.start, overlay.duration)
+                        && rows
+                            .of_item(video, item)
+                            .is_some_and(|lane| lane.contains(y))
+                })
                 .map(|overlay| Item::Overlay(overlay.overlay_id)),
             TrackKind::Captions => video
                 .caption_at(frame)
