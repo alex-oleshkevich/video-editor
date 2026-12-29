@@ -79,6 +79,17 @@ pub(crate) fn micro_dollars(number: &RawValue) -> Option<i64> {
     micro_from_text(number.get())
 }
 
+/// Whether a charge shows as more than its estimate. Both are shown rounded up to cents.
+pub fn reads_higher(cost_micro_dollars: i64, estimate_micro_dollars: i64) -> bool {
+    let cents = |micro_dollars: i64| {
+        micro_dollars
+            .saturating_add(MICRO_DOLLARS_PER_CENT - 1)
+            .div_euclid(MICRO_DOLLARS_PER_CENT)
+    };
+
+    cents(cost_micro_dollars) > cents(estimate_micro_dollars)
+}
+
 /// For the person, in whole cents, rounded down.
 pub fn dollars(micro_dollars: i64) -> String {
     let cents = micro_dollars.max(0) / MICRO_DOLLARS_PER_CENT;

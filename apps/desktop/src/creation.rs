@@ -8,7 +8,7 @@ use editor_agent::{
     AllowanceOffer, ApiError, Catalog, Checked, Client, Confirmation, CreateRequest, Creation,
     Hold, ImageRequest, Ledger, LedgerError, Model, MusicRequest, PaidRequest, Reserved, Scope,
     SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes, dollars,
-    in_background, off_runtime, read_key,
+    in_background, off_runtime, read_key, reads_higher,
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
@@ -2176,7 +2176,7 @@ fn finished(
         price_increased: ledger
             .estimate_of(&call_id)
             .ok()
-            .filter(|&estimate| cost_micro_dollars > estimate)
+            .filter(|&estimate| reads_higher(cost_micro_dollars, estimate))
             .map(|_| cost_micro_dollars),
         call_id,
     })

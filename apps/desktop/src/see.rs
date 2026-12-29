@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use editor_agent::{
     ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
     Submission, Thoroughness, Work, in_background, load_notes, notes_from_reply, off_runtime,
-    read_key, save_notes, search, watch_messages,
+    read_key, reads_higher, save_notes, search, watch_messages,
 };
 use editor_core::{
     Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
@@ -836,7 +836,7 @@ pub async fn watch(
                 .map_err(|error| problem(Halt::Api(error)))?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
-            if cost > estimate {
+            if reads_higher(cost, estimate) {
                 overage.fetch_max(cost, Ordering::Relaxed);
             }
 
