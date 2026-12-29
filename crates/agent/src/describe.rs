@@ -2,7 +2,8 @@ use std::ops::Range;
 
 use crate::cut::word_id;
 use editor_core::{
-    Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Video, VideoId,
+    Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Track, TrackKind, Video,
+    VideoId,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +21,9 @@ pub struct Screen {
     pub selected: Selected,
     pub playhead: i64,
     pub left_panel: Option<&'static str>,
+    pub chosen_media_id: Option<MediaId>,
+    /// The source file in the preview, and the moment of it in ms.
+    pub previewed: Option<(MediaId, i64)>,
     /// A crop or a source preview.
     pub open: Option<&'static str>,
 }
@@ -98,6 +102,9 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
                 "volume_percent": clip.volume_percent,
                 "color": clip.color,
             });
+            if clip.is_muted {
+                value["is_muted"] = json!(true);
+            }
             if clip.is_denoised {
                 value["is_denoised"] = json!(true);
             }
@@ -161,6 +168,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
                 "center_x": title.center_x,
                 "center_y": title.center_y,
                 "size": title.shown_size(),
+                "track": title.track,
             });
             if !title.animation.is_empty() {
                 let motion = |motion: Option<Motion>| {
@@ -220,6 +228,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
                 "start_ms": ms(music.start),
                 "length_ms": ms(music.duration),
                 "volume_percent": music.volume_percent,
+                "track": music.track,
             });
             if music.is_ducked {
                 value["is_ducked"] = json!(true);
@@ -286,7 +295,20 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
         "caption_key_look": video.caption_key_look,
         "captions": captions,
         "music": music,
+        "tracks": describe_tracks(video),
     });
+    if !video.markers.is_empty() {
+        described["markers_ms"] = video.markers.iter().map(|&at| ms(at)).collect();
+    }
+    if let Some(at_ms) = video.cover_ms {
+        described["cover"] = json!({"at_ms": at_ms});
+    }
+    if let Some(media_id) = video.cover_media_id {
+        described["cover"] = json!({"media_id": media_id});
+    }
+    if video.post_text.is_some() || video.post_hashtags.is_some() {
+        described["post"] = json!({"text": video.post_text, "hashtags": video.post_hashtags});
+    }
     if let Some(style) = video.style {
         described["style"] = json!(style);
     }
@@ -304,6 +326,44 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
         }).collect::<Vec<_>>());
     }
     described.to_string()
+}
+
+/// Each track with only what differs from a new one.
+fn describe_tracks(video: &Video) -> Vec<Value> {
+    let kinds = [
+        TrackKind::Main,
+        TrackKind::Overlays,
+        TrackKind::Music,
+        TrackKind::Text,
+        TrackKind::Captions,
+        TrackKind::Effects,
+    ];
+    let default = Track::default();
+
+    kinds
+        .into_iter()
+        .flat_map(|kind| (0..video.track_count(kind)).map(move |index| (kind, index)))
+        .map(|(kind, index)| {
+            let track = video.tracks.get(kind, index);
+            let mut value = json!({"kind": kind, "index": index});
+            if track.name != default.name {
+                value["name"] = json!(track.name);
+            }
+            for (name, is_on) in [
+                ("is_locked", track.is_locked),
+                ("is_hidden", track.is_hidden),
+                ("is_muted", track.is_muted),
+            ] {
+                if is_on {
+                    value[name] = json!(true);
+                }
+            }
+            if track.volume_percent != default.volume_percent {
+                value["volume_percent"] = json!(track.volume_percent);
+            }
+            value
+        })
+        .collect()
 }
 
 /// The answer to `get_transcript`. Words are `(from_ms, to_ms, text)` in the source; `fillers`
@@ -421,9 +481,25 @@ pub fn describe_view(
             )
         });
 
-    // The name is quoted so that it stays one line of data.
+    let file = |media_id| {
+        project
+            .media(media_id)
+            .map(|media| format!("media {media_id} {:?}", media.name))
+    };
+    let previewed = screen
+        .previewed
+        .and_then(|(media_id, at_ms)| Some((file(media_id)?, at_ms)))
+        .map_or_else(String::new, |(file, at_ms)| {
+            format!("\nPreviewed source file: {file}, at {at_ms} ms of the source")
+        });
+    let chosen = screen
+        .chosen_media_id
+        .and_then(file)
+        .map_or_else(String::new, |file| format!("\nChosen in Media: {file}"));
+
+    // The names are quoted so that each stays one line of data.
     format!(
-        "Video: {:?}, {} ms long\nPlatform: {platform}\nSize: {}x{}\nClips: {}, starting at {} ms\nSelected: {selected}\nPlayhead: {} ms\nUnder the playhead: {}\nOpen: left panel {}{open}{sticker_place}",
+        "Video: {:?}, {} ms long\nPlatform: {platform}\nSize: {}x{}\nClips: {}, starting at {} ms\nSelected: {selected}\nPlayhead: {} ms\nUnder the playhead: {}\nOpen: left panel {}{open}{previewed}{chosen}{sticker_place}",
         video.name,
         millis(video, video.duration()),
         video.width,
@@ -440,19 +516,34 @@ fn describe_items(video: &Video, items: &[Item]) -> String {
     if items.is_empty() {
         return "nothing".to_owned();
     }
-    let mut listed: Vec<String> = items
+    // Past the cap only the kind and the id, so that every item can still be named.
+    let listed: Vec<String> = items
         .iter()
-        .take(MAX_DESCRIBED_ITEMS)
-        .filter_map(|item| describe_item(video, *item))
+        .enumerate()
+        .filter_map(|(index, &item)| {
+            if index < MAX_DESCRIBED_ITEMS {
+                describe_item(video, item)
+            } else {
+                video.span(item).map(|_| short_name(item))
+            }
+        })
         .collect();
-    if items.len() > MAX_DESCRIBED_ITEMS {
-        listed.push(format!("and {} more", items.len() - MAX_DESCRIBED_ITEMS));
-    }
     let listed = listed.join("; ");
 
     match items.len() {
         1 => listed,
         count => format!("{count} items: {listed}"),
+    }
+}
+
+fn short_name(item: Item) -> String {
+    match item {
+        Item::Clip(clip_id) => format!("clip {clip_id}"),
+        Item::Overlay(overlay_id) => format!("overlay {overlay_id}"),
+        Item::Effect(effect_id) => format!("effect layer {effect_id}"),
+        Item::Title(title_id) => format!("title {title_id}"),
+        Item::Caption(caption_id) => format!("caption {caption_id}"),
+        Item::Music(music_id) => format!("music {music_id}"),
     }
 }
 

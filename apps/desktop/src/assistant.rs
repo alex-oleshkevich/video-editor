@@ -2404,11 +2404,25 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
     } else {
         None
     };
+    let previewed = session
+        .source_moment
+        .filter(|_| session.source_picture.is_some())
+        .and_then(|(media_id, ticks)| {
+            let media = session.project().media(media_id)?;
+            let at_ms = media.time_base.ticks_to_micros(ticks) / MICROS_PER_MILLISECOND;
+            Some((media_id, at_ms))
+        });
+    // The card is marked only while the Media panel shows.
+    let chosen_media_id = session
+        .chosen_media_id
+        .filter(|_| matches!(session.panel, Some(Panel::Media)));
 
     Screen {
         selected,
         playhead: session.playback.read(cx).frame(),
         left_panel,
+        chosen_media_id,
+        previewed,
         open,
     }
 }

@@ -50,7 +50,6 @@ pub struct MediaPanel {
     shown: usize,
     create: Option<Entity<CreateTab>>,
     saved: HashSet<MediaId>,
-    selected: Option<MediaId>,
     search: Entity<InputState>,
     hits: Arc<Vec<Moment>>,
     query: Option<Task<()>>,
@@ -99,7 +98,6 @@ impl MediaPanel {
             shown: PROJECT_TAB,
             create: None,
             saved: HashSet::new(),
-            selected: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -334,7 +332,7 @@ impl MediaPanel {
             .and_then(|strip| strip.at(0))
             .cloned();
         let media_id = media.media_id;
-        let is_selected = self.selected == Some(media_id);
+        let is_selected = session.chosen_media_id == Some(media_id);
         let (clicked, added, inserted) = (media.clone(), media.clone(), media.clone());
         let dragged = DraggedMedia(media.clone(), None);
         let panel = cx.weak_entity();
@@ -365,7 +363,10 @@ impl MediaPanel {
             })
             // A click only selects, so that nothing lands on the timeline by accident.
             .on_click(cx.listener(move |panel, event: &ClickEvent, window, cx| {
-                panel.selected = Some(media_id);
+                panel.session.update(cx, |session, cx| {
+                    session.chosen_media_id = Some(media_id);
+                    cx.notify();
+                });
                 let is_enter = matches!(
                     event,
                     ClickEvent::Keyboard(key) if key.button == KeyboardButton::Enter
@@ -373,7 +374,6 @@ impl MediaPanel {
                 if is_enter || event.click_count() == 2 {
                     panel.insert(&clicked, window, cx);
                 }
-                cx.notify();
             }))
             .on_drag(dragged, |dragged, _, _, cx| {
                 cx.new(|_| DragGhost(dragged.0.name.clone().into()))

@@ -256,6 +256,9 @@ pub struct Session {
     pub analysis_progress: Option<(i64, i64)>,
     pub has_speech_model: Option<bool>,
     pub source_picture: Option<Arc<RenderImage>>,
+    /// The file and the source time of `source_picture`.
+    pub source_moment: Option<(MediaId, i64)>,
+    pub chosen_media_id: Option<MediaId>,
     /// What the person asked for when making the project, for the chat to take.
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
@@ -340,6 +343,8 @@ impl Session {
                 analysis_progress: None,
                 has_speech_model: None,
                 source_picture: None,
+                source_moment: None,
+                chosen_media_id: None,
                 starting_idea: String::new(),
                 restored_chat: Vec::new(),
                 screen_pick: None,
@@ -1787,6 +1792,7 @@ impl Session {
             return;
         };
         let (folder, file) = (self.folder.clone(), media.file.clone());
+        self.source_moment = Some((media_id, ticks));
         self.source_picture = None;
         self.source_picture_job = Some(cx.spawn(async move |session, cx| {
             let picture = cx

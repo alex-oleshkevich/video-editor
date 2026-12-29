@@ -14,7 +14,8 @@ use editor_agent::{
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Edge,
     Editor, EffectKind, Item, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Overlay,
-    OverlayId, Platform, Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
+    OverlayId, Platform, Project, TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind,
+    Video,
 };
 use serde_json::json;
 
@@ -1028,6 +1029,8 @@ fn the_view_names_the_selection_and_keeps_its_words_as_data() {
         ]),
         playhead: 100,
         left_panel: Some("text"),
+        chosen_media_id: None,
+        previewed: None,
         open: None,
     };
 
@@ -1063,6 +1066,8 @@ fn the_view_names_the_range_and_what_is_in_it() {
         selected: Selected::Range(90, 120),
         playhead: 0,
         left_panel: None,
+        chosen_media_id: None,
+        previewed: None,
         open: None,
     };
 
@@ -1161,4 +1166,82 @@ fn a_cut_leaves_no_piece_that_would_jump() {
         panic!("not a cut");
     };
     assert_eq!(ranges, vec![(75, 147)]);
+}
+
+// "Remove these" after Ctrl+A reaches every selected item, and "what is there?" a file.
+// GIVEN 12 selected clips, the file chosen in Media and previewed at 2000 ms
+// WHEN the view is written for a message
+// THEN all 12 clip ids are named
+// AND both the previewed and the chosen file are named with their ids and quoted names
+#[test]
+fn the_view_names_every_selected_item_and_the_source_file() {
+    let mut sample = sample();
+    let clips: Vec<Clip> = (0..12).map(|_| Clip::new(sample.media_id, 0, 30)).collect();
+    let items = clips.iter().map(|clip| Item::Clip(clip.clip_id)).collect();
+    sample.project.videos[0].clips = clips.clone();
+    let screen = Screen {
+        selected: Selected::Items(items),
+        playhead: 0,
+        left_panel: Some("media"),
+        chosen_media_id: Some(sample.media_id),
+        previewed: Some((sample.media_id, 2000)),
+        open: Some("previewing a source file"),
+    };
+
+    let video_id = sample.project.videos[0].video_id;
+    let view = describe_view(&sample.project, video_id, &screen, &Default::default());
+
+    let selected = view
+        .lines()
+        .find(|line| line.starts_with("Selected: 12 items:"))
+        .unwrap();
+    assert!(
+        clips
+            .iter()
+            .all(|clip| selected.contains(&clip.clip_id.to_string()))
+    );
+    let file = format!("media {} \"coffee.mp4\"", sample.media_id);
+    assert!(view.contains(&format!(
+        "Previewed source file: {file}, at 2000 ms of the source"
+    )));
+    assert!(view.contains(&format!("Chosen in Media: {file}")));
+}
+
+// The agent reads what set_markers and write_post would replace, and what silences a clip.
+// GIVEN a muted clip, a locked and quieter music track, a marker, a cover and post text
+// WHEN get_project describes the video
+// THEN each of them is in the reply, and titles and music name their track
+#[test]
+fn the_project_names_mute_tracks_markers_cover_and_post() {
+    let mut sample = sample();
+    let video = &mut sample.project.videos[0];
+    video.clips[0].is_muted = true;
+    video.tracks.music = vec![Track {
+        name: "Beat".into(),
+        is_locked: true,
+        volume_percent: 40,
+        ..Track::default()
+    }];
+    video.markers = vec![150];
+    video.cover_ms = Some(2000);
+    video.post_text = Some("Morning".into());
+    video.post_hashtags = Some(vec!["#coffee".into()]);
+    let video_id = video.video_id;
+
+    let text = describe_project(&sample.project, video_id);
+    let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    assert_eq!(reply["clips"][0]["is_muted"], json!(true));
+    assert_eq!(reply["titles"][0]["track"], json!(0));
+    assert_eq!(reply["music"][0]["track"], json!(0));
+    assert_eq!(reply["tracks"][0], json!({"kind": "main", "index": 0}));
+    assert!(reply["tracks"].as_array().unwrap().contains(&json!({
+        "kind": "music", "index": 0, "name": "Beat", "is_locked": true, "volume_percent": 40,
+    })));
+    assert_eq!(reply["markers_ms"], json!([5000]));
+    assert_eq!(reply["cover"], json!({"at_ms": 2000}));
+    assert_eq!(
+        reply["post"],
+        json!({"text": "Morning", "hashtags": ["#coffee"]})
+    );
 }
