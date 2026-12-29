@@ -1973,6 +1973,7 @@ impl Render for TimelineView {
         if is_other_video || clips == 0 || is_refit {
             self.fitted = Fitted { clips, frames };
         }
+        self.fitted.clips = self.fitted.clips.min(clips);
         self.scroll = self.scroll.min(self.max_scroll(video));
         if !cx.has_active_drag() {
             self.dropping = None;
