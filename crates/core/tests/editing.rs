@@ -1709,3 +1709,43 @@ fn a_sticker_sits_only_on_the_canvas() {
     assert_eq!(on_film, Err(OperationError::WrongMediaKind));
     assert_eq!(as_clip, Err(OperationError::WrongMediaKind));
 }
+
+// GIVEN a caption with sound times
+// WHEN a word is typed into it and erased again in one run of typing
+// THEN its words and their times are the ones from before
+#[test]
+fn a_caption_typed_and_erased_again_keeps_its_words() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 5,
+        text: text.into(),
+        is_key: false,
+    };
+    let spoken = vec![word(0, "grind"), word(5, "fresh")];
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 5,
+        duration: 10,
+        text: "grind fresh".into(),
+        look: None,
+        style: None,
+        words: spoken.clone(),
+    };
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    // As the text field does it: the caption of this moment with the new text.
+    let typed = |editor: &Editor, text: &str| Operation::UpdateCaption {
+        video_id,
+        caption: Caption {
+            text: text.into(),
+            ..editor.project().videos[0].captions[0].clone()
+        },
+    };
+
+    editor.apply(typed(&editor, "grind it fresh")).unwrap();
+    editor.replace_last(typed(&editor, "grind fresh")).unwrap();
+
+    assert_eq!(editor.project().videos[0].captions[0].words, spoken);
+}

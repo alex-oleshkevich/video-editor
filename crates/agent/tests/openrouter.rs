@@ -1363,3 +1363,15 @@ fn a_message_shares_its_budget_with_what_the_request_already_cost() {
     ));
     assert!(server.requests().is_empty());
 }
+
+#[test]
+fn a_model_that_needs_a_picture_takes_no_order_without_one() {
+    let model = Model {
+        required_inputs: vec!["text".into(), "image".into()],
+        frame_images: vec!["first_frame".into()],
+        ..chat_model()
+    };
+
+    assert!(!model.accepts_frames(false, false));
+    assert!(model.accepts_frames(true, false));
+}

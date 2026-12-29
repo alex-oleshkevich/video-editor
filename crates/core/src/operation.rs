@@ -873,20 +873,25 @@ impl Operation {
                     .iter_mut()
                     .find(|current| current.caption_id == caption.caption_id)
                     .ok_or(OperationError::NotFound("caption"))?;
+                let is_of_text = caption
+                    .words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .eq(text.split_whitespace());
                 let words = if text == current.text {
-                    let mut words = caption.words.clone();
+                    // A run of typing that came back still holds the words of a step between.
+                    let mut words = if is_of_text {
+                        caption.words.clone()
+                    } else {
+                        current.words.clone()
+                    };
                     // A start moved alone leaves the sound where it was.
                     let end = |caption: &Caption| caption.start + caption.duration;
                     if end(current) == end(caption) {
                         move_words(&mut words, 1, 1, caption.start - current.start);
                     }
                     words
-                } else if caption
-                    .words
-                    .iter()
-                    .map(|word| word.text.as_str())
-                    .eq(text.split_whitespace())
-                {
+                } else if is_of_text {
                     caption.words.clone()
                 } else {
                     retimed_words(&current.words, &text)
