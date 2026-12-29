@@ -1,18 +1,20 @@
-name: macOS
+name: Release
 
-# macOS minutes are paid: only a person starts this.
 on:
+  push:
+    tags: ["v*"]
+    branches: [t3/macos-build]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  app:
+  macos:
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -110,3 +112,51 @@ jobs:
             ~/ffmpeg-macos/cargo-home/registry
             target
           key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: pipx install rust-just==1.59.0
+
+      - name: Package
+        run: just package-linux "$RUNNER_TEMP/linux"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-editor-linux-x86_64
+          path: ${{ runner.temp }}/linux/video-editor-linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Disk
+        if: always()
+        run: df -h /
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: video-editor-*
+          path: files
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files

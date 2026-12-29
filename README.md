@@ -26,9 +26,8 @@ just run
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain  # только Xcode 26 и новее
-brew install gh just cmake meson ninja pkgconf librsvg
-gh auth login   # репозиторий закрытый
-gh repo clone alex-oleshkevich/video-editor -- --branch t3/macos-build
+brew install just cmake meson ninja pkgconf librsvg
+git clone --branch t3/macos-build https://github.com/alex-oleshkevich/video-editor.git
 cd video-editor
 just package-macos
 open "target/macos/app/Video Editor.app"
@@ -37,6 +36,17 @@ open "target/macos/app/Video Editor.app"
 Программа лежит в `target/macos/app/Video Editor.app`. Подписи Apple у неё нет, но собранная на этом же Mac она открывается двойным щелчком; если macOS всё же не пускает, нажмите «Всё равно открыть» в «Системные настройки → Конфиденциальность и безопасность».
 
 Если сборка не прошла, пришлите `target/macos/build.log`; повторный `just package-macos` продолжает с того же места. Если программа собралась, но не открывается, пришлите то, что напечатает `"target/macos/app/Video Editor.app/Contents/MacOS/video-editor"`.
+
+## Релиз
+
+Поставьте версию в `Cargo.toml`, закоммитьте и отправьте тег с той же версией:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+GitHub соберёт программу для Mac и Linux и выложит файлы на [страницу релизов](https://github.com/alex-oleshkevich/video-editor/releases). Тег с дефисом, например `v0.1.0-beta.1`, выходит как пробная версия. Если сборка упала, релиз не появится.
 
 ## Документы
 
