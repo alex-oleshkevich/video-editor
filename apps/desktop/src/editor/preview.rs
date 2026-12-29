@@ -241,7 +241,7 @@ impl PreviewView {
         });
         let project = editor.project().clone();
         self.playback.update(cx, |playback, cx| {
-            playback.set_project(project, video_id, window, cx);
+            playback.draw_project(project, video_id, window, cx);
         });
         cx.notify();
     }
@@ -256,7 +256,7 @@ impl PreviewView {
             (session.project().clone(), session.video_id())
         });
         self.playback.update(cx, |playback, cx| {
-            playback.set_project(project, video_id, window, cx);
+            playback.draw_project(project, video_id, window, cx);
         });
         cx.notify();
     }
