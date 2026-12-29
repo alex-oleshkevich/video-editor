@@ -178,7 +178,7 @@ fn duration(input: &mut Input, stream_index: usize, time_base: TimeBase) -> Resu
     let mut first = None;
     let mut end = 0;
     let mut packet = ffmpeg::Packet::empty();
-    while packet.read(input).is_ok() {
+    while let Ok(true) = raw::read_packet(input, &mut packet, "") {
         if packet.stream() == stream_index
             && let Some(pts) = packet.pts()
         {

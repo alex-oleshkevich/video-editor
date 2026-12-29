@@ -8,7 +8,7 @@ use editor_agent::{
     AllowanceOffer, ApiError, Catalog, Checked, Client, Confirmation, CreateRequest, Creation,
     Hold, ImageRequest, Ledger, LedgerError, Model, MusicRequest, PaidRequest, Reserved, Scope,
     SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes, dollars,
-    in_background, off_runtime, read_key,
+    in_background, off_runtime, read_key, reads_higher,
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
@@ -351,6 +351,7 @@ pub enum State {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     /// Waiting for the person's approval before sending.
     Ask {
@@ -458,6 +459,12 @@ impl Job {
 
     fn is_over(&self) -> bool {
         matches!(self.state, State::Done { .. } | State::Failed { .. })
+    }
+
+    /// What was agreed to for all the videos the job is still to buy.
+    pub fn agreed_price(&self) -> Option<i64> {
+        let quote = self.quote.as_ref()?;
+        Some(quote.estimate * i64::from(self.variants))
     }
 
     fn outcome(&self) -> Option<Result<(), String>> {
@@ -1505,7 +1512,15 @@ impl Jobs {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
             job.state = match stop {
-                Stop::CostIncreased { call_id, cost } => State::CostIncreased { call_id, cost },
+                Stop::CostIncreased {
+                    call_id,
+                    cost,
+                    estimate,
+                } => State::CostIncreased {
+                    call_id,
+                    cost,
+                    estimate,
+                },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
                     new_model: None,
@@ -1688,9 +1703,10 @@ impl Jobs {
         };
         let accept = match &job.state {
             State::OverLimit { offer, .. } => Ok(offer.clone()),
-            State::CostIncreased { call_id, cost } => Err((call_id.clone(), *cost)),
+            State::CostIncreased { call_id, cost, .. } => Err((call_id.clone(), *cost)),
             _ => return,
         };
+        let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
         job.say_yes();
         job.state = State::Running;
         cx.notify();
@@ -1711,7 +1727,12 @@ impl Jobs {
                 })
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
-                Ok(()) => jobs.run(job_id, None, cx),
+                Ok(()) => {
+                    jobs.run(job_id, None, cx);
+                    if let Some(call_id) = accepted_call {
+                        jobs.cost_accepted(&call_id, cx);
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "cannot raise the limit");
                     jobs.stop(job_id, Stop::Failed(Problem::NoBudget, 0), false, cx);
@@ -1719,6 +1740,19 @@ impl Jobs {
             });
         })
         .detach();
+    }
+
+    /// The other jobs that charge stopped now ask for their own price: nothing is bought for
+    /// them without a press.
+    pub fn cost_accepted(&mut self, accepted_call_id: &str, cx: &mut Context<Self>) {
+        for job in &mut self.list {
+            if matches!(&job.state, State::CostIncreased { call_id, .. } if call_id == accepted_call_id)
+                && let Some(quote) = &job.quote
+            {
+                job.state = quote.ask(None, job.variants);
+            }
+        }
+        cx.notify();
     }
 
     pub fn use_cheaper_model(&mut self, job_id: u64, cx: &mut Context<Self>) {
@@ -1895,6 +1929,7 @@ enum Stop {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     Ask(i64),
     QuoteChanged(Quote),
@@ -1913,7 +1948,15 @@ enum Stop {
 impl From<LedgerError> for Stop {
     fn from(error: LedgerError) -> Self {
         match error {
-            LedgerError::CostIncreased { call_id, cost } => Self::CostIncreased { call_id, cost },
+            LedgerError::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            } => Self::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
                 ..
@@ -2279,7 +2322,7 @@ fn finished(
         price_increased: ledger
             .estimate_of(&call_id)
             .ok()
-            .filter(|&estimate| cost_micro_dollars > estimate)
+            .filter(|&estimate| reads_higher(cost_micro_dollars, estimate))
             .map(|_| cost_micro_dollars),
         call_id,
     })

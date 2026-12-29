@@ -217,12 +217,13 @@ impl PlatformTable {
     }
 }
 
-/// Splits a video into parts of at most `longest` frames. A cut falls in the last pause that fits,
-/// else on the last clip boundary, and never inside a word.
+/// Splits a video into parts of at most `longest` frames. A cut falls on the last end of a sentence
+/// that fits, else in the last pause, else on the last clip boundary, and never inside a word.
 pub fn parts(
     length: i64,
     longest: i64,
     words: &[Range<i64>],
+    sentences: &[i64],
     pauses: &[Range<i64>],
     boundaries: &[i64],
 ) -> Vec<Range<i64>> {
@@ -248,7 +249,12 @@ pub fn parts(
             .map(|pause| ((pause.start + pause.end) / 2).min(limit))
             .filter(is_usable)
             .max();
-        let cut = in_pauses
+        let cut = sentences
+            .iter()
+            .copied()
+            .filter(is_usable)
+            .max()
+            .or(in_pauses)
             .or_else(|| boundaries.iter().copied().filter(is_usable).max())
             .unwrap_or_else(|| {
                 let mut frame = limit;

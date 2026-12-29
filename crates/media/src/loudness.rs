@@ -7,7 +7,7 @@ use ebur128::{EbuR128, Mode};
 use editor_core::{Clip, ClipId, Operation, Project, Property, Tracks, VideoId};
 
 use crate::audio::SAMPLE_RATE;
-use crate::mixer::AudioMixer;
+use crate::mixer::{AudioMixer, Role};
 
 const TARGET_LUFS: f64 = -14.0;
 const MAX_VOLUME_PERCENT: u32 = 200;
@@ -24,6 +24,11 @@ const MEME_PERCENT: u32 = 50;
 const MEASURED_PAIRS: i64 = SAMPLE_RATE as i64 * 30;
 // Five milliseconds of sample pairs share one limiter step.
 const BLOCK_PAIRS: usize = SAMPLE_RATE as usize / 200;
+// Speech and the music under it are compared piece by piece of this length.
+const PIECE_PAIRS: usize = SAMPLE_RATE as usize * 2 / 5;
+// -35 dB of full scale, as a mean square: below it nobody speaks.
+const SPOKEN_POWER: f64 = 3e-4;
+const END_MICROS: i64 = 2_000_000;
 // Gain change per block: a fall takes 10 ms, a recovery 100 ms.
 const ATTACK_STEP: f32 = 0.5;
 const RELEASE_STEP: f32 = 0.05;
@@ -41,6 +46,80 @@ pub fn loudness(
     let loudness = meter.loudness_global()?;
 
     Ok(loudness.is_finite().then_some(loudness))
+}
+
+/// What the check before export hears beside the loudness of the whole.
+pub struct Balance {
+    /// How far the music is under the speech while both are heard, in dB.
+    pub music_under_voice_db: Option<f64>,
+    /// How far the last two seconds are under the whole, in LU; infinite for silence.
+    pub end_under_lu: Option<f64>,
+}
+
+/// Slow: it decodes the sound again. `whole_lufs` is the loudness of the whole mix.
+pub fn balance(
+    project_dir: &Path,
+    project: &Arc<Project>,
+    video_id: VideoId,
+    whole_lufs: Option<f64>,
+) -> Result<Balance> {
+    let video = project
+        .video(video_id)
+        .context("the video does not exist")?;
+    let micros = video.frame_rate.frames_to_micros(video.duration());
+    let mixer = || AudioMixer::new(project_dir, project.clone(), video_id);
+
+    let mut music_under_voice_db = None;
+    if video.music.iter().any(|music| !music.is_voice) {
+        let (mut voice, mut music) = (mixer()?, mixer()?);
+        voice.keep(&[Role::Voice]);
+        music.keep(&[Role::Ducked, Role::Music]);
+        let pairs = micros.saturating_mul(i64::from(SAMPLE_RATE)) / 1_000_000;
+        music_under_voice_db = under_voice(&mut voice, &mut music, pairs)?;
+    }
+
+    let mut end_under_lu = None;
+    // A video not much longer than its end is all end.
+    if let Some(whole) = whole_lufs.filter(|_| micros >= END_MICROS * 2) {
+        let mut mixer = mixer()?;
+        mixer.seek(video.frame_rate.micros_to_frames(micros - END_MICROS))?;
+        let mut end = vec![0.0; (END_MICROS * i64::from(SAMPLE_RATE) / 1_000_000) as usize * 2];
+        mixer.fill(&mut end)?;
+        let mut meter = meter(Mode::I)?;
+        meter.add_frames_f32(&end)?;
+        end_under_lu = Some(whole - meter.loudness_global()?);
+    }
+
+    Ok(Balance {
+        music_under_voice_db,
+        end_under_lu,
+    })
+}
+
+/// `None` when music never plays while somebody speaks.
+fn under_voice(voice: &mut AudioMixer, music: &mut AudioMixer, pairs: i64) -> Result<Option<f64>> {
+    let power = |samples: &[f32]| {
+        let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        sum / samples.len() as f64
+    };
+    let mut said = vec![0.0; PIECE_PAIRS * 2];
+    let mut played = vec![0.0; PIECE_PAIRS * 2];
+    let (mut speech, mut under) = (0.0, 0.0);
+    let mut left = usize::try_from(pairs)?;
+
+    while left > 0 {
+        let count = left.min(PIECE_PAIRS) * 2;
+        voice.fill(&mut said[..count])?;
+        music.fill(&mut played[..count])?;
+        let (spoken, heard) = (power(&said[..count]), power(&played[..count]));
+        if spoken > SPOKEN_POWER && heard > 0.0 {
+            speech += spoken;
+            under += heard;
+        }
+        left -= count / 2;
+    }
+
+    Ok((under > 0.0).then(|| 10.0 * (speech / under).log10()))
 }
 
 /// The volume at which a meme of this file is heard under a voice. A quiet one is not made louder.

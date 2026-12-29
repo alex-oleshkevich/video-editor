@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::caption::MAX_PAUSE_MICROS;
-use crate::operation::Operation;
+use crate::operation::{MAX_VOLUME_PERCENT, Operation};
 use crate::platform::{Platform, PlatformRules, PlatformTable};
 use crate::project::{Caption, CaptionId, MusicId, TitleId, TrackKind, Video};
 use crate::time::FrameRate;
@@ -13,6 +13,10 @@ const MICROS_PER_SECOND: i64 = 1_000_000;
 // Platforms play near -14 LUFS: they turn a louder video down but do not lift a quiet one.
 const QUIET_LUFS: f64 = -19.0;
 const LOUD_LUFS: f64 = -9.0;
+// Music sounds right 15 to 20 dB under speech; past this it is not heard.
+const UNHEARD_MUSIC_DB: f64 = 22.0;
+const QUIET_END_LU: f64 = 15.0;
+const END_MICROS: i64 = 2_000_000;
 const MAX_FAST_CAPTIONS: usize = 10;
 
 /// What only the app can measure: it takes the fonts, the sound and the stored speech.
@@ -25,6 +29,10 @@ pub struct Measured {
     pub texts: Vec<ShownText>,
     /// Integrated loudness of the mix in LUFS; `None` for silence or a video without sound.
     pub loudness: Option<f64>,
+    /// How far the music is under the speech while both are heard, in dB.
+    pub music_under_voice_db: Option<f64>,
+    /// How far the last two seconds are under the whole, in LU.
+    pub end_under_lu: Option<f64>,
 }
 
 /// The box of a text in pixels of the video.
@@ -88,6 +96,12 @@ pub enum Problem {
     Loud {
         lufs: f64,
     },
+    /// Music too far under the speech to be heard.
+    UnheardMusic {
+        db: f64,
+    },
+    /// The last two seconds are almost silent.
+    QuietEnd,
     TooLong {
         platforms: Vec<(Platform, PlatformRules)>,
     },
@@ -226,7 +240,15 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
     }
 
     if let Some(lufs) = measured.loudness {
-        let problem = if lufs < QUIET_LUFS {
+        let mut audible = video
+            .clips
+            .iter()
+            .filter(|clip| video.is_clip_audible(clip))
+            .peekable();
+        // With every clip at the highest volume there is nothing to turn up: the export evens it.
+        let is_at_top = audible.peek().is_some()
+            && audible.all(|clip| clip.volume_percent >= MAX_VOLUME_PERCENT);
+        let problem = if lufs < QUIET_LUFS && !is_at_top {
             Some(Problem::Quiet { lufs })
         } else if lufs > LOUD_LUFS {
             Some(Problem::Loud { lufs })
@@ -234,6 +256,22 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
             None
         };
         findings.extend(problem.map(|problem| Finding { at: 0, problem }));
+    }
+
+    if let Some(db) = measured
+        .music_under_voice_db
+        .filter(|&db| db > UNHEARD_MUSIC_DB)
+    {
+        findings.push(Finding {
+            at: 0,
+            problem: Problem::UnheardMusic { db },
+        });
+    }
+    if measured.end_under_lu.is_some_and(|lu| lu > QUIET_END_LU) {
+        findings.push(Finding {
+            at: (video.duration() - rate.micros_to_frames(END_MICROS)).max(0),
+            problem: Problem::QuietEnd,
+        });
     }
 
     let longest = |rules: &PlatformRules| {
