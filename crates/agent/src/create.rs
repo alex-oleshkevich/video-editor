@@ -6,6 +6,7 @@ use serde::Deserialize;
 use crate::edit::MAX_TIME_MS;
 
 const MAX_PROMPT_CHARS: usize = 2_000;
+const MAX_VARIANTS: u32 = 3;
 const MICROS_PER_MS: i64 = 1_000;
 
 /// What a paid model is asked to make. The agent names no model and no limit.
@@ -31,6 +32,8 @@ pub struct CreateRequest {
     pub from_ms: Option<i64>,
     #[schemars(description = "End of the range in from_media_id, ms")]
     pub to_ms: Option<i64>,
+    #[schemars(description = "Videos to make at once, 1 to 3, paid for together")]
+    pub variant_count: Option<u32>,
 }
 
 impl CreateRequest {
@@ -62,6 +65,11 @@ impl CreateRequest {
         ensure!(
             (1..=MAX_PROMPT_CHARS).contains(&length),
             "give a prompt of at most {MAX_PROMPT_CHARS} characters"
+        );
+        ensure!(
+            self.variant_count
+                .is_none_or(|count| what == Creation::Video && (1..=MAX_VARIANTS).contains(&count)),
+            "variant_count is from 1 to {MAX_VARIANTS} and only for a new video"
         );
         let times = [self.duration_ms, self.from_ms, self.to_ms];
         ensure!(

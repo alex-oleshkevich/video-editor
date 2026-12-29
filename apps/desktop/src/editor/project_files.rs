@@ -167,7 +167,14 @@ impl ProjectFiles {
     }
 
     fn sources(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.session.read(cx).project().media.len();
+        let count = self
+            .session
+            .read(cx)
+            .project()
+            .media
+            .iter()
+            .filter(|media| !media.is_sticker_canvas())
+            .count();
         if count == 0 {
             let add_files = primary_button("add-files", tr("Add files", "Добавить файлы"))
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -191,6 +198,7 @@ impl ProjectFiles {
                     .map(|row| {
                         let tiles = media
                             .iter()
+                            .filter(|media| !media.is_sticker_canvas())
                             .skip(row * TILES_PER_ROW)
                             .take(TILES_PER_ROW)
                             .map(|media| source_tile(media, session));

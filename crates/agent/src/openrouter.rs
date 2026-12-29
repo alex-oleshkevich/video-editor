@@ -17,6 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
+use tracing::{Level, Span, instrument};
 use ulid::Ulid;
 
 use crate::key::ApiKey;
@@ -47,6 +48,7 @@ const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
 const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
+const MAX_CODE_BYTES: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -354,6 +356,7 @@ impl Client {
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
+                    Span::current().record("http_status", status.as_u16());
                     // https://openrouter.ai/docs/api_reference/errors-and-debugging
                     let (error, generation_id, is_unrouted) = refusal(response).await;
                     let is_free = is_unrouted
@@ -424,6 +427,12 @@ impl Client {
         (body, reservation)
     }
 
+    #[instrument(
+        skip_all,
+        fields(call_id = reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
     pub(crate) async fn chat_paid(
         &self,
         body: Value,
@@ -452,6 +461,12 @@ impl Client {
     }
 
     /// A song or a fragment of music, saved to `destination`.
+    #[instrument(
+        skip_all,
+        fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
     pub async fn music(
         &self,
         checked: Checked<MusicRequest<'_>>,
@@ -495,6 +510,12 @@ impl Client {
     }
 
     /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
+    #[instrument(
+        skip_all,
+        fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
     pub async fn sound(
         &self,
         checked: Checked<SoundRequest<'_>>,
@@ -527,6 +548,12 @@ impl Client {
     }
 
     /// A picture, saved to `destination`.
+    #[instrument(
+        skip_all,
+        fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
     pub async fn image(
         &self,
         checked: Checked<ImageRequest<'_>>,
@@ -570,6 +597,12 @@ impl Client {
 
     /// Submits the job, waits for it and downloads the file. Dropping the future stops the wait;
     /// the money stays reserved and `resume_video` picks the job up again.
+    #[instrument(
+        skip_all,
+        fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
     pub async fn video(
         &self,
         checked: Checked<VideoRequest<'_>>,
@@ -586,6 +619,7 @@ impl Client {
             .submit("videos", &body, self.request_timeout, reservation)
             .await?;
         let job: Job = json_body(response, MAX_JSON_BYTES).await?;
+        job.save_generation(&reservation);
         let polling_url = self.polling_url(&job.address().ok_or(ApiError::Unreadable)?)?;
         reservation
             .save_job(Some(polling_url.as_str()))
@@ -597,6 +631,12 @@ impl Client {
     }
 
     /// For a job that an earlier run of the app left: nothing is submitted or paid again.
+    #[instrument(
+        skip_all,
+        fields(call_id = video.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
     pub async fn resume_video(
         &self,
         video: UnfinishedVideo,
@@ -636,6 +676,9 @@ impl Client {
                 Ok(response) => json_body(response, MAX_JSON_BYTES).await,
                 Err(error) => Err(error),
             };
+            if let Ok(job) = &polled {
+                job.save_generation(&reservation);
+            }
             match polled {
                 Ok(job) if !matches!(job.status.as_str(), "pending" | "in_progress") => break job,
                 // The job runs on whatever happens to the line.
@@ -655,9 +698,6 @@ impl Client {
         };
 
         // A failed job can be billed too.
-        if let Some(id) = job.generation_id.as_deref() {
-            let _ = reservation.save_generation(id);
-        }
         let cost = match job.usage.as_ref().and_then(UsageBlock::cost) {
             Some(cost) => Some(cost),
             None => self.generation_cost(job.generation_id.as_deref()).await,
@@ -757,6 +797,11 @@ fn is_call(tool_use: &ToolUse) -> bool {
     !tool_use.name.is_empty()
 }
 
+fn is_code_word(text: &str) -> bool {
+    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    !text.is_empty() && text.len() <= MAX_CODE_BYTES && text.bytes().all(is_part)
+}
+
 #[derive(Deserialize)]
 struct Chunk {
     id: Option<String>,
@@ -834,7 +879,13 @@ impl Streamed {
             }
         }
         if let Some(error) = chunk.error {
+            let named = error.get("code").and_then(Value::as_str);
             let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
+            // A number or a short code word only: the provider's words can quote the prompt.
+            match named.filter(|named| is_code_word(named)) {
+                Some(named) => Span::current().record("stream_code", named),
+                None => Span::current().record("stream_code", code),
+            };
             return Err(status_error(code.try_into().unwrap_or(0), false));
         }
         for Choice { delta } in chunk.choices {
@@ -923,6 +974,12 @@ struct Job {
 }
 
 impl Job {
+    fn save_generation(&self, reservation: &Reservation) {
+        if let Some(id) = self.generation_id.as_deref() {
+            let _ = reservation.save_generation(id);
+        }
+    }
+
     /// Where the job is asked about. An id goes into a path only as a plain word.
     fn address(&self) -> Option<String> {
         let is_word = |id: &&String| {

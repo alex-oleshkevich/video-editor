@@ -14,6 +14,7 @@ use support::{Answer, DOLLAR, Folder, Server, charge, limits, set_limits};
 
 // A call that waits for a held file lasts at least this long: the ledger's busy timeout.
 const FILE_WAIT: Duration = Duration::from_secs(5);
+const SHORT_WAIT: Duration = Duration::from_secs(1);
 const PICO_PER_SECOND: u64 = 60_000_000_000;
 const CLIP_SECONDS: u32 = 5;
 const CLIP_PRICE: i64 = 300_000;
@@ -112,6 +113,25 @@ fn the_strictest_limit_wins_and_a_dear_call_is_confirmed() {
     reservation.settle(1_100_000, Some(1)).unwrap();
 
     assert_eq!(ledger.spent_this_month().unwrap(), 1_100_000);
+}
+
+// Only a price that reads higher stops the spending.
+// GIVEN a call reserved at $0.347520, shown as $0.35
+// WHEN it costs $0.35
+// THEN the exact cost is written and the next call passes
+// AND after a call that costs a cent more the next one is refused
+#[test]
+fn a_price_above_the_estimate_is_questioned_only_when_it_reads_higher() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(10 * DOLLAR)).unwrap();
+    let reserve = || ledger.reserve(charge("a/model", 347_520), None);
+
+    reserve().unwrap().settle(350_000, Some(1)).unwrap();
+
+    assert_eq!(ledger.spent_this_month().unwrap(), 350_000);
+    reserve().unwrap().settle(350_001, Some(1)).unwrap();
+    assert!(matches!(reserve(), Err(LedgerError::CostIncreased { .. })));
 }
 
 // One yes does not pay for more than it named.
@@ -271,7 +291,7 @@ fn a_reservation_waits_out_a_slow_writer() {
 #[test]
 fn a_reservation_whose_wait_runs_out_is_refused() {
     let folder = Folder::new();
-    let ledger = folder.ledger();
+    let ledger = folder.ledger().with_wait(SHORT_WAIT);
     set_limits(&ledger, limits(DOLLAR)).unwrap();
     let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();

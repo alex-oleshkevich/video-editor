@@ -14,7 +14,7 @@ use crate::openrouter::{ApiError, Client, block_on};
 const MICRO_DIGITS: u32 = 6;
 const PICO_DIGITS: u32 = 12;
 const PICO_DIGITS_OF_A_CENT: u32 = 10;
-const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
+pub(crate) const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 // $1,000,000: no real call costs more, and sums of such values stay far from overflow.
 pub(crate) const MAX_CALL_MICRO_DOLLARS: i64 = 1_000_000_000_000;
 const PICO_PER_MICRO: u128 = 1_000_000;
@@ -207,7 +207,11 @@ impl Model {
     pub fn accepts_frames(&self, has_first: bool, has_last: bool) -> bool {
         let takes = |frame: &str| self.frame_images.iter().any(|taken| taken == frame);
 
-        (!has_first || takes("first_frame")) && (!has_last || takes("last_frame"))
+        let needs_picture = self.required_inputs.iter().any(|input| input == "image");
+
+        (has_first || !needs_picture)
+            && (!has_first || takes("first_frame"))
+            && (!has_last || takes("last_frame"))
     }
 
     pub fn does(&self, work: Work) -> bool {
@@ -441,6 +445,8 @@ impl Catalog {
             .filter(|model| model.does(work) && model.sample_price(work).is_some())
             .or_else(|| {
                 self.for_work(work)
+                    // Nothing is chosen for the person that cannot start from words alone.
+                    .filter(|model| model.accepts_frames(false, false))
                     .min_by_key(|model| model.sample_price(work).unwrap_or(i64::MAX))
             })
     }

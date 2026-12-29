@@ -19,7 +19,9 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 
 use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
-use super::property_parts::{History, color_circle, picker_chip, row, switch_row};
+use super::property_parts::{
+    History, color_circle, picker_chip, points_set_volume, row, switch_row,
+};
 use crate::cut;
 use crate::language::{Label, tr};
 use crate::parts::{
@@ -28,6 +30,8 @@ use crate::parts::{
 };
 use crate::session::Session;
 use crate::theme;
+
+mod sticker;
 
 const LABEL_WIDTH: f32 = 112.0;
 const SAMPLE_SCREEN_HEIGHT: u32 = 720;
@@ -1327,13 +1331,12 @@ impl ClipProperties {
             cx,
         );
 
-        // Points take the place of the one volume.
-        let volume = match subject {
-            Subject::Music(music) if !music.keyframes.is_empty() => div()
-                .text_color(theme::muted())
-                .child(tr("The points set the volume", "Громкость задают точки")),
-            _ => volume,
+        let keyframes = match subject {
+            Subject::Clip(clip) => &clip.keyframes,
+            Subject::Overlay(overlay) => &overlay.keyframes,
+            Subject::Music(music) => &music.keyframes,
         };
+        let volume = points_set_volume(keyframes).unwrap_or(volume);
         let points = match subject {
             Subject::Music(music) => self.points(music, cx),
             _ => Vec::new(),
@@ -1866,6 +1869,14 @@ impl Render for ClipProperties {
             } else {
                 content
             };
+        if let Subject::Overlay(overlay) = &subject
+            && let Some(sticker) = overlay.sticker
+            && let Some(target) = target
+        {
+            let sections = self.sticker(overlay, sticker, target, &media, cx);
+            return scrolled(content.children(ruled(sections)));
+        }
+
         let mut sections = Vec::new();
         if let Some(target) = target {
             sections.push(self.frame(&subject, target, &media, cx));
@@ -1882,16 +1893,21 @@ impl Render for ClipProperties {
             sections.push(self.more(&subject, target, &media, has_gaps, cx));
             sections.push(self.green_screen(&subject, target, cx));
         }
-        let last = sections.len().saturating_sub(1);
-
-        scrolled(
-            content.children(sections.into_iter().enumerate().map(|(index, section)| {
-                section.when(index < last, |section| {
-                    section.border_b_1().border_color(theme::line())
-                })
-            })),
-        )
+        scrolled(content.children(ruled(sections)))
     }
+}
+
+/// The sections with a line between each two.
+fn ruled(sections: Vec<Rows>) -> impl Iterator<Item = Rows> {
+    let last = sections.len().saturating_sub(1);
+    sections
+        .into_iter()
+        .enumerate()
+        .map(move |(index, section)| {
+            section.when(index < last, |section| {
+                section.border_b_1().border_color(theme::line())
+            })
+        })
 }
 
 /// The points with one more at `at`, as loud as the sound is there.

@@ -16,7 +16,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
-use crate::models::{MAX_CALL_MICRO_DOLLARS, Model, Usage, Work};
+use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Usage, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
 const SCHEMA_VERSION: i64 = 4;
@@ -535,6 +535,7 @@ fn retry_writes(store: Weak<Mutex<Store>>) {
 pub struct Ledger {
     store: Arc<Mutex<Store>>,
     file: Arc<Path>,
+    wait: Duration,
 }
 
 impl Ledger {
@@ -623,7 +624,15 @@ impl Ledger {
                 is_retrying: false,
             })),
             file: file.into(),
+            wait: WRITE_WAIT,
         })
+    }
+
+    /// How long a paid call waits for a busy budget before it is refused. The app keeps the
+    /// default; tests take a short one.
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -641,7 +650,7 @@ impl Ledger {
                 Ok(()) => return Ok(store),
                 Err(error)
                     if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                        && since.elapsed() < WRITE_WAIT =>
+                        && since.elapsed() < self.wait =>
                 {
                     drop(store);
                     off_runtime(|| thread::sleep(OPEN_DELAY));
@@ -677,7 +686,7 @@ impl Ledger {
                 }
                 Err(error) => error,
             };
-            if !is_busy(&failed) || started.elapsed() >= WRITE_WAIT {
+            if !is_busy(&failed) || started.elapsed() >= self.wait {
                 return Err(failed);
             }
             drop(store);
@@ -949,7 +958,7 @@ impl Ledger {
                 under_way.try_lock_shared(),
                 Err(std::fs::TryLockError::WouldBlock)
             );
-            if is_looked_up || started.elapsed() >= SCAN_WAIT {
+            if is_looked_up || started.elapsed() >= SCAN_WAIT.min(self.wait) {
                 return Err(LedgerError::PaymentLookup);
             }
             drop(under_way);
@@ -1571,10 +1580,12 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 fn check_cost_hold(connection: &Connection) -> Result<(), LedgerError> {
     let increased = connection
         .query_row(
-            "SELECT call_id, cost FROM calls WHERE cost > estimate
+            "SELECT call_id, cost FROM calls
+            WHERE (cost + ?1 - 1) / ?1 > (estimate + ?1 - 1) / ?1
             AND cost > COALESCE(accepted_cost, 0)
             ORDER BY at, call_id LIMIT 1",
-            [],
+            // Both are shown rounded up to cents: equal there, there is nothing to ask.
+            [MICRO_DOLLARS_PER_CENT],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;

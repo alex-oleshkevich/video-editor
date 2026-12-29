@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use editor_core::{Item, TrackKind};
+use editor_core::Item;
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
     RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use super::super::effects_panel::effect_name;
+use super::super::text_panel::sticker_name;
 use super::super::{TogglePlayback, toggle_playback};
 use super::rows::Rows;
 use super::{HANDLE_WIDTH, HEADS_WIDTH, Scale};
@@ -52,37 +53,36 @@ pub fn blocks(
     let mut blocks = Vec::new();
     let mut seen = 0;
 
-    let mut add =
-        |item: Item, kind: TrackKind, track: u32, start, duration, name: &str, picture| {
-            let key = seen;
-            seen += 1;
-            let Some(row) = rows.get(kind, track) else {
-                return;
-            };
-            let top = row.top - scroll;
-            let left = scale.x(start);
-            let block_width = scale.x(start + duration) - left;
-            if top + row.height < 0.0
-                || top > height
-                || left > width
-                || left + block_width < HEADS_WIDTH
-            {
-                return;
-            }
-            let switches = video.tracks.get(kind, track);
-            blocks.push(Block {
-                key,
-                item,
-                left,
-                top,
-                width: block_width,
-                height: row.height,
-                name: name.replace('\n', " ").into(),
-                picture,
-                is_selected: picked.contains(&item),
-                is_off: switches.is_silent(),
-            });
+    let mut add = |item: Item, start, duration, name: &str, picture| {
+        let key = seen;
+        seen += 1;
+        let Some(row) = rows.of_item(video, item) else {
+            return;
         };
+        let top = row.top - scroll;
+        let left = scale.x(start);
+        let block_width = scale.x(start + duration) - left;
+        if top + row.height < 0.0
+            || top > height
+            || left > width
+            || left + block_width < HEADS_WIDTH
+        {
+            return;
+        }
+        let switches = video.tracks.get(row.kind, row.track);
+        blocks.push(Block {
+            key,
+            item,
+            left,
+            top,
+            width: block_width,
+            height: row.height,
+            name: name.replace('\n', " ").into(),
+            picture,
+            is_selected: picked.contains(&item),
+            is_off: switches.is_silent(),
+        });
+    };
 
     for placed in video.placed_clips() {
         let name = project
@@ -90,8 +90,6 @@ pub fn blocks(
             .map(|media| media.name.as_str());
         add(
             Item::Clip(placed.clip.clip_id),
-            TrackKind::Main,
-            0,
             placed.start,
             placed.clip.duration,
             name.unwrap_or_default(),
@@ -100,41 +98,26 @@ pub fn blocks(
     }
     for title in &video.titles {
         let item = Item::Title(title.title_id);
-        add(
-            item,
-            TrackKind::Text,
-            title.track,
-            title.start,
-            title.duration,
-            &title.text,
-            None,
-        );
+        add(item, title.start, title.duration, &title.text, None);
     }
     for caption in &video.captions {
         let item = Item::Caption(caption.caption_id);
-        add(
-            item,
-            TrackKind::Captions,
-            0,
-            caption.start,
-            caption.duration,
-            &caption.text,
-            None,
-        );
+        add(item, caption.start, caption.duration, &caption.text, None);
     }
     for overlay in &video.overlays {
         let item = Item::Overlay(overlay.overlay_id);
-        let name = project
-            .media(overlay.media_id)
-            .map(|media| media.name.as_str());
+        let name = match overlay.sticker {
+            Some(sticker) => Some(sticker_name(sticker.kind)),
+            None => project
+                .media(overlay.media_id)
+                .map(|media| media.name.as_str()),
+        };
         let picture = session
             .filmstrip(overlay.media_id)
             .and_then(|strip| strip.at(overlay.source_start))
             .cloned();
         add(
             item,
-            TrackKind::Overlays,
-            0,
             overlay.start,
             overlay.duration,
             name.unwrap_or_default(),
@@ -144,8 +127,6 @@ pub fn blocks(
     for layer in &video.effects {
         add(
             Item::Effect(layer.effect_id),
-            TrackKind::Effects,
-            0,
             layer.start,
             layer.duration,
             effect_name(layer.kind),
@@ -159,8 +140,6 @@ pub fn blocks(
             .map(|media| media.name.as_str());
         add(
             item,
-            TrackKind::Music,
-            music.track,
             music.start,
             music.duration,
             name.unwrap_or_default(),

@@ -16,6 +16,10 @@ use crate::parts::{
 use crate::session::Session;
 use crate::theme;
 
+mod stickers;
+
+pub(super) use stickers::sticker_name;
+
 const TITLE_SECONDS: i64 = 3;
 const PADDING: f32 = 20.0;
 const ROW_HEIGHT: f32 = 42.0;
@@ -32,12 +36,22 @@ pub(super) const STYLES: [(TitleStyle, Label); 6] = [
     (TitleStyle::Underline, Label("Underlined", "С чертой")),
 ];
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    New,
+    Stickers,
+    List,
+}
+
+const TABS: [Tab; 3] = [Tab::New, Tab::Stickers, Tab::List];
+
 pub struct TextPanel {
     session: Entity<Session>,
-    is_listing: bool,
+    tab: Tab,
     search: Entity<InputState>,
     rows: UniformListScrollHandle,
     styles_scroll: ScrollHandle,
+    stickers_scroll: ScrollHandle,
     _changed: [Subscription; 2],
 }
 
@@ -190,10 +204,11 @@ impl TextPanel {
                 }),
             ],
             session,
-            is_listing: false,
+            tab: Tab::New,
             search,
             rows: UniformListScrollHandle::new(),
             styles_scroll: ScrollHandle::new(),
+            stickers_scroll: ScrollHandle::new(),
         }
     }
 
@@ -555,15 +570,19 @@ impl Render for TextPanel {
         let panel = cx.weak_entity();
         let choose = move |index: usize, _: &mut Window, cx: &mut App| {
             let _ = panel.update(cx, |panel, cx| {
-                panel.is_listing = index == 1;
+                panel.tab = TABS[index];
                 cx.notify();
             });
         };
-        let tabs = [tr("New", "Новый"), tr("In this video", "В этом видео")];
-        let content = if self.is_listing {
-            self.list(cx)
-        } else {
-            self.styles(cx)
+        let tabs = [
+            tr("New", "Новый"),
+            tr("Stickers", "Стикеры"),
+            tr("List", "Список"),
+        ];
+        let content = match self.tab {
+            Tab::New => self.styles(cx),
+            Tab::Stickers => self.stickers(cx),
+            Tab::List => self.list(cx),
         };
 
         div()
@@ -574,7 +593,7 @@ impl Render for TextPanel {
             .child(div().px(px(PADDING)).py(px(16.0)).child(Segmented::new(
                 "text-tab",
                 tabs,
-                usize::from(self.is_listing),
+                self.tab as usize,
                 choose,
             )))
             .child(content)

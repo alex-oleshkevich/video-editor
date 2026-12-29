@@ -265,7 +265,10 @@ impl TimelineView {
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
             play_controls: cx.new(|cx| PlayControls::new(playback, cx)),
-            _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, _, cx| {
+            _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, echo, cx| {
+                if echo.read(cx).is_look_only {
+                    return;
+                }
                 timeline.drag_blocks = None;
                 timeline.read_beats(cx);
                 cx.notify();
@@ -973,7 +976,11 @@ impl TimelineView {
             return Vec::new();
         };
         let session = self.session.read(cx);
-        let Some(row) = rows.get(kind, 0) else {
+        let item = match target {
+            Target::ClipId(clip_id) => Item::Clip(clip_id),
+            Target::OverlayId(overlay_id) => Item::Overlay(overlay_id),
+        };
+        let Some(row) = rows.of_item(session.video(), item) else {
             return Vec::new();
         };
         let Some((start, duration, keys)) = session.keyframes(target) else {

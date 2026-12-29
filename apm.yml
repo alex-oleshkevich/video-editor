@@ -19,8 +19,7 @@ dependencies:
     - alex-oleshkevich/skills/guided-code-steps
 
     # Writing
-    - git: blader/humanizer
-      skills: ["*"]
+    - blader/humanizer/skills/humanizer
     - sammcj/agentic-coding/Skills_disabled/diataxis-documentation
 
     # Rust
@@ -37,3 +36,16 @@ dependencies:
     - mohitmishra786/low-level-dev-skills/skills/rust/rust-profiling
     - mohitmishra786/low-level-dev-skills/skills/rust/rust-build-times
     - mohitmishra786/low-level-dev-skills/skills/profilers/flamegraphs
+
+    # Desktop UI. The tag is the version of gpui-component in Cargo.toml.
+    - longbridge/gpui-component/skills/gpui-kit#v1.1.0
+    - longbridge/gpui-component/skills/gpui-kit-design-guides#v1.1.0
+
+    # Android
+    - chrisbanes/skills/skills/compose-state-and-effects
+    - chrisbanes/skills/skills/compose-component-design
+    - chrisbanes/skills/skills/compose-performance
+    - chrisbanes/skills/skills/compose-animations
+    - chrisbanes/skills/skills/compose-focus-navigation
+    - chrisbanes/skills/skills/kotlin-concurrency-and-flow
+    - android/skills/security/android-jni-security
