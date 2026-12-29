@@ -47,8 +47,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
     let ms = |frames| millis(video, frames);
 
     let media: Vec<Value> = project
-        .media
-        .iter()
+        .listed_media()
         .map(|media| {
             json!({
                 "media_id": media.media_id,

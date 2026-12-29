@@ -7,7 +7,7 @@ mod captions;
 
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, Hsla,
-    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    IntoElement, ParentElement, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled,
     Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
@@ -21,12 +21,12 @@ use super::look_edits::{
     stepped, switch_effect, to_rgb,
 };
 use super::property_parts::{
-    History, color_circle, field, label, picker_chip, rainbow, row, stepper, switch_row, toggle,
-    toggle_group,
+    History, color_circle, field, label, picker_chip, rainbow, row, stepper, swatch_ring,
+    switch_row, toggle, toggle_group,
 };
 use super::style_sample::{caption_sample, sample, title_sample};
 use super::text_panel::STYLES as TITLE_STYLES;
-use crate::language::tr;
+use crate::language::{decimal, tr};
 use crate::parts::{
     Rows, Segmented, button, field_ring, icon, is_news, plain_button, quiet_button, revealed, rows,
 };
@@ -259,6 +259,7 @@ impl TextProperties {
             self.shown = Some(identity);
             self.history.close();
             self.is_for_all = false;
+            self.scroll.set_offset(Point::default());
         }
 
         let is_typing = self.history.is_open(Run::Words, &self.session, cx);
@@ -397,16 +398,6 @@ impl TextProperties {
         self.commit(Some(Run::Words), operation, window, cx);
         self.session
             .update(cx, |session, _| session.is_typed = true);
-    }
-
-    fn cancel_words(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.history.is_open(Run::Words, &self.session, cx) {
-            cx.propagate();
-            return;
-        }
-        self.history.close();
-        self.session
-            .update(cx, |session, cx| session.cancel_open_step(window, cx));
     }
 
     fn style_tiles(&self, target: &Target, cx: &mut Context<Self>) -> Rows {
@@ -604,21 +595,6 @@ impl TextProperties {
 
     fn swatches(&self, look: &TextLook, cx: &mut Context<Self>) -> Div {
         let current = color_of(look, Paint::Letters);
-        let ring = |is_current: bool| {
-            div()
-                .size(px(26.0))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(px(13.0))
-                .border_2()
-                .border_color(if is_current {
-                    theme::white()
-                } else {
-                    gpui::transparent_black()
-                })
-        };
         let swatches = SWATCHES
             .into_iter()
             .enumerate()
@@ -627,7 +603,7 @@ impl TextProperties {
                 let edit = move |look: &mut TextLook, shown: &TextLook| {
                     set_color(look, shown, Paint::Letters, color)
                 };
-                ring(is_current).child(
+                swatch_ring(is_current).child(
                     button(("text-color", index), tr(english, russian))
                         .aria_selected(is_current)
                         .rounded(px(10.0))
@@ -648,7 +624,7 @@ impl TextProperties {
             .flex()
             .justify_between()
             .children(swatches)
-            .child(ring(is_own).child(own))
+            .child(swatch_ring(is_own).child(own))
     }
 
     fn effects(&self, look: &TextLook, cx: &mut Context<Self>) -> Vec<Div> {
@@ -673,7 +649,7 @@ impl TextProperties {
                 });
                 let value = amount.map(|amount| {
                     let value = match paint {
-                        Paint::Outline => format!("{}", f64::from(amount) / 10.0),
+                        Paint::Outline => decimal(f64::from(amount) / 10.0),
                         Paint::Plate => format!("{amount}%"),
                         _ => amount.to_string(),
                     };
@@ -819,7 +795,7 @@ impl Render for TextProperties {
         let letters = self.stepper(
             "letter-spacing",
             tr("Letter spacing", "Между буквами"),
-            format!("{}", f64::from(letter_spacing) / 10.0),
+            decimal(f64::from(letter_spacing) / 10.0),
             |look, shown, sign| {
                 let spacing = i64::from(shown.letter_spacing.unwrap_or_default());
                 look.letter_spacing = i32::try_from(spacing + sign * LETTER_STEP).ok();
@@ -859,7 +835,8 @@ impl Render for TextProperties {
                 .text_size(px(14.0));
 
             div()
-                .on_action(cx.listener(Self::cancel_words))
+                // Leaving keeps the words; the editor takes the lost focus back.
+                .on_action(cx.listener(|_, _: &Escape, window, cx| window.blur(cx)))
                 .relative()
                 .child(field)
                 .child(field_ring(&self.words, 8.0))

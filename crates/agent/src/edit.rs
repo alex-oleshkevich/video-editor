@@ -3,9 +3,9 @@ use editor_core::{
     Border, Camera, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Crop, Edge, Effect,
     EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing, GreenScreen,
     Item, Keyframe, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation, Overlay, OverlayId,
-    PORTRAIT_FRAME, PlacedClip, Placement, Project, Property, SQUARE_FRAME, SoundItem, TALL_FRAME,
-    Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind, Transition,
-    TransitionKind, TransitionSound, Video, VideoId, WIDE_FRAME, framed, value_at,
+    PORTRAIT_FRAME, PlacedClip, Placement, Platform, Project, Property, SQUARE_FRAME, SoundItem,
+    TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind,
+    Transition, TransitionKind, TransitionSound, Video, VideoId, WIDE_FRAME, framed, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -218,6 +218,7 @@ pub enum FrameFormat {
 pub struct SetFormat {
     pub format: FrameFormat,
     pub fit: Option<FormatFit>,
+    pub platform: Option<Platform>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -938,8 +939,16 @@ impl EditRequest {
                     .collect();
                 Operation::Batch { operations }
             }
-            Self::SetFormat(SetFormat { format, fit }) => {
+            Self::SetFormat(SetFormat {
+                format,
+                fit,
+                platform,
+            }) => {
                 ensure!(!video.tracks.main.is_locked, "the main track is locked");
+                ensure!(
+                    platform.is_none() || format == FrameFormat::Tall,
+                    "Reels, TikTok, Stories and Shorts need the 9:16 format; nothing was changed"
+                );
                 let (width, height) = match format {
                     FrameFormat::Tall => TALL_FRAME,
                     FrameFormat::Portrait => PORTRAIT_FRAME,
@@ -950,7 +959,7 @@ impl EditRequest {
                     video_id,
                     width,
                     height,
-                    platform: video.platform,
+                    platform: platform.or(video.platform),
                 };
                 let Some(fit) = fit else {
                     return Ok(format);

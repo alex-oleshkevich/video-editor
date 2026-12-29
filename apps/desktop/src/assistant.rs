@@ -1,3 +1,4 @@
+mod saved;
 mod ship;
 mod shots;
 
@@ -5,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, ErrorKind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,8 @@ use editor_agent::{
     describe_project, describe_view, read_key,
 };
 use editor_core::{
-    Author, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable, Project, VideoId,
+    Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
+    Project, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
@@ -230,6 +232,8 @@ pub struct Exchange {
     plan_waits: bool,
     /// The person agreed to the plan this message carries out.
     is_agreed: bool,
+    /// Read back from the project: there is nothing of it to send again.
+    pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
     yes: Option<Yes>,
     screen: Screen,
@@ -329,11 +333,15 @@ pub struct Assistant {
     polling: Option<Task<()>>,
     saving_stop: bool,
     stop_reported: bool,
+    /// The turns as the project's chat file has them.
+    saved_turns: Vec<(TurnState, Option<PlanState>)>,
+    chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
+    _turns: Subscription,
 }
 
 impl Assistant {
-    pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<Session>, saved: Vec<ChatMessage>, cx: &mut Context<Self>) -> Self {
         let exports = cx.subscribe(
             &session,
             |assistant, _, notice: &crate::session::ExportNotice, cx| {
@@ -347,9 +355,14 @@ impl Assistant {
                 }
             },
         );
-        Self {
+        let agent = cx.global::<Settings>().agent.kind();
+        let exchanges = saved
+            .into_iter()
+            .map(|message| Exchange::restored(message, agent))
+            .collect();
+        let mut assistant = Self {
             session,
-            exchanges: Vec::new(),
+            exchanges,
             running: None,
             spent_before: 0,
             task_limit: None,
@@ -359,8 +372,14 @@ impl Assistant {
             answered_at: None,
             saving_stop: false,
             stop_reported: false,
+            saved_turns: Vec::new(),
+            chat_revision: Arc::default(),
             _exports: exports,
-        }
+            _turns: cx.observe_self(Self::save_chat),
+        };
+        assistant.saved_turns = assistant.turns();
+
+        assistant
     }
 
     pub fn is_busy(&self) -> bool {
@@ -525,7 +544,7 @@ impl Assistant {
         };
 
         let settings = cx.global::<Settings>();
-        let (kind, command) = (settings.agent.kind, settings.agent.command());
+        let (kind, command) = (settings.agent.kind(), settings.agent.command());
         if let Some(warning_command) = command.as_ref()
             && warning_command.needs_start_warning()
             && !cx
@@ -668,6 +687,7 @@ impl Assistant {
             ),
             plan_waits: false,
             is_agreed: agreed.is_some(),
+            is_restored: false,
             yes: (!matches!(consent, Consent::Unasked)).then(|| settings::advice().yes()),
             screen: screen.clone(),
         });
@@ -983,10 +1003,8 @@ impl Assistant {
 
     /// What became of the edits of a message, in all the videos it changed.
     pub fn change(&self, exchange: &Exchange, session: &Session) -> Option<Change> {
-        let changes = exchange
-            .edited
-            .iter()
-            .map(|&video_id| change_of(video_id, exchange.message_id, session));
+        let changes = videos_changed(exchange, session)
+            .map(|video_id| change_of(video_id, exchange.message_id, session));
 
         changes.reduce(|whole, next| match (whole, next) {
             (Change::Applied { can_undo: first }, Change::Applied { can_undo: second }) => {
@@ -1010,10 +1028,7 @@ impl Assistant {
             return;
         }
         let session = self.session.read(cx);
-        let applied: Vec<VideoId> = exchange
-            .edited
-            .iter()
-            .copied()
+        let applied: Vec<VideoId> = videos_changed(exchange, session)
             .filter(|&video_id| change_of(video_id, exchange.message_id, session) != Change::Undone)
             .collect();
         for video_id in applied {
@@ -1455,7 +1470,16 @@ impl Assistant {
                     video_id,
                     frame: session.read(cx).playback.read(cx).frame(),
                 };
-                let quote_key = (video_id, what, request.clone());
+                // One estimate counts for any number of variants: its total is what is compared.
+                let quote_key = (
+                    video_id,
+                    what,
+                    CreateRequest {
+                        variant_count: None,
+                        ..request.clone()
+                    },
+                );
+                let variants = request.variant_count.unwrap_or(1);
                 let asked = Asked {
                     folder: folder.clone(),
                     project: project.clone(),
@@ -1475,14 +1499,17 @@ impl Assistant {
                         Ok((_, quote)) if is_estimate => {
                             let text = format!(
                                 "About {} with {}. Nothing was started.",
-                                editor_agent::dollars(quote.estimate),
+                                editor_agent::dollars(quote.estimate * i64::from(variants)),
                                 quote.model_name,
                             );
                             if let Some(exchange) = assistant.exchanges.last_mut() {
                                 exchange
                                     .creation_quotes
                                     .retain(|(key, _)| key != &quote_key);
-                                exchange.creation_quotes.push((quote_key, quote));
+                                let estimate = quote.estimate * i64::from(variants);
+                                exchange
+                                    .creation_quotes
+                                    .push((quote_key, Quote { estimate, ..quote }));
                             }
                             assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
                         }
@@ -1512,7 +1539,7 @@ impl Assistant {
                                     folder,
                                     project_id,
                                     task_id,
-                                    1,
+                                    variants,
                                     asked_by,
                                     cx,
                                 );
@@ -1523,7 +1550,7 @@ impl Assistant {
                             {
                                 exchange.creations.push(submission);
                             }
-                            let mut text = started(job_id, estimate);
+                            let mut text = started(job_id, estimate, variants);
                             if is_effect {
                                 text.push_str(SOUND_PLACED_BY_ITSELF);
                             }
@@ -1610,7 +1637,7 @@ impl Assistant {
                     exchange.plan_waits = true;
                 }
                 let chosen = cx.global::<Settings>().models.clone();
-                let is_paid = cx.global::<Settings>().agent.kind == AgentKind::BuiltIn;
+                let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -2275,7 +2302,7 @@ impl Assistant {
                         return true;
                     }
                     let text = match outcome {
-                        Some(Ok(())) => text.clone(),
+                        Some(Ok(failed)) => format!("{text}{failed}"),
                         Some(Err(why)) => {
                             let _ = reply.send(ToolReply::Refused(why));
                             return true;
@@ -2653,6 +2680,20 @@ fn plan_confirmation_requires_an_unqualified_yes() {
     ] {
         assert!(!confirms_plan(text), "{text}");
     }
+}
+
+// A paid result can land in a video that the message did not edit itself.
+fn videos_changed<'a>(
+    exchange: &'a Exchange,
+    session: &'a Session,
+) -> impl Iterator<Item = VideoId> + 'a {
+    let author = Author::Agent(exchange.message_id);
+    let videos = session.project().videos.iter();
+
+    videos.map(|video| video.video_id).filter(move |&video_id| {
+        let entries = session.editor().entries(video_id);
+        exchange.edited.contains(&video_id) || entries.iter().any(|entry| entry.author == author)
+    })
 }
 
 fn change_of(video_id: VideoId, message_id: MessageId, session: &Session) -> Change {

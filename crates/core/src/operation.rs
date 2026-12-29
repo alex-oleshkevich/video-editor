@@ -59,8 +59,20 @@ pub enum Operation {
     AddMedia {
         media: Media,
     },
+    /// Takes a file out of the media list or brings it back; the file stays in the project folder.
+    SetMediaRemoved {
+        media_id: MediaId,
+        is_removed: bool,
+    },
     AddVideo {
         video: Box<Video>,
+        /// Where it goes; at the end without one.
+        #[serde(default)]
+        after: Option<VideoId>,
+    },
+    /// No undo brings it back: the history of a video goes with it.
+    DeleteVideo {
+        video_id: VideoId,
     },
     RestoreVideo {
         video: Box<Video>,
@@ -431,7 +443,9 @@ impl Operation {
                     .find_map(|operation| operation.locked_track(video));
             }
             Self::AddMedia { .. }
+            | Self::SetMediaRemoved { .. }
             | Self::AddVideo { .. }
+            | Self::DeleteVideo { .. }
             | Self::RestoreVideo { .. }
             | Self::RememberVariant { .. }
             | Self::RenameVideo { .. }
@@ -450,7 +464,10 @@ impl Operation {
     /// The video this changes, or `None` when it only adds something to the project.
     pub fn video_id(&self) -> Result<Option<VideoId>, OperationError> {
         match self {
-            Self::AddMedia { .. } | Self::AddVideo { .. } => Ok(None),
+            Self::AddMedia { .. }
+            | Self::SetMediaRemoved { .. }
+            | Self::AddVideo { .. }
+            | Self::DeleteVideo { .. } => Ok(None),
             Self::RestoreVideo { video } => Ok(Some(video.video_id)),
             Self::RenameVideo { video_id, .. }
             | Self::RememberVariant { video_id, .. }
@@ -583,7 +600,31 @@ impl Operation {
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
         match self {
             Self::AddMedia { media } => project.media.push(media.clone()),
-            Self::AddVideo { video } => project.videos.push((**video).clone()),
+            Self::SetMediaRemoved {
+                media_id,
+                is_removed,
+            } => {
+                let media = project
+                    .media
+                    .iter_mut()
+                    .find(|media| media.media_id == *media_id)
+                    .ok_or(OperationError::NotFound("media"))?;
+                media.is_removed = *is_removed;
+            }
+            Self::AddVideo { video, after } => {
+                let after = after.and_then(|after| {
+                    project
+                        .videos
+                        .iter()
+                        .position(|video| video.video_id == after)
+                });
+                let at = after.map_or(project.videos.len(), |at| at + 1);
+                project.videos.insert(at, (**video).clone());
+            }
+            Self::DeleteVideo { video_id } => {
+                video_mut(project, *video_id)?;
+                project.videos.retain(|video| video.video_id != *video_id);
+            }
             Self::RememberVariant { video_id, variant } => {
                 let variants = &mut video_mut(project, *video_id)?.generated_variants;
                 if variants
@@ -759,6 +800,9 @@ impl Operation {
                     ..current.clips[index].clone()
                 };
                 let source_starts_in_bounds = match source.kind {
+                    MediaKind::Image if source.is_sticker_canvas() => {
+                        return Err(OperationError::WrongMediaKind);
+                    }
                     MediaKind::Image => *source_start == 0,
                     MediaKind::Video => (0..source.duration).contains(source_start),
                     MediaKind::Audio => return Err(OperationError::WrongMediaKind),
@@ -870,20 +914,25 @@ impl Operation {
                     .iter_mut()
                     .find(|current| current.caption_id == caption.caption_id)
                     .ok_or(OperationError::NotFound("caption"))?;
+                let is_of_text = caption
+                    .words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .eq(text.split_whitespace());
                 let words = if text == current.text {
-                    let mut words = caption.words.clone();
+                    // A run of typing that came back still holds the words of a step between.
+                    let mut words = if is_of_text {
+                        caption.words.clone()
+                    } else {
+                        current.words.clone()
+                    };
                     // A start moved alone leaves the sound where it was.
                     let end = |caption: &Caption| caption.start + caption.duration;
                     if end(current) == end(caption) {
                         move_words(&mut words, 1, 1, caption.start - current.start);
                     }
                     words
-                } else if caption
-                    .words
-                    .iter()
-                    .map(|word| word.text.as_str())
-                    .eq(text.split_whitespace())
-                {
+                } else if is_of_text {
                     caption.words.clone()
                 } else {
                     retimed_words(&current.words, &text)
@@ -1203,7 +1252,7 @@ fn insert_clip(
     clip: &Clip,
 ) -> Result<(), OperationError> {
     let media = media(project, clip.media_id)?;
-    if media.kind == MediaKind::Audio {
+    if media.kind == MediaKind::Audio || media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
     }
 
@@ -2059,8 +2108,12 @@ fn checked_title(video: &Video, title: &Title) -> Result<(), OperationError> {
 }
 
 fn checked_overlay(video: &Video, media: &Media, overlay: &Overlay) -> Result<(), OperationError> {
-    if media.kind == MediaKind::Audio {
+    // A sticker and the canvas go together.
+    if media.kind == MediaKind::Audio || overlay.sticker.is_some() != media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
+    }
+    if overlay.sticker.is_some_and(|sticker| !sticker.is_valid()) {
+        return Err(OperationError::OutOfRange("sticker"));
     }
     checked_span(video, overlay.start, overlay.duration)?;
     checked_volume(overlay.volume_percent)?;

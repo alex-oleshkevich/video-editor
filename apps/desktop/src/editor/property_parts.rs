@@ -141,6 +141,23 @@ pub fn toggle(id: impl Into<ElementId>, name: &'static str, is_on: bool) -> Stat
         .when(is_on, |toggle| toggle.bg(theme::track()))
 }
 
+/// Around a color circle: the chosen one has a ring.
+pub fn swatch_ring(is_current: bool) -> Div {
+    div()
+        .size(px(26.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(13.0))
+        .border_2()
+        .border_color(if is_current {
+            theme::white()
+        } else {
+            gpui::transparent_black()
+        })
+}
+
 pub fn color_circle(color: Rgba) -> Div {
     div()
         .size(px(CHIP_SIZE))

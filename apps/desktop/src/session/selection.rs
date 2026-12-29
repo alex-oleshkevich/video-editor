@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use editor_core::{
     Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip,
@@ -7,7 +8,7 @@ use editor_core::{
 };
 use gpui::{Context, Window};
 
-use super::{CaptionSelection, Session, copy_into_project, media_frames, refused_text};
+use super::{CaptionSelection, Session, copy_into_project, cut_near, media_frames, refused_text};
 use crate::language::tr;
 
 /// Where a dragged file is let go on the timeline.
@@ -307,10 +308,7 @@ impl Session {
         } else if range.is_none() && place.is_over_the_video && video.duration() > 0 {
             self.add_overlay_at(media, place.frame, true, window, cx);
         } else {
-            let index = video
-                .placed_clips()
-                .take_while(|placed| placed.start + placed.clip.duration / 2 < place.frame)
-                .count();
+            let index = cut_near(video, place.frame);
             self.add_source_range(&media, index, range.as_ref(), window, cx);
         }
     }
@@ -324,11 +322,17 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         let folder = self.folder.clone();
+        self.message = None;
+        let stop = self.start_import(cx);
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
             let mut place = place;
+            let mut step = None;
             for (path, name) in files_dropped {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let folder = folder.clone();
                 let file_name = path
                     .file_name()
@@ -339,24 +343,23 @@ impl Session {
                     Some((name, is_generated)) => (Some(name), is_generated),
                     None => (None, false),
                 };
-                let imported = copy_into_project(&session, folder, path, name, cx).await;
+                let imported =
+                    copy_into_project(&session, folder, path, name, stop.clone(), cx).await;
 
                 match imported {
                     Ok(mut media) => {
                         media.is_generated |= is_generated;
                         let _ = session.update_in(cx, |session, window, cx| {
-                            session.analyse(&media, cx);
-                            let added = Operation::AddMedia {
-                                media: media.clone(),
-                            };
-                            session.apply(added, window, cx);
+                            session.add_source(&media, window, cx);
                             let length = media_frames(&media, session.video().frame_rate);
                             // A library meme lies over the video, as its insert button does.
                             let landing = DropPlace {
                                 is_over_the_video: place.is_over_the_video || is_from_library,
                                 ..place
                             };
-                            session.drop_media(media, None, landing, window, cx);
+                            session.join_step(&mut step, cx, |session, cx| {
+                                session.drop_media(media, None, landing, window, cx);
+                            });
                             // The next file follows this one.
                             place.frame += length;
                         });
@@ -369,7 +372,7 @@ impl Session {
             }
 
             let _ = session.update(cx, |session, cx| {
-                session.show_import(None, cx);
+                session.end_import(cx);
                 if !refused.is_empty() {
                     session.message = Some(refused_text(&refused));
                     cx.notify();

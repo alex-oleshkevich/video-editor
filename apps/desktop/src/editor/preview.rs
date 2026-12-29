@@ -656,6 +656,7 @@ impl Render for PreviewView {
             .filter(|_| !is_empty && playback.failure.is_none());
         let has_failed = playback.failure.is_some();
         let copying = session.importing().filter(|_| is_empty).cloned();
+        let project_has_media = session.project().listed_media().next().is_some();
         let broken_file = match playback.failure {
             Some(PlayerFailure::Frame(frame)) => video
                 .clip_at(frame)
@@ -675,6 +676,14 @@ impl Render for PreviewView {
             Some(failure_text(broken_file).into_any_element())
         } else if let Some((name, percent)) = copying {
             Some(copying_text(name, percent).into_any_element())
+        } else if is_empty && project_has_media {
+            Some(
+                tr(
+                    "Add a file from Media with “+” or drag it to the timeline",
+                    "Добавьте файл из «Медиа» кнопкой «+» или перетащите на таймлайн",
+                )
+                .into_any_element(),
+            )
         } else if is_empty {
             Some(tr("Drop videos here", "Перетащите сюда видео").into_any_element())
         } else if self.show_loading {

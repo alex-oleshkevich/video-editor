@@ -14,6 +14,7 @@ use support::{Answer, DOLLAR, Folder, Server, charge, limits, set_limits};
 
 // A call that waits for a held file lasts at least this long: the ledger's busy timeout.
 const FILE_WAIT: Duration = Duration::from_secs(5);
+const SHORT_WAIT: Duration = Duration::from_secs(1);
 const PICO_PER_SECOND: u64 = 60_000_000_000;
 const CLIP_SECONDS: u32 = 5;
 const CLIP_PRICE: i64 = 300_000;
@@ -271,7 +272,7 @@ fn a_reservation_waits_out_a_slow_writer() {
 #[test]
 fn a_reservation_whose_wait_runs_out_is_refused() {
     let folder = Folder::new();
-    let ledger = folder.ledger();
+    let ledger = folder.ledger().with_wait(SHORT_WAIT);
     set_limits(&ledger, limits(DOLLAR)).unwrap();
     let writer = rusqlite::Connection::open(folder.0.join("budget.db")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();

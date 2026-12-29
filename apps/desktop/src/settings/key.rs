@@ -7,12 +7,13 @@ use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::account;
 use crate::language::tr;
-use crate::parts::{field_ring, icon, primary_button};
+use crate::parts::{field_ring, icon, primary_button, quiet_button};
 use crate::settings::agents::{gray_button, inset};
 use crate::theme;
 
 // Stands for a saved key: the key itself is never read back into the window.
 const SAVED_DOTS: &str = "••••••••••••••••••••••••";
+const KEYS_PAGE: &str = "https://openrouter.ai/keys";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyState {
@@ -157,8 +158,8 @@ impl KeyField {
             KeyState::NoKeychain => (
                 true,
                 tr(
-                    "No keychain is available to save the key. Choose another agent above",
-                    "Нет связки ключей для сохранения ключа. Выберите другого агента выше",
+                    "No keychain is available to save the key",
+                    "Нет связки ключей для сохранения ключа",
                 ),
             ),
             KeyState::Failed => (
@@ -202,9 +203,20 @@ impl Render for KeyField {
                 .on_click(cx.listener(|view, _, window, cx| view.apply(Change::Remove, window, cx)))
         });
         let title = tr("OpenRouter key", "Ключ OpenRouter");
+        let get_key = quiet_button("get-key", tr("Where to get a key", "Где взять ключ"))
+            .on_click(|_, _, cx| cx.open_url(KEYS_PAGE));
 
         div()
-            .child(div().mb(px(8.0)).line_height(px(18.0)).child(title))
+            .child(
+                div()
+                    .mb(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .line_height(px(18.0))
+                    .child(title)
+                    .child(get_key),
+            )
             .child(
                 div()
                     .flex()

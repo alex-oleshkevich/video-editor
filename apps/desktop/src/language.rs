@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,14 @@ pub enum Language {
 
 impl Language {
     pub const ALL: [Self; 2] = [Self::English, Self::Russian];
+
+    /// The two-letter code, as speech recognition names it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
 
     /// In the language itself, so a person finds it in any interface.
     pub fn name(self) -> &'static str {
@@ -55,4 +64,9 @@ pub fn tr(english: &'static str, russian: &'static str) -> &'static str {
         Language::English => english,
         Language::Russian => russian,
     }
+}
+
+/// A fraction as this language writes it.
+pub fn decimal(number: impl Display) -> String {
+    number.to_string().replace('.', tr(".", ","))
 }

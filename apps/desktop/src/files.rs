@@ -267,7 +267,7 @@ pub fn read_catalog(root: &Path, remembered: &[PathBuf]) -> Catalog {
 }
 
 fn add_originals(originals: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Project) {
-    for media in &project.media {
+    for media in project.listed_media() {
         let Some(path) = media_path(&card.folder, &media.file) else {
             continue;
         };
@@ -413,7 +413,7 @@ fn read_render(entry: &DirEntry) -> Option<RenderedFile> {
         name: path.file_stem()?.to_string_lossy().into_owned(),
         changed_at: metadata.modified().ok()?,
         bytes: metadata.len(),
-        seconds: (micros + MICROS_PER_SECOND / 2) / MICROS_PER_SECOND,
+        seconds: micros / MICROS_PER_SECOND,
         cover: picture(&path, 0, RENDER_COVER_HEIGHT),
         has_edit: path
             .with_extension("edit.json")
@@ -479,8 +479,6 @@ pub fn create_project(
     format: Option<((u32, u32), Option<Platform>)>,
 ) -> Result<(PathBuf, Project)> {
     let folder = free_path(root, &safe_name(name), "");
-    std::fs::create_dir_all(folder.join(SOURCES)).context("cannot create the project folder")?;
-
     let mut project = Project::new(name);
     if let Some(((width, height), platform)) = format {
         let video = &mut project.videos[0];
@@ -488,19 +486,29 @@ pub fn create_project(
         video.height = height;
         video.platform = platform;
     }
-    save_project(&folder, &project)?;
+    let made = std::fs::create_dir_all(folder.join(SOURCES))
+        .context("cannot create the project folder")
+        .and_then(|()| Ok(save_project(&folder, &project)?));
+    if made.is_err() {
+        // The name was free a moment ago, so only what was just made goes.
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    made?;
 
     Ok((folder, project))
 }
 
 /// Copies a file into the project. The original is never touched.
 pub fn import_media(folder: &Path, source: &Path, on_bytes: impl FnMut(u64)) -> Result<Media> {
-    let name = source
+    import_media_as(folder, source, stem(source)?, on_bytes)
+}
+
+/// The name of a file without its extension, as the project shows it.
+pub fn stem(source: &Path) -> Result<String> {
+    source
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned())
-        .context("the file has no name")?;
-
-    import_media_as(folder, source, name, on_bytes)
+        .context("the file has no name")
 }
 
 /// Whether an import of this file would be accepted.
@@ -538,7 +546,20 @@ pub fn import_media_as(
     folder: &Path,
     source: &Path,
     name: String,
-    on_bytes: impl FnMut(u64),
+    mut on_bytes: impl FnMut(u64),
+) -> Result<Media> {
+    import_media_while(folder, source, name, |count| {
+        on_bytes(count);
+        true
+    })
+}
+
+/// As `import_media_as`, with a copy that stops when `on_bytes` returns `false`.
+pub fn import_media_while(
+    folder: &Path,
+    source: &Path,
+    name: String,
+    on_bytes: impl FnMut(u64) -> bool,
 ) -> Result<Media> {
     let probed = probe_media(source)?;
 
@@ -566,6 +587,7 @@ pub fn import_media_as(
         has_audio: probed.has_audio,
         is_hdr: probed.is_hdr,
         is_generated: project_source_is_generated(source),
+        is_removed: false,
     })
 }
 
@@ -593,6 +615,7 @@ pub fn recorded_media(path: &Path, name: String) -> Option<Media> {
         has_audio: probed.has_audio,
         is_hdr: probed.is_hdr,
         is_generated: false,
+        is_removed: false,
     })
 }
 

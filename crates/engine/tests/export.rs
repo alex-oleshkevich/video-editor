@@ -78,6 +78,7 @@ fn project(dir: &Path) -> Arc<Project> {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0]
         .clips

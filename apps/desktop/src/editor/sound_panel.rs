@@ -15,7 +15,7 @@ use crate::language::tr;
 use crate::parts::{
     Segmented, SlidePhase, Slider, button, clock_text, icon, raised_button, wide_button,
 };
-use crate::session::{Session, loudest};
+use crate::session::{AddTo, Session, loudest};
 use crate::theme;
 
 const WAVE_WIDTH: f32 = 160.0;
@@ -234,8 +234,7 @@ impl Render for SoundPanel {
         let video_id = session.video_id();
 
         let tracks: Vec<AnyElement> = project
-            .media
-            .iter()
+            .listed_media()
             .filter(|media| media.kind == MediaKind::Audio)
             .enumerate()
             .map(|(index, media)| {
@@ -244,17 +243,17 @@ impl Render for SoundPanel {
             })
             .collect();
         let hint = tracks.is_empty().then_some(tr(
-            "Add your music, it will play under the whole video",
-            "Добавьте свою музыку, она ляжет под всё видео",
+            "Add your music, it will start at the playhead",
+            "Добавьте свою музыку, она начнётся с бегунка",
         ));
 
         let add = wide_button("add-music", tr("Add music", "Добавить музыку"))
             .when(!has_clips, |button| button.opacity(0.4))
             .on_click(cx.listener(move |panel, _, window, cx| {
                 if has_clips {
-                    let _ = panel
-                        .editor
-                        .update(cx, |editor, cx| editor.choose_files(window, cx));
+                    panel.session.update(cx, |session, cx| {
+                        session.choose_files(AddTo::Video(None), window, cx);
+                    });
                 }
             }))
             .child(icon("plus", px(16.0), theme::text()))

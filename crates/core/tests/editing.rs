@@ -4,9 +4,10 @@ use editor_core::{
     Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
     ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
     Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
-    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target, TimeBase,
-    Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
-    can_replace, split_screen, swap_clip, value_at,
+    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
+    StickerAppearance, StickerKind, Target, TimeBase, Track, TrackKind, Transition, TransitionKind,
+    TransitionSound, Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip,
+    value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -129,6 +130,7 @@ fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips = durations
         .iter()
@@ -402,6 +404,7 @@ fn undo_changes_only_its_own_video() {
     let second_id = second.video_id;
     editor
         .apply(Operation::AddVideo {
+            after: None,
             video: Box::new(second),
         })
         .unwrap();
@@ -454,6 +457,32 @@ fn the_edits_of_one_agent_message_are_undone_together() {
     assert_eq!(durations(&editor), [90, 60]);
 }
 
+// Files added in one go are one step.
+// GIVEN a video of one 90-frame clip, then a second and a third clip added as two steps
+// WHEN the third step is joined to the second
+// THEN one undo leaves only the first clip
+// AND one redo brings both added clips back
+#[test]
+fn joined_steps_are_undone_and_redone_together() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let media_id = editor.project().media[0].media_id;
+    let insert = |index, duration| Operation::InsertClip {
+        video_id,
+        index,
+        clip: Clip::new(media_id, 0, duration),
+    };
+
+    editor.apply(insert(1, 60)).unwrap();
+    editor.apply(insert(2, 30)).unwrap();
+    editor.join_last_step(video_id);
+    editor.undo(video_id);
+    assert_eq!(durations(&editor), [90]);
+    assert!(!editor.can_undo(video_id));
+
+    editor.redo(video_id);
+    assert_eq!(durations(&editor), [90, 60, 30]);
+}
+
 // An overlay stays on the picture it was put on.
 // GIVEN clips of 90 and 60 frames, and an overlay of 30 frames at frame 100, on the second clip
 // WHEN the second clip is moved to the front
@@ -482,6 +511,7 @@ fn an_overlay_follows_its_clip() {
         fade_out: 0,
         is_denoised: false,
         is_cut_out: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -538,6 +568,7 @@ fn a_placement_is_set_on_a_clip_and_an_overlay() {
         fade_in: 0,
         fade_out: 0,
         is_denoised: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -992,31 +1023,6 @@ fn moved_clips_keep_their_order() {
     assert_eq!(durations(&editor), [20, 40, 10, 30]);
 }
 
-// Esc in a text that is typed on the picture takes back the typing and nothing else.
-// GIVEN a trimmed clip and then a second edit that is still open, as typing is
-// WHEN the open step is cancelled
-// THEN the second edit is gone AND it cannot be redone AND the first can still be undone
-#[test]
-fn a_cancelled_step_is_gone_for_good() {
-    let (mut editor, video_id) = project_with_clips(&[90]);
-    let clip_id = editor.project().videos[0].clips[0].clip_id;
-    let trim = |by| Operation::TrimClip {
-        video_id,
-        clip_id,
-        edge: Edge::End,
-        by,
-    };
-
-    editor.apply(trim(-10)).unwrap();
-    editor.apply(trim(-1)).unwrap();
-    editor.replace_last(trim(-20)).unwrap();
-    editor.cancel_open_step(video_id);
-
-    assert_eq!(durations(&editor), [80]);
-    assert!(!editor.can_redo(video_id));
-    assert!(editor.can_undo(video_id));
-}
-
 // A split does not make a later frame show the picture before it.
 // GIVEN a 1/1000 source and a clip cut at any frame
 // WHEN a frame of the second half is asked for
@@ -1067,6 +1073,7 @@ fn the_first_video_sets_the_frame() {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     };
     editor.apply(Operation::AddMedia { media }).unwrap();
 
@@ -1663,4 +1670,161 @@ fn split_does_not_restart_the_camera_move() {
 
         assert_eq!(poses(&editor), whole, "{camera:?}");
     }
+}
+
+// A removed file is listed again as soon as a video uses it.
+// GIVEN a video with one clip, deleted, and its file then removed from the project
+// WHEN the delete is undone
+// THEN the file is listed again
+// AND it was not listed before the undo
+#[test]
+fn undo_brings_a_removed_file_back() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let media_id = editor.project().media[0].media_id;
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+    editor
+        .apply(Operation::SetMediaRemoved {
+            media_id,
+            is_removed: true,
+        })
+        .unwrap();
+    assert_eq!(editor.project().listed_media().count(), 0);
+
+    editor.undo(video_id);
+
+    assert_eq!(editor.project().listed_media().count(), 1);
+}
+
+// A lone video that carries the project's name is renamed with the project.
+// GIVEN a project with its one video of the same name, split once
+// WHEN the project is renamed "Sea" and the split is undone
+// THEN the project and the video are named "Sea"
+#[test]
+fn a_lone_video_takes_the_new_project_name() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 10,
+        })
+        .unwrap();
+
+    editor.rename_project("Sea".to_owned());
+    editor.undo(video_id);
+
+    assert_eq!(editor.project().name, "Sea");
+    assert_eq!(editor.project().videos[0].name, "Sea");
+}
+
+// A sticker is drawn from its own fields and only ever sits on the sticker canvas.
+// GIVEN a project with a video and the sticker canvas
+// WHEN a sticker is put on the canvas, on the video, and the canvas is used as a clip
+// THEN only the first is taken
+#[test]
+fn a_sticker_sits_only_on_the_canvas() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let film_id = editor.project().videos[0].clips[0].media_id;
+    let canvas = Media::sticker_canvas();
+    let canvas_id = canvas.media_id;
+    editor.apply(Operation::AddMedia { media: canvas }).unwrap();
+    let sticker = |media_id| Overlay {
+        sticker: Some(Sticker {
+            kind: StickerKind::Check,
+            color: StickerKind::Check.color(),
+            thickness: 6,
+            has_shadow: true,
+            appearance: StickerAppearance::Drawn,
+            appear_frames: 15,
+        }),
+        ..Overlay::new(media_id, 0, 30, false)
+    };
+
+    editor
+        .apply(Operation::AddOverlay {
+            video_id,
+            overlay: sticker(canvas_id),
+        })
+        .unwrap();
+    let on_film = editor.apply(Operation::AddOverlay {
+        video_id,
+        overlay: sticker(film_id),
+    });
+    let as_clip = editor.apply(Operation::InsertClip {
+        video_id,
+        index: 0,
+        clip: Clip::new(canvas_id, 0, 30),
+    });
+
+    assert_eq!(on_film, Err(OperationError::WrongMediaKind));
+    assert_eq!(as_clip, Err(OperationError::WrongMediaKind));
+}
+
+// GIVEN a caption with sound times
+// WHEN a word is typed into it and erased again in one run of typing
+// THEN its words and their times are the ones from before
+#[test]
+fn a_caption_typed_and_erased_again_keeps_its_words() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 5,
+        text: text.into(),
+        is_key: false,
+    };
+    let spoken = vec![word(0, "grind"), word(5, "fresh")];
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 5,
+        duration: 10,
+        text: "grind fresh".into(),
+        look: None,
+        style: None,
+        words: spoken.clone(),
+    };
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    // As the text field does it: the caption of this moment with the new text.
+    let typed = |editor: &Editor, text: &str| Operation::UpdateCaption {
+        video_id,
+        caption: Caption {
+            text: text.into(),
+            ..editor.project().videos[0].captions[0].clone()
+        },
+    };
+
+    editor.apply(typed(&editor, "grind it fresh")).unwrap();
+    editor.replace_last(typed(&editor, "grind fresh")).unwrap();
+
+    assert_eq!(editor.project().videos[0].captions[0].words, spoken);
+}
+
+// Muted speech never leaves the computer with the range.
+// GIVEN a clip
+// WHEN it or the main track is muted
+// THEN the range a model gets is not heard, and the copy of it is not muted
+#[test]
+fn a_muted_range_goes_to_a_model_without_its_sound() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let is_heard = |project: &Project| {
+        let clip = &project.videos[0].clips[1];
+        sent_range(project, video_id, clip).unwrap().is_heard
+    };
+    assert!(is_heard(&project));
+
+    project.videos[0].clips[1].is_muted = true;
+    assert!(!is_heard(&project));
+    let range = sent_range(&project, video_id, &project.videos[0].clips[1]).unwrap();
+    assert_eq!(range.project.videos[0].clips.len(), 1);
+    assert!(!range.project.videos[0].clips[0].is_muted);
+
+    project.videos[0].clips[1].is_muted = false;
+    project.videos[0].tracks.main.is_muted = true;
+    assert!(!is_heard(&project));
 }
