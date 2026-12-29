@@ -36,7 +36,7 @@ use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
 use crate::editor::is_cropping;
 use crate::insert;
 use crate::language::tr;
-use crate::see::{self, Offer};
+use crate::see::{self, Offer, WatchConsent};
 use crate::session::{CaptionSelection, ExportState, Panel, Session};
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
@@ -883,9 +883,15 @@ impl Assistant {
             if let Some(Watching::Looking(submission)) = &exchange.watching {
                 submission.stop();
             }
+            // Also a card at a limit: its button may still be on the way to the budget.
             if matches!(
                 exchange.watching,
-                Some(Watching::Preparing | Watching::Offered(_) | Watching::Looking(_))
+                Some(
+                    Watching::Preparing
+                        | Watching::Offered(_)
+                        | Watching::Looking(_)
+                        | Watching::Short { .. }
+                )
             ) {
                 exchange.watching = Some(Watching::Declined);
             }
@@ -2434,7 +2440,15 @@ impl Assistant {
         let folder = self.session.read(cx).folder().to_owned();
         let exchange = &mut self.exchanges[exchange_index];
         let task_id = exchange.task_id();
-        let skips_questions = exchange.skips_questions;
+        let consent = WatchConsent {
+            is_confirmed,
+            yes: if is_confirmed {
+                Some(settings::advice().yes())
+            } else {
+                exchange.yes
+            },
+            questions_off: exchange.skips_questions,
+        };
         let submission = Submission::default();
         exchange.watching = Some(Watching::Looking(submission.clone()));
         cx.notify();
@@ -2446,8 +2460,7 @@ impl Assistant {
                 project_id,
                 task_id,
                 submission,
-                is_confirmed,
-                skips_questions,
+                consent,
             )
             .await;
             let _ = assistant.update(cx, |assistant, cx| {

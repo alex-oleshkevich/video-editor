@@ -347,10 +347,12 @@ impl Session {
                 of_model => of_model.min(MAX_OUTPUT_TOKENS),
             },
         };
-        let mut unasked = self
-            .questions_off
-            .load(Ordering::Relaxed)
-            .then(|| Confirmation::questions_turned_off(&task.task_id));
+        let questions_off = Arc::clone(&self.questions_off);
+        let mut unasked = questions_off.load(Ordering::Relaxed).then(|| {
+            Confirmation::questions_turned_off(&task.task_id, move || {
+                questions_off.load(Ordering::Relaxed)
+            })
+        });
         let reserved = self
             .settings
             .ledger

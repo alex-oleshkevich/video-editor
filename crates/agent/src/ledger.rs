@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -161,27 +162,44 @@ pub struct Limits {
 /// What lets a call of one task pass the price threshold: the person's yes to a price, or their
 /// switch that turns questions off. Only the app makes one: it is never read from a tool or a
 /// model. Chat calls share the amount of a yes; any other call uses it up.
-#[derive(Debug)]
 pub struct Confirmation {
     task_id: String,
-    /// `None` when the person turned questions off.
-    left_micro_dollars: Option<i64>,
+    allows: Allows,
+}
+
+enum Allows {
+    UpTo(i64),
+    /// Asked when the money is held: the switch can go on while the budget file is busy.
+    WhileOff(Box<dyn Fn() -> bool + Send + Sync>),
 }
 
 impl Confirmation {
     pub fn given_by_the_person(task_id: &str, up_to_micro_dollars: i64) -> Self {
         Self {
             task_id: task_id.to_owned(),
-            left_micro_dollars: Some(up_to_micro_dollars),
+            allows: Allows::UpTo(up_to_micro_dollars),
         }
     }
 
     /// Nobody clicked: the person turned "Ask for permission" off. The limits still hold.
-    pub fn questions_turned_off(task_id: &str) -> Self {
+    pub fn questions_turned_off(
+        task_id: &str,
+        is_still_off: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
         Self {
             task_id: task_id.to_owned(),
-            left_micro_dollars: None,
+            allows: Allows::WhileOff(Box::new(is_still_off)),
         }
+    }
+}
+
+impl fmt::Debug for Confirmation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let task_id = &self.task_id;
+        formatter
+            .debug_struct("Confirmation")
+            .field("task_id", task_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1173,11 +1191,6 @@ impl Ledger {
             .clamp(0, MAX_CALL_MICRO_DOLLARS);
         let total = each.saturating_mul(call_ids.len() as i64);
         let first = call_ids.first().ok_or(LedgerError::NoPrice)?;
-        let is_unasked = confirmation
-            .as_ref()
-            .is_some_and(|yes| yes.left_micro_dollars.is_none() && yes.task_id == charge.task_id);
-        let accepted_cost = is_unasked.then_some(UNASKED_COST);
-
         let used = self.write_limits(
             |store| {
                 if !store.pending_receipts.is_empty() {
@@ -1196,6 +1209,11 @@ impl Ledger {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let limits = read_limits(&change)?;
+                let is_unasked = confirmation.as_ref().is_some_and(|yes| {
+                    yes.task_id == charge.task_id
+                        && matches!(&yes.allows, Allows::WhileOff(is_still_off) if is_still_off())
+                });
+                let accepted_cost = is_unasked.then_some(UNASKED_COST);
                 if let Some((scope, left)) = strictest(
                     &change,
                     "calls",
@@ -1225,7 +1243,10 @@ impl Ledger {
                 {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id
-                            && yes.left_micro_dollars.is_none_or(|left| total <= left)
+                            && match yes.allows {
+                                Allows::UpTo(left) => total <= left,
+                                Allows::WhileOff(_) => is_unasked,
+                            }
                     });
                     let Some(yes) = covering else {
                         return Err(LedgerError::NeedsConfirmation {
@@ -1257,7 +1278,7 @@ impl Ledger {
                 Ok(used)
             },
         )?;
-        if let Some(left) = used.and_then(|yes| yes.left_micro_dollars.as_mut()) {
+        if let Some(Allows::UpTo(left)) = used.map(|yes| &mut yes.allows) {
             *left = match charge.work {
                 Work::Chat => *left - total,
                 _ => 0,

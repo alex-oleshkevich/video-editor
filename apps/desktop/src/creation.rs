@@ -1665,6 +1665,10 @@ impl Jobs {
         {
             let yes = Confirmation::given_by_the_person(&job.task_id, estimate_micro_dollars);
             job.say_yes();
+            // The person answered a price: the switch says nothing more about this job.
+            if let Some(asked) = &mut job.asked_by {
+                asked.skips_questions = None;
+            }
             self.run(job_id, Some(yes), cx);
         }
     }
@@ -2018,7 +2022,13 @@ impl Call {
                 call_id = reserved.call_id().to_owned();
                 download = downloads.join(&call_id);
                 let reserved = off_runtime(|| {
-                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                    self.note(
+                        reserved,
+                        catalog.fetched_at,
+                        &model.model_id,
+                        &downloads,
+                        &ledger,
+                    )
                 })?;
                 client.video(reserved, &download).await
             }
@@ -2029,7 +2039,13 @@ impl Call {
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
-                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                    self.note(
+                        reserved,
+                        catalog.fetched_at,
+                        &model.model_id,
+                        &downloads,
+                        &ledger,
+                    )
                 })?;
                 download = downloads.join(&call_id);
                 client.image(reserved, &download).await
@@ -2040,7 +2056,13 @@ impl Call {
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
-                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                    self.note(
+                        reserved,
+                        catalog.fetched_at,
+                        &model.model_id,
+                        &downloads,
+                        &ledger,
+                    )
                 })?;
                 download = downloads.join(&call_id);
                 client.music(reserved, &download).await
@@ -2051,7 +2073,13 @@ impl Call {
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
-                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
+                    self.note(
+                        reserved,
+                        catalog.fetched_at,
+                        &model.model_id,
+                        &downloads,
+                        &ledger,
+                    )
                 })?;
                 download = downloads.join(&call_id);
                 client.sound(reserved, &download).await
@@ -2099,9 +2127,29 @@ impl Call {
 
     // Read right before the money is held: the switch works at once.
     fn unasked(&self) -> Option<Confirmation> {
-        self.asked_by
-            .is_some_and(|asked| settings::is_unasked(asked.skips_questions))
-            .then(|| Confirmation::questions_turned_off(&self.task_id))
+        let sent = self.asked_by?.skips_questions;
+        settings::is_unasked(sent).then(|| {
+            Confirmation::questions_turned_off(&self.task_id, move || settings::is_unasked(sent))
+        })
+    }
+
+    /// Whether the switch went on after a price passed without a question, with nobody's yes.
+    fn must_ask_now(&self, ledger: &Ledger, estimate_micro_dollars: i64) -> bool {
+        let was_unasked = self.confirmation.is_none()
+            && self
+                .asked_by
+                .is_some_and(|asked| asked.skips_questions.is_some());
+        if !was_unasked || self.unasked().is_some() {
+            return false;
+        }
+        // Variants were held together, so their sum is what was let through.
+        let variants = self.quote.as_ref().map_or(1, |quote| quote.variants);
+        let total = estimate_micro_dollars.saturating_mul(i64::from(variants));
+        ledger.limits().map_or(true, |limits| {
+            limits
+                .confirm_above
+                .is_some_and(|threshold| total > threshold)
+        })
     }
 
     // It reads the disk and the network, so it is not for the UI thread.
@@ -2130,6 +2178,7 @@ impl Call {
         prices_fetched_at: u64,
         model_id: &str,
         downloads: &Path,
+        ledger: &Ledger,
     ) -> Result<Checked<R>, Stop> {
         let call_id = reserved.call_id();
         let Some(lock) = claim_creation(downloads, call_id) else {
@@ -2172,6 +2221,12 @@ impl Call {
             let _ = remove_record(call_id);
             reserved.release();
             return Err(Stop::Failed(Problem::AdviceOnly, 0));
+        }
+        let estimate = reserved.estimate_micro_dollars();
+        if self.must_ask_now(ledger, estimate) {
+            let _ = remove_record(call_id);
+            reserved.release();
+            return Err(Stop::Ask(estimate));
         }
         set_called(&self.call_id, call_id);
         Ok(reserved.checked(self.submission.clone(), prices_fetched_at))

@@ -140,6 +140,7 @@ fn a_price_above_the_estimate_is_questioned_only_when_it_reads_higher() {
 // WHEN the person turned questions off and a call of $0.70 is reserved
 // THEN it passes without a yes
 // AND a call of $0.300001, over what is left, is refused
+// AND once the switch is on again, a call of $0.700000 needs the person's yes
 #[test]
 fn without_questions_the_limit_still_holds() {
     let folder = Folder::new();
@@ -147,7 +148,7 @@ fn without_questions_the_limit_still_holds() {
     let mut with_threshold = limits(DOLLAR);
     with_threshold.confirm_above = Some(500_000);
     set_limits(&ledger, with_threshold).unwrap();
-    let mut off = Confirmation::questions_turned_off("task");
+    let mut off = Confirmation::questions_turned_off("task", || true);
 
     drop(
         ledger
@@ -158,6 +159,14 @@ fn without_questions_the_limit_still_holds() {
     assert!(matches!(
         ledger.reserve(charge("a/model", 300_001), Some(&mut off)),
         Err(LedgerError::OverLimit { .. })
+    ));
+
+    with_threshold.task = Some(10 * DOLLAR);
+    set_limits(&ledger, with_threshold).unwrap();
+    let mut on_again = Confirmation::questions_turned_off("task", || false);
+    assert!(matches!(
+        ledger.reserve(charge("a/model", 700_000), Some(&mut on_again)),
+        Err(LedgerError::NeedsConfirmation { .. })
     ));
 }
 
@@ -212,7 +221,7 @@ fn reserve_unasked(ledger: &Ledger, task_id: &str) -> Result<Reservation, Ledger
     charge.task_id = task_id.to_owned();
     ledger.reserve(
         charge,
-        Some(&mut Confirmation::questions_turned_off(task_id)),
+        Some(&mut Confirmation::questions_turned_off(task_id, || true)),
     )
 }
 
