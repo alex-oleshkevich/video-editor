@@ -1043,7 +1043,7 @@ impl Ledger {
         let usage = request.usage();
         let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
         let token_prices = match usage {
-            Usage::Tokens { input, .. } => model.token_prices(input),
+            Usage::Tokens { input, .. } => model.token_ceiling(input),
             _ => None,
         };
         let charge = Charge {
