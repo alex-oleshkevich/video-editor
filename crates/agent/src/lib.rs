@@ -8,6 +8,7 @@ mod edit;
 mod insert;
 mod key;
 mod ledger;
+mod login_path;
 mod models;
 mod openrouter;
 mod permission;
@@ -49,6 +50,7 @@ pub use ledger::{
     AllowanceOffer, Charge, Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Reservation,
     Scope, Total, UnfinishedVideo, off_runtime,
 };
+pub use login_path::login_path;
 pub use models::{Catalog, Model, Price, Thoroughness, Usage, Work, dollars};
 pub use openrouter::{ApiError, Client, Reply, ToolUse, in_background};
 pub use permission::{

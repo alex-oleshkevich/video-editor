@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 
-use editor_agent::AgentCommand;
+use editor_agent::{AgentCommand, login_path};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, FontWeight, Global, IntoElement,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::*, px,
@@ -233,7 +234,8 @@ fn find_program(program: &str) -> bool {
     } else {
         &[""]
     };
-    let Some(path) = std::env::var_os("PATH") else {
+    let shell_path = login_path().map(OsString::from);
+    let Some(path) = shell_path.or_else(|| std::env::var_os("PATH")) else {
         return false;
     };
 

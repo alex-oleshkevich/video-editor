@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, mpsc as commands, oneshot};
 
+use crate::login_path::login_path;
 use crate::models::micro_from_text;
 use crate::permission::Announced;
 use crate::tools::{
@@ -188,16 +189,26 @@ struct CodexServer {
 }
 
 async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgentConfig, Error> {
+    // The first look asks a shell, and a stopped agent must not wait for it.
+    let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
+    // The program is looked for in this PATH, and it finds its own programs there.
+    let launch_of = |program: String| {
+        let launch = AcpAgentConfig::new(program);
+        match path {
+            Some(path) => launch.env("PATH", path),
+            None => launch,
+        }
+    };
     let program = match command {
         AgentCommand::Codex { program } => program,
         AgentCommand::ClaudeCode { program, arguments }
         | AgentCommand::Outside { program, arguments } => {
-            return Ok(AcpAgentConfig::new(program).args(arguments));
+            return Ok(launch_of(program).args(arguments));
         }
     };
 
     let failed = || Error::internal_error().data(CODEX_CONFIG_FAILURE);
-    let launch = AcpAgentConfig::new(program).env("INITIAL_AGENT_MODE", "read-only");
+    let launch = launch_of(program).env("INITIAL_AGENT_MODE", "read-only");
     let launch_folder = std::env::current_dir().map_err(|_| failed())?;
     let mut servers = Map::new();
     let session_folder = (folder != launch_folder).then_some(folder);
