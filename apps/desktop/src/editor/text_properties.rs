@@ -7,8 +7,8 @@ mod captions;
 
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, Hsla,
-    IntoElement, ParentElement, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, prelude::*, px, rgb,
+    IntoElement, ParentElement, Point, Render, ScrollHandle, Stateful, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -29,12 +29,15 @@ use super::text_panel::STYLES as TITLE_STYLES;
 use crate::language::{decimal, tr};
 use crate::parts::{
     Rows, Segmented, button, field_ring, icon, is_news, plain_button, quiet_button, revealed, rows,
+    span_text,
 };
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
-const TILE_WIDTH: f32 = 66.0;
-const TILE_HEIGHT: f32 = 48.0;
+const TILE_WIDTH: f32 = 40.0;
+const TILE_HEIGHT: f32 = 36.0;
+const TILE_GAP: f32 = 5.0;
+const FOLD_HEIGHT: f32 = 36.0;
 const FONT_MENU_HEIGHT: f32 = 340.0;
 const BOLD: u16 = 700;
 const REGULAR: u16 = 400;
@@ -73,6 +76,14 @@ enum Identity {
     Track,
 }
 
+/// The rarer groups, closed until asked for.
+#[derive(Clone, Copy)]
+enum Fold {
+    Effects,
+    Spacing,
+    Time,
+}
+
 pub struct TextProperties {
     session: Entity<Session>,
     words: Entity<TextareaState>,
@@ -89,6 +100,7 @@ pub struct TextProperties {
     /// A title shows its movement, not its look.
     is_animating: bool,
     moment: animation::Moment,
+    unfolded: [bool; 3],
     _changed: Vec<Subscription>,
 }
 
@@ -193,6 +205,7 @@ impl TextProperties {
             is_for_all: false,
             is_animating: false,
             moment: Default::default(),
+            unfolded: [false; 3],
             _changed: changed,
         };
         view.refresh(window, cx);
@@ -439,7 +452,7 @@ impl TextProperties {
             .mt(px(12.0))
             .flex()
             .flex_wrap()
-            .gap(px(8.0))
+            .gap(px(TILE_GAP))
             .children(tiles)
     }
 
@@ -627,22 +640,53 @@ impl TextProperties {
             .child(swatch_ring(is_own).child(own))
     }
 
-    fn effects(&self, look: &TextLook, cx: &mut Context<Self>) -> Vec<Div> {
-        let rows = [
-            (Paint::Outline, tr("Outline", "Обводка"), "outline-amount"),
-            (Paint::Shadow, tr("Shadow", "Тень"), "shadow-amount"),
-            (Paint::Glow, tr("Glow", "Свечение"), "glow-amount"),
-            (Paint::Plate, tr("Background", "Фон"), "plate-amount"),
-            (Paint::Gradient, tr("Gradient", "Градиент"), ""),
-        ];
+    /// The closed row of a group, with its name and what it holds.
+    fn fold(
+        &self,
+        fold: Fold,
+        name: &'static str,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_open = self.unfolded[fold as usize];
+        let chevron = if is_open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
 
-        rows.into_iter()
+        plain_button(("text-fold", fold as usize), name)
+            .aria_expanded(is_open)
+            .w_full()
+            .h(px(FOLD_HEIGHT))
+            .mt(px(8.0))
+            .justify_between()
+            .rounded(px(0.0))
+            .border_t_1()
+            .border_color(theme::line())
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.unfolded[fold as usize] = !is_open;
+                cx.notify();
+            }))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_color(theme::muted())
+                    .child(div().min_w_0().truncate().child(value))
+                    .child(icon(chevron, px(14.0), theme::muted())),
+            )
+    }
+
+    fn effects(&self, look: &TextLook, cx: &mut Context<Self>) -> Vec<Div> {
+        effect_rows()
+            .into_iter()
             .map(|(paint, name, id)| {
                 let amount = amount_of(look, paint);
-                let is_on = match paint {
-                    Paint::Gradient => look.gradient.is_some(),
-                    _ => amount.is_some(),
-                };
+                let is_on = is_effect_on(look, paint);
                 let chip = is_on.then(|| {
                     let face = color_circle(rgb(color_of(look, paint)));
                     picker_chip(&self.colors[paint as usize], name, face).into_any_element()
@@ -811,6 +855,29 @@ impl Render for TextProperties {
             },
             cx,
         );
+        let effect_names: Vec<&str> = effect_rows()
+            .into_iter()
+            .filter(|&(paint, ..)| is_effect_on(&look, paint))
+            .map(|(_, name, _)| name)
+            .collect();
+        let effect_names = if effect_names.is_empty() {
+            tr("None", "Нет").to_owned()
+        } else {
+            effect_names.join(", ")
+        };
+        let spacing = format!(
+            "{} {} {line_spacing}%",
+            decimal(f64::from(letter_spacing) / 10.0),
+            tr("and", "и"),
+        );
+        let time = match &target {
+            Target::Title(title) => {
+                let frame_rate = self.session.read(cx).video().frame_rate;
+                let end = title.start + title.duration;
+                Some(span_text(frame_rate, title.start, end))
+            }
+            _ => None,
+        };
         let column = |name: &'static str, control: Div| {
             div()
                 .flex_1()
@@ -906,12 +973,43 @@ impl Render for TextProperties {
             .child(self.toggles(&look, cx))
             .child(div().mt(px(16.0)).child(label(tr("Color", "Цвет"))))
             .child(self.swatches(&look, cx))
-            .child(div().mt(px(8.0)).children(self.effects(&look, cx)))
-            .child(row(tr("Letter spacing", "Между буквами")).child(letters))
-            .child(row(tr("Line spacing", "Между строками")).child(lines))
-            .children(timing);
+            .child(self.fold(Fold::Effects, tr("Effects", "Эффекты"), effect_names, cx))
+            .children(
+                self.unfolded[Fold::Effects as usize]
+                    .then(|| self.effects(&look, cx))
+                    .into_iter()
+                    .flatten(),
+            )
+            .child(self.fold(Fold::Spacing, tr("Spacing", "Интервалы"), spacing, cx))
+            .children(
+                self.unfolded[Fold::Spacing as usize]
+                    .then(|| row(tr("Letter spacing", "Между буквами")).child(letters)),
+            )
+            .children(
+                self.unfolded[Fold::Spacing as usize]
+                    .then(|| row(tr("Line spacing", "Между строками")).child(lines)),
+            )
+            .children(time.map(|time| self.fold(Fold::Time, tr("Time", "Время"), time, cx)))
+            .children(timing.filter(|_| self.unfolded[Fold::Time as usize]));
 
         content.child(head).child(styles).child(body)
+    }
+}
+
+fn effect_rows() -> [(Paint, &'static str, &'static str); 5] {
+    [
+        (Paint::Outline, tr("Outline", "Обводка"), "outline-amount"),
+        (Paint::Shadow, tr("Shadow", "Тень"), "shadow-amount"),
+        (Paint::Glow, tr("Glow", "Свечение"), "glow-amount"),
+        (Paint::Plate, tr("Background", "Фон"), "plate-amount"),
+        (Paint::Gradient, tr("Gradient", "Градиент"), ""),
+    ]
+}
+
+fn is_effect_on(look: &TextLook, paint: Paint) -> bool {
+    match paint {
+        Paint::Gradient => look.gradient.is_some(),
+        _ => amount_of(look, paint).is_some(),
     }
 }
 
