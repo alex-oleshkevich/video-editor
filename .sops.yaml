@@ -5,7 +5,7 @@ keys:
 
 creation_rules:
   # GitHub Actions opens only what a release needs, with the repository secret SOPS_AGE_KEY.
-  - path_regex: ^\.secrets/android\.yaml$
+  - path_regex: ^\.secrets/(android|denrei)\.yaml$
     key_groups:
       - age:
           - *alex
