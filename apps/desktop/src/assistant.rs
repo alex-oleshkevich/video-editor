@@ -628,6 +628,8 @@ impl Assistant {
             | AgentKind::OpenCode
             | AgentKind::Goose
             | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok
             | AgentKind::Other => Config::Program(command),
         };
         if self
@@ -1310,6 +1312,8 @@ impl Assistant {
             | AgentKind::OpenCode
             | AgentKind::Goose
             | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok
             | AgentKind::Other => "other-agent",
         };
         cx.background_spawn(async move {

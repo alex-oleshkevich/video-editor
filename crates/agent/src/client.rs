@@ -10,13 +10,14 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AuthStatusUpdateNotification, CancelNotification, ContentBlock, EnvVariable, ErrorCode,
-    ImageContent, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
+    AuthStatusUpdateNotification, AuthenticateRequest, CancelNotification, ContentBlock,
+    EnvVariable, ErrorCode, ImageContent, InitializeRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use anyhow::Result;
@@ -36,6 +37,8 @@ use crate::{
     AgentCommand, AgentEvent, AgentFailure, AgentModel, Message, PermissionRequest, TurnEnd,
 };
 
+const SAVED_SIGN_IN: &str = "cached_token";
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MODELS: usize = 100;
 const MAX_MODEL_TEXT: usize = 100;
 // The modes in which Claude Code and Gemini CLI ("default") and Goose ("approve") ask the person.
@@ -384,6 +387,15 @@ async fn session(
                 .block_task()
                 .await?;
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            // Grok opens no session before this call, even for a signed in person.
+            let mut methods = initialized.auth_methods.iter();
+            if methods.any(|method| method.id().0.as_ref() == SAVED_SIGN_IN) {
+                let request = AuthenticateRequest::new(SAVED_SIGN_IN);
+                let reply = connection.send_request(request).block_task();
+                tokio::time::timeout(SIGN_IN_TIMEOUT, reply)
+                    .await
+                    .map_err(|_| Error::auth_required())??;
+            }
 
             let request = NewSessionRequest::new(folder)
                 .mcp_servers(vec![McpServer::Stdio(tools)])

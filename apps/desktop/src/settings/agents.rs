@@ -16,7 +16,7 @@ use crate::language::{Language, tr};
 use crate::parts::{field_ring, plain_button, primary_button};
 use crate::theme;
 
-const KINDS: [AgentKind; 8] = [
+const KINDS: [AgentKind; 10] = [
     AgentKind::BuiltIn,
     AgentKind::ClaudeCode,
     AgentKind::Codex,
@@ -24,6 +24,8 @@ const KINDS: [AgentKind; 8] = [
     AgentKind::OpenCode,
     AgentKind::Goose,
     AgentKind::Cursor,
+    AgentKind::Antigravity,
+    AgentKind::Grok,
     AgentKind::Other,
 ];
 /// Where the text of a row starts: past its ring.
@@ -120,6 +122,26 @@ impl AgentKind {
                     "irm 'https://cursor.com/install?win32=true' | iex",
                 ],
                 "cursor-agent login",
+            ),
+            Self::Antigravity => setup(
+                "agy",
+                ".exe",
+                "acp",
+                [
+                    "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                    "irm https://antigravity.google/cli/install.ps1 | iex",
+                ],
+                "agy login",
+            ),
+            Self::Grok => setup(
+                "grok",
+                ".exe",
+                "agent stdio",
+                [
+                    "curl -fsSL https://x.ai/cli/install.sh | bash",
+                    "irm https://x.ai/cli/install.ps1 | iex",
+                ],
+                "grok login",
             ),
         }
     }
@@ -417,7 +439,12 @@ impl SettingsView {
                 )
             }
             AgentKind::ClaudeCode | AgentKind::Codex => self.model_row(kind, cx),
-            AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Goose | AgentKind::Cursor => {
+            AgentKind::Gemini
+            | AgentKind::OpenCode
+            | AgentKind::Goose
+            | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok => {
                 let limits = tr(
                     "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings.",
                     "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек.",
