@@ -446,6 +446,12 @@ impl Job {
         (agreed.model_id != quote.model_id).then_some(quote.model_name.as_str())
     }
 
+    /// What was agreed to for all the videos the job is still to buy.
+    pub fn agreed_price(&self) -> Option<i64> {
+        let quote = self.quote.as_ref()?;
+        Some(quote.estimate * i64::from(self.variants))
+    }
+
     fn outcome(&self) -> Option<Result<(), String>> {
         match &self.state {
             State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,

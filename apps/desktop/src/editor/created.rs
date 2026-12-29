@@ -92,26 +92,36 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             }
             (text, actions)
         }
-        State::CostIncreased { cost, estimate, .. } => (
-            format!(
-                "{} {}",
-                earlier_charge(*cost, *estimate),
-                tr(
-                    "Continue accepts that charge and creates this. Remove drops this request, \
-                     and the next paid request asks again",
-                    "«Продолжить» принимает то списание и создаёт это. «Убрать» снимает этот \
-                     запрос, а следующий платный спросит снова",
+        State::CostIncreased { cost, estimate, .. } => {
+            // With no price to show, the run that follows asks for one and buys nothing.
+            let (go_on, explained) = match job.agreed_price() {
+                Some(price) => (
+                    create_label(job.variants, price),
+                    tr(
+                        "The Create button accepts that charge and buys this. Remove drops this \
+                         request, and the next paid request asks again",
+                        "Кнопка «Создать» принимает то списание и покупает это. «Убрать» снимает \
+                         этот запрос, а следующий платный спросит снова",
+                    ),
                 ),
-            ),
-            vec![
-                act(
-                    "accept-cost",
-                    tr("Continue", "Продолжить").into(),
-                    Jobs::raise_limit,
+                None => (
+                    tr("Continue", "Продолжить").to_owned(),
+                    tr(
+                        "Continue accepts that charge and asks for the price of this. Remove \
+                         drops this request, and the next paid request asks again",
+                        "«Продолжить» принимает то списание и спрашивает цену этого. «Убрать» \
+                         снимает этот запрос, а следующий платный спросит снова",
+                    ),
                 ),
-                act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
-            ],
-        ),
+            };
+            (
+                format!("{} {explained}", earlier_charge(*cost, *estimate)),
+                vec![
+                    act("accept-cost", go_on, Jobs::raise_limit),
+                    act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
+                ],
+            )
+        }
         _ => return None,
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
