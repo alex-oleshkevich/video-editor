@@ -2380,7 +2380,8 @@ impl Export {
                 let room =
                     files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
                 let video_name: String = video_name.chars().take(room).collect();
-                format!("{}, {}", video_name.trim_end(), self.name)
+                let video_name = video_name.trim_end_matches([' ', ',']);
+                format!("{video_name}, {}", self.name)
             }
         }
     }
