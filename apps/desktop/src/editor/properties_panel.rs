@@ -1,6 +1,6 @@
 use gpui::{
     App, AppContext, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement, Styled,
-    Subscription, Window, div, prelude::*, px,
+    Subscription, Window, div, px,
 };
 
 use super::clip_properties::ClipProperties;
