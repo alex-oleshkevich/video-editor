@@ -604,7 +604,7 @@ async fn only_documented_refusals_release_the_estimate() {
     ] {
         let folder = Folder::new();
         let ledger = folder.ledger();
-        let is_unrouted = body["error"]["metadata"]["routing_funnel"].is_array();
+        let is_unrouted = status == 404 && refused;
         let server = Server::start(move |_, _| Answer::Refusal(status, body.clone()));
         let request = video(&ledger);
         let call_id = request.call_id().to_owned();
