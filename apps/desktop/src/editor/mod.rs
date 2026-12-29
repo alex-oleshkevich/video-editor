@@ -557,6 +557,11 @@ impl EditorView {
                 });
             }
         }
+        let is_full_screen = self.full_screen.is_some();
+        self.preview.update(cx, |preview, cx| {
+            preview.is_full_screen = is_full_screen;
+            cx.notify();
+        });
         window.focus(&self.focus, cx);
         cx.notify();
     }

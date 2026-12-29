@@ -255,6 +255,7 @@ pub struct PreviewView {
     bar_drag: Option<(ProgressBar, Pixels, bool)>,
     editing: Option<in_place::InPlace>,
     pub(super) compare: Compare,
+    pub(super) is_full_screen: bool,
     loading: Option<Task<()>>,
     show_loading: bool,
     _changed: [Subscription; 2],
@@ -279,6 +280,7 @@ impl PreviewView {
             bar_drag: None,
             editing: None,
             compare: Compare::default(),
+            is_full_screen: false,
             loading: None,
             show_loading: false,
         }
@@ -427,9 +429,11 @@ impl PreviewView {
         title.or(overlay).or(clip)
     }
 
-    /// The clip is not moved on a moving picture or on the one from before a change.
+    /// The clip is not moved where the person only watches.
     fn is_clip_held(&self, cx: &Context<Self>) -> bool {
-        self.playback.read(cx).is_playing() || self.session.read(cx).compare.is_some()
+        self.is_full_screen
+            || self.playback.read(cx).is_playing()
+            || self.session.read(cx).compare.is_some()
     }
 
     fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
