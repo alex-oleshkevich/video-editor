@@ -68,6 +68,7 @@ pub enum Answer {
     Bytes(Vec<u8>),
     Never,
     Status(u16),
+    Refusal(u16, Value),
     /// A file that comes in two halves, a moment apart.
     Halves(Vec<u8>),
 }
@@ -159,6 +160,10 @@ async fn serve(
         Answer::Status(code) => {
             status = code;
             ("application/json", Vec::new())
+        }
+        Answer::Refusal(code, body) => {
+            status = code;
+            ("application/json", body.to_string().into_bytes())
         }
         Answer::Halves(bytes) => {
             is_slow = true;

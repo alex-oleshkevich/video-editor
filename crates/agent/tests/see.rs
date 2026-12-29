@@ -23,3 +23,18 @@ fn a_watching_answer_is_capped_and_not_guessed() {
     assert_eq!(notes_from_reply("I cannot see them", &spans), None);
     assert_eq!(notes_from_reply("[]", &spans), Some(Vec::new()));
 }
+
+// A list that the model sent twice is read once.
+// GIVEN one scene and an answer with its list, two code fences and the same list again
+// WHEN the answer is read
+// THEN the scene gets one note
+#[test]
+fn a_list_sent_twice_is_read_once() {
+    let list = "[{\"scene\":1,\"shot\":\"close\",\"action\":\"pours\"}]";
+    let reply = format!("{list}\n```\n```json\n{list}");
+
+    let notes = notes_from_reply(&reply, &[(0, 1000)]).unwrap();
+
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].shot, "close");
+}

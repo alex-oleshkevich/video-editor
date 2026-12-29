@@ -16,7 +16,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
-use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Work};
+use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Usage, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
 const SCHEMA_VERSION: i64 = 4;
@@ -211,6 +211,8 @@ pub struct Reservation {
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
+    /// Pico-dollars per input and output token that the estimate used.
+    pub(crate) token_prices: Option<(u64, u64)>,
     pub(crate) submission: Option<Submission>,
     pub(crate) catalog_fetched_at: Option<u64>,
     /// The lock of a running video job. The system ends it when the process dies.
@@ -995,9 +997,12 @@ impl Ledger {
         request: R,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reserved<R>, LedgerError> {
-        let estimate = model
-            .estimate(request.usage())
-            .ok_or(LedgerError::NoPrice)?;
+        let usage = request.usage();
+        let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
+        let token_prices = match usage {
+            Usage::Tokens { input, .. } => model.token_prices(input),
+            _ => None,
+        };
         let charge = Charge {
             task_id: task_id.to_owned(),
             project_id: project_id.to_owned(),
@@ -1005,7 +1010,8 @@ impl Ledger {
             model: model.model_id.clone(),
             estimate_micro_dollars: estimate,
         };
-        let reservation = self.reserve(charge, confirmation)?;
+        let mut reservation = self.reserve(charge, confirmation)?;
+        reservation.token_prices = token_prices;
 
         Ok(Reserved {
             reservation,
@@ -1059,6 +1065,7 @@ impl Ledger {
                             call_id: call_id.to_owned(),
                             model,
                             estimate_micro_dollars: row.get(3)?,
+                            token_prices: None,
                             submission: None,
                             catalog_fetched_at: None,
                             claim: Some(claim),
@@ -1234,6 +1241,7 @@ impl Ledger {
                 call_id: call_id.clone(),
                 model: charge.model.clone(),
                 estimate_micro_dollars: each,
+                token_prices: None,
                 submission: None,
                 catalog_fetched_at: None,
                 claim: None,
