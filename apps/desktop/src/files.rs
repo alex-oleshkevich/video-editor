@@ -39,7 +39,7 @@ pub struct ProjectCard {
     pub problem: Option<Problem>,
 }
 
-/// Why a remembered project cannot be shown.
+/// Why a project cannot be shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
     Missing,
@@ -186,38 +186,44 @@ pub fn save_to_library(
     Ok(())
 }
 
-/// Newest first. A folder of `root` that is not a project is passed over; a remembered one stays
+/// Newest first. A folder of `root` without a project file is passed over; a remembered one stays
 /// in the list whatever happened to it.
 pub fn list_projects(root: &Path, remembered: &[PathBuf]) -> Vec<ProjectCard> {
     let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
     let mut cards: Vec<ProjectCard> = entries
-        .filter_map(|entry| read_card(entry.path()).ok())
+        .map(|entry| entry.path())
+        // A stray file fails to open with another error than a folder without a project.
+        .filter(|path| path.is_dir())
+        .filter_map(|folder| match read_card(folder.clone()) {
+            Ok(card) => Some(card),
+            Err(StorageError::NotAProject) => None,
+            Err(error) => Some(problem_card(folder, &error)),
+        })
         .collect();
 
     for folder in remembered {
         if cards.iter().any(|card| &card.folder == folder) {
             continue;
         }
-        cards.push(read_card(folder.clone()).unwrap_or_else(|error| {
-            ProjectCard {
-                name: folder
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                folder: folder.clone(),
-                changed_at: SystemTime::UNIX_EPOCH,
-                cover: None,
-                problem: Some(match error {
-                    StorageError::NotAProject => Problem::Missing,
-                    _ => Problem::Unreadable,
-                }),
-            }
-        }));
+        let card = read_card(folder.clone());
+        cards.push(card.unwrap_or_else(|error| problem_card(folder.clone(), &error)));
     }
     cards.sort_by_key(|card| std::cmp::Reverse(card.changed_at));
 
     cards
+}
+
+fn problem_card(folder: PathBuf, error: &StorageError) -> ProjectCard {
+    ProjectCard {
+        name: file_name(&folder),
+        changed_at: changed_at(&folder),
+        cover: None,
+        problem: Some(match error {
+            StorageError::NotAProject => Problem::Missing,
+            _ => Problem::Unreadable,
+        }),
+        folder,
+    }
 }
 
 fn read_card(folder: PathBuf) -> Result<ProjectCard, StorageError> {

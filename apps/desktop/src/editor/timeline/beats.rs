@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use editor_core::{Edge, Item, MediaId, MusicClip, Operation, TimeBase, TrackKind, Video};
-use gpui::{App, AppContext, Context, Window};
+use editor_core::{Edge, Item, MediaId, MusicClip, Operation, TimeBase, TrackKind, Video, VideoId};
+use gpui::{App, AppContext, Context, Subscription, Window};
 
 use super::pointing::SNAP_REACH;
 use super::{Scale, TimelineView};
@@ -14,6 +14,8 @@ use crate::{cut, language::Language, language::tr};
 pub(super) struct BeatMarks {
     by_media: HashMap<MediaId, Arc<[i64]>>,
     is_reading: bool,
+    /// A cut that was asked for while the beats were being read.
+    waiting_cut: Option<Subscription>,
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +169,8 @@ impl TimelineView {
         });
         if matches!(by, CutBy::Beats) && beat_source.is_none() {
             let message = if music.is_some() && self.beats.is_reading {
-                tr("Finding beats…", "Ищем бит…")
+                self.cut_when_read(video_id, window, cx);
+                finding_beats()
             } else {
                 tr(
                     "No beats found to cut to",
@@ -248,4 +251,31 @@ impl TimelineView {
         })
         .detach();
     }
+}
+
+impl TimelineView {
+    fn cut_when_read(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        let timeline = cx.entity();
+        let read = cx.observe_in(&timeline, window, move |timeline, _, window, cx| {
+            let is_same_video = timeline.session.read(cx).video_id() == video_id;
+            if is_same_video && timeline.beats.is_reading {
+                return;
+            }
+            timeline.beats.waiting_cut = None;
+            timeline.session.update(cx, |session, cx| {
+                if session.message.as_deref() == Some(finding_beats()) {
+                    session.message = None;
+                    cx.notify();
+                }
+            });
+            if is_same_video {
+                timeline.cut_by(CutBy::Beats, window, cx);
+            }
+        });
+        self.beats.waiting_cut = Some(read);
+    }
+}
+
+fn finding_beats() -> &'static str {
+    tr("Finding beats…", "Ищем бит…")
 }

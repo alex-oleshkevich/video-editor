@@ -427,9 +427,6 @@ impl EditorView {
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Result(_))) {
             self.close_overlay(window, cx);
-            if self.overlay.is_some() {
-                return;
-            }
         }
         if self.session.read(cx).video().clips.is_empty() {
             return;
@@ -489,9 +486,8 @@ impl EditorView {
 
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_video_rename(window, cx);
-        if !self.save_export_post(window, cx) {
-            return;
-        }
+        // A refused post must not hold the dialog open.
+        self.save_export_post(window, cx);
         self.dismiss_overlay(window, cx);
     }
 

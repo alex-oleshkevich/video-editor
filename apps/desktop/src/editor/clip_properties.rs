@@ -39,9 +39,12 @@ const MAX_VOLUME: f32 = 200.0;
 const MAX_FADE_SECONDS: i64 = 5;
 const POINT_STEP_MICROS: i64 = 100_000;
 pub(super) const MAX_MUSIC_VOLUME: f32 = 100.0;
-const MIN_SPEED: f32 = 25.0;
-const MAX_SPEED: f32 = 400.0;
+const MIN_SPEED: f32 = 10.0;
+const MAX_SPEED: f32 = 1000.0;
 const SPEED_STEP: f32 = 5.0;
+const NORMAL_SPEED_POSITION: f32 = 0.5;
+/// Less than one arrow key press, or the keyboard could not leave the normal speed.
+const NORMAL_SPEED_PULL: f32 = 0.015;
 const MIN_SCALE: f32 = 10.0;
 const MAX_SCALE: f32 = 400.0;
 const MAX_TURN: f32 = 180.0;
@@ -1582,6 +1585,12 @@ impl ClipProperties {
             position,
             false,
             move |position, session| {
+                let is_near_normal = (position - NORMAL_SPEED_POSITION).abs() < NORMAL_SPEED_PULL;
+                let position = if is_near_normal {
+                    NORMAL_SPEED_POSITION
+                } else {
+                    position
+                };
                 let speed = MIN_SPEED * (MAX_SPEED / MIN_SPEED).powf(position);
                 Operation::SetClipSpeed {
                     video_id: session.video_id(),

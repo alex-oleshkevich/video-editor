@@ -43,7 +43,9 @@ pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,
     TextLook, Units,
 };
-pub use operation::{Edge, Operation, OperationError, can_replace_source, check_post};
+pub use operation::{
+    Edge, MAX_HASHTAGS, MAX_POST_CHARS, Operation, OperationError, can_replace_source, check_post,
+};
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
 pub use platform::{
     FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules, PlatformTable,
