@@ -65,8 +65,9 @@ pub use sticker::{
     StickerKind,
 };
 pub use storage::{
-    MAX_MEDIA_MICROS, OpenedProject, ProjectHold, SaveQueue, StorageError, folder_inside,
-    load_project, media_path, project_json, read_project, save_project,
+    MAX_FRAME_SIDE, MAX_MEDIA_MICROS, MIN_FRAME_SIDE, OpenedProject, ProjectHold, SaveQueue,
+    StorageError, folder_inside, load_project, media_path, project_json, read_project,
+    save_project,
 };
 pub use style::{StyleOverride, VideoStyle};
 pub use subtitle::{SubtitleError, SubtitleFormat, read_subtitles, write_subtitles};

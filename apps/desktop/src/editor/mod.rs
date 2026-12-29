@@ -613,6 +613,8 @@ impl EditorView {
             })
             .collect();
         commands.sort_by_key(|(command, _)| command.rank(&self.recent_commands));
+        // An open list is drawn over the palette.
+        self.format_bar.update(cx, |bar, cx| bar.close(window, cx));
         let back = window.focused(cx);
         let palette = cx.new(|cx| Palette::new(commands, window, cx));
         cx.subscribe_in(

@@ -44,6 +44,7 @@ const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
 const MIN_THUMBNAIL_MICROS: i64 = 500_000;
 const QUIETEST_PEAK: u8 = 12;
+const NAMED_REFUSED_FILES: usize = 3;
 const EXPORT_POLL_MILLIS: u64 = 100;
 const IMPORT_POLL_MILLIS: u64 = 100;
 const FREEZE_MICROS: i64 = 1_000_000;
@@ -253,8 +254,8 @@ pub struct Session {
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
     pub restored_chat: Vec<ChatMessage>,
-    /// The clip whose screen color the next click on the source picture gives.
-    pub screen_pick: Option<ClipId>,
+    /// Whose screen color the next click on the source picture gives.
+    pub screen_pick: Option<Target>,
     source_picture_job: Option<Task<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
@@ -2336,11 +2337,23 @@ pub fn refused_text(refused: &[String]) -> String {
             Language::English => format!("Could not open “{name}”. The file may be damaged"),
             Language::Russian => format!("Не удалось открыть «{name}». Возможно, файл повреждён"),
         },
-        [name, rest @ ..] => match Language::current() {
-            Language::English => format!("Could not open “{name}” and {} more", rest.len()),
-            Language::Russian => format!("Не удалось открыть «{name}» и ещё {}", rest.len()),
-        },
         [] => String::new(),
+        names => {
+            let (named, rest) = names.split_at(names.len().min(NAMED_REFUSED_FILES));
+            let rest = rest.len();
+            match Language::current() {
+                Language::English => {
+                    let named = named.join("”, “");
+                    let more = (rest > 0).then(|| format!(" and {rest} more"));
+                    format!("Could not open “{named}”{}", more.unwrap_or_default())
+                }
+                Language::Russian => {
+                    let named = named.join("», «");
+                    let more = (rest > 0).then(|| format!(" и ещё {rest}"));
+                    format!("Не удалось открыть «{named}»{}", more.unwrap_or_default())
+                }
+            }
+        }
     }
 }
 

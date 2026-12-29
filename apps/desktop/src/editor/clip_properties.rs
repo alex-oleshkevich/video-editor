@@ -7,7 +7,7 @@ use editor_core::{
     GreenScreen, Item, Keyframe, Media, MediaKind, MusicClip, MusicId, Operation, Overlay,
     Placement, Property, Rgb, SoundItem, Target, VideoId, framed, value_at,
 };
-use editor_engine::clip_covers;
+use editor_engine::{clip_covers, overlay_ticks};
 use gpui::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, IntoElement,
     ParentElement, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
@@ -1710,40 +1710,48 @@ impl ClipProperties {
         let name = tr("Screen color", "Цвет экрана");
         let own = picker_chip(&self.colors[Paint::Screen as usize], name, face);
 
-        let pick = match target {
-            Target::ClipId(clip_id) => {
-                let label = tr("Pick color on video", "Взять цвет с видео");
-                Some(
-                    raised_button("pick-screen-color", label).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.session.update(cx, |session, cx| {
-                                let video = session.video();
-                                let Some(placed) = video.placed_clip(clip_id) else {
-                                    return;
-                                };
-                                let clip = placed.clip;
-                                let Some(media) = session.project().media(clip.media_id) else {
-                                    return;
-                                };
-                                let frame = session.playback.read(cx).frame();
-                                let local = (frame - placed.start).clamp(0, clip.duration - 1);
-                                let ticks =
-                                    clip.source_ticks_at(local, video.frame_rate, media.time_base);
-                                session.preview_source(
-                                    clip.media_id,
-                                    ticks,
-                                    SAMPLE_SCREEN_HEIGHT,
-                                    cx,
-                                );
-                                session.screen_pick = Some(clip_id);
-                                cx.notify();
-                            });
-                        },
-                    )),
-                )
-            }
-            _ => None,
-        };
+        let label = tr("Pick color on video", "Взять цвет с видео");
+        let pick = raised_button("pick-screen-color", label).on_click(cx.listener(
+            move |view, _, _, cx| {
+                view.session.update(cx, |session, cx| {
+                    let video = session.video();
+                    let frame = session.playback.read(cx).frame();
+                    let (media_id, ticks) = match target {
+                        Target::ClipId(clip_id) => {
+                            let Some(placed) = video.placed_clip(clip_id) else {
+                                return;
+                            };
+                            let clip = placed.clip;
+                            let Some(media) = session.project().media(clip.media_id) else {
+                                return;
+                            };
+                            let local = (frame - placed.start).clamp(0, clip.duration - 1);
+                            let ticks =
+                                clip.source_ticks_at(local, video.frame_rate, media.time_base);
+                            (clip.media_id, ticks)
+                        }
+                        Target::OverlayId(overlay_id) => {
+                            let Some(overlay) = video
+                                .overlays
+                                .iter()
+                                .find(|overlay| overlay.overlay_id == overlay_id)
+                            else {
+                                return;
+                            };
+                            let Some(media) = session.project().media(overlay.media_id) else {
+                                return;
+                            };
+                            let local = (frame - overlay.start).clamp(0, overlay.duration - 1);
+                            let ticks = overlay_ticks(video, media, overlay, local);
+                            (overlay.media_id, ticks)
+                        }
+                    };
+                    session.preview_source(media_id, ticks, SAMPLE_SCREEN_HEIGHT, cx);
+                    session.screen_pick = Some(target);
+                    cx.notify();
+                });
+            },
+        ));
         let label = if self.session.read(cx).compare.is_some() {
             tr("Hide before and after", "Скрыть «до и после»")
         } else {
@@ -1793,14 +1801,7 @@ impl ClipProperties {
         section
             .children(sliders)
             .child(row(tr("Color", "Цвет")).child(automatic).child(own))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(pick)
-                    .child(compare),
-            )
+            .child(div().flex().flex_col().gap_2().child(pick).child(compare))
     }
 }
 

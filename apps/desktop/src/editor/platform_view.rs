@@ -1,5 +1,6 @@
 use editor_core::{
-    Operation, PORTRAIT_FRAME, Platform, PlatformRules, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME,
+    MAX_FRAME_SIDE, MIN_FRAME_SIDE, Operation, PORTRAIT_FRAME, Platform, PlatformRules,
+    SQUARE_FRAME, TALL_FRAME, WIDE_FRAME,
 };
 use gpui::{
     App, AppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, Global,
@@ -10,7 +11,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use super::export_fields::{CONTROL_WIDTH, Choice, ChoiceField, OpenList};
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{button, icon};
 use crate::session::Session;
 use crate::settings::Settings;
@@ -196,13 +197,27 @@ impl FormatBar {
     fn apply_own_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let side = |input: &Entity<InputState>| {
             let written = input.read(cx).value().trim().parse::<u32>().ok()?;
-            Some(written & !1)
+            Some(written & !1).filter(|side| (MIN_FRAME_SIDE..=MAX_FRAME_SIDE).contains(side))
         };
-        if let (Some(width), Some(height)) = (side(&self.sides[0]), side(&self.sides[1])) {
-            let platform = self.session.read(cx).video().platform;
-            self.set_format((width, height), platform, window, cx);
-            self.show_sides(window, cx);
-        }
+        let (Some(width), Some(height)) = (side(&self.sides[0]), side(&self.sides[1])) else {
+            let message = match Language::current() {
+                Language::English => {
+                    format!("Each side must be a number from {MIN_FRAME_SIDE} to {MAX_FRAME_SIDE}")
+                }
+                Language::Russian => {
+                    format!("Нужны числа от {MIN_FRAME_SIDE} до {MAX_FRAME_SIDE} для обеих сторон")
+                }
+            };
+            self.session.update(cx, |session, cx| {
+                session.message = Some(message);
+                cx.notify();
+            });
+            return;
+        };
+
+        let platform = self.session.read(cx).video().platform;
+        self.set_format((width, height), platform, window, cx);
+        self.show_sides(window, cx);
     }
 
     fn show_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -267,7 +282,7 @@ impl FormatBar {
         cx.notify();
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.take().is_some() {
             window.focus(&self.focus, cx);
         }
