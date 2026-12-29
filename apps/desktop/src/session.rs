@@ -1914,9 +1914,10 @@ impl Session {
             move || video_parts(&folder, &project, video_id, max_seconds),
             |session, index, parts| {
                 let held = session.exports.remove(index);
+                let count = parts.frames.len();
                 for (number, frames) in parts.frames.into_iter().enumerate().rev() {
                     let part = Export {
-                        name: format!("{} {}", held.name, number + 1).into(),
+                        name: part_name(&held.name, number + 1, count),
                         frames: Some(frames),
                         target: held.target.clone(),
                         settings: held.settings.clone(),
@@ -2328,6 +2329,11 @@ fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
         MediaKind::Video | MediaKind::Audio => media.time_base.ticks_to_micros(media.duration),
     };
     frame_rate.micros_to_frames(micros).max(1)
+}
+
+/// The place among all, so a part is not taken for a copy of an older file.
+pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
+    format!("{platform} {number} {} {count}", tr("of", "из")).into()
 }
 
 pub fn refused_text(refused: &[String]) -> String {
