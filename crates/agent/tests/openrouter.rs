@@ -590,7 +590,10 @@ async fn stop_while_the_reservation_waits_sends_nothing() {
 // THEN 402 and the routing 404 release it and the others leave the estimate counted
 #[tokio::test]
 async fn only_documented_refusals_release_the_estimate() {
-    let unrouted = json!({ "error": { "code": 404, "metadata": { "routing_funnel": [] } } });
+    let unrouted = json!({
+        "error": { "code": 404, "metadata": { "failed_routing_step": "Filter by Max Price" } },
+        "request_id": "gen-unrouted",
+    });
     for (status, body, refused) in [
         (400, json!(null), true),
         (402, json!(null), true),
