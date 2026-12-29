@@ -613,6 +613,12 @@ pub struct SetBackground {
         description = "Removes a green or blue screen; null brings it back"
     )]
     pub green_screen: Option<Option<GreenScreen>>,
+    #[schemars(
+        description = "Cuts the person out of the picture without a green screen, or puts the \
+                       picture back. The editor then works on it for about 8 s for each second of \
+                       video, so say that to the person"
+    )]
+    pub is_cut_out: Option<bool>,
     #[serde(default, deserialize_with = "given")]
     #[schemars(
         with = "Option<ClipBackground>",
@@ -1374,6 +1380,13 @@ fn set_background(video: &Video, request: &SetBackground) -> Result<Operation> {
             green_screen,
         });
     }
+    if let Some(is_cut_out) = request.is_cut_out {
+        operations.push(Operation::SetCutOut {
+            video_id,
+            target,
+            is_cut_out,
+        });
+    }
     if let Some(background) = request.background {
         let Target::ClipId(clip_id) = target else {
             bail!("only a clip has a background");
@@ -1385,7 +1398,7 @@ fn set_background(video: &Video, request: &SetBackground) -> Result<Operation> {
         });
     }
 
-    one_step(operations, "give green_screen or background")
+    one_step(operations, "give green_screen, is_cut_out or background")
 }
 
 fn set_audio(

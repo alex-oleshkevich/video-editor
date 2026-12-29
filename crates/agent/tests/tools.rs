@@ -588,11 +588,13 @@ fn the_picture_tools_change_clips_and_overlays() {
     let background: SetBackground = arguments(json!({
         "clip_id": first,
         "green_screen": { "strength": 60, "shrink": 5 },
+        "is_cut_out": true,
         "background": { "kind": "blur" },
     }));
     let video = edited(&sample, EditRequest::SetBackground(background)).unwrap();
     assert_eq!(video.clips[0].green_screen.unwrap().shrink, Some(5));
     assert!(video.clips[0].background.is_some());
+    assert!(video.clips[0].is_cut_out);
 
     let timed: SetOverlay = arguments(json!({ "overlay_id": overlay_id, "to_ms": 2000 }));
     let video = edited(&sample, EditRequest::SetOverlay(timed)).unwrap();

@@ -32,6 +32,7 @@ use crate::account;
 use crate::color_match;
 use crate::creation::{self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started};
 use crate::cut;
+use crate::cutout_model;
 use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
 use crate::editor::is_cropping;
 use crate::insert;
@@ -1740,6 +1741,15 @@ impl Assistant {
                 });
             }
             ToolAction::Edit(request) => {
+                let cuts_out = matches!(
+                    &request,
+                    EditRequest::SetBackground(background) if background.is_cut_out == Some(true)
+                );
+                if cuts_out && cutout_model::model().is_none() {
+                    let refusal = "this build of the editor cannot cut a person out".to_owned();
+                    let _ = reply.send(ToolReply::Refused(refusal));
+                    return;
+                }
                 let added_clips = match &request {
                     EditRequest::AddClip(_) => 1,
                     EditRequest::DuplicateClips(request) => {

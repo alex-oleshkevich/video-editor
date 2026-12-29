@@ -480,7 +480,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<SetBackground>(
             "set_background",
-            "Removes the green screen of a clip or an overlay, and sets what is behind a clip.",
+            "Removes the green screen of a clip or an overlay, or cuts the person out without one, \
+             and sets what is behind a clip.",
         ),
         tool::<SetOverlay>(
             "set_overlay",
