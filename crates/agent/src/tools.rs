@@ -472,8 +472,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<SetAudio>(
             "set_audio",
             "Sets the volume and the fades of the sound of a clip or a music track, \
-             or the fades of an overlay. Music can also be made quieter under a voice, \
-             and steady noise can be taken out of any of them.",
+             or the fades of an overlay. Turns the sound of a clip off and on. Music can also be \
+             moved, cut at either end and made quieter under a voice, and steady noise can be \
+             taken out of any of them.",
         ),
         tool::<SetPlacement>(
             "set_placement",

@@ -551,6 +551,17 @@ pub struct SetAudio {
     pub is_voice: Option<bool>,
     #[schemars(description = "Steady noise is taken out of its sound")]
     pub is_denoised: Option<bool>,
+    #[schemars(description = "Clips only: the sound of the clip is off")]
+    pub is_muted: Option<bool>,
+    #[schemars(
+        description = "Music only: it starts here, ms from the start of the video. Alone it cuts \
+                       or brings back the beginning; with to_ms it moves the sound"
+    )]
+    pub from_ms: Option<i64>,
+    #[schemars(description = "Music only: it ends here, ms. Alone it cuts or extends the end")]
+    pub to_ms: Option<i64>,
+    #[schemars(description = "Music only: where its source file starts to play, ms")]
+    pub source_from_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -1285,7 +1296,7 @@ impl EditRequest {
                     }),
                 }
             }
-            Self::SetAudio(ref request) => set_audio(video, request, &frame)?,
+            Self::SetAudio(ref request) => set_audio(project, video, request, &frame, &retimed)?,
             Self::SetPlacement(ref request) => set_placement(video, request)?,
             Self::SetBackground(ref request) => set_background(video, request)?,
             Self::SetOverlay(SetOverlay {
@@ -1398,9 +1409,11 @@ fn set_background(video: &Video, request: &SetBackground) -> Result<Operation> {
 }
 
 fn set_audio(
+    project: &Project,
     video: &Video,
     request: &SetAudio,
     frame: &impl Fn(i64) -> Result<i64>,
+    retimed: &impl Fn(i64, i64, Option<i64>, Option<i64>) -> Result<(i64, i64)>,
 ) -> Result<Operation> {
     let video_id = video.video_id;
     let (item, (fade_in, fade_out)) = match (request.clip_id, request.music_id, request.overlay_id)
@@ -1426,19 +1439,69 @@ fn set_audio(
     let mut operations = Vec::new();
 
     // The whole item goes first: the volume and the fades below change it after.
-    if request.is_ducked.is_some() || request.is_voice.is_some() {
+    let is_retimed =
+        request.from_ms.is_some() || request.to_ms.is_some() || request.source_from_ms.is_some();
+    if is_retimed || request.is_ducked.is_some() || request.is_voice.is_some() {
         let SoundItem::MusicId(music_id) = item else {
-            bail!("is_ducked and is_voice belong to music");
+            bail!("from_ms, to_ms, source_from_ms, is_ducked and is_voice belong to music");
         };
         let music = video.music.iter().find(|music| music.music_id == music_id);
         let music = music.context("there is no such music")?;
+        let mut changed = MusicClip {
+            is_ducked: request.is_ducked.unwrap_or(music.is_ducked),
+            is_voice: request.is_voice.unwrap_or(music.is_voice),
+            ..music.clone()
+        };
+        if is_retimed {
+            let (start, duration) =
+                retimed(music.start, music.duration, request.from_ms, request.to_ms)?;
+            // A new start alone cuts the head: what stays is heard where it was.
+            let head = if request.to_ms.is_none() {
+                start - music.start
+            } else {
+                0
+            };
+            let media = project
+                .media(music.media_id)
+                .context("the music has no media")?;
+            let ticks = |micros| media.time_base.micros_to_ticks(micros);
+            changed.source_start = match request.source_from_ms {
+                Some(ms) => ticks(checked_micros(ms)?),
+                None => music.source_start + ticks(video.frame_rate.frames_to_micros(head)),
+            };
+            ensure!(
+                changed.source_start >= 0,
+                "the sound has nothing before the start of its file"
+            );
+            let rest = media.duration - changed.source_start;
+            let rest = video
+                .frame_rate
+                .micros_to_frames(media.time_base.ticks_to_micros(rest));
+            // One frame of play for the rounding of ms.
+            ensure!(duration <= rest + 1, "the file of the sound ends sooner");
+            changed.keyframes = music.keyframes_from(head);
+            changed.start = start;
+            changed.duration = duration;
+            changed.track = video.free_track(
+                TrackKind::Music,
+                music.track,
+                (start, duration),
+                &[Item::Music(music_id)],
+            );
+        }
         operations.push(Operation::UpdateMusic {
             video_id,
-            music: MusicClip {
-                is_ducked: request.is_ducked.unwrap_or(music.is_ducked),
-                is_voice: request.is_voice.unwrap_or(music.is_voice),
-                ..music.clone()
-            },
+            music: changed,
+        });
+    }
+    if let Some(is_muted) = request.is_muted {
+        let SoundItem::ClipId(clip_id) = item else {
+            bail!("is_muted belongs to a clip");
+        };
+        operations.push(Operation::SetClipMuted {
+            video_id,
+            clip_id,
+            is_muted,
         });
     }
     if let Some(is_denoised) = request.is_denoised {
@@ -1482,7 +1545,7 @@ fn set_audio(
 
     one_step(
         operations,
-        "give volume_percent, a fade, is_ducked, is_voice or is_denoised",
+        "give a value to change: volume, a fade, a time, is_muted, is_ducked, is_voice or is_denoised",
     )
 }
 

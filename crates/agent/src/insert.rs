@@ -92,6 +92,10 @@ pub struct AddSound {
     pub media_id: Option<MediaId>,
     #[schemars(description = "Starts at, ms from the start of the video")]
     pub from_ms: i64,
+    #[schemars(description = "Ends at, ms; the whole sound when left out")]
+    pub to_ms: Option<i64>,
+    #[schemars(description = "Where the sound file starts to play, ms; 0 when left out")]
+    pub source_from_ms: Option<i64>,
     #[schemars(range(min = 0, max = 200))]
     pub volume_percent: Option<u32>,
 }
@@ -162,7 +166,19 @@ impl InsertRequest {
                     sound.library_id.is_some() != sound.media_id.is_some(),
                     "give exactly one of library_id and media_id"
                 );
-                (sound.library_id.as_ref(), [sound.from_ms; 2])
+                let source_from = sound.source_from_ms.unwrap_or(0);
+                ensure!(
+                    (0..=MAX_TIME_MS).contains(&source_from),
+                    "a time is outside the file"
+                );
+                ensure!(
+                    sound.to_ms.is_none_or(|to| sound.from_ms < to),
+                    "from_ms must be before to_ms"
+                );
+                (
+                    sound.library_id.as_ref(),
+                    [sound.from_ms, sound.to_ms.unwrap_or(sound.from_ms)],
+                )
             }
             Self::Overlay(overlay) => {
                 ensure!(
@@ -309,8 +325,18 @@ impl InsertRequest {
             Self::Sound(sound) => {
                 let from = frame(sound.from_ms);
                 ensure!(from < video.duration(), "from_ms is outside the video");
-                let (start, duration, track) = video.place_for_music(from, length);
-                let note = (duration < length).then(|| cut("sound", start, duration));
+                let source_start = media
+                    .time_base
+                    .micros_to_ticks(sound.source_from_ms.unwrap_or(0) * MICROS_PER_MS);
+                let rest = media.duration - source_start;
+                ensure!(rest > 0, "source_from_ms is after the end of the sound");
+                let rest = video
+                    .frame_rate
+                    .micros_to_frames(media.time_base.ticks_to_micros(rest))
+                    .max(1);
+                let wanted = sound.to_ms.map_or(rest, |to| (frame(to) - from).max(1));
+                let (start, duration, track) = video.place_for_music(from, wanted.min(rest));
+                let note = (duration < wanted).then(|| cut("sound", start, duration));
                 let added = Operation::AddMusic {
                     video_id,
                     music: MusicClip {
@@ -318,7 +344,7 @@ impl InsertRequest {
                         media_id: media.media_id,
                         start,
                         duration,
-                        source_start: 0,
+                        source_start,
                         volume_percent: sound.volume_percent.unwrap_or(DEFAULT_MUSIC_VOLUME),
                         fade_in: 0,
                         fade_out: 0,

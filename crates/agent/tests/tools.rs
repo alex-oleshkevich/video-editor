@@ -13,9 +13,9 @@ use editor_agent::{
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Edge,
-    Editor, EffectKind, Item, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Overlay,
-    OverlayId, Platform, Project, TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind,
-    Video,
+    Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind, MusicClip, MusicId, Operation,
+    Overlay, OverlayId, Platform, Project, Property, TimeBase, Title, TitleId, TitleStyle, Track,
+    TransitionKind, Video,
 };
 use serde_json::json;
 
@@ -464,6 +464,10 @@ fn every_edit_request_does_what_it_says() {
         is_ducked: None,
         is_voice: None,
         is_denoised: None,
+        is_muted: None,
+        from_ms: None,
+        to_ms: None,
+        source_from_ms: None,
     }));
     assert_eq!(quieter.music[0].volume_percent, 30);
 }
@@ -489,6 +493,10 @@ fn an_unclear_or_unknown_target_is_refused() {
             is_ducked: None,
             is_voice: None,
             is_denoised: None,
+            is_muted: None,
+            from_ms: None,
+            to_ms: None,
+            source_from_ms: None,
         }),
     );
     assert!(both.unwrap_err().to_string().contains("exactly one"));
@@ -718,6 +726,8 @@ fn a_meme_takes_an_id_and_values_in_range() {
         library_id: None,
         media_id: Some(sample.media_id),
         from_ms: 0,
+        to_ms: None,
+        source_from_ms: None,
         volume_percent: Some(201),
     });
 
@@ -1244,4 +1254,67 @@ fn the_project_names_mute_tracks_markers_cover_and_post() {
         reply["post"],
         json!({"text": "Morning", "hashtags": ["#coffee"]})
     );
+}
+
+// "Move the music" and "cut it" keep what the person set on it, and a trim keeps it in step.
+// GIVEN music of 3000 ms at 0 ms with a fade out and a volume point at 1000 ms
+// WHEN set_audio gives from_ms 1000 alone
+// THEN its head is cut: it starts 1000 ms later in its file and on the video, and ends as before
+// AND from_ms 2000 with to_ms 5000 moves it with its file, volume, fade and points as they were
+// AND to_ms alone cuts the end, and source_from_ms sets where its file starts
+// AND a time before the file starts, a clip, and a locked track are refused
+#[test]
+fn set_audio_moves_and_cuts_music() {
+    let mut sample = sample();
+    let music = &mut sample.project.videos[0].music[0];
+    music.fade_out = 15;
+    music.volume_percent = 70;
+    music.keyframes = vec![Keyframe {
+        at: 30,
+        property: Property::VolumePercent,
+        value: 20,
+    }];
+    let music_id = sample.music_id;
+    let request = |mut change: serde_json::Value| {
+        change["music_id"] = music_id.to_string().into();
+        EditRequest::SetAudio(arguments(change))
+    };
+    let changed = |change| edited(&sample, request(change)).unwrap().music.remove(0);
+
+    let cut = changed(json!({"from_ms": 1000}));
+    assert_eq!(
+        (cut.start, cut.duration, cut.source_start),
+        (30, 60, 1_000_000)
+    );
+    assert_eq!(cut.keyframes[0].at, 0);
+
+    let moved = changed(json!({"from_ms": 2000, "to_ms": 5000}));
+    assert_eq!(
+        (moved.start, moved.duration, moved.source_start),
+        (60, 90, 0)
+    );
+    assert_eq!(
+        (moved.volume_percent, moved.fade_out, moved.keyframes[0].at),
+        (70, 15, 30)
+    );
+
+    let shorter = changed(json!({"to_ms": 2000}));
+    assert_eq!((shorter.start, shorter.duration), (0, 60));
+    let later = changed(json!({"source_from_ms": 4000}));
+    assert_eq!((later.start, later.source_start), (0, 4_000_000));
+
+    assert!(edited(&sample, request(json!({"from_ms": -1000}))).is_err());
+    let clip = arguments(json!({"clip_id": sample.first, "to_ms": 1000}));
+    assert!(edited(&sample, EditRequest::SetAudio(clip)).is_err());
+    let mut locked = sample.project.videos[0].clone();
+    locked.tracks.music = vec![Track {
+        is_locked: true,
+        ..Track::default()
+    }];
+    let mut project = sample.project.clone();
+    project.videos[0] = locked.clone();
+    let operation = request(json!({"from_ms": 1000, "to_ms": 4000}))
+        .operation(&project, locked.video_id)
+        .unwrap();
+    assert!(operation.locked_track(&locked).is_some());
 }

@@ -116,7 +116,8 @@
 | `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |
 | `set_caption` | `caption_id`, `text`, `from_ms`, `to_ms` |
 | `delete_captions` | `caption_ids` |
-| `set_audio` | `clip_id`, `music_id` или `overlay_id` (только для затуханий и шума), `volume_percent`, `fade_in_ms`, `fade_out_ms`; у музыки `is_ducked` (тише под голосом) и `is_voice` (это голос); `is_denoised` (убрать шум) |
+| `set_audio` | `clip_id`, `music_id` или `overlay_id` (только для затуханий и шума), `volume_percent`, `fade_in_ms`, `fade_out_ms`; у музыки `is_ducked` (тише под голосом), `is_voice` (это голос), `from_ms`, `to_ms`, `source_from_ms` (один `from_ms` срезает начало, оставшееся звучит на прежнем месте; один `to_ms` — конец; оба вместе двигают звук); у клипа `is_muted`; `is_denoised` (убрать шум) |
+| `add_sound` | `library_id` или `media_id`, `from_ms`, необязательные `to_ms`, `source_from_ms` (с какого места файла) и `volume_percent` |
 | `animate` | `clip_id`, `overlay_id` или `music_id`, `keyframes` (у музыки только громкость, точки заменяют `volume_percent`), `camera` у клипа |
 | `detach_audio` | `clip_id`; звук клипа становится отдельным куском, который ездит с клипом, а клип замолкает. Только при скорости 100 % |
 | `even_loudness` | `clip_ids`: от 2 до 100; тихие клипы поднимаются до самого громкого, не выше 200 %, и ответ говорит, где этого не хватило |
