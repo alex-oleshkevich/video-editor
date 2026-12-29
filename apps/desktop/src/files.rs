@@ -18,7 +18,7 @@ use image::{Frame, RgbaImage};
 const SOURCES: &str = "sources";
 const RENDERS: &str = "renders";
 const RENDER_COVER_HEIGHT: u32 = 256;
-const MAX_NAME_CHARS: usize = 60;
+pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;

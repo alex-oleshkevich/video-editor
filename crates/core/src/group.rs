@@ -227,8 +227,13 @@ impl Video {
         };
         let inserted = copied.clips.iter().map(|clip| clip.duration).sum::<i64>();
         let end = self.duration() + inserted;
-        // The video as it will be once the clips are in: the sounds after them move along.
+        // The video as it will be once the clips are in: the titles and sounds after them move along.
         let mut shifted = self.clone();
+        for title in &mut shifted.titles {
+            if title.start >= at {
+                title.start += inserted;
+            }
+        }
         for music in &mut shifted.music {
             let clip = music.anchor_clip_id.and_then(|id| self.placed_clip(id));
             if clip.is_some_and(|placed| placed.index >= index) {

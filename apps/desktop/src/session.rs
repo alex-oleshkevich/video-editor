@@ -1531,7 +1531,10 @@ impl Session {
         let (source_start, length) = Self::source_range(media, video.frame_rate, range);
 
         if media.kind == MediaKind::Audio {
-            let (start, duration, track) = video.place_for_music(playhead, length);
+            // At the very end one frame of it would be left.
+            let shortest = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
+            let from = playhead.min(video.duration() - length.min(shortest));
+            let (start, duration, track) = video.place_for_music(from, length);
             Operation::AddMusic {
                 video_id,
                 music: MusicClip {
@@ -2369,7 +2372,13 @@ impl Export {
             .map_or(tr("Video", "Видео"), |video| video.name.as_str());
         match self.target {
             Some(_) => self.name.to_string(),
-            None => format!("{video_name}, {}", self.name),
+            None => {
+                // `safe_name` cuts the end, and the platform and the part must stay.
+                let room =
+                    files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
+                let video_name: String = video_name.chars().take(room).collect();
+                format!("{}, {}", video_name.trim_end(), self.name)
+            }
         }
     }
 

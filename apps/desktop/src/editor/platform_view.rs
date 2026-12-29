@@ -190,6 +190,8 @@ impl FormatBar {
                 height,
                 platform,
             };
+            // The warning about a bad own size is old news now.
+            session.message = None;
             session.apply(operation, window, cx);
         });
     }
@@ -215,10 +217,6 @@ impl FormatBar {
             return;
         };
 
-        self.session.update(cx, |session, cx| {
-            session.message = None;
-            cx.notify();
-        });
         let platform = self.session.read(cx).video().platform;
         self.set_format((width, height), platform, window, cx);
         self.show_sides(window, cx);
