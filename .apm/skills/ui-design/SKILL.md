@@ -19,7 +19,7 @@ holds what is ours, and it wins where they differ. Colors live in `theme.rs`, pa
 - **One white button per area**: the action the person came for. All other actions are grey or plain.
 - **Space separates, not boxes.** A panel is a flat ground. A raised ground is for things a person
   can press or type in. A card never holds a card.
-- **Three text sizes**: 15 for titles, 13 for all text and controls, 11 for times, labels under icons
+- **Three text sizes**: 14 for titles, 12 for all text and controls, 11 for times, labels under icons
   and the status bar. Weight and grey make the other steps.
 
 ## Sizes
@@ -41,7 +41,9 @@ Draw for a window of **1440 × 850**: a 13-inch MacBook with its Dock. Then chec
 
 ## Window
 
-- Title bar, four areas (add, video, properties or agent, timeline) and the status bar.
+- Title bar, four areas (add or properties, video, agent, timeline) and the status bar.
+- **The agent is the main way to work.** Its chat has the whole right side and stays there while the
+  person changes a clip. The properties of what is selected take the place of the left panel.
 - **The status bar turns each area on and off**: on its left what is on the left and at the bottom,
   on its right what is on the right. A button has an icon and a word, a shortcut in its tooltip and a
   visible "on" state. The same action is in the command palette.
@@ -49,7 +51,7 @@ Draw for a window of **1440 × 850**: a 13-inch MacBook with its Dock. Then chec
   opens by itself only when the person's own action needs it.
 - **Nothing is lost with an area.** With the timeline hidden, playback, seeking and the time stay
   under the video. With the agent hidden, the status bar shows that it works or waits.
-- Properties and the agent use the full height, beside the timeline and not above it.
+- The agent uses the full height, beside the timeline and not above it.
 - One panel has one title and at most one row of tabs.
 
 ## Patterns
@@ -84,6 +86,9 @@ within them:
 - **A spinner means "the app works".** While the agent waits for the person, nothing spins.
 - Finished steps fold into one line. The step that runs now is open, with its time.
 - The input takes text at any moment, also while the agent works.
+- The first change by hand pauses the agent. It goes on from the person's version, never over it.
+- What is selected shows in the input, so "make it brighter" has one meaning.
+- If footage is missing, make the video without it and say where the gap is.
 
 ## Words
 

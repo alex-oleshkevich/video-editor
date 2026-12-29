@@ -39,8 +39,8 @@ line earns its place; the best code is the code not written.
 - **Every action is a command.** A user action and an agent tool call are the same operation on the
   project, defined once. So each one can be undone, is in the history, and works from the button, the
   shortcut and the chat.
-- **Simple UI.** Four areas: left (what to add), center (the video), right (the properties of what
-  is selected, or the agent), bottom (the timeline). A status bar turns each one on and off. Do not
+- **Simple UI.** Four areas: left (what to add, or the properties of what is selected), center (the
+  video), right (the agent), bottom (the timeline). A status bar turns each one on and off. Do not
   add a fifth. Every state is designed: empty, loading, error, long content. Keyboard-first and
   accessible. Color sits beside an icon or text, never alone. Show only what the user needs to act:
   no tally badges and no decorative chrome. Money is the exception: a price and what is left of a
