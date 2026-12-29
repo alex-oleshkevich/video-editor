@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
@@ -50,6 +50,8 @@ const IMPORT_POLL_MILLIS: u64 = 100;
 const FREEZE_MICROS: i64 = 1_000_000;
 const RECORDING_VOLUME_PERCENT: u32 = 100;
 const SPEECH_PREFETCH_POLL: Duration = Duration::from_secs(1);
+const SAVE_PAUSE: Duration = Duration::from_millis(300);
+const LONGEST_SAVE_WAIT: Duration = Duration::from_secs(2);
 
 static SAVES: SaveQueue = SaveQueue::new();
 
@@ -270,6 +272,8 @@ pub struct Session {
     /// Set to end the copies under way, each of which holds it.
     import_stop: Arc<AtomicBool>,
     saving: Option<Task<()>>,
+    /// When the oldest edit that is not written must be.
+    save_due: Option<Instant>,
     exporting: Option<Task<()>>,
 }
 
@@ -343,6 +347,7 @@ impl Session {
                 running_imports: 0,
                 import_stop: Arc::default(),
                 saving: None,
+                save_due: None,
                 exporting: None,
             };
             for media in &session.project().clone().media {
@@ -983,15 +988,25 @@ impl Session {
         cx.notify();
     }
 
-    /// A newer edit replaces the waiting save, so a drag writes the file once.
+    /// A newer edit replaces the waiting save, so a drag writes the file once. Edits that keep
+    /// coming are still written after `LONGEST_SAVE_WAIT`.
     fn save_soon(&mut self, cx: &mut Context<Self>) {
         SAVES.put_editor(self.folder.clone(), self.editor.clone());
 
+        let now = Instant::now();
+        let due = *self.save_due.get_or_insert(now + LONGEST_SAVE_WAIT);
+        // The waiting task is about to fire.
+        if due <= now {
+            return;
+        }
+        let wait = SAVE_PAUSE.min(due - now);
         self.saving = Some(cx.spawn(async move |session, cx| {
-            let executor = cx.background_executor().clone();
-            executor.timer(std::time::Duration::from_millis(300)).await;
-            let failed = executor.spawn(async { write_waiting() }).await;
-            let _ = session.update(cx, |session, cx| session.is_written(&failed, cx));
+            cx.background_executor().timer(wait).await;
+            // The write is detached: the next edit drops this task.
+            let _ = session.update(cx, |session, cx| {
+                session.save_due = None;
+                session.save_again(cx);
+            });
         }));
     }
 
@@ -1034,6 +1049,7 @@ impl Session {
         }
         self.exporting = None;
         self.saving = None;
+        self.save_due = None;
         self.import_stop.store(true, Ordering::Relaxed);
         // A later addition, if the person stays after all, is not stopped.
         self.import_stop = Arc::default();

@@ -115,6 +115,311 @@ fn effect_strength_changes_across_a_cut_and_the_effect_track_can_be_locked() {
     ));
 }
 
+// A cut keeps every effect on its pictures, and a locked effects track refuses it.
+// GIVEN two clips of 9 seconds and effects at 10-12 s, 4-6 s and 3-4 s
+// WHEN 2-5 s is cut out
+// THEN the first effect moves to 7-9 s
+// AND the second covers 2-3 s with its keyframes on the same pictures, and the third is gone
+// AND one undo restores the project
+// AND with the effects track locked the cut is refused and changes nothing
+#[test]
+fn a_cut_keeps_effects_on_their_pictures() {
+    let (mut editor, video_id) = project_with_clips(&[270, 270]);
+    let key = |at, value| Keyframe {
+        at,
+        property: Property::EffectStrengthPercent,
+        value,
+    };
+    let layer = |start, duration, keyframes| EffectLayer {
+        effect_id: EffectId::new(),
+        start,
+        duration,
+        kind: EffectKind::Grain,
+        strength_percent: 100,
+        keyframes,
+    };
+    for layer in [
+        layer(300, 60, Vec::new()),
+        layer(120, 60, vec![key(0, 0), key(45, 100)]),
+        layer(90, 30, Vec::new()),
+    ] {
+        editor
+            .apply(Operation::AddEffectLayer { video_id, layer })
+            .unwrap();
+    }
+    let before = editor.project().clone();
+    let cut = Operation::CutRanges {
+        video_id,
+        ranges: vec![(60, 150)],
+    };
+
+    editor.apply(cut.clone()).unwrap();
+
+    let effects = &editor.project().videos[0].effects;
+    let spans: Vec<(i64, i64)> = effects
+        .iter()
+        .map(|layer| (layer.start, layer.duration))
+        .collect();
+    assert_eq!(spans, [(60, 30), (210, 60)]);
+    assert_eq!(effects[0].keyframes, [key(0, 0), key(15, 100)]);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
+
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Effects,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    let locked = editor.project().clone();
+    assert!(matches!(
+        editor.apply(cut),
+        Err(OperationError::LockedTrack(TrackKind::Effects, 0))
+    ));
+    assert_eq!(editor.project(), &locked);
+}
+
+// An effect stays on its pictures when clips are edited, and a locked effects track refuses that.
+// GIVEN clips of 30, 60 and 30 frames, an effect with two keys on the second clip and one on them all
+// WHEN the first clip is deleted, moved to the end, loses 10 frames of its head or plays twice as fast
+// THEN the first effect is on the same frames of the second clip with its keys
+// AND the other one still covers the whole video, not more
+// AND one undo restores the project
+// AND with the effects track locked each edit is refused and changes nothing
+#[test]
+fn clip_edits_keep_effects_on_their_pictures() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 30]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let key = |at, value| Keyframe {
+        at,
+        property: Property::EffectStrengthPercent,
+        value,
+    };
+    let keys = vec![key(0, 0), key(50, 100)];
+    for (start, duration, keyframes) in [(0, 120, Vec::new()), (40, 50, keys.clone())] {
+        let layer = EffectLayer {
+            effect_id: EffectId::new(),
+            start,
+            duration,
+            kind: EffectKind::Grain,
+            strength_percent: 100,
+            keyframes,
+        };
+        editor
+            .apply(Operation::AddEffectLayer { video_id, layer })
+            .unwrap();
+    }
+    let before = editor.project().clone();
+    let edits = [
+        (Operation::DeleteClip { video_id, clip_id }, 10, 90),
+        (
+            Operation::MoveClip {
+                video_id,
+                clip_id,
+                to_index: 2,
+            },
+            10,
+            120,
+        ),
+        (
+            Operation::TrimClip {
+                video_id,
+                clip_id,
+                edge: Edge::Start,
+                by: 10,
+            },
+            30,
+            110,
+        ),
+        (
+            Operation::SetClipSpeed {
+                video_id,
+                clip_id,
+                speed_percent: 200,
+            },
+            25,
+            105,
+        ),
+    ];
+
+    for (edit, start, end) in &edits {
+        editor.apply(edit.clone()).unwrap();
+        let video = &editor.project().videos[0];
+        assert_eq!(video.duration(), *end);
+        let [all, one] = &video.effects[..] else {
+            panic!("two effects after {edit:?}");
+        };
+        assert_eq!((all.start, all.duration), (0, *end), "{edit:?}");
+        assert_eq!((one.start, one.duration), (*start, 50), "{edit:?}");
+        assert_eq!(one.keyframes, keys, "{edit:?}");
+        editor.undo(video_id);
+        assert_eq!(editor.project(), &before);
+    }
+
+    let track = Track {
+        is_locked: true,
+        ..Track::default()
+    };
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Effects,
+            index: 0,
+            track,
+        })
+        .unwrap();
+    let locked = editor.project().clone();
+    for (edit, ..) in edits {
+        assert_eq!(
+            editor.apply(edit),
+            Err(OperationError::LockedTrack(TrackKind::Effects, 0))
+        );
+        assert_eq!(editor.project(), &locked);
+    }
+}
+
+// Keys at a clip border, keys outside the effect and an effect of one frame survive clip edits.
+// GIVEN clips of 30, 30 and 30 frames, an effect over the first two with keys at -10, 30 and 70
+// AND an effect of one frame at the start
+// WHEN the first clip is moved to the end, then a clip is added there, then the first plays faster
+// THEN the key at 30 stays on the first picture of the second clip
+// AND the added clip changes neither effect
+// AND the one-frame effect is still one frame
+#[test]
+fn effect_keys_at_a_border_and_short_effects_survive() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30, 30]);
+    let first = editor.project().videos[0].clips[0].clone();
+    let key = |at| Keyframe {
+        at,
+        property: Property::EffectStrengthPercent,
+        value: 50,
+    };
+    for (duration, keyframes) in [(60, vec![key(-10), key(30), key(70)]), (1, Vec::new())] {
+        let layer = EffectLayer {
+            effect_id: EffectId::new(),
+            start: 0,
+            duration,
+            kind: EffectKind::Grain,
+            strength_percent: 100,
+            keyframes,
+        };
+        editor
+            .apply(Operation::AddEffectLayer { video_id, layer })
+            .unwrap();
+    }
+    let before = editor.project().videos[0].effects.clone();
+
+    editor
+        .apply(Operation::MoveClip {
+            video_id,
+            clip_id: first.clip_id,
+            to_index: 2,
+        })
+        .unwrap();
+    let effects = &editor.project().videos[0].effects;
+    assert_eq!((effects[0].start, effects[0].duration), (0, 90));
+    assert_eq!(effects[0].keyframes, [key(-10), key(0), key(100)]);
+    assert_eq!((effects[1].start, effects[1].duration), (60, 1));
+    editor.undo(video_id);
+
+    editor
+        .apply(Operation::InsertClip {
+            video_id,
+            index: 3,
+            clip: Clip::new(first.media_id, 0, 30),
+        })
+        .unwrap();
+    assert_eq!(editor.project().videos[0].effects, before);
+
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id: first.clip_id,
+            speed_percent: 200,
+        })
+        .unwrap();
+    let effects = &editor.project().videos[0].effects;
+    assert_eq!((effects[1].start, effects[1].duration), (0, 1));
+}
+
+// Titles and silent overlays get shorter by what is cut under them, and what is heard does not.
+// GIVEN two clips of 9 seconds, a title and an overlay with sound at 0-10 s, and a silent overlay at
+//       4-10 s with keys at its start and 4 s later
+// WHEN 2-5 s is cut out
+// THEN the title is 7 s long and the overlay with sound still 10 s
+// AND the silent overlay plays at 2-7 s from the second of its source it had at the end of the cut
+// AND its keys are on the same pictures of it, and one undo restores the project
+#[test]
+fn a_cut_shortens_titles_and_silent_overlays() {
+    let (mut editor, video_id) = project_with_clips(&[270, 270]);
+    let media_id = editor.project().media[0].media_id;
+    let key = |at| Keyframe {
+        at,
+        property: Property::ScalePercent,
+        value: 50,
+    };
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 300,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let heard = Overlay {
+        volume_percent: 100,
+        ..Overlay::new(media_id, 0, 300, false)
+    };
+    let silent = Overlay {
+        volume_percent: 0,
+        keyframes: vec![key(0), key(120)],
+        ..Overlay::new(media_id, 120, 180, false)
+    };
+    for operation in [
+        Operation::AddTitle { video_id, title },
+        Operation::AddOverlay {
+            video_id,
+            overlay: heard,
+        },
+        Operation::AddOverlay {
+            video_id,
+            overlay: silent,
+        },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(60, 150)],
+        })
+        .unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!((video.titles[0].start, video.titles[0].duration), (0, 210));
+    let [heard, silent] = &video.overlays[..] else {
+        panic!("two overlays");
+    };
+    assert_eq!((heard.start, heard.duration), (0, 300));
+    assert_eq!((silent.start, silent.duration), (60, 150));
+    assert_eq!(silent.source_start, 1_000_000);
+    assert_eq!(silent.keyframes, [key(-30), key(90)]);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
+}
+
 fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
     let mut project = Project::new("Кофе");
     let media_id = MediaId::new();

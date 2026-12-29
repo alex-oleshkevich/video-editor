@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -14,6 +15,8 @@ use crate::storage::{folder_inside, validate};
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_STEPS: usize = 100;
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+// Room in the history file for what stands around the entries.
+const HISTORY_WRAPPER_BYTES: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
@@ -73,23 +76,23 @@ struct HistoryFile<T> {
     history: T,
 }
 
-struct HistoryWriter {
-    file: File,
+struct HistoryWriter<W> {
+    inner: W,
     remaining: u64,
 }
 
-impl Write for HistoryWriter {
+impl<W: Write> Write for HistoryWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
             return Err(io::Error::other("history file exceeds its limit"));
         }
-        let written = self.file.write(bytes)?;
+        let written = self.inner.write(bytes)?;
         self.remaining -= written as u64;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.inner.flush()
     }
 }
 
@@ -164,10 +167,25 @@ impl Editor {
         };
         for (video_id, history) in self.histories.iter() {
             let path = directory.join(format!("{video_id}.json"));
+            let steps = fitting_steps(history);
+            let left_out_count = history.entries.len() - steps.len();
+            if left_out_count > 0 {
+                tracing::info!(
+                    video_id = %video_id,
+                    kept_count = steps.len(),
+                    left_out_count,
+                    "history steps left out"
+                );
+            }
+            let history = History {
+                applied: history.applied - steps.start,
+                entries: history.entries[steps].to_vec(),
+                has_open_step: false,
+            };
             let saved = HistoryFile {
                 version: HISTORY_VERSION,
                 project_id: self.project.project_id,
-                history,
+                history: &history,
             };
             let pending = path.with_extension("pending");
             let _ = fs::remove_file(&pending);
@@ -177,12 +195,12 @@ impl Editor {
             }
             if let Ok(file) = File::create_new(&pending) {
                 let mut writer = io::BufWriter::new(HistoryWriter {
-                    file,
+                    inner: file,
                     remaining: MAX_HISTORY_BYTES,
                 });
                 if serde_json::to_writer(&mut writer, &saved).is_ok()
                     && writer.flush().is_ok()
-                    && writer.get_ref().file.sync_all().is_ok()
+                    && writer.get_ref().inner.sync_all().is_ok()
                 {
                     drop(writer);
                     prepared.push((path, Some(pending)));
@@ -424,6 +442,30 @@ impl Editor {
             put(Arc::make_mut(&mut self.project), video);
         }
     }
+}
+
+/// The steps around the current one that fit in the history file. The oldest steps are left out
+/// first, then the farthest redo steps.
+fn fitting_steps(history: &History) -> Range<usize> {
+    let mut left = MAX_HISTORY_BYTES - HISTORY_WRAPPER_BYTES;
+    let mut fits = |entry: &Arc<HistoryEntry>| {
+        let mut measured = HistoryWriter {
+            inner: io::sink(),
+            // One byte for the comma between entries.
+            remaining: left.saturating_sub(1),
+        };
+        let is_fitting = serde_json::to_writer(&mut measured, entry).is_ok();
+        if is_fitting {
+            left = measured.remaining;
+        }
+        is_fitting
+    };
+
+    let (undo, redo) = history.entries.split_at(history.applied);
+    let end = history.applied + redo.iter().take_while(|entry| fits(entry)).count();
+    let start = history.applied - undo.iter().rev().take_while(|entry| fits(entry)).count();
+
+    start..end
 }
 
 fn read_history(path: &Path) -> Option<HistoryFile<History>> {
