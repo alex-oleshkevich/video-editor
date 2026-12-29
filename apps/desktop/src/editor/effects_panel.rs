@@ -74,7 +74,7 @@ pub struct EffectsPanel {
     subject: Option<ClipPicture>,
     is_style: bool,
     chosen_style: Option<(VideoId, Option<VideoStyle>, VideoStyle)>,
-    style_subject: Option<(Arc<Project>, VideoId, i64)>,
+    style_subject: Option<(Arc<Project>, VideoId, Option<(i64, i64)>, i64)>,
     style_samples: [Option<Arc<RenderImage>>; STYLES.len()],
     is_sampling_style: bool,
     _changed: [Subscription; 2],
@@ -182,12 +182,17 @@ impl EffectsPanel {
         }
         let project = session.project().clone();
         let video_id = video.video_id;
-        let frame = playback.frame();
+        let range = session.range();
+        let playhead = playback.frame();
+        let frame = match range {
+            Some((start, end)) if !(start..end).contains(&playhead) => (start + end) / 2,
+            _ => playhead,
+        };
         if self
             .style_subject
             .as_ref()
-            .is_some_and(|(previous, id, at)| {
-                Arc::ptr_eq(previous, &project) && *id == video_id && *at == frame
+            .is_some_and(|(previous, id, over, at)| {
+                Arc::ptr_eq(previous, &project) && (*id, *over, *at) == (video_id, range, frame)
             })
         {
             return;
@@ -196,21 +201,20 @@ impl EffectsPanel {
         let scale = video.width.max(video.height);
         let width = (video.width * STYLE_SAMPLE_SIDE / scale).max(1);
         let height = (video.height * STYLE_SAMPLE_SIDE / scale).max(1);
-        self.style_subject = Some((project.clone(), video_id, frame));
+        self.style_subject = Some((project.clone(), video_id, range, frame));
         self.style_samples.fill(None);
         self.is_sampling_style = true;
 
         cx.spawn(async move |panel, cx| {
-            let source = project.clone();
             let samples = cx
                 .background_spawn(async move {
-                    let mut maker = FrameMaker::new(folder, source.clone(), video_id)?;
+                    let mut maker = FrameMaker::new(folder, project.clone(), video_id)?;
                     anyhow::Ok(STYLES.map(|(style, _)| {
-                        let mut styled = (*source).clone();
+                        let mut styled = (*project).clone();
                         Operation::SetLook {
                             video_id,
                             style,
-                            range: None,
+                            range,
                         }
                         .apply(&mut styled)
                         .ok()?;
@@ -225,14 +229,7 @@ impl EffectsPanel {
                 .await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.is_sampling_style = false;
-                if let Ok(samples) = samples
-                    && panel
-                        .style_subject
-                        .as_ref()
-                        .is_some_and(|(previous, id, at)| {
-                            Arc::ptr_eq(previous, &project) && *id == video_id && *at == frame
-                        })
-                {
+                if let Ok(samples) = samples {
                     panel.style_samples = samples
                         .map(|sample| sample.and_then(|bytes| render_image(width, height, bytes)));
                 }
