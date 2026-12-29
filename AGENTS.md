@@ -132,9 +132,10 @@ Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skil
   Merge it only on the user's word.
 - CI runs Linux on every push. A Mac runs only for `master`, for the merge train `t3/train` and by
   hand (`gh workflow run ci.yml --ref <branch>`).
-- A `v<version>` tag runs `release.yml`: it builds macOS, Linux and Android, publishes them and
-  ships the `VID` release of the same version. Create that Denrei release before the tag. A tag
-  needs the user's word.
+- A tag `v<version in Cargo.toml>`, with an optional `-suffix`, runs `release.yml`: it builds
+  macOS, Linux and Android, publishes them and ships the `VID` release of the same version, and
+  `<version>+android` if there is one. Create the Denrei release before the tag. A tag needs the
+  user's word.
 
 ## Tracking
 
