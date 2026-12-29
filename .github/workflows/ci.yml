@@ -28,9 +28,7 @@ jobs:
         id: ffmpeg
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/linux/install
-            ${{ runner.temp }}/linux/sources
+          path: ${{ runner.temp }}/linux/install
           key: linux-ffmpeg-${{ hashFiles('scripts/ffmpeg-linux.sh', 'scripts/package-linux.Dockerfile') }}
 
       - name: Build FFmpeg
@@ -41,9 +39,7 @@ jobs:
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/linux/install
-            ${{ runner.temp }}/linux/sources
+          path: ${{ runner.temp }}/linux/install
           key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
 
       # The key holds no run id: the whole repository has 10 GB of cache.
@@ -107,9 +103,7 @@ jobs:
         id: ffmpeg
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/ffmpeg-macos/install
-            ~/ffmpeg-macos/sources
+          path: ~/ffmpeg-macos/install
           key: ci-macos-ffmpeg-${{ hashFiles('scripts/ffmpeg-macos.sh', 'scripts/macos-env.sh') }}
 
       - name: Build FFmpeg
@@ -120,9 +114,7 @@ jobs:
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/ffmpeg-macos/install
-            ~/ffmpeg-macos/sources
+          path: ~/ffmpeg-macos/install
           key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
 
       # After the FFmpeg build, which must not see the Homebrew libraries.
