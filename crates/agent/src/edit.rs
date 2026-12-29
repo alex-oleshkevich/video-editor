@@ -156,7 +156,6 @@ pub struct AddTrack {
 }
 
 impl AddTrack {
-    /// The index the new track gets.
     pub fn index_in(&self, video: &Video) -> u32 {
         video.track_count(self.kind.kind())
     }

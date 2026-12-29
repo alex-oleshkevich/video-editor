@@ -399,6 +399,9 @@ impl Session {
         if self.range.take().is_some() {
             cx.notify();
         }
+        if self.chosen_media_id.take().is_some() {
+            cx.notify();
+        }
         if !self.also.is_empty() {
             self.also.clear();
             cx.notify();
@@ -477,6 +480,7 @@ impl Session {
     pub fn select_overlay(&mut self, overlay_id: OverlayId, cx: &mut Context<Self>) {
         self.also.clear();
         self.range = None;
+        self.chosen_media_id = None;
         self.selected_overlay = Some(overlay_id);
         self.selected_clip = None;
         self.selected_title = None;
@@ -498,6 +502,7 @@ impl Session {
     pub fn select_title(&mut self, title_id: TitleId, cx: &mut Context<Self>) {
         self.also.clear();
         self.range = None;
+        self.chosen_media_id = None;
         self.selected_title = Some(title_id);
         self.selected_clip = None;
         self.selected_overlay = None;
@@ -761,7 +766,6 @@ impl Session {
         self.add_named_video(name, window, cx);
     }
 
-    /// An empty video of this name, opened.
     pub fn add_named_video(
         &mut self,
         name: String,
@@ -783,7 +787,6 @@ impl Session {
         video_id
     }
 
-    /// Points the person at a place of the open video.
     pub fn show(
         &mut self,
         items: Vec<Item>,
@@ -2301,7 +2304,6 @@ impl Session {
         }
     }
 
-    /// Stops what is queued or running for this video, and says how many stopped.
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
         let before = self.exports.len();
         // From the end, so that what is removed moves nothing still to be looked at.
