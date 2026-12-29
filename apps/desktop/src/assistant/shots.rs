@@ -181,6 +181,7 @@ impl Assistant {
                 from_media_id: None,
                 from_ms: None,
                 to_ms: None,
+                variant_count: None,
             },
             chosen: cx.global::<Settings>().models.clone(),
         }

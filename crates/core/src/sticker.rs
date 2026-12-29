@@ -1,0 +1,128 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::look::Rgb;
+use crate::project::{Media, MediaId, MediaKind};
+use crate::time::TimeBase;
+
+pub const MAX_STICKER_THICKNESS: u32 = 20;
+const USUAL_STICKER_THICKNESS: u32 = 6;
+pub(crate) const MAX_APPEAR_FRAMES: i64 = 1200;
+/// The file behind a sticker's media: a sticker is drawn from its fields, so it stays empty.
+pub const STICKER_CANVAS_FILE: &str = "sources/stickers.svg";
+pub const STICKER_CANVAS_SVG: &str =
+    r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"/>"#;
+const CANVAS_SIDE: u32 = 1000;
+const WHITE: Rgb = 0xff_ffff;
+const YELLOW: Rgb = 0xff_d60a;
+const GREEN: Rgb = 0x30_d158;
+const RED: Rgb = 0xff_453a;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickerKind {
+    ArrowCurved,
+    ArrowStraight,
+    ArrowWavy,
+    ArrowDown,
+    Ellipse,
+    Underline,
+    Marker,
+    Burst,
+    Square,
+    Corners,
+    Dashed,
+    Circle,
+    Check,
+    Cross,
+    Exclaim,
+    Heart,
+}
+
+impl StickerKind {
+    pub fn color(self) -> Rgb {
+        match self {
+            Self::Marker | Self::ArrowCurved => YELLOW,
+            Self::Check => GREEN,
+            Self::Cross | Self::Heart => RED,
+            _ => WHITE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickerAppearance {
+    #[default]
+    AtOnce,
+    Smooth,
+    Drawn,
+}
+
+/// An arrow, highlight, frame or sign of the editor's own, on an overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sticker {
+    pub kind: StickerKind,
+    pub color: Rgb,
+    /// Of its line, in hundredths of the drawing's side.
+    pub thickness: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_shadow: bool,
+    #[serde(default, skip_serializing_if = "is_at_once")]
+    pub appearance: StickerAppearance,
+    /// How long it takes to appear.
+    pub appear_frames: i64,
+}
+
+fn is_at_once(appearance: &StickerAppearance) -> bool {
+    *appearance == StickerAppearance::AtOnce
+}
+
+impl Sticker {
+    pub fn new(kind: StickerKind, appear_frames: i64) -> Self {
+        Self {
+            kind,
+            color: kind.color(),
+            thickness: USUAL_STICKER_THICKNESS,
+            has_shadow: true,
+            appearance: StickerAppearance::Drawn,
+            appear_frames,
+        }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.color <= 0xff_ffff
+            && (1..=MAX_STICKER_THICKNESS).contains(&self.thickness)
+            && (0..=MAX_APPEAR_FRAMES).contains(&self.appear_frames)
+    }
+}
+
+impl Media {
+    /// Imports take no SVG, so such a picture is the canvas of the stickers.
+    pub fn is_sticker_canvas(&self) -> bool {
+        self.kind == MediaKind::Image
+            && Path::new(&self.file)
+                .extension()
+                .is_some_and(|extension| extension == "svg")
+    }
+
+    pub fn sticker_canvas() -> Self {
+        Self {
+            media_id: MediaId::new(),
+            kind: MediaKind::Image,
+            name: "stickers".to_owned(),
+            file: PathBuf::from(STICKER_CANVAS_FILE),
+            time_base: TimeBase {
+                numerator: 1,
+                denominator: 1_000_000,
+            },
+            duration: 0,
+            width: CANVAS_SIDE,
+            height: CANVAS_SIDE,
+            has_audio: false,
+            is_hdr: false,
+            is_generated: false,
+        }
+    }
+}

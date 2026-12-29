@@ -4,15 +4,14 @@ mod shot_card;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::MediaId;
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Transformation,
-    WeakEntity, Window, div, img, percentage, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::Size;
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -26,13 +25,12 @@ use super::created::{
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Change, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState,
-    Watching,
+    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, switch,
+    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner, switch,
 };
 use crate::session::Session;
 use crate::settings::{AgentKind, Page, Settings, model_picker};
@@ -42,7 +40,6 @@ const INPUT_LINES: usize = 6;
 const STEP_HEIGHT: f32 = 32.0;
 const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
-const SPIN_MILLIS: u64 = 1000;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
 
@@ -645,21 +642,95 @@ impl ChatView {
             .assistant
             .read(cx)
             .change(exchange, self.session.read(cx))?;
-        let (mark, text) = match change {
-            Change::Applied { .. } => ("check", tr("Changes applied", "Изменения применены")),
-            Change::Undone => ("undo", tr("Changes undone", "Изменения отменены")),
+        let more = change.by_person + change.by_agent;
+        let is_only_mine = change.by_agent == 0;
+        let (mark, text): (_, SharedString) = match (change.is_applied, change.is_undone) {
+            (false, false) => (
+                "history",
+                tr(
+                    "These edits are no longer in the history",
+                    "Этих правок уже нет в истории",
+                )
+                .into(),
+            ),
+            (true, true) => (
+                "check",
+                tr(
+                    "Part of the changes is still there",
+                    "Часть изменений ещё в видео",
+                )
+                .into(),
+            ),
+            (true, false) if more == 0 => {
+                ("check", tr("Changes applied", "Изменения применены").into())
+            }
+            (true, false) if is_only_mine => (
+                "check",
+                tr(
+                    "Changes applied, you edited since",
+                    "Изменения применены, после них вы правили",
+                )
+                .into(),
+            ),
+            (true, false) => (
+                "check",
+                tr(
+                    "Changes applied, more came since",
+                    "Изменения применены, после них есть новые",
+                )
+                .into(),
+            ),
+            (false, _) if more == 0 => ("undo", tr("Changes undone", "Изменения отменены").into()),
+            (false, _) if is_only_mine => (
+                "undo",
+                format!(
+                    "{} ({more})",
+                    tr(
+                        "Changes undone, with your edits",
+                        "Отменено вместе с вашими правками"
+                    )
+                )
+                .into(),
+            ),
+            (false, _) => (
+                "undo",
+                match Language::current() {
+                    Language::English => format!("Changes undone, and all since ({more} more)"),
+                    Language::Russian => format!("Отменено всё с этого места (ещё {more})"),
+                }
+                .into(),
+            ),
         };
-        let undo = (change == Change::Applied { can_undo: true }).then(|| {
-            let label = tr("Undo", "Отменить");
-            plain_button(("undo-change", index), label)
+        let undo = change.is_applied.then(|| {
+            let label: SharedString = if more == 0 {
+                tr("Undo", "Отменить").into()
+            } else if is_only_mine {
+                format!(
+                    "{} ({more})",
+                    tr("Undo, my edits too", "Отменить вместе с моими правками")
+                )
+                .into()
+            } else {
+                let (all, unit) = (
+                    tr("Undo all since then", "Отменить всё с этого места"),
+                    tr("more", "ещё"),
+                );
+                match Language::current() {
+                    Language::English => format!("{all} ({more} {unit})"),
+                    Language::Russian => format!("{all} ({unit} {more})"),
+                }
+                .into()
+            };
+            plain_button(("undo-change", index), label.clone())
                 .ml_auto()
                 .h(px(32.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.undo(index, window, cx));
+                    chat.assistant.update(cx, |assistant, cx| {
+                        assistant.undo(index, change, window, cx);
+                    });
                 }))
                 .child(label)
         });
@@ -667,10 +738,11 @@ impl ChatView {
         Some(
             div()
                 .mt(px(8.0))
-                .h(px(32.0))
+                .min_h(px(32.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
                 .text_size(px(13.0))
                 .text_color(theme::muted())
                 .child(icon(mark, px(16.0), theme::muted()))
@@ -696,7 +768,9 @@ impl ChatView {
                     | Problem::TooManySteps
             )
         );
-        if !is_last || !has_failed || is_question {
+        // While spending is paused only the pause card has a way forward.
+        let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
+        if !is_last || !has_failed || is_question || is_paused {
             return None;
         }
 
@@ -773,7 +847,7 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(div().mb(px(8.0)).child(problem_text(problem)))
+                .child(div().mb(px(8.0)).child(shown_problem_text(problem, cx)))
                 .children(
                     answers
                         .into_iter()
@@ -910,6 +984,27 @@ pub(super) fn price_up(micro_dollars: i64) -> String {
     dollars(micro_dollars.saturating_add(MICRO_DOLLARS_PER_CENT - 1))
 }
 
+// While spending is paused "Send again" is hidden, so the sentence that asks for it goes too.
+fn shown_problem_text(problem: &Problem, cx: &App) -> String {
+    let mut text = problem_text(problem);
+    let asks_to_send = matches!(
+        problem,
+        Problem::Model
+            | Problem::Network
+            | Problem::Timeout
+            | Problem::RateLimit
+            | Problem::NoModels
+    );
+    if asks_to_send
+        && crate::creation::jobs(cx).read(cx).unanswered.is_some()
+        && let Some(end) = text.find(". ")
+    {
+        text.truncate(end);
+    }
+
+    text
+}
+
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
@@ -997,8 +1092,8 @@ fn problem_text(problem: &Problem) -> String {
             "Не удалось проверить или сохранить бюджет. Если запрос уже ушёл, посмотрите OpenRouter Activity",
         ),
         Problem::StopNotSaved => tr(
-            "The app could not save the stop for this creation.",
-            "Не удалось сохранить остановку этого создания.",
+            "The app could not save the stop for this creation. Check OpenRouter Activity before you create it again",
+            "Не удалось сохранить остановку этого создания. Посмотрите OpenRouter Activity, прежде чем создавать ещё раз",
         ),
         Problem::UnconfirmedPayment => tr(
             "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",
@@ -1056,25 +1151,7 @@ fn steps(exchange: &Exchange) -> Div {
 
 fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {
     let mark = if is_running {
-        div()
-            .relative()
-            .size(px(16.0))
-            .flex_none()
-            .child(icon("spinner-track", px(16.0), theme::track()))
-            .child(
-                icon("spinner", px(16.0), theme::text())
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .with_animation(
-                        ("spinner", index),
-                        Animation::new(Duration::from_millis(SPIN_MILLIS)).repeat(),
-                        |arc, turn| {
-                            arc.with_transformation(Transformation::rotate(percentage(turn)))
-                        },
-                    ),
-            )
-            .into_any_element()
+        spinner(("spinner", index)).into_any_element()
     } else {
         icon("check", px(16.0), theme::muted()).into_any_element()
     };

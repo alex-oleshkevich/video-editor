@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use editor_core::{MediaId, TimeBase, VideoFrame};
 
 use super::cache::MAX_CACHE_BYTES;
@@ -19,6 +20,8 @@ const MODEL_EVERY: usize = 3;
 // Finer than any source rate an export asks for, so no frame of the range is stepped over.
 const STEPS_PER_SECOND: i64 = 120;
 const JOB_NICENESS: i32 = 10;
+// Stretches the model may be ahead of the filling, each a few megabytes of pictures.
+const FILL_QUEUE: usize = 2;
 const PIXELS: usize = MASK_SIDE * MASK_SIDE;
 
 // Two models in memory at once would double the peak, so jobs take turns.
@@ -59,6 +62,13 @@ struct Key {
     mask: Vec<u8>,
 }
 
+/// The pictures between two keys, filled while the model works on the next key.
+struct Stretch {
+    before: Arc<Key>,
+    after: Arc<Key>,
+    waiting: Vec<Small>,
+}
+
 /// Makes the masks of the ranges that are not in the cache, on a thread of low priority. Runs for
 /// minutes; one job works at a time. `false` when it was cancelled; what was made stays.
 pub fn make_masks(
@@ -97,16 +107,31 @@ fn take_turn(
             let left = (share > 0.0).then(|| started.elapsed().mul_f32((1.0 - share) / share));
             progress(CutOutProgress { share, left });
         };
-        let mut run = Run {
-            cache,
-            media_id: range.media_id,
-            model: &mut *model,
-            last: None,
-            waiting: Vec::new(),
-        };
-        if !run.walk(range, cancel, &mut report)? {
+        let (sender, stretches) = mpsc::sync_channel(FILL_QUEUE);
+        let media_id = range.media_id;
+        let is_walked = thread::scope(|scope| {
+            let filler = scope.spawn(move || fill(cache, media_id, stretches, cancel));
+            let mut run = Run {
+                cache,
+                media_id,
+                model: &mut *model,
+                last: None,
+                waiting: Vec::new(),
+                filler: sender,
+            };
+            let walked = run.walk(range, cancel, &mut report);
+            // Closes the channel, so the filler ends once it has emptied it.
+            drop(run);
+            // Its error says why the walk could not hand a stretch over, so it comes first.
+            filler
+                .join()
+                .map_err(|_| anyhow!("filling the masks failed"))??;
+            walked
+        })?;
+        if !is_walked || cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
+        report(1.0);
     }
 
     Ok(true)
@@ -116,7 +141,8 @@ struct Run<'a> {
     cache: &'a MaskCache,
     media_id: MediaId,
     model: &'a mut dyn Matting,
-    last: Option<Key>,
+    last: Option<Arc<Key>>,
+    filler: SyncSender<Stretch>,
     /// Pictures after the last key, waiting for the next one.
     waiting: Vec<Small>,
 }
@@ -163,12 +189,11 @@ impl Run<'_> {
         if let Some(small) = self.waiting.pop() {
             self.reach(small)?;
         }
-        report(1.0);
 
         Ok(true)
     }
 
-    /// Answers for a key picture, then fills the pictures between it and the one before.
+    /// Answers for a key picture, then hands over the pictures between it and the one before.
     fn reach(&mut self, picture: Small) -> Result<()> {
         let mask = match self.cache.load(self.media_id, picture.ticks) {
             Some(mask) => mask.values,
@@ -186,43 +211,72 @@ impl Run<'_> {
                 mask
             }
         };
-        let key = Key {
+        let key = Arc::new(Key {
             guide: picture.guide,
             mask,
-        };
+        });
 
         let waiting = std::mem::take(&mut self.waiting);
-        if let Some(before) = &self.last {
-            let (cache, media_id) = (self.cache, self.media_id);
-            let steps = (waiting.len() + 1) as f32;
-            let key = &key;
-            thread::scope(|scope| {
-                let filled: Vec<_> = waiting
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, small)| !cache.has(media_id, small.ticks))
-                    .map(|(at, small)| {
-                        scope.spawn(move || {
-                            let mask = between(
-                                &small.guide,
-                                (&before.guide, &before.mask),
-                                (&key.guide, &key.mask),
-                                (at + 1) as f32 / steps,
-                            );
-                            cache.save(media_id, small.ticks, &mask)
-                        })
-                    })
-                    .collect();
-                filled.into_iter().try_for_each(|thread| {
-                    thread
-                        .join()
-                        .map_err(|_| anyhow!("filling a mask failed"))?
-                })
-            })?;
+        if let Some(before) = self.last.replace(key.clone()) {
+            let stretch = Stretch {
+                before,
+                after: key,
+                waiting,
+            };
+            self.filler.send(stretch).ok().context("filling stopped")?;
         }
-        self.last = Some(key);
 
         Ok(())
+    }
+}
+
+fn fill(
+    cache: &MaskCache,
+    media_id: MediaId,
+    stretches: Receiver<Stretch>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    for stretch in stretches {
+        // What is queued after a cancel is dropped, not filled.
+        if !cancel.load(Ordering::Relaxed) {
+            stretch.fill(cache, media_id)?;
+        }
+    }
+
+    Ok(())
+}
+
+impl Stretch {
+    /// Each picture on its own thread.
+    fn fill(&self, cache: &MaskCache, media_id: MediaId) -> Result<()> {
+        let (before, after) = (&self.before, &self.after);
+        let steps = (self.waiting.len() + 1) as f32;
+
+        thread::scope(|scope| {
+            let filled: Vec<_> = self
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, small)| cache.load(media_id, small.ticks).is_none())
+                .map(|(at, small)| {
+                    scope.spawn(move || {
+                        let mask = between(
+                            &small.guide,
+                            (&before.guide, &before.mask),
+                            (&after.guide, &after.mask),
+                            (at + 1) as f32 / steps,
+                        );
+                        cache.save(media_id, small.ticks, &mask)
+                    })
+                })
+                .collect();
+
+            filled.into_iter().try_for_each(|thread| {
+                thread
+                    .join()
+                    .map_err(|_| anyhow!("filling a mask failed"))?
+            })
+        })
     }
 }
 

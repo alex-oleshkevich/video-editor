@@ -71,7 +71,10 @@ impl ChatView {
                 muted(tr("Made. It is in your media", "Готово, в медиа"))
             }
             (Some(State::Running), _) => muted(tr("Creating", "Создаётся")),
-            (Some(_), _) => div(),
+            (Some(_), _) => muted(tr(
+                "Waiting for your answer above",
+                "Ждёт вашего ответа выше",
+            )),
             (None, Price::Loading) => muted(tr("Checking the price", "Узнаю цену")),
             (None, Price::NoKey) => muted(tr(
                 "To create it, add an OpenRouter key in Settings",
