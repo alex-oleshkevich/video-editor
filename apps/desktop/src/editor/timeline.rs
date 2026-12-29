@@ -33,7 +33,8 @@ use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
 use super::{
-    NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, toggle_playback,
+    NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, chat_width,
+    toggle_playback,
 };
 use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
@@ -2035,7 +2036,7 @@ fn dragged_overlay(
 
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.width = window_room(window).width.into();
+        self.width = (window_room(window).width - chat_width(cx)).into();
         let session = self.session.read(cx);
         let video = session.video();
         let (clips, frames) = (video.clips.len(), video.duration());

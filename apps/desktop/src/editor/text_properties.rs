@@ -10,6 +10,7 @@ use gpui::{
     IntoElement, ParentElement, Point, Render, ScrollHandle, Stateful, StatefulInteractiveElement,
     Styled, Subscription, Window, div, prelude::*, px, rgb,
 };
+use gpui_component::Sizable;
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::select::{Select, SelectEvent, SelectState};
@@ -946,6 +947,8 @@ impl Render for TextProperties {
                     .relative()
                     .child(
                         Select::new(&self.font)
+                            .xsmall()
+                            .px(px(12.0))
                             .appearance(false)
                             .accessibility_label(tr("Font", "Шрифт"))
                             .menu_max_h(px(FONT_MENU_HEIGHT)),
@@ -964,6 +967,8 @@ impl Render for TextProperties {
                             .relative()
                             .child(
                                 Select::new(&self.weight)
+                                    .xsmall()
+                                    .px(px(12.0))
                                     .appearance(false)
                                     .accessibility_label(tr("Weight", "Толщина")),
                             )

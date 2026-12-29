@@ -343,6 +343,15 @@ pub fn timeline_height(window: &Window, cx: &App) -> f32 {
     wanted.min(most).max(LOWEST_TIMELINE)
 }
 
+/// What the agent column takes from the width of the window.
+pub fn chat_width(cx: &App) -> Pixels {
+    if cx.global::<Settings>().is_agent_hidden {
+        px(0.0)
+    } else {
+        CHAT_WIDTH
+    }
+}
+
 enum Overlay {
     Export(Entity<ExportDialog>),
     Queue(Entity<ExportQueue>),
@@ -1017,7 +1026,7 @@ impl Render for EditorView {
         let panel = properties.or(panel);
         let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
         let has_agent = !cx.global::<Settings>().is_agent_hidden;
-        let chat_width = if has_agent { CHAT_WIDTH } else { px(0.0) };
+        let chat_width = chat_width(cx);
         let playback_height = if has_timeline {
             px(PLAYBACK_HEIGHT)
         } else {
