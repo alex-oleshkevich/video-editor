@@ -1,12 +1,45 @@
 use std::path::PathBuf;
 
-use editor_core::{CaptionStyle, Media, MediaKind, TitleStyle};
+use editor_core::{CaptionStyle, Media, MediaKind, Refused, TitleStyle};
 use gpui::{
-    App, Context, CursorStyle, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    div, px,
+    App, Context, CursorStyle, Div, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, div, px,
 };
 
+use crate::parts::icon;
 use crate::theme;
+
+pub const TAG_HEIGHT: f32 = 20.0;
+
+/// The small tag beside something held, placed and coloured by the caller.
+pub fn tag() -> Div {
+    div()
+        .absolute()
+        .h(px(TAG_HEIGHT))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .rounded(px(6.0))
+        .whitespace_nowrap()
+        .text_size(px(12.0))
+}
+
+/// Why what is held cannot be let go here.
+pub fn refusal_tag(refused: Refused, reason: String) -> Div {
+    let icon_name = match refused {
+        Refused::Locked(..) => "lock",
+        Refused::NoVideo | Refused::NoPhrase | Refused::NoPhraseInFrame => "warning",
+    };
+
+    tag()
+        .bg(theme::raised())
+        .border_1()
+        .border_color(theme::muted())
+        .text_color(theme::text())
+        .child(icon(icon_name, px(12.0), theme::text()))
+        .child(reason)
+}
 
 /// A source of the project dragged from its tile.
 #[derive(Clone)]

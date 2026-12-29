@@ -62,6 +62,10 @@ pub struct Landing {
 pub enum Refused {
     NoVideo,
     Locked(TrackKind, u32),
+    /// A caption style let go on the timeline beside every phrase.
+    NoPhrase,
+    /// A caption style let go on a frame that shows no phrase.
+    NoPhraseInFrame,
 }
 
 impl Project {

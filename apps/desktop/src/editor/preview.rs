@@ -4,15 +4,15 @@ use std::time::Duration;
 
 use editor_core::{
     CameraKind, CaptionId, CaptionStyle, Dropped, Editor, GreenScreen, MediaKind, Operation,
-    Overlay, Pointed, ProgressBar, Target, Title, TitleStyle, TrackKind, VideoId,
+    Overlay, Pointed, ProgressBar, Refused, Target, Title, TitleStyle, TrackKind, VideoId,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
 use gpui::{
-    App, Bounds, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString,
-    Size, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
-    point, prelude::FluentBuilder, px, size,
+    AnyElement, App, Bounds, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage,
+    SharedString, Size, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    canvas, div, point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::menu::ContextMenuExt;
 
@@ -20,7 +20,10 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
-use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, show_refused};
+use super::dragged::{
+    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, TAG_HEIGHT, refusal_tag,
+    show_refused,
+};
 use super::menus;
 use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
@@ -140,6 +143,8 @@ pub struct PreviewView {
     is_refusing: bool,
     /// The title drawn under the pointer while a style of text is held. It is in no project.
     held_title: Option<Title>,
+    /// Where a caption style is held that cannot be let go, and why.
+    held_refusal: Option<(Point<Pixels>, Refused)>,
     _changed: [Subscription; 2],
 }
 
@@ -166,6 +171,7 @@ impl PreviewView {
             show_loading: false,
             is_refusing: false,
             held_title: None,
+            held_refusal: None,
         }
     }
 
@@ -275,16 +281,45 @@ impl PreviewView {
         self.place.contains(&position)
     }
 
-    fn refuse_captions(
+    /// The phrase in the frame, which is what a caption style held over the video changes.
+    fn visible_phrase(&self, cx: &App) -> Result<CaptionId, Refused> {
+        let video = self.session.read(cx).video();
+        if video.tracks.captions.is_locked {
+            return Err(Refused::Locked(TrackKind::Captions, 0));
+        }
+        let frame = self.playback.read(cx).frame();
+        let phrase = video.caption_at(frame);
+
+        phrase
+            .filter(|_| !video.tracks.captions.is_hidden)
+            .map(|caption| caption.caption_id)
+            .ok_or(Refused::NoPhraseInFrame)
+    }
+
+    fn hold_captions(
         &mut self,
         (position, bounds): (Point<Pixels>, Bounds<Pixels>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_locked = self.session.read(cx).video().tracks.captions.is_locked;
-        let is_refused = is_locked && bounds.contains(&position);
-        show_refused(is_refused, self.is_refusing, window, cx);
-        self.is_refusing = is_refused;
+        let is_over = bounds.contains(&position) && self.place.contains(&position);
+        let target = is_over.then(|| self.visible_phrase(cx));
+        let refusal = target.and_then(Result::err);
+        show_refused(refusal.is_some(), self.is_refusing, window, cx);
+        self.is_refusing = refusal.is_some();
+        self.held_refusal = refusal.map(|refused| (position, refused));
+        self.frame_phrase(target.and_then(Result::ok), cx);
+        cx.notify();
+    }
+
+    /// Shows on the timeline which phrase the style held over the video would change.
+    fn frame_phrase(&mut self, phrase: Option<CaptionId>, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            if session.phrase_held_over_video != phrase {
+                session.phrase_held_over_video = phrase;
+                cx.notify();
+            }
+        });
     }
 
     fn drop_caption_style(
@@ -293,12 +328,30 @@ impl PreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.held_refusal = None;
+        self.frame_phrase(None, cx);
         if !self.is_over_picture(window.mouse_position()) {
             return;
         }
+        let Ok(phrase) = self.visible_phrase(cx) else {
+            return;
+        };
         self.session.update(cx, |session, cx| {
-            session.set_caption_style(style, None, window, cx);
+            session.set_caption_style(style, Some(phrase), window, cx);
         });
+    }
+
+    fn refusal_over_video(&self, cx: &App) -> Option<AnyElement> {
+        let (position, refused) = self.held_refusal?;
+        let at = position - self.origin;
+        let reason = self.session.read(cx).refused_drop(refused);
+
+        Some(
+            refusal_tag(refused, reason)
+                .left(at.x)
+                .top(at.y - px(TAG_HEIGHT + 2.0))
+                .into_any_element(),
+        )
     }
 
     fn update_loading(&mut self, waiting: bool, cx: &mut Context<Self>) {
@@ -657,6 +710,10 @@ impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() {
             self.is_refusing = false;
+            self.held_refusal = None;
+            if self.session.read(cx).phrase_held_over_video.is_some() {
+                cx.defer_in(window, |preview, _, cx| preview.frame_phrase(None, cx));
+            }
             // The drag ended elsewhere, or Esc let it go.
             if self.held_title.is_some() {
                 cx.defer_in(window, Self::put_back);
@@ -858,7 +915,7 @@ impl Render for PreviewView {
             .on_drag_move(cx.listener(
                 |preview, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
                     let over = (event.event.position, event.bounds);
-                    preview.refuse_captions(over, window, cx);
+                    preview.hold_captions(over, window, cx);
                 },
             ))
             .on_drop(
@@ -987,6 +1044,7 @@ impl Render for PreviewView {
             .children(zoom_label)
             .children(compare_parts)
             .children(crop_frame)
+            .children(self.refusal_over_video(cx))
             .children(hidden_input)
             .children(hint.map(|hint| {
                 div()

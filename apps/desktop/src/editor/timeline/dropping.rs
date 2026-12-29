@@ -12,13 +12,14 @@ use gpui::{
 };
 
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
+use super::super::dragged::TAG_HEIGHT;
 use super::super::dragged::{
-    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, show_refused,
+    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, refusal_tag, show_refused, tag,
 };
 use super::rows::{Row, Rows};
 use super::{BAR_STEP, GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
-use crate::parts::{clock_text, icon};
+use crate::parts::clock_text;
 use crate::session::{Session, TITLE_CENTER, loudest, source_frames};
 use crate::theme;
 
@@ -27,7 +28,6 @@ const EDGE_ZONE: f32 = 40.0;
 const EDGE_PIXELS_PER_SECOND: f32 = 600.0;
 /// A slow frame does not make the scroll jump.
 const EDGE_LONGEST_STEP: f32 = 0.05;
-const LABEL_HEIGHT: f32 = 20.0;
 /// The label stays this far from the right side, so its words are not cut.
 const LABEL_ROOM: f32 = 120.0;
 const REASON_ROOM: f32 = 440.0;
@@ -87,6 +87,8 @@ pub(super) struct Dropping {
     pointed: Pointed,
     /// `None` for what is not known until it is read.
     landing: Option<Result<Landing, Refused>>,
+    /// The one phrase a held caption style would change. `None` is all of them.
+    phrase: Option<CaptionId>,
     /// The landing that needed a new track. Its row stays while the drag is over the timeline, so
     /// that the tracks do not move away from under the pointer.
     room: Option<Landing>,
@@ -153,17 +155,19 @@ impl TimelineView {
             track: row.map(|row| (row.kind, row.track)),
             is_over_the_video: self.content_y(y) < rows.main_top(),
         };
+        let restyled = restyled_at(video, pointed, x < HEADS_WIDTH);
         let land = |pointed| match &held {
             Held::Source { dropped, .. } => {
                 Some(session.project().landing(video, *dropped, pointed))
             }
             Held::Files => None,
             Held::Subtitles if video.duration() == 0 => Some(Err(Refused::NoVideo)),
-            Held::Subtitles | Held::CaptionStyle => video
+            Held::Subtitles => video
                 .tracks
                 .captions
                 .is_locked
                 .then_some(Err(Refused::Locked(TrackKind::Captions, 0))),
+            Held::CaptionStyle => restyled.err().map(Err),
         };
 
         let mut landing = land(pointed);
@@ -198,6 +202,7 @@ impl TimelineView {
             position,
             pointed,
             landing,
+            phrase: restyled.ok().flatten(),
             room,
         }
     }
@@ -234,27 +239,18 @@ impl TimelineView {
         window.request_animation_frame();
     }
 
-    /// The phrase of the captions row under what is held.
-    fn pointed_phrase(video: &Video, pointed: Pointed) -> Option<CaptionId> {
-        pointed
-            .track
-            .filter(|(kind, _)| *kind == TrackKind::Captions)
-            .and_then(|_| video.caption_at(pointed.frame))
-            .map(|caption| caption.caption_id)
-    }
-
     pub(super) fn drop_caption_style(
         &mut self,
         style: &DraggedCaptionStyle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(place) = self.take_drop() else {
+        let phrase = self.dropping.as_ref().and_then(|dropping| dropping.phrase);
+        if self.take_drop().is_none() {
             return;
-        };
+        }
         let style = style.0;
         self.session.update(cx, |session, cx| {
-            let phrase = Self::pointed_phrase(session.video(), place);
             session.set_caption_style(style, phrase, window, cx);
         });
     }
@@ -370,10 +366,15 @@ impl TimelineView {
             drawn.push(new_track.into_any_element());
         }
 
+        if self.dropping.is_none() && session.phrase_held_over_video.is_some() {
+            drawn.extend(self.restyled(session, scale, rows));
+            return drawn;
+        }
+
         let (name, media_id) = match self.dropping.as_ref().map(|dropping| &dropping.held) {
             Some(Held::Source { name, media_id, .. }) => (name.clone(), *media_id),
             Some(Held::CaptionStyle) => {
-                drawn.extend(self.restyled(session.video(), scale, rows));
+                drawn.extend(self.restyled(session, scale, rows));
                 return drawn;
             }
             Some(Held::Files | Held::Subtitles) => return drawn,
@@ -431,17 +432,19 @@ impl TimelineView {
     }
 
     /// A frame around each phrase that a held caption style would change.
-    fn restyled(&self, video: &Video, scale: &Scale, rows: &Rows) -> Vec<AnyElement> {
-        let (Some(dropping), Some(row)) = (&self.dropping, rows.get(TrackKind::Captions, 0)) else {
+    fn restyled(&self, session: &Session, scale: &Scale, rows: &Rows) -> Vec<AnyElement> {
+        let phrase = match &self.dropping {
+            Some(dropping) if dropping.is_refused() => return Vec::new(),
+            Some(dropping) => dropping.phrase,
+            None => session.phrase_held_over_video,
+        };
+        let Some(row) = rows.get(TrackKind::Captions, 0) else {
             return Vec::new();
         };
-        if dropping.is_refused() {
-            return Vec::new();
-        }
-        let phrase = Self::pointed_phrase(video, dropping.pointed);
         let top = row.top - self.rows_scroll.offset.get();
 
-        video
+        session
+            .video()
             .captions
             .iter()
             .filter(|caption| phrase.is_none_or(|phrase| caption.caption_id == phrase))
@@ -495,17 +498,7 @@ impl TimelineView {
         let dropping = self.dropping.as_ref()?;
         let video = session.video();
         let (x, y) = self.place(dropping.position);
-        let above = |row_top: f32| (row_top - LABEL_HEIGHT - 2.0).max(ROWS_TOP - LABEL_HEIGHT);
-        let label = div()
-            .absolute()
-            .h(px(LABEL_HEIGHT))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .rounded(px(6.0))
-            .whitespace_nowrap()
-            .text_size(px(12.0));
+        let above = |row_top: f32| (row_top - TAG_HEIGHT - 2.0).max(ROWS_TOP - TAG_HEIGHT);
 
         let label = match dropping.landing {
             Some(Ok(landing)) => {
@@ -516,34 +509,26 @@ impl TimelineView {
                     rate.frames_to_micros(landing.duration),
                 );
                 let left = scale.x(landing.start).min(self.width - LABEL_ROOM);
-                label
+                tag()
                     .left(px(left.max(START)))
                     .top(px(above(self.screen_y(row))))
                     .bg(theme::accent())
                     .text_color(theme::white())
                     .child(text)
             }
-            Some(Err(refused)) => label
+            Some(Err(refused)) => refusal_tag(refused, session.refused_drop(refused))
                 .left(px(x.min(self.width - REASON_ROOM).max(START)))
-                .top(px(above(y)))
-                .bg(theme::raised())
-                .border_1()
-                .border_color(theme::muted())
-                .text_color(theme::text())
-                .child(icon(refusal_icon(refused), px(12.0), theme::text()))
-                .child(session.refused_drop(refused)),
+                .top(px(above(y))),
             None => {
                 let text = match dropping.held {
-                    Held::CaptionStyle
-                        if Self::pointed_phrase(video, dropping.pointed).is_some() =>
-                    {
+                    Held::CaptionStyle if dropping.phrase.is_some() => {
                         tr("This phrase", "Эта фраза")
                     }
                     Held::CaptionStyle => tr("All captions", "Все субтитры"),
                     Held::Subtitles => tr("Captions from the file", "Субтитры из файла"),
                     Held::Source { .. } | Held::Files => return None,
                 };
-                label
+                tag()
                     .left(px(x.min(self.width - LABEL_ROOM).max(START)))
                     .top(px(above(y)))
                     .bg(theme::accent())
@@ -556,11 +541,26 @@ impl TimelineView {
     }
 }
 
-fn refusal_icon(refused: Refused) -> &'static str {
-    match refused {
-        Refused::NoVideo => "warning",
-        Refused::Locked(..) => "lock",
+/// What a caption style held here changes: one phrase, or all of them (`None`).
+fn restyled_at(
+    video: &Video,
+    pointed: Pointed,
+    is_on_head: bool,
+) -> Result<Option<CaptionId>, Refused> {
+    if video.tracks.captions.is_locked {
+        return Err(Refused::Locked(TrackKind::Captions, 0));
     }
+    if pointed.track != Some((TrackKind::Captions, 0)) {
+        return Err(Refused::NoPhrase);
+    }
+    if is_on_head {
+        return Ok(None);
+    }
+
+    let phrase = video.caption_at(pointed.frame);
+    phrase
+        .map(|caption| Some(caption.caption_id))
+        .ok_or(Refused::NoPhrase)
 }
 
 /// "0:09.5 · 6 s".

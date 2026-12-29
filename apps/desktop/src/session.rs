@@ -234,6 +234,8 @@ pub struct Session {
     pub is_typing_requested: bool,
     /// Where a text style held over the video would go, for the timeline to show it too.
     pub title_held_over_video: Option<Landing>,
+    /// The phrase a caption style held over the video would change, for the timeline to frame it.
+    pub phrase_held_over_video: Option<CaptionId>,
     /// Set when files have just been added to the media: the panel shows them.
     pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
@@ -316,6 +318,7 @@ impl Session {
                 tab: RightTab::Agent,
                 is_typing_requested: false,
                 title_held_over_video: None,
+                phrase_held_over_video: None,
                 is_media_revealed: false,
                 is_typed: false,
                 is_look_only: false,
@@ -596,6 +599,17 @@ impl Session {
         match refused {
             Refused::NoVideo => tr("Add a video first", "Сначала добавьте видео").to_owned(),
             Refused::Locked(kind, index) => self.locked_message(kind, index),
+            Refused::NoPhrase | Refused::NoPhraseInFrame if self.video().captions.is_empty() => {
+                tr("There are no captions yet", "Субтитров пока нет").to_owned()
+            }
+            Refused::NoPhrase => tr(
+                "Drop it on a phrase or on the track name",
+                "Бросьте на фразу или на название дорожки",
+            )
+            .to_owned(),
+            Refused::NoPhraseInFrame => {
+                tr("No phrase in the frame now", "В кадре сейчас нет фразы").to_owned()
+            }
         }
     }
 
