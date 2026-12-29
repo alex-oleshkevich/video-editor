@@ -129,7 +129,6 @@ Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skil
 ## Pull requests and releases
 
 - A branch is `t3/<topic>`; its pull request goes to `master`, titled `VID-12 What changes`.
-  Merge it only on the user's word.
 - CI runs Linux on every push. A Mac runs only for `master`, for the merge train `t3/train` and by
   hand (`gh workflow run ci.yml --ref <branch>`).
 - A tag `v<version in Cargo.toml>`, with an optional `-suffix`, runs `release.yml`: it builds
