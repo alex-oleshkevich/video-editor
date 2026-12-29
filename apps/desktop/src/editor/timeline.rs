@@ -537,6 +537,11 @@ impl TimelineView {
         let Some(item) = self.item_at((x, y), self.session.read(cx)) else {
             return;
         };
+        // An edge cannot snap to a playhead that runs.
+        let playback = self.session.read(cx).playback.clone();
+        if playback.read(cx).is_playing() {
+            playback.update(cx, |playback, cx| playback.toggle(window, cx));
+        }
         match item {
             Item::Clip(clip_id) => self.press_clip(clip_id, x, cx),
             Item::Overlay(_) => {
