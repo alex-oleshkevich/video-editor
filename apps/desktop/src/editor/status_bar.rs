@@ -1,0 +1,155 @@
+use gpui::{
+    Action, AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, accesskit::Toggled, div, prelude::*,
+    px,
+};
+use gpui_component::tooltip::Tooltip;
+
+use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
+use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline};
+use crate::assistant::{Assistant, Problem};
+use crate::language::tr;
+use crate::parts::{icon, plain_button, spinner};
+use crate::session::Session;
+use crate::settings::Settings;
+use crate::theme;
+
+const BUTTON_HEIGHT: f32 = 22.0;
+
+/// The buttons that turn each area of the window on and off.
+pub struct StatusBar {
+    session: Entity<Session>,
+    assistant: Entity<Assistant>,
+    _changed: [Subscription; 3],
+}
+
+#[derive(Clone, Copy)]
+enum Activity {
+    Working,
+    Waiting,
+}
+
+fn activity(assistant: &Assistant) -> Option<Activity> {
+    let is_waiting = assistant.exchanges.last().is_some_and(|exchange| {
+        let asks_money = matches!(
+            exchange.problem,
+            Some(Problem::Ask { .. } | Problem::OverLimit { .. } | Problem::CostIncreased { .. })
+        );
+        asks_money || !exchange.permissions.is_empty()
+    });
+
+    if is_waiting {
+        Some(Activity::Waiting)
+    } else {
+        assistant.is_busy().then_some(Activity::Working)
+    }
+}
+
+impl StatusBar {
+    pub fn new(
+        session: Entity<Session>,
+        assistant: Entity<Assistant>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            _changed: [
+                cx.observe(&session, |_, _, cx| cx.notify()),
+                cx.observe(&assistant, |_, _, cx| cx.notify()),
+                cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            ],
+            session,
+            assistant,
+        }
+    }
+}
+
+fn toggle(
+    mark: AnyElement,
+    name: &'static str,
+    is_on: bool,
+    keys: &'static [&'static str],
+    action: impl Action,
+) -> impl IntoElement {
+    let color = if is_on { theme::text() } else { theme::muted() };
+
+    plain_button(name, name)
+        .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+        .h(px(BUTTON_HEIGHT))
+        .px(px(8.0))
+        .gap(px(6.0))
+        .rounded(px(5.0))
+        .text_color(color)
+        .when(is_on, |button| button.bg(theme::raised()))
+        .hover(|style| style.bg(theme::raised()))
+        .tooltip(move |window, cx| {
+            let keys = shown_keys(keys, cx);
+            Tooltip::new(format!("{name}  {keys}")).build(window, cx)
+        })
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        .child(mark)
+        .child(name)
+}
+
+impl Render for StatusBar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let left = self.session.read(cx).left();
+        let settings = cx.global::<Settings>();
+        let has_timeline = !settings.is_timeline_hidden;
+        let has_agent = !settings.is_agent_hidden;
+        let mark = |name: &str, is_on: bool| {
+            let color = if is_on { theme::text() } else { theme::muted() };
+            icon(name, px(14.0), color).into_any_element()
+        };
+        let (agent_mark, agent_name) = match activity(self.assistant.read(cx)) {
+            Some(Activity::Working) => (
+                spinner("agent-works").into_any_element(),
+                tr("Agent", "Агент"),
+            ),
+            Some(Activity::Waiting) => (
+                mark("warning", true),
+                tr("Agent is waiting for you", "Агент ждёт вас"),
+            ),
+            None => (mark("chat", has_agent), tr("Agent", "Агент")),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .px(px(8.0))
+            .border_t_1()
+            .border_color(theme::line())
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .child(toggle(
+                mark("panel-left", left.has_materials()),
+                tr("Materials", "Материалы"),
+                left.has_materials(),
+                MATERIALS_KEYS,
+                ToggleMaterials,
+            ))
+            .child(toggle(
+                mark("sliders", left.has_properties()),
+                tr("Properties", "Свойства"),
+                left.has_properties(),
+                PROPERTIES_KEYS,
+                ToggleProperties,
+            ))
+            .child(toggle(
+                mark("panel-bottom", has_timeline),
+                tr("Timeline", "Таймлайн"),
+                has_timeline,
+                TIMELINE_KEYS,
+                ToggleTimeline,
+            ))
+            .child(div().flex_1())
+            .child(toggle(
+                agent_mark,
+                agent_name,
+                has_agent,
+                AGENT_KEYS,
+                ToggleAgent,
+            ))
+    }
+}

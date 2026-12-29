@@ -17,22 +17,24 @@ use crate::theme;
 
 const TARGET_ICON: f32 = 16.0;
 
+pub fn close_button() -> Stateful<Div> {
+    let label = tr("Close the panel", "Закрыть панель");
+
+    icon_button("close-panel", "close", label, theme::muted())
+}
+
 /// The title and the close button of a left panel.
 pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
     let session = session.clone();
-    let close = icon_button(
-        "close-panel",
-        "close",
-        tr("Close the panel", "Закрыть панель"),
-        theme::muted(),
-    )
-    .on_click(move |_, _, cx| {
-        session.update(cx, |session, cx| {
-            session.panel = None;
-            cx.notify();
-        });
+    let close = close_button().on_click(move |_, _, cx| {
+        session.update(cx, |session, cx| session.show_panel(None, cx));
     });
 
+    titled(title, close)
+}
+
+/// The top line of an area of the window.
+pub fn titled(title: &'static str, close: impl IntoElement) -> Div {
     div()
         .mt(px(4.0))
         .pl(px(16.0))

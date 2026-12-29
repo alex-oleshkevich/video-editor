@@ -2388,7 +2388,7 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
         (None, Some(CaptionSelection::Track)) => Selected::CaptionTrack,
         _ => Selected::Items(session.picked()),
     };
-    let left_panel = session.panel.map(|panel| match panel {
+    let panel = session.panel().map(|panel| match panel {
         Panel::Media => "media",
         Panel::Text => "text",
         Panel::Captions => "captions",
@@ -2397,6 +2397,7 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
         Panel::Transitions => "transitions",
         Panel::Color => "color",
     });
+    let left_panel = panel.or(session.left().has_properties().then_some("properties"));
     let open = if is_cropping(session, cx) {
         Some("cropping the selected clip")
     } else if session.source_picture.is_some() {

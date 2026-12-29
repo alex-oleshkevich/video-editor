@@ -39,6 +39,7 @@ use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
 use crate::playback::Playback;
 use crate::session::{Filmstrip, Panel, Session, loudest};
+use crate::settings::Settings;
 use crate::theme;
 use beats::BeatMarks;
 pub(super) use beats::CutBy;
@@ -52,6 +53,7 @@ use rows::{FILM_HEIGHT, Rows, RowsScroll};
 pub use rows::{Row, Toward};
 
 const GUTTER: f32 = 24.0;
+const MICROS_PER_SECOND: i64 = 1_000_000;
 const TOOLS_LEFT: f32 = 14.0;
 /// A tool button without its label (paddings, icon, the gap to the next one) and the room one
 /// letter of a label takes. The letter is the Russian one, the wider of the two.
@@ -280,7 +282,7 @@ impl TimelineView {
 
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
-            play_controls: cx.new(|cx| PlayControls::new(playback, cx)),
+            play_controls: cx.new(|cx| PlayControls::new(session.clone(), playback, cx)),
             _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, echo, cx| {
                 if echo.read(cx).is_look_only {
                     return;
@@ -1352,7 +1354,7 @@ impl TimelineView {
     }
 
     fn hatched(&self, session: &Session, scale: &Scale) -> Vec<(f32, f32)> {
-        let is_shown = session.panel == Some(Panel::Captions);
+        let is_shown = session.panel() == Some(Panel::Captions);
         let ranges = session.hatched.as_deref().filter(|_| is_shown);
 
         ranges
@@ -1620,8 +1622,7 @@ impl TimelineView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |timeline, _, window, cx| {
                 let playback = timeline.session.update(cx, |session, cx| {
-                    session.panel = Some(Panel::Transitions);
-                    cx.notify();
+                    session.show_panel(Some(Panel::Transitions), cx);
                     session.playback.clone()
                 });
                 playback.update(cx, |playback, cx| playback.seek(cut, window, cx));
@@ -2550,16 +2551,44 @@ fn paint_playhead(bounds: Bounds<Pixels>, x: f32, head_top: f32, window: &mut Wi
 }
 
 struct PlayControls {
+    session: Entity<Session>,
     playback: Entity<Playback>,
-    _playback_changed: Subscription,
+    _changed: [Subscription; 2],
 }
 
 impl PlayControls {
-    fn new(playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
+    fn new(session: Entity<Session>, playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
         Self {
-            _playback_changed: cx.observe(&playback, |_, _, cx| cx.notify()),
+            _changed: [
+                cx.observe(&playback, |_, _, cx| cx.notify()),
+                // The seek line comes and goes with the timeline.
+                cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            ],
+            session,
             playback,
         }
+    }
+
+    fn seek_line(&self, cx: &App) -> Slider {
+        let video = self.session.read(cx).video();
+        let last = (video.duration() - 1).max(1) as f32;
+        let cuts = video.placed_clips().skip(1);
+        let cuts = cuts.map(|placed| placed.start as f32 / last).collect();
+        let second = video.frame_rate.micros_to_frames(MICROS_PER_SECOND) as f32;
+        let value = self.playback.read(cx).frame() as f32 / last;
+        let playback = self.playback.clone();
+
+        Slider::new(
+            "seek",
+            tr("Playback position", "Позиция воспроизведения"),
+            value,
+            move |value, _, window, cx| {
+                playback.update(cx, |playback, cx| {
+                    playback.seek((value * last).round() as i64, window, cx);
+                });
+            },
+        )
+        .seek_line(cuts, second / last)
     }
 }
 
@@ -2572,8 +2601,7 @@ impl Render for PlayControls {
             let time = clock_text(dubbing.since.elapsed().as_secs() as i64);
 
             button("stop-dubbing", label)
-                .absolute()
-                .left(px(8.0))
+                .ml(px(8.0))
                 .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(6.0))
@@ -2607,16 +2635,24 @@ impl Render for PlayControls {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
 
-        div()
-            .size_full()
+        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let time = div()
+            .absolute()
+            .left(px(16.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(now)
+            .child(div().text_color(theme::muted()).child(format!("/ {total}")))
+            .children(recording);
+        let controls = div()
+            .flex_1()
             .relative()
             .flex()
             .justify_center()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(12.0))
-            .child(div().w(px(56.0)).text_right().child(now))
-            .children(recording)
+            .child(time)
             .child(action(
                 "previous-cut",
                 "previous-cut",
@@ -2629,7 +2665,7 @@ impl Render for PlayControls {
                     .rounded_full()
                     .justify_center()
                     .bg(theme::track())
-                    .child(icon(icon_name, px(24.0), theme::text()))
+                    .child(icon(icon_name, px(18.0), theme::text()))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(TogglePlayback), cx)),
             )
             .child(action(
@@ -2638,12 +2674,21 @@ impl Render for PlayControls {
                 tr("Next cut", "К следующему стыку"),
                 Box::new(NextCut),
             ))
-            .child(div().w(px(56.0)).text_color(theme::muted()).child(total))
             .child(div().absolute().right(px(16.0)).child(action(
                 "full-screen",
                 "full-screen",
                 tr("Full screen", "Во весь экран"),
                 Box::new(ToggleFullScreen),
-            )))
+            )));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(11.0))
+            .when(!has_timeline, |lines| {
+                lines.child(div().flex_none().px(px(16.0)).child(self.seek_line(cx)))
+            })
+            .child(controls)
     }
 }

@@ -31,8 +31,8 @@ use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
 pub const COLOR_PICK_CONTEXT: &str = "ColorPick";
-const TOP_MARGIN: Pixels = px(28.0);
-const BOTTOM_MARGIN: Pixels = px(26.0);
+const TOP_MARGIN: Pixels = px(6.0);
+const BOTTOM_MARGIN: Pixels = px(2.0);
 const SIDE_MARGIN: Pixels = px(24.0);
 pub(super) const CORNER_RADIUS: Pixels = px(10.0);
 const HINT_WIDTH: f32 = 240.0;

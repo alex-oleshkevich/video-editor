@@ -6,7 +6,7 @@ use editor_core::{
 };
 use editor_engine::clip_corners;
 use gpui::{
-    App, Bounds, Context, DispatchPhase, Div, Entity, EntityId, FocusHandle, FontWeight, Global,
+    App, Bounds, Context, DispatchPhase, Div, Entity, EntityId, FocusHandle, Global,
     HitboxBehavior, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px, size,
@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::language::tr;
 use crate::parts::{SlidePhase, Slider, icon, plain_button, primary_button};
-use crate::session::{RightTab, Session};
+use crate::session::Session;
 use crate::theme;
 
 const THOUSAND: f32 = 1000.0;
@@ -205,7 +205,7 @@ pub fn start(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
             playback.seek(start, window, cx);
         }
     });
-    session.update(cx, |session, _| session.tab = RightTab::Properties);
+    session.update(cx, Session::open_properties);
     let cropping = Cropping {
         clip_id,
         draft,
@@ -694,12 +694,6 @@ impl Render for CropPanel {
             .flex_col()
             .px(px(16.0))
             .gap(px(12.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("Crop the picture", "Обрезать кадр")),
-            )
             .children(RATIOS.map(|row| {
                 div()
                     .flex()

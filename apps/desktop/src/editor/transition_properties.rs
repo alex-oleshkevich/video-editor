@@ -174,20 +174,16 @@ impl Render for TransitionProperties {
 
         let content = div()
             .id("transition-properties")
-            .size_full()
-            .overflow_y_scroll()
+            .flex_none()
             .px(px(16.0))
-            .pt(px(4.0))
-            .pb(px(24.0))
-            .text_size(px(12.0));
+            .pb(px(16.0))
+            .border_t_1()
+            .border_color(theme::line());
         let Some((clip_id, transition)) = self.cut else {
             return content;
         };
         let Some(transition) = transition else {
-            return content.text_color(theme::muted()).child(tr(
-                "Pick a transition on the left to put it on this cut.",
-                "Выберите переход слева, чтобы поставить его на этот стык.",
-            ));
+            return content;
         };
 
         let name = TRANSITIONS
@@ -236,7 +232,7 @@ impl Render for TransitionProperties {
         content
             .child(
                 div()
-                    .py(px(12.0))
+                    .py(px(8.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(name),
             )

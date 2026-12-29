@@ -138,7 +138,7 @@ impl ColorPanel {
                     cx.notify();
                 }),
                 cx.observe(&playback, |panel, playback, cx| {
-                    if panel.session.read(cx).panel == Some(Panel::Color)
+                    if panel.session.read(cx).panel() == Some(Panel::Color)
                         && !playback.read(cx).is_playing()
                         && panel.subject_now(cx) != panel.subject
                     {
@@ -165,7 +165,7 @@ impl ColorPanel {
     /// The frame on the screen, or the first one of a selected clip that is not on it.
     fn subject_now(&self, cx: &App) -> Option<ClipPicture> {
         let session = self.session.read(cx);
-        if session.panel != Some(Panel::Color) {
+        if session.panel() != Some(Panel::Color) {
             return None;
         }
 
@@ -249,7 +249,7 @@ impl ColorPanel {
 
     fn take_picked_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        if session.panel != Some(Panel::Color) {
+        if session.panel() != Some(Panel::Color) {
             self.matching = None;
         }
         let Some((clip_ids, _)) = &self.matching else {

@@ -25,14 +25,15 @@ mod panel;
 mod platform_view;
 mod preview;
 mod project_files;
+mod properties_panel;
 mod property_parts;
 mod rail;
-mod right_panel;
 mod scene_dialog;
 mod shortcuts;
 mod sound_panel;
 pub mod speech_job;
 mod speech_tab;
+mod status_bar;
 mod style_sample;
 mod text_panel;
 mod text_properties;
@@ -62,8 +63,8 @@ use gpui::{
 use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
-use crate::parts::{icon, icon_button, quiet_button};
-use crate::session::{AddTo, ExportSummary, Panel, Session};
+use crate::parts::{BUTTON_SIZE, icon, icon_button, quiet_button};
+use crate::session::{AddTo, ExportSummary, LeftArea, Panel, Session};
 use crate::settings::{Page, Settings};
 use crate::theme;
 use gpui_component::window_paddings;
@@ -84,23 +85,26 @@ use palette::{Chosen, Palette};
 use platform_view::FormatBar;
 use preview::PreviewView;
 use project_files::ProjectFiles;
+use properties_panel::PropertiesPanel;
 use rail::RailView;
-use right_panel::RightPanel;
 use sound_panel::SoundPanel;
 use speech_tab::SpeechTab;
+use status_bar::StatusBar;
 use text_panel::TextPanel;
 use timeline::{TimelineView, Toward};
 use title_bar::TitleBarView;
 use transitions_panel::TransitionsPanel;
 
-pub const TITLE_HEIGHT: Pixels = px(52.0);
-pub const TIMELINE_HEIGHT: f32 = 252.0;
+pub const TITLE_HEIGHT: Pixels = px(40.0);
+const STATUS_HEIGHT: Pixels = px(28.0);
+pub const TIMELINE_HEIGHT: f32 = 192.0;
 /// The tools, the ruler and two rows.
 const CLOSE_STAYS: Duration = Duration::from_secs(2);
 const LOWEST_TIMELINE: f32 = 168.0;
-const PLAY_BUTTON_EDGE: f32 = 40.0;
-const PLAYBACK_BOTTOM: f32 = 10.0;
-const PLAYBACK_HEIGHT: f32 = PLAY_BUTTON_EDGE + PLAYBACK_BOTTOM;
+const PLAY_BUTTON_EDGE: f32 = 32.0;
+const PLAYBACK_HEIGHT: f32 = 40.0;
+/// The seek line over the playback, there while the timeline is hidden.
+const SEEK_HEIGHT: f32 = 22.0;
 /// The picture never gets smaller than 200, plus the room around it.
 const LOWEST_CENTER: f32 = 254.0 + PLAYBACK_HEIGHT;
 const PALETTE_TOP: f32 = 64.0;
@@ -108,7 +112,7 @@ const RECENT_COMMANDS: usize = 5;
 const RESIZE_REACH: Pixels = px(6.0);
 pub const RAIL_WIDTH: Pixels = px(72.0);
 pub const PANEL_RIGHT: Pixels = px(372.0);
-pub const CHAT_WIDTH: Pixels = px(340.0);
+pub const CHAT_WIDTH: Pixels = px(372.0);
 const COPY_NAME_WIDTH: f32 = 280.0;
 /// What Shift with an arrow moves the playhead by.
 const LEAP_FRAMES: i64 = 10;
@@ -148,6 +152,10 @@ actions!(
         Pause,
         Play,
         ToggleSnapping,
+        ToggleMaterials,
+        ToggleProperties,
+        ToggleTimeline,
+        ToggleAgent,
         FitTimeline,
         LeapBack,
         LeapForward,
@@ -266,7 +274,9 @@ pub struct EditorView {
     preview: Entity<PreviewView>,
     format_bar: Entity<FormatBar>,
     timeline: Entity<TimelineView>,
-    right_panel: Entity<RightPanel>,
+    chat: Entity<ChatView>,
+    properties_panel: Entity<PropertiesPanel>,
+    status_bar: Entity<StatusBar>,
     media_panel: Entity<MediaPanel>,
     text_panel: Entity<TextPanel>,
     captions_panel: Entity<CaptionsPanel>,
@@ -319,13 +329,16 @@ pub fn toggle_playback(session: &Entity<Session>, window: &mut Window, cx: &mut 
 /// Marks the drag of the timeline's top edge.
 struct ResizeTimeline;
 
-/// The height of the timeline as the person left it, kept where the window has room for it.
+/// The height of the timeline as the person left it, kept where the window has room for it, and
+/// none while it is hidden.
 pub fn timeline_height(window: &Window, cx: &App) -> f32 {
-    let wanted = cx
-        .global::<Settings>()
-        .timeline_height
-        .unwrap_or(TIMELINE_HEIGHT);
-    let most = f32::from(window_room(window).height - TITLE_HEIGHT) - LOWEST_CENTER;
+    let settings = cx.global::<Settings>();
+    if settings.is_timeline_hidden {
+        return 0.0;
+    }
+    let wanted = settings.timeline_height.unwrap_or(TIMELINE_HEIGHT);
+    let room = window_room(window).height - TITLE_HEIGHT - STATUS_HEIGHT;
+    let most = f32::from(room) - LOWEST_CENTER;
 
     wanted.min(most).max(LOWEST_TIMELINE)
 }
@@ -368,6 +381,8 @@ impl EditorView {
         crate::creation::jobs(cx).update(cx, |jobs, _| jobs.opened(&session, window));
 
         let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
+        let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
+        let assistant = chat.read(cx).assistant().clone();
 
         Self {
             workspace: workspace.clone(),
@@ -378,11 +393,9 @@ impl EditorView {
             preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
             format_bar: cx.new(|cx| FormatBar::new(session.clone(), window, cx)),
             timeline: cx.new(|cx| TimelineView::new(session.clone(), cx)),
-            right_panel: {
-                let chat =
-                    cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
-                cx.new(|cx| RightPanel::new(session.clone(), chat, speech_tab.clone(), window, cx))
-            },
+            chat,
+            properties_panel: cx.new(|cx| PropertiesPanel::new(session.clone(), window, cx)),
+            status_bar: cx.new(|cx| StatusBar::new(session.clone(), assistant, cx)),
             media_panel: cx.new(|cx| MediaPanel::new(session.clone(), editor.clone(), window, cx)),
             text_panel: cx.new(|cx| TextPanel::new(session.clone(), window, cx)),
             captions_panel: cx
@@ -672,8 +685,9 @@ impl EditorView {
         }
 
         self.session.update(cx, |session, cx| {
-            if session.panel.take().is_some() {
-                cx.notify();
+            let left = session.left();
+            if left.panel().is_some() || (left.has_properties() && !session.has_selection()) {
+                session.show_panel(None, cx);
             } else {
                 session.select(None, cx);
             }
@@ -779,7 +793,7 @@ impl EditorView {
             Overlay::Queue(queue) => Some(
                 div()
                     .absolute()
-                    .top(px(52.0))
+                    .top(TITLE_HEIGHT)
                     .right(px(24.0))
                     .on_mouse_down_out(
                         cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
@@ -790,6 +804,23 @@ impl EditorView {
         }
     }
 
+    fn toggle_left(&mut self, toggle: fn(LeftArea) -> LeftArea, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            session.arrange_left(toggle(session.left()), cx);
+        });
+    }
+
+    fn change_areas(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        Settings::change(change, cx);
+        // Drawn from its cache, and its room depends on the timeline.
+        self.rail.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn show_timeline(&mut self, cx: &mut Context<Self>) {
+        self.change_areas(|settings| settings.is_timeline_hidden = false, cx);
+    }
+
     fn resize_timeline(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
         Settings::change(|settings| settings.timeline_height = height, cx);
         // Both are drawn from their caches and depend on the height.
@@ -798,7 +829,7 @@ impl EditorView {
     }
 
     /// The news above the playback: how far a copy is, and under it a message.
-    fn message(&self, timeline_height: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn message(&self, bottom: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         // An empty video says it in the middle of the preview.
         let copying = session
@@ -859,7 +890,7 @@ impl EditorView {
         (copying.is_some() || message.is_some()).then(|| {
             div()
                 .absolute()
-                .bottom(timeline_height + px(PLAYBACK_HEIGHT + 16.0))
+                .bottom(bottom + px(16.0))
                 .left(px(96.0))
                 .flex()
                 .flex_col()
@@ -932,14 +963,21 @@ impl Render for EditorView {
         }
 
         let session = self.session.read(cx);
-        let panel_right = if session.panel.is_some() {
+        let left = session.left();
+        let panel_right = if !left.is_shown() {
+            px(0.0)
+        } else if left.has_properties() || left.panel().is_some() {
             PANEL_RIGHT
         } else {
             RAIL_WIDTH
         };
 
         let fill = StyleRefinement::default().size_full();
-        let panel = session.panel.map(|panel| match panel {
+        let properties = left.has_properties().then(|| {
+            let properties = self.properties_panel.clone();
+            properties.cached(fill.clone()).into_any_element()
+        });
+        let panel = left.panel().map(|panel| match panel {
             Panel::Media => self
                 .media_panel
                 .clone()
@@ -976,9 +1014,20 @@ impl Render for EditorView {
                 .cached(fill.clone())
                 .into_any_element(),
         });
+        let panel = properties.or(panel);
+        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let has_agent = !cx.global::<Settings>().is_agent_hidden;
+        let chat_width = if has_agent { CHAT_WIDTH } else { px(0.0) };
+        let playback_height = if has_timeline {
+            px(PLAYBACK_HEIGHT)
+        } else {
+            px(PLAYBACK_HEIGHT + SEEK_HEIGHT)
+        };
         let timeline_height = px(timeline_height(window, cx));
+        // Where the areas over the status bar end.
+        let areas_bottom = STATUS_HEIGHT + timeline_height;
         let overlay = self.overlay(window, cx);
-        let message = self.message(timeline_height, cx);
+        let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
 
         div()
@@ -1039,7 +1088,20 @@ impl Render for EditorView {
                     }
                 });
             }))
+            .on_action(cx.listener(|editor, _: &ToggleMaterials, _, cx| {
+                editor.toggle_left(LeftArea::toggled_materials, cx);
+            }))
+            .on_action(cx.listener(|editor, _: &ToggleProperties, _, cx| {
+                editor.toggle_left(LeftArea::toggled_properties, cx);
+            }))
+            .on_action(cx.listener(|editor, _: &ToggleTimeline, _, cx| {
+                editor.change_areas(|settings| settings.is_timeline_hidden ^= true, cx);
+            }))
+            .on_action(cx.listener(|editor, _: &ToggleAgent, _, cx| {
+                editor.change_areas(|settings| settings.is_agent_hidden ^= true, cx);
+            }))
             .on_action(cx.listener(|editor, _: &ToggleRange, _, cx| {
+                editor.show_timeline(cx);
                 editor
                     .timeline
                     .update(cx, |timeline, cx| timeline.toggle_range_tool(cx));
@@ -1193,8 +1255,8 @@ impl Render for EditorView {
             }))
             .on_drag_move(cx.listener(
                 |editor, event: &DragMoveEvent<ResizeTimeline>, window, cx| {
-                    let height = window_room(window).height + window_paddings(window).top
-                        - event.event.position.y;
+                    let bottom = window_room(window).height + window_paddings(window).top;
+                    let height = bottom - STATUS_HEIGHT - event.event.position.y;
                     editor.resize_timeline(Some(f32::from(height)), cx);
                 },
             ))
@@ -1252,20 +1314,20 @@ impl Render for EditorView {
                         .h(TITLE_HEIGHT)
                         .child(self.title_bar.clone().cached(fill.clone())),
                 )
-                .child(
+                .children(left.is_shown().then(|| {
                     div()
                         .absolute()
                         .top(TITLE_HEIGHT)
-                        .bottom(timeline_height)
+                        .bottom(areas_bottom)
                         .left_0()
                         .w(RAIL_WIDTH)
-                        .child(self.rail.clone().cached(fill.clone())),
-                )
+                        .child(self.rail.clone().cached(fill.clone()))
+                }))
                 .children(panel.map(|panel| {
                     div()
                         .absolute()
                         .top(TITLE_HEIGHT)
-                        .bottom(timeline_height)
+                        .bottom(areas_bottom)
                         .left(RAIL_WIDTH)
                         .w(PANEL_RIGHT - RAIL_WIDTH + px(1.0))
                         .border_r_1()
@@ -1276,58 +1338,72 @@ impl Render for EditorView {
                     div()
                         .absolute()
                         .top(TITLE_HEIGHT)
-                        .bottom(timeline_height)
+                        .bottom(areas_bottom)
                         .left(panel_right)
-                        .right(CHAT_WIDTH)
+                        .right(chat_width)
                         .child(
                             div()
                                 .absolute()
                                 .top_0()
                                 .left_0()
                                 .right_0()
-                                .bottom(px(PLAYBACK_HEIGHT))
+                                .bottom(playback_height)
                                 .child(self.preview.clone().cached(fill.clone())),
                         )
                         .child(
                             div()
                                 .absolute()
-                                .bottom(px(PLAYBACK_BOTTOM))
+                                .bottom_0()
                                 .left_0()
                                 .right_0()
-                                .h(px(PLAY_BUTTON_EDGE))
+                                .h(playback_height)
                                 .child(self.timeline.read(cx).play_controls()),
                         ),
                 )
-                .child(
+                .children(has_agent.then(|| {
+                    let label = tr("Close the panel", "Закрыть панель");
+                    let close = icon_button("close-agent", "close", label, theme::muted())
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleAgent), cx);
+                        });
+
                     div()
                         .absolute()
                         .top(TITLE_HEIGHT)
-                        .bottom(timeline_height)
+                        .bottom(STATUS_HEIGHT)
                         .right_0()
                         .w(CHAT_WIDTH)
+                        .flex()
+                        .flex_col()
                         .border_l_1()
                         .border_color(theme::line())
-                        .child(self.right_panel.clone().cached(fill.clone())),
-                )
-                .child(
+                        .child(panel::titled(tr("Agent", "Агент"), close))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.chat.clone().cached(fill.clone())),
+                        )
+                }))
+                .children(has_timeline.then(|| {
                     div()
                         .absolute()
-                        .bottom_0()
+                        .bottom(STATUS_HEIGHT)
                         .left_0()
-                        .w_full()
+                        .right(chat_width)
                         .h(timeline_height)
                         .border_t_1()
                         .border_color(theme::line())
-                        .child(self.timeline.clone().cached(fill))
-                        .child(moving_parts),
-                )
-                .child(
+                        .child(self.timeline.clone().cached(fill.clone()))
+                        .child(moving_parts)
+                }))
+                .children(has_timeline.then(|| {
                     div()
                         .id("resize-timeline")
                         .absolute()
-                        .bottom(timeline_height - RESIZE_REACH / 2.0)
+                        .bottom(areas_bottom - RESIZE_REACH / 2.0)
                         .left_0()
-                        .w_full()
+                        .right(chat_width)
                         .h(RESIZE_REACH)
                         .flex()
                         .justify_center()
@@ -1345,15 +1421,24 @@ impl Render for EditorView {
                             if event.click_count() == 2 {
                                 editor.resize_timeline(None, cx);
                             }
-                        })),
+                        }))
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .h(STATUS_HEIGHT)
+                        .child(self.status_bar.clone().cached(fill)),
                 )
                 // In the empty middle of the title bar, so it never covers the picture.
                 .child(
                     div()
                         .absolute()
-                        .top((TITLE_HEIGHT - px(32.0)) / 2.0)
+                        .top((TITLE_HEIGHT - BUTTON_SIZE) / 2.0)
                         .left(panel_right)
-                        .right(CHAT_WIDTH)
+                        .right(chat_width)
                         .flex()
                         .justify_center()
                         .child(self.format_bar.clone()),

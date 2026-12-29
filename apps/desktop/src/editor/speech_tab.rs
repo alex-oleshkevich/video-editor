@@ -28,6 +28,7 @@ const DEFAULT_PAUSE_MS: i64 = 600;
 const DEFAULT_KEEP_MS: i64 = 150;
 const SLIDER_STEP_MS: i64 = 50;
 const SHOWN_WORDS: usize = 24;
+const SETTINGS_HEIGHT: f32 = 240.0;
 
 actions!(
     speech,
@@ -142,7 +143,7 @@ impl SpeechTab {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        if !self.is_open || session.panel != Some(Panel::Captions) {
+        if !self.is_open || session.panel() != Some(Panel::Captions) {
             return;
         }
         let video = session.video();
@@ -485,7 +486,7 @@ impl SpeechTab {
             .into_any_element()
     }
 
-    /// What the properties tab shows while this tab is open.
+    /// The settings of the cuts, and the chosen words.
     pub fn properties(&mut self, cx: &mut Context<Self>) -> Div {
         let chosen = self.chosen_words().map(|words| {
             let mut text: Vec<&str> = words
@@ -707,7 +708,7 @@ impl Render for SpeechTab {
     }
 }
 
-/// The right panel's side of the tab.
+/// The settings under the words.
 pub struct SpeechProperties {
     tab: gpui::Entity<SpeechTab>,
     _changed: Subscription,
@@ -728,8 +729,11 @@ impl Render for SpeechProperties {
 
         div()
             .id("speech-properties")
-            .size_full()
+            .flex_none()
+            .max_h(px(SETTINGS_HEIGHT))
             .overflow_y_scroll()
+            .border_t_1()
+            .border_color(theme::line())
             .child(properties)
     }
 }

@@ -24,7 +24,7 @@ use super::panel::panel_header;
 use super::speech_job::{
     Heard, Job, audible, fetch_model, installed_model, recognise, replace_captions,
 };
-use super::speech_tab::SpeechTab;
+use super::speech_tab::{SpeechProperties, SpeechTab};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, icon_button, plain_button, primary_button,
@@ -77,6 +77,7 @@ pub struct CaptionsPanel {
     words: Entity<TextareaState>,
     tab: usize,
     speech_tab: Entity<SpeechTab>,
+    speech_properties: Entity<SpeechProperties>,
     /// The work under way is for editing by text: it adds no captions.
     only_listens: bool,
     edited: Option<CaptionId>,
@@ -151,6 +152,7 @@ impl CaptionsPanel {
             session,
             words,
             tab: STYLE_TAB,
+            speech_properties: cx.new(|cx| SpeechProperties::new(speech_tab.clone(), cx)),
             speech_tab,
             only_listens: false,
             edited: None,
@@ -990,6 +992,9 @@ impl CaptionsPanel {
                 )
             })
             .child(div().flex_1().min_h_0().child(self.speech_tab.clone()))
+            .when(!is_missing, |body| {
+                body.child(self.speech_properties.clone())
+            })
             .into_any_element()
     }
 

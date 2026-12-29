@@ -22,6 +22,7 @@ use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
 use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
+use crate::session::LeftArea;
 use crate::theme;
 
 mod agents;
@@ -66,6 +67,9 @@ pub struct Settings {
     pub was_unreadable: bool,
     /// The height of the timeline once the person has dragged its edge.
     pub timeline_height: Option<f32>,
+    pub is_timeline_hidden: bool,
+    pub is_agent_hidden: bool,
+    pub left: LeftArea,
 }
 
 impl Settings {

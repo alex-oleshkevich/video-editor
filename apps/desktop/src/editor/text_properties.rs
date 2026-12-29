@@ -772,10 +772,7 @@ impl Render for TextProperties {
             .pt(px(4.0))
             .pb(px(24.0));
         let Some(target) = self.target(cx) else {
-            return content.child(div().text_color(theme::muted()).child(tr(
-                "Select something on the timeline or the picture to set it up.",
-                "Выберите что-нибудь на дорожке или в кадре, чтобы настроить.",
-            )));
+            return content;
         };
 
         let look = self.shown_look(&target, cx);
