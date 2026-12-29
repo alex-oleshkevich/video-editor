@@ -110,7 +110,7 @@ jobs:
           path: |
             ~/ffmpeg-macos/install
             ~/ffmpeg-macos/sources
-          key: macos-ffmpeg-${{ hashFiles('scripts/ffmpeg-macos.sh', 'scripts/macos-env.sh') }}
+          key: ci-macos-ffmpeg-${{ hashFiles('scripts/ffmpeg-macos.sh', 'scripts/macos-env.sh') }}
 
       - name: Build FFmpeg
         if: steps.ffmpeg.outputs.cache-hit != 'true'
@@ -125,7 +125,7 @@ jobs:
             ~/ffmpeg-macos/sources
           key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
 
-      # After the FFmpeg build, which release.yml shares: it must not see the Homebrew libraries.
+      # After the FFmpeg build, which must not see the Homebrew libraries.
       - name: Install the test tools
         run: brew install ffmpeg
 
