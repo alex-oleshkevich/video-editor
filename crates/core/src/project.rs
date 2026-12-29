@@ -7,6 +7,7 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
+use crate::operation::Operation;
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
 use crate::sticker::Sticker;
@@ -1376,6 +1377,26 @@ impl Video {
         let is_free = self.caption_center_y.is_none() && self.height > self.width;
 
         is_free.then_some(CAPTION_CENTER_Y)
+    }
+
+    /// The first phrase of a video also moves the captions to their usual place.
+    pub fn add_caption(&self, caption: Caption) -> Operation {
+        let video_id = self.video_id;
+        let added = Operation::AddCaption { video_id, caption };
+        match self.default_caption_center_y() {
+            Some(center_y) if self.captions.is_empty() => Operation::Batch {
+                operations: vec![
+                    added,
+                    Operation::SetCaptionSettings {
+                        video_id,
+                        words_per_line: self.words_per_line,
+                        center_y: Some(center_y),
+                        key_look: self.caption_key_look.clone(),
+                    },
+                ],
+            },
+            _ => added,
+        }
     }
 
     pub fn shown_key_look(&self) -> TextLook {

@@ -10,7 +10,7 @@ use editor_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::edit::MAX_TIME_MS;
+use crate::edit::{AddClip, MAX_TIME_MS, clip_of};
 
 const DEFAULT_MEMES: u32 = 10;
 const MAX_MEMES: u32 = 20;
@@ -151,6 +151,8 @@ pub enum InsertRequest {
     Meme(AddMeme),
     Sound(AddSound),
     Overlay(AddOverlay),
+    /// A video or a picture of the library on the main track.
+    Clip(AddClip),
 }
 
 impl InsertRequest {
@@ -179,6 +181,13 @@ impl InsertRequest {
                     sound.library_id.as_ref(),
                     [sound.from_ms, sound.to_ms.unwrap_or(sound.from_ms)],
                 )
+            }
+            Self::Clip(clip) => {
+                ensure!(
+                    clip.library_id.is_some() != clip.media_id.is_some(),
+                    "give exactly one of library_id and media_id"
+                );
+                (clip.library_id.as_ref(), [clip.from_ms, clip.to_ms])
             }
             Self::Overlay(overlay) => {
                 ensure!(
@@ -217,6 +226,7 @@ impl InsertRequest {
             Self::Meme(meme) => Some(&meme.library_id),
             Self::Sound(sound) => sound.library_id.as_deref(),
             Self::Overlay(overlay) => overlay.library_id.as_deref(),
+            Self::Clip(clip) => clip.library_id.as_deref(),
         }
     }
 
@@ -225,6 +235,7 @@ impl InsertRequest {
             Self::Meme(_) => None,
             Self::Sound(sound) => sound.media_id,
             Self::Overlay(overlay) => overlay.media_id,
+            Self::Clip(clip) => clip.media_id,
         }
     }
 
@@ -240,7 +251,10 @@ impl InsertRequest {
         let video = project
             .video(video_id)
             .context("video is not in the project")?;
-        ensure!(video.duration() > 0, "the video is empty");
+        ensure!(
+            matches!(self, Self::Clip(_)) || video.duration() > 0,
+            "the video is empty"
+        );
         let frame = |ms: i64| video.frame_rate.nearest_frame(ms * MICROS_PER_MS);
         let micros = match media.kind {
             MediaKind::Image => DEFAULT_PICTURE_MICROS,
@@ -259,6 +273,7 @@ impl InsertRequest {
         };
 
         let (added, note) = match self {
+            Self::Clip(request) => (clip_of(video, media, request)?, None),
             Self::Overlay(request) => {
                 ensure!(
                     media.kind != MediaKind::Audio,

@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use editor_core::{
-    Border, Camera, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Crop, Edge, Effect,
-    EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing, GreenScreen,
-    Item, Keyframe, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation, Overlay, OverlayId,
-    PORTRAIT_FRAME, PlacedClip, Placement, Platform, Project, Property, SQUARE_FRAME, SoundItem,
-    TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind,
-    Transition, TransitionKind, TransitionSound, Video, VideoId, WIDE_FRAME, framed, value_at,
+    Border, Camera, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Crop, Edge,
+    Effect, EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing,
+    GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation,
+    Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform, Project, Property,
+    SQUARE_FRAME, SoundItem, TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title,
+    TitleId, TitleStyle, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
+    WIDE_FRAME, framed, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -57,6 +58,7 @@ pub enum EditRequest {
     SetText(SetText),
     DeleteText(DeleteText),
     SetCaptions(SetCaptions),
+    AddCaption(AddCaption),
     SetCaption(SetCaption),
     DeleteCaptions(DeleteCaptions),
     SetAudio(SetAudio),
@@ -148,8 +150,13 @@ pub struct SetLook {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddClip {
-    #[schemars(with = "String", description = "Id of a video or a photo")]
-    pub media_id: MediaId,
+    #[schemars(
+        with = "Option<String>",
+        description = "Id of a video or a photo of the project. Give this or library_id, not both"
+    )]
+    pub media_id: Option<MediaId>,
+    #[schemars(description = "Id from search_library. Give this or media_id, not both")]
+    pub library_id: Option<String>,
     #[schemars(description = "Place on the main track, 0 is first")]
     pub index: usize,
     #[schemars(description = "Start in the source file, ms")]
@@ -465,6 +472,17 @@ pub struct DeleteText {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AddCaption {
+    #[schemars(length(min = 1, max = 500))]
+    pub text: String,
+    #[schemars(description = "Appears at, ms from the start of the video")]
+    pub from_ms: i64,
+    #[schemars(description = "Disappears at, ms, not after the end of the video")]
+    pub to_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetCaption {
     #[schemars(with = "String")]
     pub caption_id: CaptionId,
@@ -597,6 +615,11 @@ pub struct SetPlacement {
     pub is_mirrored: Option<bool>,
     #[schemars(description = "Cut off each side; all zeros cut nothing")]
     pub crop: Option<Crop>,
+    #[schemars(
+        description = "Clips only: true fits the whole picture, false fills the frame. It sets \
+                       center and scale itself and takes away a blurred background"
+    )]
+    pub is_fitted: Option<bool>,
     #[schemars(range(min = 0, max = 100))]
     pub opacity_percent: Option<u32>,
     #[schemars(range(min = 0, max = 100), description = "100 is as round as can be")]
@@ -905,7 +928,15 @@ impl EditRequest {
                     effect_id,
                 }
             }
-            Self::AddClip(ref request) => add_clip(project, video, request)?,
+            Self::AddClip(ref request) => {
+                let media_id = request
+                    .media_id
+                    .context("give exactly one of library_id and media_id")?;
+                let media = project
+                    .media(media_id)
+                    .context("media is not in the project")?;
+                clip_of(video, media, request)?
+            }
             Self::SplitClip(SplitClip { clip_id, at_ms }) => Operation::SplitClip {
                 video_id,
                 clip_id,
@@ -1227,6 +1258,24 @@ impl EditRequest {
                 }
                 Operation::UpdateCaption { video_id, caption }
             }
+            Self::AddCaption(ref request) => {
+                let (start, duration) = retimed(0, 0, Some(request.from_ms), Some(request.to_ms))?;
+                ensure!(
+                    !video.captions.iter().any(|other| {
+                        other.start < start + duration && start < other.start + other.duration
+                    }),
+                    "a phrase is shown at that time already: change it with set_caption"
+                );
+                video.add_caption(Caption {
+                    caption_id: CaptionId::new(),
+                    start,
+                    duration,
+                    text: request.text.clone(),
+                    look: None,
+                    style: None,
+                    words: Vec::new(),
+                })
+            }
             Self::DeleteCaptions(DeleteCaptions { ref caption_ids }) => {
                 ensure!(
                     (1..=MAX_DELETED).contains(&caption_ids.len()),
@@ -1297,7 +1346,7 @@ impl EditRequest {
                 }
             }
             Self::SetAudio(ref request) => set_audio(project, video, request, &frame, &retimed)?,
-            Self::SetPlacement(ref request) => set_placement(video, request)?,
+            Self::SetPlacement(ref request) => set_placement(project, video, request)?,
             Self::SetBackground(ref request) => set_background(video, request)?,
             Self::SetOverlay(SetOverlay {
                 overlay_id,
@@ -1348,14 +1397,14 @@ fn target(clip_id: Option<ClipId>, overlay_id: Option<OverlayId>) -> Result<Targ
 }
 
 /// The values the request leaves out stay as they are.
-fn set_placement(video: &Video, request: &SetPlacement) -> Result<Operation> {
+fn set_placement(project: &Project, video: &Video, request: &SetPlacement) -> Result<Operation> {
     let target = target(request.clip_id, request.overlay_id)?;
     let current = match target {
         Target::ClipId(clip_id) => placed(video, clip_id)?.clip.placement,
         Target::OverlayId(overlay_id) => overlaid(video, overlay_id)?.placement,
     };
     let current = current.unwrap_or_default();
-    let placement = Placement {
+    let mut placement = Placement {
         center_x: request.center_x.or(current.center_x),
         center_y: request.center_y.or(current.center_y),
         scale_percent: request.scale_percent.or(current.scale_percent),
@@ -1374,11 +1423,53 @@ fn set_placement(video: &Video, request: &SetPlacement) -> Result<Operation> {
             .filter(|border| border.width > 0),
         has_shadow: request.has_shadow.unwrap_or(current.has_shadow),
     };
-
-    Ok(Operation::SetPlacement {
-        video_id: video.video_id,
+    let video_id = video.video_id;
+    let mut background = None;
+    if let Some(is_fitted) = request.is_fitted {
+        let Target::ClipId(clip_id) = target else {
+            bail!("is_fitted belongs to a clip");
+        };
+        ensure!(
+            request.center_x.is_none()
+                && request.center_y.is_none()
+                && request.scale_percent.is_none(),
+            "is_fitted sets the center and the scale itself"
+        );
+        let clip = placed(video, clip_id)?.clip;
+        let media = project
+            .media(clip.media_id)
+            .context("clip media is missing")?;
+        let framing = if is_fitted {
+            Framing::Fit
+        } else {
+            Framing::Fill
+        };
+        placement = framed(
+            framing,
+            placement,
+            (media.width, media.height),
+            (video.width, video.height),
+        )
+        .context("the crop cannot fill the frame within the placement limits")?;
+        if clip.background == Some(ClipBackground::Blur) {
+            background = Some(Operation::SetClipBackground {
+                video_id,
+                clip_id,
+                background: None,
+            });
+        }
+    }
+    let placed = Operation::SetPlacement {
+        video_id,
         target,
         placement,
+    };
+
+    Ok(match background {
+        Some(background) => Operation::Batch {
+            operations: vec![placed, background],
+        },
+        None => placed,
     })
 }
 
@@ -1754,14 +1845,12 @@ fn overlaid(video: &Video, overlay_id: OverlayId) -> Result<&Overlay> {
         .context("overlay is not in the project")
 }
 
-fn add_clip(project: &Project, video: &Video, request: &AddClip) -> Result<Operation> {
+/// `media` is the source of the project, or the library file just copied into it.
+pub(crate) fn clip_of(video: &Video, media: &Media, request: &AddClip) -> Result<Operation> {
     ensure!(
         0 <= request.from_ms && request.from_ms < request.to_ms,
         "from_ms must be 0 or more and before to_ms"
     );
-    let media = project
-        .media(request.media_id)
-        .context("media is not in the project")?;
     let source_start = match media.kind {
         MediaKind::Image => 0,
         _ => media
@@ -1776,7 +1865,7 @@ fn add_clip(project: &Project, video: &Video, request: &AddClip) -> Result<Opera
     Ok(Operation::InsertClip {
         video_id: video.video_id,
         index: request.index,
-        clip: Clip::new(request.media_id, source_start, duration),
+        clip: Clip::new(media.media_id, source_start, duration),
     })
 }
 

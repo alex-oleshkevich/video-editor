@@ -1812,8 +1812,12 @@ impl Assistant {
                 })
                 .detach();
             }
-            ToolAction::MakeCaptions { media_ids } => {
-                self.make_captions(message_id, video_id, media_ids, reply, window, cx);
+            ToolAction::MakeCaptions {
+                media_ids,
+                language,
+            } => {
+                let speech = (media_ids, language);
+                self.make_captions(message_id, video_id, speech, reply, window, cx);
             }
             ToolAction::Review => self.review(message_id, project, video_id, reply, cx),
             ToolAction::Export {
@@ -1912,9 +1916,19 @@ impl Assistant {
             .filter(|exchange| !exchange.is_agreed && !skips_plans)
             .map(|exchange| exchange.changes.of(video_id));
         let project = self.session.read(cx).project().clone();
+        let added_clips = prepared
+            .as_ref()
+            .map_or(0, |(operation, _)| u32::from(inserts_clip(operation)));
         let applied = prepared.and_then(|(operation, note)| {
             if let Some(changes) = gate
-                && is_big_edit(&project, video_id, &operation, changes, false, false)
+                && is_big_edit(
+                    &project,
+                    video_id,
+                    &operation,
+                    changes,
+                    added_clips > 0,
+                    false,
+                )
             {
                 bail!(BIG_EDIT);
             }
@@ -1926,6 +1940,9 @@ impl Assistant {
 
         match applied {
             Ok((operation, note)) => {
+                if let Some(exchange) = self.exchanges.last_mut() {
+                    exchange.changes.add_clips(video_id, added_clips);
+                }
                 self.edited(&project, &operation, note, shows_frame, reply, cx)
             }
             Err(error) => {
@@ -2730,6 +2747,14 @@ fn change_of(video_id: VideoId, message_id: MessageId, session: &Session) -> Cha
             can_undo: index + 1 == applied,
         },
         _ => Change::Undone,
+    }
+}
+
+fn inserts_clip(operation: &Operation) -> bool {
+    match operation {
+        Operation::InsertClip { .. } => true,
+        Operation::Batch { operations } => operations.iter().any(inserts_clip),
+        _ => false,
     }
 }
 

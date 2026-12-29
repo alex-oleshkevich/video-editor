@@ -33,11 +33,12 @@ pub use cut::{
 };
 pub use describe::{Screen, Selected, describe_project, describe_transcript, describe_view};
 pub use edit::{
-    AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips, DeleteEffectLayer,
-    DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit, FrameFormat,
-    FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
-    SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement, SetProgressBar,
-    SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip, freeze_frame,
+    AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
+    DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
+    FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
+    SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
+    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip,
+    freeze_frame,
 };
 pub use edit::{CopyClipSettings, ReplaceClipSource};
 pub use insert::{
@@ -66,7 +67,7 @@ pub use see::{
     save_notes, search, watch_messages,
 };
 pub use tools::CREATION_TIMEOUT;
-pub use tools::{Shot, Suggestion};
+pub use tools::{Shot, SpeechLanguage, Suggestion};
 pub use tools::{TOOLS_ARGUMENT, run_tools_bridge};
 pub use transcript::{
     SaidWord, Spoken, Waste, cut_said, cut_waste, merged, phrase_starts, said_words, waste,
@@ -216,6 +217,8 @@ pub enum ToolAction {
     Edit(EditRequest),
     MakeCaptions {
         media_ids: Vec<MediaId>,
+        /// Left out, the app finds the language itself.
+        language: Option<SpeechLanguage>,
     },
     EvenLoudness {
         clip_ids: Vec<ClipId>,

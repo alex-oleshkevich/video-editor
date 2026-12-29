@@ -12,10 +12,10 @@ use editor_agent::{
     load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
-    Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Edge,
-    Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind, MusicClip, MusicId, Operation,
-    Overlay, OverlayId, Platform, Project, Property, TimeBase, Title, TitleId, TitleStyle, Track,
-    TransitionKind, Video,
+    Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
+    ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
+    MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
+    Title, TitleId, TitleStyle, Track, TransitionKind, Video,
 };
 use serde_json::json;
 
@@ -315,7 +315,8 @@ fn every_edit_request_does_what_it_says() {
     let apply = |request| edited(&sample, request).unwrap();
 
     let added = apply(EditRequest::AddClip(AddClip {
-        media_id,
+        media_id: Some(media_id),
+        library_id: None,
         index: 2,
         from_ms: 8000,
         to_ms: 10_000,
@@ -1317,4 +1318,90 @@ fn set_audio_moves_and_cuts_music() {
         .operation(&project, locked.video_id)
         .unwrap();
     assert!(operation.locked_track(&locked).is_some());
+}
+
+// The sound of a clip, its framing and a phrase written by hand, as the buttons do them.
+// GIVEN two clips, a phrase from 1000 to 2000 ms and a blurred background on the first clip
+// WHEN set_audio mutes the clip, set_placement fits it and add_caption adds a free phrase
+// THEN the clip is silent, fitted and without the blur, and the phrase is on the video
+// AND a mute on music, a fit of an overlay or with a scale, and a phrase over another are refused
+#[test]
+fn a_clip_is_muted_and_framed_and_a_phrase_is_added() {
+    let mut sample = sample();
+    sample.project.videos[0].clips[0].background = Some(ClipBackground::Blur);
+    let first = sample.first;
+    let audio = |change| edited(&sample, EditRequest::SetAudio(arguments(change)));
+    let place = |change| edited(&sample, EditRequest::SetPlacement(arguments(change)));
+    let phrase = |from_ms: i64, to_ms: i64| {
+        let change = json!({"text": "Pour", "from_ms": from_ms, "to_ms": to_ms});
+        edited(&sample, EditRequest::AddCaption(arguments(change)))
+    };
+
+    let muted = audio(json!({"clip_id": first, "is_muted": true})).unwrap();
+    assert!(muted.clips[0].is_muted);
+    let fitted = place(json!({"clip_id": first, "is_fitted": true})).unwrap();
+    assert!(fitted.clips[0].placement.unwrap().is_fitted);
+    assert_eq!(fitted.clips[0].background, None);
+    let added = phrase(2000, 3000).unwrap();
+    assert_eq!(
+        (added.captions[1].start, added.captions[1].duration),
+        (60, 30)
+    );
+
+    assert!(audio(json!({"music_id": sample.music_id, "is_muted": true})).is_err());
+    assert!(place(json!({"overlay_id": OverlayId::new(), "is_fitted": true})).is_err());
+    assert!(place(json!({"clip_id": first, "is_fitted": true, "scale_percent": 50})).is_err());
+    assert!(phrase(1500, 2500).is_err());
+}
+
+// A sound is split by a trim and an add, and a video of the library goes on the main track.
+// GIVEN the 10 s source as a sound and as a file of the library
+// WHEN add_sound asks for 1000 to 3000 ms from 4000 ms of the file
+// THEN those two seconds of the file sound there
+// AND add_clip with a library_id adds the source and the clip in one step, also with no clips yet
+// AND a to_ms before from_ms and both a media_id and a library_id are refused
+#[test]
+fn a_part_of_a_sound_and_a_library_video_are_added() {
+    let sample = sample();
+    let mut project = sample.project.clone();
+    let video_id = project.videos[0].video_id;
+    let source = project.media[0].clone();
+    let sound = |change| InsertRequest::Sound(arguments(change));
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    let part = sound(json!({
+        "media_id": sample.media_id, "from_ms": 1000, "to_ms": 3000, "source_from_ms": 4000,
+    }));
+    part.check().unwrap();
+    let (operation, _) = part.operation(&project, video_id, &source, false).unwrap();
+    operation.apply(&mut project).unwrap();
+    let added = &project.videos[0].music[1];
+    assert_eq!(
+        (added.start, added.duration, added.source_start),
+        (30, 60, 4_000_000)
+    );
+
+    let clip = InsertRequest::Clip(arguments(json!({
+        "library_id": id, "index": 0, "from_ms": 0, "to_ms": 2000,
+    })));
+    clip.check().unwrap();
+    let copied = Media {
+        media_id: MediaId::new(),
+        ..source.clone()
+    };
+    project.videos[0].clips.clear();
+    project.videos[0].music.clear();
+    project.videos[0].captions.clear();
+    project.videos[0].titles.clear();
+    let (operation, _) = clip.operation(&project, video_id, &copied, false).unwrap();
+    operation.apply(&mut project).unwrap();
+    assert!(project.media(copied.media_id).is_some());
+    assert_eq!(project.videos[0].clips[0].duration, 60);
+
+    let backwards = sound(json!({"media_id": sample.media_id, "from_ms": 2000, "to_ms": 1000}));
+    assert!(backwards.check().is_err());
+    let both = InsertRequest::Clip(arguments(json!({
+        "library_id": id, "media_id": sample.media_id, "index": 0, "from_ms": 0, "to_ms": 2000,
+    })));
+    assert!(both.check().is_err());
 }

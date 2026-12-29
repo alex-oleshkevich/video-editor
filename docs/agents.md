@@ -74,7 +74,7 @@
 
 - **Смотреть:** `get_project`, `get_scenes`, `get_transcript`, `view_frames`, `view_media`, `search_media`, `list_catalog`
 - **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
-- **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `set_caption`, `delete_captions`
+- **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `add_caption`, `set_caption`, `delete_captions`
 - **Звук:** `set_audio`, `add_sound`, `detach_audio`, `even_loudness`
 - **Медиатека и наложения:** `search_library`, `add_overlay`, `search_memes`, `add_meme`
 - **Создавать, платно:** `estimate`, `generate_video`, `edit_video`, `generate_image`, `generate_voice`, `generate_music`, `generate_sound`
@@ -99,7 +99,7 @@
 | `add_overlay` | Один из `media_id` или `library_id`, `at_ms` на таймлайне, `from_ms` в исходнике, `duration_ms` и короткая причина `reason`. Ставит картинку или видео в верхней части кадра. Снятое самим человеком (`media_id` видео или фото, не стикер и не мем из медиатеки) над склейкой одного дубля становится перебивкой: на весь кадр и без звука. То же происходит, когда человек перетаскивает такой кадр на склейку, и он встаёт на 2 секунды вокруг неё. `get_project` называет такие склейки и свободные кадры из других файлов |
 | `get_scenes` | `media_id`; сцены со временем в исходнике и тем, что в них увидено |
 | `list_catalog` | `kind`: `transition`, `effect`, `filter`, `camera`, `text_animation`, `caption_style`, `title_style` |
-| `add_clip` | `media_id`, `index`, `from_ms`, `to_ms` (время в исходнике) |
+| `add_clip` | `media_id` или `library_id` (файл медиатеки копируется в проект тем же шагом), `index`, `from_ms`, `to_ms` (время в исходнике) |
 | `split_clip` | `clip_id`, `at_ms` |
 | `trim_clip` | `clip_id`, `edge`, `by_ms` |
 | `move_clip` | `clip_id`, `to_index` |
@@ -113,11 +113,13 @@
 | `set_text` | `title_id`, `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, `animation` (`in`, `out` — `kind` и `duration_ms`; `loop` — только `kind`; `{}` убирает) |
 | `delete_text` | `title_id` |
 | `set_captions` | `style` |
-| `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |
+| `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке, необязательный `language`: `ru`, `uk`, `be` или `en`; без него язык определяется сам. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |
+| `add_caption` | `text`, `from_ms`, `to_ms`; фраза вручную, где другой нет, как кнопка «Добавить фразу» |
 | `set_caption` | `caption_id`, `text`, `from_ms`, `to_ms` |
 | `delete_captions` | `caption_ids` |
 | `set_audio` | `clip_id`, `music_id` или `overlay_id` (только для затуханий и шума), `volume_percent`, `fade_in_ms`, `fade_out_ms`; у музыки `is_ducked` (тише под голосом), `is_voice` (это голос), `from_ms`, `to_ms`, `source_from_ms` (один `from_ms` срезает начало, оставшееся звучит на прежнем месте; один `to_ms` — конец; оба вместе двигают звук); у клипа `is_muted`; `is_denoised` (убрать шум) |
 | `add_sound` | `library_id` или `media_id`, `from_ms`, необязательные `to_ms`, `source_from_ms` (с какого места файла) и `volume_percent` |
+| `set_placement` | `clip_id` или `overlay_id`, положение, размер, поворот, обрезка; у клипа `is_fitted` («вписать» или «заполнить», снимает размытый фон) |
 | `animate` | `clip_id`, `overlay_id` или `music_id`, `keyframes` (у музыки только громкость, точки заменяют `volume_percent`), `camera` у клипа |
 | `detach_audio` | `clip_id`; звук клипа становится отдельным куском, который ездит с клипом, а клип замолкает. Только при скорости 100 % |
 | `even_loudness` | `clip_ids`: от 2 до 100; тихие клипы поднимаются до самого громкого, не выше 200 %, и ответ говорит, где этого не хватило |

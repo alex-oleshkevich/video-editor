@@ -62,6 +62,7 @@ const TOOL_NAMES: [&str; 73] = [
     "delete_text",
     "set_progress_bar",
     "set_captions",
+    "add_caption",
     "set_caption",
     "delete_captions",
     "set_audio",

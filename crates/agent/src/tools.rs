@@ -33,11 +33,11 @@ use crate::insert::{AddOverlay, InsertRequest, SearchLibrary};
 use crate::plan::ProposePlan;
 use crate::see::{SearchMedia, ViewMedia};
 use crate::{
-    AddClip, AddMeme, AddSound, AddText, AgentEvent, Animate, DeleteCaptions, DeleteClips,
-    DeleteOverlay, DeleteSound, DeleteText, DetachAudio, FreezeFrame, MatchColor, MoveClip,
-    SearchMemes, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetFormat,
-    SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, SplitClip, ToolAction, ToolCall,
-    ToolReply, TrimClip,
+    AddCaption, AddClip, AddMeme, AddSound, AddText, AgentEvent, Animate, DeleteCaptions,
+    DeleteClips, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, FreezeFrame, MatchColor,
+    MoveClip, SearchMemes, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect,
+    SetFormat, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, SplitClip, ToolAction,
+    ToolCall, ToolReply, TrimClip,
 };
 
 /// The first argument of the app when an agent starts it for the tools.
@@ -175,6 +175,29 @@ struct MakeCaptions {
         description = "Ids of the clips' media on the main track that have speech"
     )]
     media_ids: Vec<MediaId>,
+    #[schemars(description = "Language of the speech; found by itself when left out")]
+    language: Option<SpeechLanguage>,
+}
+
+/// The languages the person can choose for the speech.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechLanguage {
+    Ru,
+    Uk,
+    Be,
+    En,
+}
+
+impl SpeechLanguage {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ru => "ru",
+            Self::Uk => "uk",
+            Self::Be => "be",
+            Self::En => "en",
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -393,7 +416,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<AddClip>(
             "add_clip",
-            "Puts a range of a source file on the main track; later clips move right.",
+            "Puts a range of a source file of the project or of the library on the main track; \
+             later clips move right.",
         ),
         tool::<SplitClip>(
             "split_clip",
@@ -462,6 +486,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "set_captions",
             "Sets the look of all captions of the video; a new style drops the old look. Leave out \
              color, size, key_look and alignment unless the person asks or the style needs them.",
+        ),
+        tool::<AddCaption>(
+            "add_caption",
+            "Adds one caption written by hand, where no other one is shown.",
         ),
         tool::<SetCaption>(
             "set_caption",
@@ -829,7 +857,15 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
         "generate_image" => create(Creation::Image, parsed(arguments)?, false),
         "generate_music" => create(Creation::Music, parsed(arguments)?, false),
         "generate_sound" => create(Creation::Sound, parsed(arguments)?, false),
-        "add_clip" => edit(EditRequest::AddClip(parsed(arguments)?)),
+        "add_clip" => {
+            let clip: AddClip = parsed(arguments)?;
+            if clip.library_id.is_some() {
+                insert(InsertRequest::Clip(clip))
+            } else {
+                edit(EditRequest::AddClip(clip))
+            }
+        }
+        "add_caption" => edit(EditRequest::AddCaption(parsed(arguments)?)),
         "split_clip" => edit(EditRequest::SplitClip(parsed(arguments)?)),
         "trim_clip" => edit(EditRequest::TrimClip(parsed(arguments)?)),
         "move_clip" => edit(EditRequest::MoveClip(parsed(arguments)?)),
@@ -859,12 +895,18 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
         "set_cover" => edit(EditRequest::SetCover(parsed(arguments)?)),
         "write_post" => edit(EditRequest::WritePost(parsed(arguments)?)),
         "make_captions" => {
-            let MakeCaptions { media_ids } = parsed(arguments)?;
+            let MakeCaptions {
+                media_ids,
+                language,
+            } = parsed(arguments)?;
             ensure!(
                 (1..=MAX_CAPTIONED_MEDIA).contains(&media_ids.len()),
                 "give from 1 to {MAX_CAPTIONED_MEDIA} media ids"
             );
-            Ok(Some(ToolAction::MakeCaptions { media_ids }))
+            Ok(Some(ToolAction::MakeCaptions {
+                media_ids,
+                language,
+            }))
         }
         "even_loudness" => {
             let EvenLoudness { clip_ids } = parsed(arguments)?;

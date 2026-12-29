@@ -4,7 +4,9 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
-use editor_agent::{CREATION_TIMEOUT, ToolReply, describe_review, describe_transcript};
+use editor_agent::{
+    CREATION_TIMEOUT, SpeechLanguage, ToolReply, describe_review, describe_transcript,
+};
 use editor_core::{
     MediaId, MessageId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech,
     media_path,
@@ -252,7 +254,7 @@ impl Assistant {
         &mut self,
         message_id: MessageId,
         video_id: VideoId,
-        media_ids: Vec<MediaId>,
+        (media_ids, language): (Vec<MediaId>, Option<SpeechLanguage>),
         reply: Sender<ToolReply>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -288,7 +290,8 @@ impl Assistant {
                         .map(|(media_id, file)| Some((media_id, media_path(&folder, &file)?)))
                         .collect::<Option<Vec<_>>>()
                         .ok_or("A media file is outside the project")?;
-                    Ok::<_, &'static str>(recognise(folder, sources, model, None))
+                    let language = language.map(SpeechLanguage::code);
+                    Ok::<_, &'static str>(recognise(folder, sources, model, language))
                 })
                 .await;
             let job = match prepared {
