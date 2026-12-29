@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use editor_core::{Media, MediaKind};
+use editor_core::{Media, MediaKind, TitleStyle};
 use gpui::{
     App, Context, CursorStyle, IntoElement, ParentElement, Render, SharedString, Styled, Window,
     div, px,
@@ -34,6 +34,10 @@ pub fn show_refused(is_refused: bool, was_refused: bool, window: &mut Window, cx
         cx.set_active_drag_cursor_style(cursor, window);
     }
 }
+
+/// A style of text dragged from its tile.
+#[derive(Clone, Copy)]
+pub struct DraggedTitle(pub TitleStyle);
 
 /// What follows the pointer while something is dragged.
 pub struct DragGhost(pub SharedString);

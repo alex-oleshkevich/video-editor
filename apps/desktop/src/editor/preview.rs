@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, GreenScreen, MediaKind, Operation, Overlay, ProgressBar, Target, Title,
-    TrackKind, VideoId,
+    CameraKind, CaptionId, Dropped, Editor, GreenScreen, MediaKind, Operation, Overlay, Pointed,
+    ProgressBar, Target, Title, TitleStyle, TrackKind, VideoId,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
 use gpui::{
@@ -20,7 +20,7 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
-use super::dragged::{DraggedFile, DraggedMedia, show_refused};
+use super::dragged::{DraggedFile, DraggedMedia, DraggedTitle, show_refused};
 use super::menus;
 use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
@@ -28,7 +28,7 @@ use crate::files;
 use crate::language::{Language, tr};
 use crate::parts::{icon, plain_button};
 use crate::playback::Playback;
-use crate::session::{CaptionSelection, Session};
+use crate::session::{CaptionSelection, Session, new_title};
 use crate::theme;
 
 pub const COLOR_PICK_CONTEXT: &str = "ColorPick";
@@ -136,8 +136,10 @@ pub struct PreviewView {
     pub(super) compare: Compare,
     loading: Option<Task<()>>,
     show_loading: bool,
-    /// A sound is held over the video, which cannot take it.
+    /// What is held over the video cannot be let go there.
     is_refusing: bool,
+    /// The title drawn under the pointer while a style of text is held. It is in no project.
+    held_title: Option<Title>,
     _changed: [Subscription; 2],
 }
 
@@ -163,6 +165,7 @@ impl PreviewView {
             loading: None,
             show_loading: false,
             is_refusing: false,
+            held_title: None,
         }
     }
 
@@ -176,6 +179,96 @@ impl PreviewView {
         let is_refused = kind == MediaKind::Audio && bounds.contains(&position);
         show_refused(is_refused, self.is_refusing, window, cx);
         self.is_refusing = is_refused;
+    }
+
+    /// Draws the title under the pointer. Only the player gets a project with it: the project of
+    /// the session, which is saved, exported and read by the agent, stays as it is.
+    fn hold_title(
+        &mut self,
+        style: TitleStyle,
+        (position, bounds): (Point<Pixels>, Bounds<Pixels>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_over = bounds.contains(&position) && self.place.contains(&position);
+        let session = self.session.read(cx);
+        let video = session.video();
+        let video_id = video.video_id;
+        let pointed = Pointed {
+            frame: self.playback.read(cx).frame(),
+            track: None,
+            is_over_the_video: true,
+        };
+        let landing = is_over
+            .then(|| session.project().landing(video, Dropped::Title, pointed))
+            .and_then(Result::ok);
+        let is_refused = is_over && landing.is_none();
+        show_refused(is_refused, self.is_refusing, window, cx);
+        self.is_refusing = is_refused;
+
+        let Some(landing) = landing else {
+            self.put_back(window, cx);
+            return;
+        };
+        let at = position - self.place.origin;
+        let along = |at: Pixels, length: Pixels| {
+            near_middle((f32::from(at) / f32::from(length).max(1.0) * 1000.0).round() as i32)
+        };
+        let center = (
+            along(at.x, self.place.size.width),
+            along(at.y, self.place.size.height),
+        );
+        if self
+            .held_title
+            .as_ref()
+            .is_some_and(|title| (title.center_x, title.center_y) == center)
+        {
+            return;
+        }
+
+        let title = new_title(style, landing, center);
+        let mut editor = Editor::new((**self.session.read(cx).project()).clone());
+        let operation = Operation::AddTitle {
+            video_id,
+            title: title.clone(),
+        };
+        if editor.apply(operation).is_err() {
+            return;
+        }
+        self.held_title = Some(title);
+        self.session.update(cx, |session, _| {
+            session.title_held_over_video = Some(landing);
+        });
+        let project = editor.project().clone();
+        self.playback.update(cx, |playback, cx| {
+            playback.set_project(project, video_id, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Gives the player the project of the session again.
+    fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_title.take().is_none() {
+            return;
+        }
+        let (project, video_id) = self.session.update(cx, |session, _| {
+            session.title_held_over_video = None;
+            (session.project().clone(), session.video_id())
+        });
+        self.playback.update(cx, |playback, cx| {
+            playback.set_project(project, video_id, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn drop_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.held_title.clone() else {
+            return;
+        };
+        self.put_back(window, cx);
+        self.session.update(cx, |session, cx| {
+            session.add_title_to_type(style, (title.center_x, title.center_y), window, cx);
+        });
     }
 
     fn update_loading(&mut self, waiting: bool, cx: &mut Context<Self>) {
@@ -534,6 +627,10 @@ impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() {
             self.is_refusing = false;
+            // The drag ended elsewhere, or Esc let it go.
+            if self.held_title.is_some() {
+                cx.defer_in(window, Self::put_back);
+            }
         }
         let session = self.session.read(cx);
         let source_picture = session.source_picture.clone();
@@ -585,8 +682,10 @@ impl Render for PreviewView {
                 .into_iter()
                 .find(|item| item.is_same(&selected))
         });
-        let item_frame = selected.filter(|_| marks.is_none()).map(|item| {
-            let is_moved = self.drag.as_ref().is_some_and(|drag| !drag.is_resize);
+        let held = self.held_title.clone().map(Item::Title);
+        let is_held = held.is_some();
+        let item_frame = held.or(selected).filter(|_| marks.is_none()).map(|item| {
+            let is_moved = is_held || self.drag.as_ref().is_some_and(|drag| !drag.is_resize);
             let (x, y) = item.center();
             let guides = (is_moved && x == MIDDLE, is_moved && y == MIDDLE);
             (self.item_corners(&item), guides)
@@ -719,6 +818,16 @@ impl Render for PreviewView {
         div()
             .size_full()
             .relative()
+            .on_drag_move(cx.listener(
+                |preview, event: &DragMoveEvent<DraggedTitle>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    let style = event.drag(cx).0;
+                    preview.hold_title(style, over, window, cx);
+                },
+            ))
+            .on_drop(cx.listener(|preview, title: &DraggedTitle, window, cx| {
+                preview.drop_title(title.0, window, cx);
+            }))
             .on_drag_move(cx.listener(
                 |preview, event: &DragMoveEvent<DraggedMedia>, window, cx| {
                     let over = (event.event.position, event.bounds);

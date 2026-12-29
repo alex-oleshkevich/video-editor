@@ -96,6 +96,30 @@ fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
     );
 }
 
+// A title starts where it is dropped and keeps its three seconds near the end.
+// GIVEN a video of 300 frames at 30 frames a second
+// WHEN a text style is dropped at frames 60 and 290
+// THEN the titles start at frames 60 and 210 and last 90 frames
+// AND with no clips at all it is refused
+#[test]
+fn a_dropped_title_keeps_its_length() {
+    let mut project = project_with_clips(&[300]);
+    let landed = |project: &Project, frame| {
+        let pointed = Pointed {
+            frame,
+            track: None,
+            is_over_the_video: false,
+        };
+        let landing = project.landing(&project.videos[0], Dropped::Title, pointed);
+        landing.map(|landing| (landing.start, landing.duration))
+    };
+    assert_eq!(landed(&project, 60), Ok((60, 90)));
+    assert_eq!(landed(&project, 290), Ok((210, 90)));
+
+    project.videos[0].clips.clear();
+    assert_eq!(landed(&project, 0), Err(Refused::NoVideo));
+}
+
 fn project_with_clips(durations: &[i64]) -> Project {
     let mut project = Project::new("Кофе");
     let media_id = MediaId::new();

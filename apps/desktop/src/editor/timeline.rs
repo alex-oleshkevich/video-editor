@@ -29,7 +29,7 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::ContextMenuExt;
 
 use super::crop;
-use super::dragged::{DraggedFile, DraggedMedia};
+use super::dragged::{DraggedFile, DraggedMedia, DraggedTitle};
 use super::menus;
 use super::track_heads;
 use super::{DeleteClip, EditText};
@@ -354,7 +354,7 @@ impl TimelineView {
     }
 
     fn rows(&self, cx: &App) -> Rows {
-        self.rows_of(self.session.read(cx).video())
+        self.rows_of(self.session.read(cx))
     }
 
     /// From a point of the timeline to the rows.
@@ -1982,6 +1982,9 @@ impl Render for TimelineView {
         self.width = window_room(window).width.into();
         if !cx.has_active_drag() {
             self.dropping = None;
+            self.session.update(cx, |session, _| {
+                session.title_held_over_video = None;
+            });
         }
         self.scroll_held(window, cx);
         let session = self.session.read(cx);
@@ -1998,18 +2001,18 @@ impl Render for TimelineView {
             self.fitted = Fitted { clips, frames };
         }
         self.scroll = self.scroll.min(self.max_scroll(video));
-        let rows = self.rows_of(video);
+        let rows = self.rows_of(session);
         self.rows_scroll.content.set(rows.height);
         // Once when the project opens and again for a new track; in between the person scrolls.
         // A row that is there only while something is held does not count.
-        if self.height > 0.0 && self.dropping.is_none() && rows.list.len() != self.rows_shown {
+        if self.height > 0.0 && !cx.has_active_drag() && rows.list.len() != self.rows_shown {
             if rows.list.len() > self.rows_shown {
                 self.rows_scroll.offset.set(rows.main_top());
             }
             self.rows_shown = rows.list.len();
         }
         let mut scroll_y = self.rows_scroll.offset.get();
-        if let Some(row) = self.coming_row(&rows, video) {
+        if let Some(row) = self.coming_row(&rows, session) {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
             scroll_y = scroll_y.max(lowest).min(row.top);
         }
@@ -2096,7 +2099,7 @@ impl Render for TimelineView {
         };
         let session = self.session.read(cx);
         let drop_block = self.drop_block(session, &scale, &rows);
-        let drop_head = self.drop_head(&rows, session.video());
+        let drop_head = self.drop_head(&rows, session);
         let drop_label = self.drop_label(session, &scale, &rows);
         let fade_dots: Vec<_> = self
             .fade_handles(session)
@@ -2178,12 +2181,19 @@ impl Render for TimelineView {
                 },
             ))
             .on_drag_move(cx.listener(
+                |timeline, event: &DragMoveEvent<DraggedTitle>, window, cx| {
+                    let (position, bounds) = (event.event.position, event.bounds);
+                    timeline.point_drop(position, bounds, Held::title(), window, cx);
+                },
+            ))
+            .on_drag_move(cx.listener(
                 |timeline, event: &DragMoveEvent<ExternalPaths>, window, cx| {
                     let (position, bounds) = (event.event.position, event.bounds);
                     timeline.point_drop(position, bounds, Held::Files, window, cx);
                 },
             ))
             .on_drop(cx.listener(Self::drop_media))
+            .on_drop(cx.listener(Self::drop_title))
             .on_drop(cx.listener(Self::drop_library_file))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
                 let files = paths

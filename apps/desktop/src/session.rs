@@ -10,9 +10,9 @@ use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
     Author, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
     DEFAULT_PICTURE_MICROS, Dropped, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe,
-    MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
-    OperationError, Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold, Refused,
-    SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
+    Landing, MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject,
+    Operation, OperationError, Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold,
+    Refused, SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
     load_project, media_path,
 };
 use editor_engine::{
@@ -36,6 +36,8 @@ use crate::settings::Settings;
 
 mod selection;
 mod sticker;
+
+pub use selection::{TITLE_CENTER, new_title};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
@@ -230,6 +232,8 @@ pub struct Session {
     pub tab: RightTab,
     /// Set for a title that was just added: its words wait to be typed over.
     pub is_typing_requested: bool,
+    /// Where a text style held over the video would go, for the timeline to show it too.
+    pub title_held_over_video: Option<Landing>,
     /// Set when files have just been added to the media: the panel shows them.
     pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
@@ -311,6 +315,7 @@ impl Session {
                 hatched: None,
                 tab: RightTab::Agent,
                 is_typing_requested: false,
+                title_held_over_video: None,
                 is_media_revealed: false,
                 is_typed: false,
                 is_look_only: false,

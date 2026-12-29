@@ -3,19 +3,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    DEFAULT_MUSIC_VOLUME, Dropped, FrameRate, Landing, MediaId, Pointed, Refused, TrackKind, Video,
+    DEFAULT_MUSIC_VOLUME, Dropped, FrameRate, Landing, MediaId, Pointed, Refused, TrackKind,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, Point, SharedString,
     Styled, Window, canvas, div, point, prelude::*, px, size,
 };
 
-use super::super::dragged::{DraggedFile, DraggedMedia, show_refused};
+use super::super::dragged::{DraggedFile, DraggedMedia, DraggedTitle, show_refused};
 use super::rows::{Row, Rows};
 use super::{BAR_STEP, GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
 use crate::parts::{clock_text, icon};
-use crate::session::{Session, loudest, source_frames};
+use crate::session::{Session, TITLE_CENTER, loudest, source_frames};
 use crate::theme;
 
 /// How close to a side of the timeline something held makes it scroll.
@@ -55,6 +55,14 @@ impl Held {
         }
     }
 
+    pub(super) fn title() -> Self {
+        Self::Source {
+            dropped: Dropped::Title,
+            name: tr("Text", "Текст").into(),
+            media_id: None,
+        }
+    }
+
     pub(super) fn file(file: &DraggedFile, rate: FrameRate) -> Self {
         let length = source_frames(file.kind, file.micros, rate);
 
@@ -86,10 +94,17 @@ impl Dropping {
 }
 
 impl TimelineView {
-    /// The rows of the video, with room for what is held over them.
-    pub(super) fn rows_of(&self, video: &Video) -> Rows {
-        let coming = self.dropping.as_ref().and_then(Dropping::landed);
-        Rows::with(video, coming.as_ref())
+    /// Where what is held would go: over the timeline, or over the video.
+    fn coming(&self, session: &Session) -> Option<Landing> {
+        match &self.dropping {
+            Some(dropping) => dropping.landed(),
+            None => session.title_held_over_video,
+        }
+    }
+
+    /// The rows of the video, with room for what is held.
+    pub(super) fn rows_of(&self, session: &Session) -> Rows {
+        Rows::with(session.video(), self.coming(session).as_ref())
     }
 
     pub(super) fn point_drop(
@@ -114,7 +129,7 @@ impl TimelineView {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
-        let rows = self.rows_of(video);
+        let rows = self.rows_of(session);
         let row = (y >= ROWS_TOP)
             .then(|| rows.at(self.content_y(y)))
             .flatten();
@@ -213,6 +228,21 @@ impl TimelineView {
         });
     }
 
+    pub(super) fn drop_title(
+        &mut self,
+        title: &DraggedTitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = self.take_drop() else {
+            return;
+        };
+        let style = title.0;
+        self.session.update(cx, |session, cx| {
+            session.add_title(style, place, TITLE_CENTER, window, cx);
+        });
+    }
+
     pub(super) fn drop_library_file(
         &mut self,
         file: &DraggedFile,
@@ -251,9 +281,9 @@ impl TimelineView {
     }
 
     /// The row of a track that the drop would add.
-    pub(super) fn coming_row(&self, rows: &Rows, video: &Video) -> Option<Row> {
-        let landing = self.dropping.as_ref()?.landed()?;
-        Rows::of(video)
+    pub(super) fn coming_row(&self, rows: &Rows, session: &Session) -> Option<Row> {
+        let landing = self.coming(session)?;
+        Rows::of(session.video())
             .get(landing.kind, landing.track)
             .is_none()
             .then(|| rows.get(landing.kind, landing.track))
@@ -267,10 +297,9 @@ impl TimelineView {
         scale: &Scale,
         rows: &Rows,
     ) -> Vec<AnyElement> {
-        let video = session.video();
         let scroll_y = self.rows_scroll.offset.get();
         let mut drawn = Vec::new();
-        if let Some(row) = self.coming_row(rows, video) {
+        if let Some(row) = self.coming_row(rows, session) {
             let new_track = div()
                 .absolute()
                 .left(px(HEADS_WIDTH))
@@ -284,14 +313,13 @@ impl TimelineView {
             drawn.push(new_track.into_any_element());
         }
 
-        let Some(dropping) = &self.dropping else {
-            return drawn;
+        let (name, media_id) = match self.dropping.as_ref().map(|dropping| &dropping.held) {
+            Some(Held::Source { name, media_id, .. }) => (name.clone(), *media_id),
+            Some(Held::Files) => return drawn,
+            None => (tr("Text", "Текст").into(), None),
         };
-        let Held::Source { name, media_id, .. } = &dropping.held else {
-            return drawn;
-        };
-        let Some(landing) = dropping
-            .landed()
+        let Some(landing) = self
+            .coming(session)
             .filter(|landing| landing.kind != TrackKind::Main)
         else {
             return drawn;
@@ -333,7 +361,7 @@ impl TimelineView {
                     .items_center()
                     .text_size(px(12.0))
                     .text_color(theme::text())
-                    .child(div().min_w_0().truncate().child(name.clone())),
+                    .child(div().min_w_0().truncate().child(name)),
             ),
         };
         drawn.push(block.into_any_element());
@@ -342,8 +370,8 @@ impl TimelineView {
     }
 
     /// The name of the row of a new track, where the heads of the others are.
-    pub(super) fn drop_head(&self, rows: &Rows, video: &Video) -> Option<AnyElement> {
-        let row = self.coming_row(rows, video)?;
+    pub(super) fn drop_head(&self, rows: &Rows, session: &Session) -> Option<AnyElement> {
+        let row = self.coming_row(rows, session)?;
         let top = row.top - self.rows_scroll.offset.get();
 
         Some(

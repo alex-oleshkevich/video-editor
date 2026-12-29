@@ -4,15 +4,90 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use editor_core::{
-    Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip,
-    MusicId, Operation, Pointed, Split, TrackKind, VideoId, split_screen,
+    Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped, Edge, Item, Landing, Media,
+    MediaKind, MusicClip, MusicId, Operation, Pointed, Split, TextLook, Title, TitleId, TitleStyle,
+    TrackKind, VideoId, split_screen,
 };
 use gpui::{Context, Window};
 
 use super::{CaptionSelection, Session, copy_into_project, media_frames, refused_text};
 use crate::language::tr;
 
+/// The middle of the frame, where a new title goes unless it is put elsewhere.
+pub const TITLE_CENTER: (i32, i32) = (500, 500);
+
+/// A title of this style where `landing` says, with its middle at `center`.
+pub fn new_title(style: TitleStyle, landing: Landing, (center_x, center_y): (i32, i32)) -> Title {
+    let text = if style == TitleStyle::Step {
+        tr("Subtitle\nText", "Подзаголовок\nТекст")
+    } else {
+        tr("Text", "Текст")
+    };
+
+    Title {
+        title_id: TitleId::new(),
+        start: landing.start,
+        duration: landing.duration,
+        text: text.into(),
+        style,
+        center_x,
+        center_y,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: landing.track,
+        animation: Default::default(),
+    }
+}
+
 impl Session {
+    /// Adds a title where it is pointed on the timeline and selects it.
+    pub fn add_title(
+        &mut self,
+        style: TitleStyle,
+        pointed: Pointed,
+        center: (i32, i32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Landing> {
+        let video = self.video();
+        let landing = self
+            .project()
+            .landing(video, Dropped::Title, pointed)
+            .ok()?;
+        let title = new_title(style, landing, center);
+        let title_id = title.title_id;
+        let video_id = video.video_id;
+        self.apply(Operation::AddTitle { video_id, title }, window, cx);
+        self.select_title(title_id, cx);
+
+        Some(landing)
+    }
+
+    /// A title at the playhead that the person types right away.
+    pub fn add_title_to_type(
+        &mut self,
+        style: TitleStyle,
+        center: (i32, i32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let playhead = self.playback.read(cx).frame();
+        let pointed = Pointed {
+            frame: playhead,
+            track: None,
+            is_over_the_video: true,
+        };
+        let Some(landing) = self.add_title(style, pointed, center, window, cx) else {
+            return;
+        };
+        // The person types on the picture, so the playhead has to rest on the title.
+        let end = self.video().duration();
+        self.playback.update(cx, |playback, cx| {
+            playback.seek(playhead.clamp(landing.start, end - 1), window, cx);
+        });
+        self.is_typing_requested = true;
+    }
+
     /// Everything selected: the one the properties show, then the others.
     pub fn picked(&self) -> Vec<Item> {
         let primary = self

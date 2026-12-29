@@ -1,11 +1,12 @@
-use editor_core::{Operation, ProgressBar, TextLook, Title, TitleId, TitleStyle, TrackKind};
+use editor_core::{Operation, ProgressBar, Title, TitleId, TitleStyle, TrackKind};
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Render, ScrollHandle,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 
+use super::dragged::{DragGhost, DraggedTitle};
 use super::panel::{labelled_slider, panel_header, slide};
 use super::track_heads::track_name;
 use super::{PANEL_RIGHT, RAIL_WIDTH};
@@ -13,14 +14,13 @@ use crate::language::{Label, tr};
 use crate::parts::{
     Segmented, Slider, clock_text, icon, plain_button, revealed, search_field, wide_button,
 };
-use crate::session::Session;
+use crate::session::{Session, TITLE_CENTER};
 use crate::theme;
 
 mod stickers;
 
 pub(super) use stickers::sticker_name;
 
-const TITLE_SECONDS: i64 = 3;
 const PADDING: f32 = 20.0;
 const ROW_HEIGHT: f32 = 42.0;
 const TIME_WIDTH: f32 = 40.0;
@@ -360,54 +360,6 @@ impl TextPanel {
             .into_any_element()
     }
 
-    fn add_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| {
-            let video = session.video();
-            let playhead = session.playback.read(cx).frame();
-            let end = video.duration();
-            let length = video
-                .frame_rate
-                .micros_to_frames(TITLE_SECONDS * 1_000_000)
-                .min(end);
-            if length < 1 {
-                return;
-            }
-            // Near the end the title starts earlier and keeps its length.
-            let start = playhead.min(end - length);
-
-            let text = if style == TitleStyle::Step {
-                tr("Subtitle\nText", "Подзаголовок\nТекст")
-            } else {
-                tr("Text", "Текст")
-            };
-            let title = Title {
-                title_id: TitleId::new(),
-                start,
-                duration: length,
-                text: text.into(),
-                style,
-                center_x: 500,
-                center_y: 500,
-                scale_percent: 100,
-                look: TextLook::default(),
-                track: video.free_track(TrackKind::Text, 0, (start, length), &[]),
-                animation: Default::default(),
-            };
-            let title_id = title.title_id;
-            let operation = Operation::AddTitle {
-                video_id: session.video_id(),
-                title,
-            };
-            session.apply(operation, window, cx);
-            // The person types on the picture, so the playhead has to rest on the title.
-            session.playback.update(cx, |playback, cx| {
-                playback.seek(playhead.clamp(start, end - 1), window, cx);
-            });
-            session.is_typing_requested = true;
-            session.select_title(title_id, cx);
-        });
-    }
-
     fn style_tile(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let (style, name) = STYLES[index];
 
@@ -417,7 +369,14 @@ impl TextPanel {
             .justify_center()
             .bg(theme::raised())
             .hover(|tile| tile.bg(theme::track()))
-            .on_click(cx.listener(move |panel, _, window, cx| panel.add_title(style, window, cx)))
+            .on_drag(DraggedTitle(style), move |_, _, _, cx| {
+                cx.new(|_| DragGhost(name.text().into()))
+            })
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.session.update(cx, |session, cx| {
+                    session.add_title_to_type(style, TITLE_CENTER, window, cx);
+                });
+            }))
             .child(style_sample(style))
             .into_any_element()
     }

@@ -5,6 +5,7 @@ use crate::{DEFAULT_PICTURE_MICROS, MediaKind, Project, TrackKind, Video};
 
 // A shot dropped over a jump lasts this long around it.
 const COVER_MICROS: i64 = 2_000_000;
+const TITLE_MICROS: i64 = 3_000_000;
 
 /// What is dragged to the timeline, as far as its place there depends on it. Lengths are frames.
 #[derive(Clone, Copy)]
@@ -21,6 +22,7 @@ pub enum Dropped {
     Moment {
         length: i64,
     },
+    Title,
 }
 
 impl Dropped {
@@ -122,7 +124,20 @@ impl Project {
                     is_cover: false,
                 }
             }
-            Dropped::Sound { .. } if end == 0 => return Err(Refused::NoVideo),
+            Dropped::Sound { .. } | Dropped::Title if end == 0 => return Err(Refused::NoVideo),
+            Dropped::Title => {
+                let duration = rate.micros_to_frames(TITLE_MICROS).min(end);
+                // Near the end the title starts earlier and keeps its length.
+                let start = pointed.frame.clamp(0, end - duration);
+                let wanted = wanted(TrackKind::Text).unwrap_or(0);
+                Landing {
+                    kind: TrackKind::Text,
+                    track: video.free_track(TrackKind::Text, wanted, (start, duration), &[]),
+                    start,
+                    duration,
+                    is_cover: false,
+                }
+            }
             Dropped::Sound { length } => {
                 let (start, duration, free) = video.place_for_music(pointed.frame, length);
                 let track = wanted(TrackKind::Music).map_or(free, |wanted| {
