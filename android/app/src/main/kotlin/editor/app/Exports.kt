@@ -66,11 +66,14 @@ class Export(
 
     val isActive get() = state is ExportState.Waiting || state is ExportState.Running
 
-    /** Of all the files together. */
+    /** Of all the files together. A part made before is only copied, so it adds nothing. */
     val percent: Int
         get() {
             val running = state as? ExportState.Running ?: return 0
-            val lengths = files.map { it.part.end - it.part.start }
+            val lengths = files.mapIndexed { index, file ->
+                val isCopy = files.take(index).any { it.part == file.part }
+                if (isCopy) 0 else file.part.end - file.part.start
+            }
             val done = lengths.take(running.fileIndex).sum() * WHOLE + lengths[running.fileIndex] * running.percent
             return (done / lengths.sum()).toInt()
         }

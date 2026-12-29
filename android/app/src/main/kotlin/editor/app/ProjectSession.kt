@@ -248,7 +248,17 @@ class ProjectSession private constructor(private var handle: Long) : Closeable {
         }
     }
 
+    /** The phone can refuse a decoder or take one away for another app. With the others closed it may give one. */
     private fun putVideo(wanted: Wanted) {
+        try {
+            putDecoded(wanted)
+        } catch (_: Exception) {
+            closeDecoders()
+            putDecoded(wanted)
+        }
+    }
+
+    private fun putDecoded(wanted: Wanted) {
         val decoder = decoder(wanted)
         val image = try {
             decoder.pictureAt(wanted.micros + ROUNDING_MICROS)
@@ -302,9 +312,13 @@ class ProjectSession private constructor(private var handle: Long) : Closeable {
 
     @Synchronized
     override fun close() {
-        decoders.values.forEach { it.close() }
-        decoders.clear()
+        closeDecoders()
         if (handle != 0L) NativeSession.close(handle)
         handle = 0
+    }
+
+    private fun closeDecoders() {
+        decoders.values.forEach { it.close() }
+        decoders.clear()
     }
 }
