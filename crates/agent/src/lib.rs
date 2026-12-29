@@ -107,7 +107,7 @@ pub struct Message {
     pub text: String,
     /// What the person looks at, from `describe_view`.
     pub view: String,
-    /// The frame under the playhead.
+    /// The frame of `Screen::shown_frame`.
     pub frame_png: Option<Vec<u8>>,
 }
 

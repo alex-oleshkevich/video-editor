@@ -1050,6 +1050,39 @@ fn the_view_names_the_selection_and_keeps_its_words_as_data() {
     );
 }
 
+// "What is there?" about a range picked on the timeline reaches the agent with its times and items.
+// GIVEN the range from 3000 ms to 4000 ms, over the second clip, and the playhead at the start
+// WHEN the view for the agent is written
+// THEN it names the range and the clip in it, and not the title before it
+// AND the frame to attach is in the middle of the range
+#[test]
+fn the_view_names_the_range_and_what_is_in_it() {
+    let sample = sample();
+    let video = &sample.project.videos[0];
+    let screen = Screen {
+        selected: Selected::Range(90, 120),
+        playhead: 0,
+        left_panel: None,
+        open: None,
+    };
+
+    let view = describe_view(
+        &sample.project,
+        video.video_id,
+        &screen,
+        &Default::default(),
+    );
+
+    let selected = view
+        .lines()
+        .find(|line| line.starts_with("Selected:"))
+        .unwrap();
+    assert!(selected.contains("from 3000 ms to 4000 ms"));
+    assert!(selected.contains(&sample.second.to_string()));
+    assert!(!selected.contains(&sample.title_id.to_string()));
+    assert_eq!(screen.shown_frame(video), 105);
+}
+
 // The agent marks key words and gives one phrase its own style with plain parameters.
 // GIVEN a caption "Grind first" written by hand
 // WHEN set_caption names word 1 as key and the marker style

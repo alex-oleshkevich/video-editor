@@ -625,7 +625,12 @@ impl Assistant {
                 first.video_id == video_id && first.screen.is_selection_in(session.video())
             })
             .map_or_else(|| screen_of(session, cx), |first| first.screen.clone());
-        let playhead = screen.playhead;
+        let shown_frame = screen.shown_frame(session.video());
+        let shown_at = if shown_frame == screen.playhead {
+            "at the playhead"
+        } else {
+            "in the middle of what is selected"
+        };
 
         // A new offer covers what an older one did; clicking both would pay twice.
         for exchange in &mut self.exchanges {
@@ -713,17 +718,17 @@ impl Assistant {
                     folder,
                     project,
                     video_id,
-                    &[playhead],
+                    &[shown_frame],
                     FRAME_EDGE,
                     video_pictures,
                 )
                 .ok()
                 .and_then(|mut frames| frames.pop());
                 if frame_png.is_some() {
-                    view.push_str(
-                        "\nThe attached picture is the app's frame at the playhead. The person \
-                         sent no picture.",
-                    );
+                    view.push_str(&format!(
+                        "\nThe attached picture is the app's frame {shown_at}. The person sent no \
+                         picture.",
+                    ));
                 }
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
@@ -2378,8 +2383,9 @@ impl Assistant {
 }
 
 fn screen_of(session: &Session, cx: &App) -> Screen {
-    let selected = match session.selected_captions() {
-        Some(CaptionSelection::Track) => Selected::CaptionTrack,
+    let selected = match (session.range(), session.selected_captions()) {
+        (Some((start, end)), _) => Selected::Range(start, end),
+        (None, Some(CaptionSelection::Track)) => Selected::CaptionTrack,
         _ => Selected::Items(session.picked()),
     };
     let left_panel = session.panel.map(|panel| match panel {
