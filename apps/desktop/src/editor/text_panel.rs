@@ -513,7 +513,9 @@ impl TextPanel {
                 wide_button("add-title", tr("Add text", "Добавить текст"))
                     .when(!has_clips, |button| button.opacity(0.4))
                     .on_click(cx.listener(|panel, _, window, cx| {
-                        panel.add_title(TitleStyle::Large, window, cx);
+                        panel.session.update(cx, |session, cx| {
+                            session.add_title_to_type(TitleStyle::Large, TITLE_CENTER, window, cx);
+                        });
                     }))
                     .child(icon("plus", px(16.0), theme::text()))
                     .child(tr("Add text", "Добавить текст")),

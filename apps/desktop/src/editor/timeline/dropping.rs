@@ -8,7 +8,7 @@ use editor_core::{
 };
 use gpui::{
     AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, Point, SharedString,
-    Styled, Window, canvas, div, point, prelude::*, px, size,
+    Styled, Window, canvas, div, point, px, size,
 };
 
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
