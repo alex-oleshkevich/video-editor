@@ -40,7 +40,9 @@ pub use edit::{
     SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip,
     freeze_frame,
 };
-pub use edit::{AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource};
+pub use edit::{
+    AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
+};
 pub use insert::{
     AddMeme, AddOverlay, AddSound, InsertRequest, LibraryKind, SearchLibrary, SearchMemes,
     same_media,
@@ -189,6 +191,7 @@ pub enum ToolAction {
         name: String,
     },
     Show(Show),
+    AddSticker(AddSticker),
     GetExportStatus,
     ViewFrames {
         at_ms: Vec<i64>,
@@ -257,6 +260,7 @@ impl ToolAction {
             | Self::Insert(_)
             | Self::Edit(_)
             | Self::AddVideo { .. }
+            | Self::AddSticker(_)
             | Self::MakeCaptions { .. }
             | Self::EvenLoudness { .. }
             | Self::Export { .. }

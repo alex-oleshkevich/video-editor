@@ -78,7 +78,7 @@
 - **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
 - **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `add_caption`, `set_caption`, `delete_captions`
 - **Звук:** `set_audio`, `add_sound`, `detach_audio`, `even_loudness`
-- **Медиатека и наложения:** `search_library`, `add_overlay`, `search_memes`, `add_meme`
+- **Медиатека и наложения:** `add_sticker`, `search_library`, `add_overlay`, `search_memes`, `add_meme`
 - **Создавать, платно:** `estimate`, `generate_video`, `edit_video`, `generate_image`, `generate_voice`, `generate_music`, `generate_sound`
 - **Завершать:** `propose_plan`, `review`, `undo`, `make_captions`, `set_format`, `export`, `suggest`, `suggest_shots`, `set_cover`, `write_post`
 
@@ -101,6 +101,7 @@
 | `add_overlay` | Один из `media_id` или `library_id`, `at_ms` на таймлайне, `from_ms` в исходнике, `duration_ms` и короткая причина `reason`. Ставит картинку или видео в верхней части кадра. Снятое самим человеком (`media_id` видео или фото, не стикер и не мем из медиатеки) над склейкой одного дубля становится перебивкой: на весь кадр и без звука. То же происходит, когда человек перетаскивает такой кадр на склейку, и он встаёт на 2 секунды вокруг неё. `get_project` называет такие склейки и свободные кадры из других файлов |
 | `get_scenes` | `media_id`; сцены со временем в исходнике и тем, что в них увидено |
 | `list_catalog` | `kind`: `transition`, `effect`, `filter`, `camera`, `text_animation`, `caption_style`, `title_style` |
+| `add_sticker` | `kind`, `from_ms`, `to_ms`, необязательные `center_x`, `center_y`; тот же стикер, что ставит кнопка. Это наложение: его меняют `set_overlay` и `set_placement`, убирает `delete_overlay`. `get_project` называет у наложения `sticker` с видом и цветом |
 | `add_clip` | `media_id` или `library_id` (файл медиатеки копируется в проект тем же шагом), `index`, `from_ms`, `to_ms` (время в исходнике) |
 | `split_clip` | `clip_id`, `at_ms` |
 | `trim_clip` | `clip_id`, `edge`, `by_ms` |

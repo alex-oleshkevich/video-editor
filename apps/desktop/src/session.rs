@@ -36,6 +36,7 @@ use crate::settings::Settings;
 mod range;
 mod selection;
 mod sticker;
+pub use sticker::write_canvas;
 
 pub use range::range_within;
 pub use selection::DropPlace;

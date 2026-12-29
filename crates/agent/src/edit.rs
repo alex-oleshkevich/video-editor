@@ -3,10 +3,10 @@ use editor_core::{
     Border, Camera, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Crop, Edge,
     Effect, EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing,
     GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation,
-    Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform, Project, Property,
-    SQUARE_FRAME, SoundItem, TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title,
-    TitleId, TitleStyle, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
-    WIDE_FRAME, framed, value_at,
+    Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform, PlatformTable, Project,
+    Property, SQUARE_FRAME, SoundItem, StickerKind, TALL_FRAME, Target, TextAnimation, TextEffect,
+    TextLook, Title, TitleId, TitleStyle, TrackKind, Transition, TransitionKind, TransitionSound,
+    Video, VideoId, WIDE_FRAME, framed, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -799,6 +799,50 @@ pub struct FreezeFrame {
     pub at_ms: i64,
     #[schemars(description = "How long to hold it, ms")]
     pub duration_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddSticker {
+    pub kind: StickerKind,
+    #[schemars(description = "Appears at, ms from the start of the video")]
+    pub from_ms: i64,
+    #[schemars(description = "Disappears at, ms, not after the end of the video")]
+    pub to_ms: i64,
+    #[schemars(
+        range(min = 0, max = 1000),
+        description = "Thousandths of the frame width; a clear place when left out"
+    )]
+    pub center_x: Option<i32>,
+    #[schemars(
+        range(min = 0, max = 1000),
+        description = "Thousandths of the frame height; a clear place when left out"
+    )]
+    pub center_y: Option<i32>,
+}
+
+impl AddSticker {
+    /// The app writes the file of the sticker canvas before it applies this.
+    pub fn operation(
+        &self,
+        project: &Project,
+        video_id: VideoId,
+        platforms: &PlatformTable,
+    ) -> Result<(Operation, OverlayId)> {
+        let video = project
+            .video(video_id)
+            .context("video is not in the project")?;
+        let frame =
+            |ms: i64| -> Result<i64> { Ok(video.frame_rate.nearest_frame(checked_micros(ms)?)) };
+        let (start, end) = (frame(self.from_ms)?, frame(self.to_ms)?);
+        ensure!(start < end, "from_ms must be before to_ms");
+        let center = (self.center_x, self.center_y);
+        let (operation, overlay) = project
+            .add_sticker(video_id, self.kind, (start, end - start), center, platforms)
+            .context("video is not in the project")?;
+
+        Ok((operation, overlay.overlay_id))
+    }
 }
 
 impl EditRequest {

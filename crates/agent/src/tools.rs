@@ -26,9 +26,9 @@ use crate::create::{CreateRequest, Creation};
 use crate::cut::{CutRequest, CutSilence, CutToBeat, CutWords};
 use crate::describe::Show;
 use crate::edit::{
-    AddEffectLayer, AddTrack, CopyClipSettings, DeleteEffectLayer, DeleteTrack, DuplicateClips,
-    EditRequest, MAX_TIME_MS, RenameVideo, ReplaceClipSource, SetCover, SetEffectLayer, SetLook,
-    SetMarkers, SetProgressBar, SetTrack, WritePost, checked_video_name,
+    AddEffectLayer, AddSticker, AddTrack, CopyClipSettings, DeleteEffectLayer, DeleteTrack,
+    DuplicateClips, EditRequest, MAX_TIME_MS, RenameVideo, ReplaceClipSource, SetCover,
+    SetEffectLayer, SetLook, SetMarkers, SetProgressBar, SetTrack, WritePost, checked_video_name,
 };
 use crate::insert::{AddOverlay, InsertRequest, SearchLibrary};
 use crate::plan::ProposePlan;
@@ -433,6 +433,11 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<AddSound>(
             "add_sound",
             "Puts a sound of the library or of the project on the music track.",
+        ),
+        tool::<AddSticker>(
+            "add_sticker",
+            "Puts an arrow, a frame or a sign of the editor's own on the picture. It is an \
+             overlay: set_overlay, set_placement and delete_overlay change and remove it.",
         ),
         tool::<DeleteSound>(
             "delete_sound",
@@ -849,6 +854,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             search.check()?;
             Ok(Some(ToolAction::SearchMemes(search)))
         }
+        "add_sticker" => Ok(Some(ToolAction::AddSticker(parsed(arguments)?))),
         "add_meme" => insert(InsertRequest::Meme(parsed(arguments)?)),
         "add_overlay" => insert(InsertRequest::Overlay(parsed(arguments)?)),
         "search_library" => {

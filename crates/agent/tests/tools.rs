@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 
 use editor_agent::{
-    AddClip, AddMeme, AddSound, AddText, Animate, CUT_MARGIN_MICROS, CatalogKind, CutRequest,
-    CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound, DeleteText,
-    EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote, Screen, Selected,
-    SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetOverlay,
+    AddClip, AddMeme, AddSound, AddSticker, AddText, Animate, CUT_MARGIN_MICROS, CatalogKind,
+    CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound,
+    DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote, Screen,
+    Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetOverlay,
     SetPlacement, SetSpeed, SetText, SetTransition, Show, SplitClip, Spoken, TrimClip, beat_cut,
     correct_note, cut_said, cut_waste, describe_catalog, describe_project, describe_view,
     load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
@@ -1496,4 +1496,40 @@ fn show_selects_items_and_goes_to_them() {
     let unknown = show(json!({"item_ids": [ClipId::new().to_string()]}));
     assert!(unknown.place(video, 0).is_err());
     assert!(show(json!({"at_ms": 7000})).place(video, 0).is_err());
+}
+
+// A sticker the agent adds is the same overlay as the button's, and get_project names it.
+// GIVEN a video with no sticker canvas
+// WHEN add_sticker puts a heart from 1000 to 2000 ms, then an arrow at a given place
+// THEN each is an overlay with its sticker, and the canvas joins the sources once
+// AND get_project names the kind and the color
+// AND a sticker past the end of the video is refused
+#[test]
+fn a_sticker_is_an_overlay_the_project_names() {
+    let mut project = sample().project;
+    let video_id = project.videos[0].video_id;
+    let sticker = |change| arguments::<AddSticker>(change);
+    let add = |project: &mut Project, change| {
+        let (operation, _) = sticker(change).operation(project, video_id, &Default::default())?;
+        operation.apply(project)?;
+        anyhow::Ok(())
+    };
+
+    let heart = json!({"kind": "heart", "from_ms": 1000, "to_ms": 2000});
+    add(&mut project, heart).unwrap();
+    let arrow = json!({"kind": "arrow_down", "from_ms": 0, "to_ms": 500, "center_x": 100});
+    add(&mut project, arrow).unwrap();
+
+    let overlays = &project.videos[0].overlays;
+    assert_eq!((overlays[0].start, overlays[0].duration), (30, 30));
+    assert_eq!(overlays[1].center_x, 100);
+    assert_eq!(project.media.len(), 2);
+    let reply: serde_json::Value =
+        serde_json::from_str(&describe_project(&project, video_id)).unwrap();
+    assert_eq!(
+        reply["overlays"][0]["sticker"],
+        json!({"kind": "heart", "color": 0xff_453a})
+    );
+    let late = json!({"kind": "heart", "from_ms": 5000, "to_ms": 7000});
+    assert!(add(&mut project, late).is_err());
 }

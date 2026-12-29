@@ -38,7 +38,7 @@ use crate::editor::is_cropping;
 use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer};
-use crate::session::{CaptionSelection, ExportState, Panel, Session};
+use crate::session::{CaptionSelection, ExportState, Panel, Session, write_canvas};
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
 pub use shots::ShotCard;
@@ -1919,6 +1919,30 @@ impl Assistant {
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
                         assistant.insert(message_id, video_id, prepared, true, reply, window, cx);
+                    });
+                })
+                .detach();
+            }
+            ToolAction::AddSticker(request) => {
+                let folder = session.read(cx).folder().to_owned();
+                let platforms = cx.global::<Settings>().platforms.clone();
+                cx.spawn_in(window, async move |assistant, cx| {
+                    let written = cx
+                        .background_spawn(async move { write_canvas(&folder) })
+                        .await;
+                    let _ = assistant.update_in(cx, |assistant, window, cx| {
+                        let project = assistant.session.read(cx).project().clone();
+                        let prepared = written
+                            .context("cannot write to the project folder")
+                            .and_then(|()| request.operation(&project, video_id, &platforms))
+                            .map(|(operation, overlay_id)| {
+                                (
+                                    operation,
+                                    Some(format!("Added sticker, overlay {overlay_id}")),
+                                )
+                            });
+                        // No frame: at its first moment a sticker is not drawn yet.
+                        assistant.insert(message_id, video_id, prepared, false, reply, window, cx);
                     });
                 })
                 .detach();

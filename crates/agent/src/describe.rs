@@ -340,6 +340,9 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
             if overlay.is_cut_out {
                 value["is_cut_out"] = json!(true);
             }
+            if let Some(sticker) = overlay.sticker {
+                value["sticker"] = json!({"kind": sticker.kind, "color": sticker.color});
+            }
             let fades = (overlay.fade_in, overlay.fade_out);
             add_motion(&mut value, video, &overlay.keyframes, fades);
             value
