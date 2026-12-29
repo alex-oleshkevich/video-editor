@@ -530,7 +530,7 @@ impl TimelineView {
                 .border_1()
                 .border_color(theme::muted())
                 .text_color(theme::text())
-                .child(icon("lock", px(12.0), theme::text()))
+                .child(icon(refusal_icon(refused), px(12.0), theme::text()))
                 .child(session.refused_drop(refused)),
             None => {
                 let text = match dropping.held {
@@ -553,6 +553,13 @@ impl TimelineView {
         };
 
         Some(label.into_any_element())
+    }
+}
+
+fn refusal_icon(refused: Refused) -> &'static str {
+    match refused {
+        Refused::NoVideo => "warning",
+        Refused::Locked(..) => "lock",
     }
 }
 
