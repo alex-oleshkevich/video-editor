@@ -93,7 +93,11 @@ impl Project {
                 };
                 let mut start = pointed.frame.clamp(0, end - 1);
                 let cover = length.min(rate.micros_to_frames(COVER_MICROS));
-                let joins = is_footage.then(|| self.joins(video)).unwrap_or_default();
+                let joins = if is_footage {
+                    self.joins(video)
+                } else {
+                    Vec::new()
+                };
                 let join = joins
                     .into_iter()
                     .find(|join| (join - start).abs() <= cover / 2);
