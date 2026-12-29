@@ -25,6 +25,8 @@ const FRAME_HEIGHT: u32 = 384;
 const MAX_LISTED_SCENES: usize = 50;
 const MAX_OFFERED_MEDIA: usize = 8;
 const NOTE_TOKENS: u64 = 100;
+// The watching models always reason, and that counts against the answer limit.
+const NOTE_REASONING_TOKENS: u64 = 2000;
 const MAX_NOTED_CLIPS: usize = 40;
 const MAX_CLIP_NOTES: usize = 12;
 const DARK_BRIGHTNESS_PERCENT: f32 = 18.0;
@@ -786,7 +788,7 @@ fn request(to_watch: &ToWatch) -> ChatRequest<'_> {
     ChatRequest {
         messages: &to_watch.messages,
         tools: &[],
-        max_output_tokens: NOTE_TOKENS * to_watch.spans.len() as u64,
+        max_output_tokens: NOTE_TOKENS * to_watch.spans.len() as u64 + NOTE_REASONING_TOKENS,
         is_watching: true,
     }
 }

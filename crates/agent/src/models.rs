@@ -247,28 +247,38 @@ impl Model {
         is_made.then(|| self.price_of(usage)).flatten()
     }
 
+    pub(crate) fn token_prices(&self, input_tokens: u64) -> Option<(Pico, Pico)> {
+        let Price::Tokens {
+            input,
+            output,
+            long,
+            ..
+        } = &self.price
+        else {
+            return None;
+        };
+
+        Some(
+            long.iter()
+                .filter(|(from, ..)| input_tokens >= *from)
+                .fold((*input, *output), |(input, output), (_, more, most)| {
+                    (input.max(*more), output.max(*most))
+                }),
+        )
+    }
+
     // Also for a length the model does not list: the picker compares all models on one.
     pub fn price_of(&self, usage: Usage) -> Option<i64> {
         let times = |count: u64, price: Pico| u128::from(count) * u128::from(price);
         let pico = match (&self.price, usage) {
             (
-                Price::Tokens {
-                    input,
-                    output,
-                    request,
-                    long,
-                },
+                Price::Tokens { request, .. },
                 Usage::Tokens {
                     input: input_tokens,
                     output: output_tokens,
                 },
             ) => {
-                let (input, output) = long
-                    .iter()
-                    .filter(|(from, ..)| input_tokens >= *from)
-                    .fold((*input, *output), |(input, output), (_, more, most)| {
-                        (input.max(*more), output.max(*most))
-                    });
+                let (input, output) = self.token_prices(input_tokens)?;
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),
