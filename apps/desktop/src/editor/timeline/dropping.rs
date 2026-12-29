@@ -447,7 +447,11 @@ impl TimelineView {
             .video()
             .captions
             .iter()
-            .filter(|caption| phrase.is_none_or(|phrase| caption.caption_id == phrase))
+            // All of them leaves a phrase with its own style as it is.
+            .filter(|caption| match phrase {
+                Some(phrase) => caption.caption_id == phrase,
+                None => caption.style.is_none(),
+            })
             .filter_map(|caption| {
                 let left = scale.x(caption.start) + 1.0;
                 let right = scale.x(caption.start + caption.duration) - 1.0;
