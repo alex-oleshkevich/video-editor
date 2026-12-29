@@ -244,10 +244,11 @@ pub struct Session {
 }
 
 impl Session {
-    /// `playback` shows the first video. The caller makes it away from the UI thread.
+    /// `playback` shows `video_id`. The caller makes it away from the UI thread.
     pub fn open(
         folder: PathBuf,
         opened: OpenedProject,
+        video_id: VideoId,
         playback: Playback,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -257,7 +258,6 @@ impl Session {
             hold,
             is_saved,
         } = opened;
-        let video_id = project.videos[0].video_id;
         let playback = cx.new(|_| playback);
 
         let swept = folder.clone();
@@ -708,6 +708,7 @@ impl Session {
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
         self.video_id = video_id;
+        Settings::remember_video(self.project().project_id, video_id, cx);
         self.selected_clip = None;
         self.selected_title = None;
         self.selected_captions = None;

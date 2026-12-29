@@ -420,11 +420,13 @@ impl Workspace {
         self.screen = Screen::Starting;
         cx.notify();
 
+        let last_videos = cx.global::<Settings>().last_videos.clone();
         self.opening = Some(cx.spawn_in(window, async move |workspace, cx| {
             let loaded = cx
                 .background_spawn(async move {
                     let (folder, opened, is_outside) = load()?;
-                    let video_id = opened.project.videos[0].video_id;
+                    let last = last_videos.get(&opened.project.project_id).copied();
+                    let video_id = opened.project.video_or_first(last).video_id;
                     let project = Arc::new(opened.project.clone());
                     let playback =
                         Playback::new(folder.clone(), project, video_id).map_err(|error| {
@@ -435,16 +437,16 @@ impl Workspace {
                             )
                             .to_owned()
                         })?;
-                    Ok::<_, String>((folder, opened, is_outside, playback))
+                    Ok::<_, String>((folder, opened, is_outside, video_id, playback))
                 })
                 .await;
 
             let _ = workspace.update_in(cx, |workspace, window, cx| match loaded {
-                Ok((folder, opened, is_outside, playback)) => {
+                Ok((folder, opened, is_outside, video_id, playback)) => {
                     if is_outside {
                         Settings::remember_project(folder.clone(), cx);
                     }
-                    let session = Session::open(folder, opened, playback, cx);
+                    let session = Session::open(folder, opened, video_id, playback, cx);
                     session.update(cx, |session, cx| {
                         session.starting_idea = idea;
                         session.import(paths, None, window, cx);
