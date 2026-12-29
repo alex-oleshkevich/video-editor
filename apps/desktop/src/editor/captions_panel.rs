@@ -5,6 +5,7 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
+use editor_agent::SpeechLanguage;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Operation, SubtitleError, SubtitleFormat, TextLook, VideoId,
     captions_from_speech, read_subtitles, write_subtitles,
@@ -45,10 +46,10 @@ const BYTES_PER_MB: u64 = 1_000_000;
 /// The codes Whisper knows, with names short enough for one row.
 const LANGUAGES: [(Option<&str>, Label); 5] = [
     (None, Label("Auto", "Авто")),
-    (Some("ru"), Label("Рус", "Рус")),
-    (Some("uk"), Label("Укр", "Укр")),
-    (Some("be"), Label("Бел", "Бел")),
-    (Some("en"), Label("Eng", "Eng")),
+    (Some(SpeechLanguage::Ru.code()), Label("Рус", "Рус")),
+    (Some(SpeechLanguage::Uk.code()), Label("Укр", "Укр")),
+    (Some(SpeechLanguage::Be.code()), Label("Бел", "Бел")),
+    (Some(SpeechLanguage::En.code()), Label("Eng", "Eng")),
 ];
 /// In the order of the grid. The last one is offered only while the video has it.
 const STYLES: [(CaptionStyle, Label); 9] = [
@@ -300,24 +301,7 @@ impl CaptionsPanel {
             return;
         }
 
-        let video_id = session.video_id();
-        let mut operation = Operation::AddCaption {
-            video_id,
-            caption: caption.clone(),
-        };
-        if video.captions.is_empty()
-            && let Some(center_y) = video.default_caption_center_y()
-        {
-            let place = Operation::SetCaptionSettings {
-                video_id,
-                words_per_line: video.words_per_line,
-                center_y: Some(center_y),
-                key_look: video.caption_key_look.clone(),
-            };
-            operation = Operation::Batch {
-                operations: vec![operation, place],
-            };
-        }
+        let operation = video.add_caption(caption.clone());
         self.session
             .update(cx, |session, cx| session.apply(operation, window, cx));
         self.edit(caption.caption_id, window, cx);

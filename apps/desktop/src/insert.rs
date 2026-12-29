@@ -137,8 +137,8 @@ pub fn prepare(
     let copy = folder.join(&media.file);
 
     let prepared = (|| {
-        let is_picture =
-            !matches!(request, InsertRequest::Sound(_)) && item.kind != MediaKind::Audio;
+        let is_picture = matches!(request, InsertRequest::Meme(_) | InsertRequest::Overlay(_))
+            && item.kind != MediaKind::Audio;
         let has_screen = is_picture && has_green_screen(&copy)?;
         let request = placed(project, video_id, &media, request, platforms);
         let mut prepared = request.operation(project, video_id, &media, has_screen)?;

@@ -36,6 +36,7 @@ use crate::settings::Settings;
 mod range;
 mod selection;
 mod sticker;
+pub use sticker::write_canvas;
 
 pub use range::range_within;
 pub use selection::DropPlace;
@@ -136,6 +137,12 @@ impl Filmstrip {
         let earlier = self.pictures.iter().take(index + 1).rev().flatten().next();
         earlier.or_else(|| self.pictures.iter().skip(index).flatten().next())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySave {
+    Saving,
+    Saved,
 }
 
 pub struct Export {
@@ -256,6 +263,11 @@ pub struct Session {
     pub analysis_progress: Option<(i64, i64)>,
     pub has_speech_model: Option<bool>,
     pub source_picture: Option<Arc<RenderImage>>,
+    /// The file and the source time of `source_picture`.
+    pub source_moment: Option<(MediaId, i64)>,
+    pub chosen_media_id: Option<MediaId>,
+    /// The files of the project that went to the library since it was opened.
+    pub library_saves: HashMap<MediaId, LibrarySave>,
     /// What the person asked for when making the project, for the chat to take.
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
@@ -340,6 +352,9 @@ impl Session {
                 analysis_progress: None,
                 has_speech_model: None,
                 source_picture: None,
+                source_moment: None,
+                chosen_media_id: None,
+                library_saves: HashMap::new(),
                 starting_idea: String::new(),
                 restored_chat: Vec::new(),
                 screen_pick: None,
@@ -391,6 +406,9 @@ impl Session {
 
     pub fn select(&mut self, clip_id: Option<ClipId>, cx: &mut Context<Self>) {
         if self.range.take().is_some() {
+            cx.notify();
+        }
+        if self.chosen_media_id.take().is_some() {
             cx.notify();
         }
         if !self.also.is_empty() {
@@ -474,6 +492,7 @@ impl Session {
     pub fn select_overlay(&mut self, overlay_id: OverlayId, cx: &mut Context<Self>) {
         self.also.clear();
         self.range = None;
+        self.chosen_media_id = None;
         self.selected_overlay = Some(overlay_id);
         self.selected_clip = None;
         self.selected_title = None;
@@ -495,6 +514,7 @@ impl Session {
     pub fn select_title(&mut self, title_id: TitleId, cx: &mut Context<Self>) {
         self.also.clear();
         self.range = None;
+        self.chosen_media_id = None;
         self.selected_title = Some(title_id);
         self.selected_clip = None;
         self.selected_overlay = None;
@@ -507,6 +527,50 @@ impl Session {
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// Copies a file of the project into the library; the task says whether it is there. `None`
+    /// when it is there or on its way already.
+    pub fn save_to_library(
+        &mut self,
+        media: &Media,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
+        let media_id = media.media_id;
+        let name = media.name.clone();
+        let is_generated = media.is_generated;
+        if self.library_saves.contains_key(&media_id) {
+            return None;
+        }
+        self.library_saves.insert(media_id, LibrarySave::Saving);
+        cx.notify();
+
+        Some(cx.spawn(async move |session, cx| {
+            let saved = cx
+                .background_spawn(async move {
+                    files::save_to_library(&path, name, false, is_generated)
+                })
+                .await;
+            let is_saved = saved.is_ok();
+            let _ = session.update(cx, |session, cx| {
+                if is_saved {
+                    session.library_saves.insert(media_id, LibrarySave::Saved);
+                } else {
+                    tracing::warn!(%media_id, "cannot save to the library");
+                    session.library_saves.remove(&media_id);
+                    session.message = Some(
+                        tr(
+                            "Could not save to the library. Check the free disk space",
+                            "Не удалось сохранить в библиотеку. Проверьте место на диске",
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+            });
+            is_saved
+        }))
     }
 
     pub fn media_file(&self, media: &Media) -> Option<PathBuf> {
@@ -764,7 +828,17 @@ impl Session {
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let number = self.project().videos.len() + 1;
-        let video = Video::vertical(format!("{} {number}", tr("Video", "Видео")));
+        let name = format!("{} {number}", tr("Video", "Видео"));
+        self.add_named_video(name, window, cx);
+    }
+
+    pub fn add_named_video(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> VideoId {
+        let video = Video::vertical(name);
         let video_id = video.video_id;
 
         self.apply(
@@ -776,6 +850,32 @@ impl Session {
             cx,
         );
         self.open_video(video_id, window, cx);
+        video_id
+    }
+
+    pub fn show(
+        &mut self,
+        items: Vec<Item>,
+        frame: Option<i64>,
+        is_playing: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_source_preview(cx);
+        if !items.is_empty() {
+            // A pick opens the properties; the person asked in the chat and stays there.
+            let tab = self.tab;
+            self.pick(items, cx);
+            self.tab = tab;
+        }
+        self.playback.update(cx, |playback, cx| {
+            if let Some(frame) = frame {
+                playback.seek(frame, window, cx);
+            }
+            if is_playing.is_some_and(|wanted| wanted != playback.is_playing()) {
+                playback.toggle(window, cx);
+            }
+        });
     }
 
     /// The copy lands after its original and opens.
@@ -1801,6 +1901,7 @@ impl Session {
             return;
         };
         let (folder, file) = (self.folder.clone(), media.file.clone());
+        self.source_moment = Some((media_id, ticks));
         self.source_picture = None;
         self.source_picture_job = Some(cx.spawn(async move |session, cx| {
             let picture = cx
@@ -2268,6 +2369,23 @@ impl Session {
                 });
             }
         }
+    }
+
+    pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
+        let before = self.exports.len();
+        // From the end, so that what is removed moves nothing still to be looked at.
+        for index in (0..before).rev() {
+            let export = &self.exports[index];
+            let is_over = matches!(
+                export.state,
+                ExportState::Done(_) | ExportState::Failed { .. } | ExportState::CopyFailed { .. }
+            );
+            if export.video_id == video_id && !is_over {
+                self.cancel_export(index, cx);
+            }
+        }
+
+        before - self.exports.len()
     }
 
     pub fn cancel_export(&mut self, index: usize, cx: &mut Context<Self>) {

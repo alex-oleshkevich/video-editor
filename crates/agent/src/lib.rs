@@ -32,15 +32,18 @@ pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
     shake_times, silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{Screen, Selected, describe_project, describe_transcript, describe_view};
+pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
 pub use edit::{
-    AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips, DeleteEffectLayer,
-    DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit, FrameFormat,
-    FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
-    SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement, SetProgressBar,
-    SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip, freeze_frame,
+    AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
+    DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
+    FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
+    SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
+    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip,
+    freeze_frame,
 };
-pub use edit::{CopyClipSettings, ReplaceClipSource};
+pub use edit::{
+    AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
+};
 pub use insert::{
     AddMeme, AddOverlay, AddSound, InsertRequest, LibraryKind, SearchLibrary, SearchMemes,
     same_media,
@@ -68,7 +71,7 @@ pub use see::{
     save_notes, search, watch_messages,
 };
 pub use tools::CREATION_TIMEOUT;
-pub use tools::{Shot, Suggestion};
+pub use tools::{Shot, SpeechLanguage, Suggestion};
 pub use tools::{TOOLS_ARGUMENT, run_tools_bridge};
 pub use transcript::{
     SaidWord, Spoken, Waste, cut_said, cut_waste, merged, phrase_starts, said_words, waste,
@@ -165,6 +168,22 @@ pub enum AgentFailure {
     Crashed,
 }
 
+/// What the person can change in the export dialog; what is left out stays as the platforms need.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExportOptions {
+    pub height: Option<u32>,
+    pub frame_rate: Option<u32>,
+    pub quality_percent: Option<u32>,
+    pub subtitles: Option<SubtitleKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleKind {
+    Srt,
+    Vtt,
+}
+
 pub struct ToolCall {
     pub action: ToolAction,
     pub reply: Sender<ToolReply>,
@@ -186,6 +205,11 @@ pub enum ToolAction {
     SelectVideo {
         video_id: VideoId,
     },
+    AddVideo {
+        name: String,
+    },
+    Show(Show),
+    AddSticker(AddSticker),
     GetExportStatus,
     ViewFrames {
         at_ms: Vec<i64>,
@@ -218,6 +242,8 @@ pub enum ToolAction {
     Edit(EditRequest),
     MakeCaptions {
         media_ids: Vec<MediaId>,
+        /// Left out, the app finds the language itself.
+        language: Option<SpeechLanguage>,
     },
     EvenLoudness {
         clip_ids: Vec<ClipId>,
@@ -227,6 +253,14 @@ pub enum ToolAction {
         platforms: Vec<Platform>,
         /// The file of a wide video: it has no platform limits.
         is_youtube: bool,
+        options: ExportOptions,
+    },
+    CancelExport,
+    CancelCreation {
+        job_id: u64,
+    },
+    SaveToLibrary {
+        media_id: MediaId,
     },
     Suggest {
         suggestions: Vec<Suggestion>,
@@ -251,9 +285,14 @@ impl ToolAction {
             | Self::AutoColor { .. }
             | Self::Insert(_)
             | Self::Edit(_)
+            | Self::AddVideo { .. }
+            | Self::AddSticker(_)
             | Self::MakeCaptions { .. }
             | Self::EvenLoudness { .. }
             | Self::Export { .. }
+            | Self::CancelExport
+            | Self::CancelCreation { .. }
+            | Self::SaveToLibrary { .. }
             | Self::MatchColor(_)
             | Self::Undo => true,
             Self::Create { is_estimate, .. } => !is_estimate,
@@ -263,6 +302,7 @@ impl ToolAction {
             | Self::GetView
             | Self::ListVideos
             | Self::SelectVideo { .. }
+            | Self::Show(_)
             | Self::GetExportStatus
             | Self::ViewFrames { .. }
             | Self::GetTranscript { .. }
