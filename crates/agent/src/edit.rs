@@ -1129,17 +1129,10 @@ impl EditRequest {
                 let Some(choice) = request.filter else {
                     return Ok(color);
                 };
-                let filter = match choice.kind {
-                    FilterName::Filter(kind) => Some(Filter {
-                        kind,
-                        strength_percent: choice.strength_percent.unwrap_or(100),
-                    }),
-                    FilterName::Without(NoFilter::None) => None,
-                };
                 let filter = Operation::SetClipFilter {
                     video_id,
                     clip_id: request.clip_id,
-                    filter,
+                    filter: choice.filter(),
                 };
                 // A call for the filter alone reads as that in the history.
                 if is_same_color {
