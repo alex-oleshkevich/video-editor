@@ -16,6 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 
 use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
@@ -1385,9 +1386,10 @@ impl ClipProperties {
         let clip_id = clip.clip_id;
         let button = raised_button("sound-detach", tr("Detach sound", "Отделить звук"))
             .when(!can_detach, |button| {
-                button
-                    .opacity(0.4)
-                    .tooltip(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"))
+                button.opacity(0.4).tooltip(|window, cx| {
+                    Tooltip::new(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"))
+                        .build(window, cx)
+                })
             })
             .on_click(cx.listener(move |view, _, window, cx| {
                 if can_detach {
