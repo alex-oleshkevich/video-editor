@@ -247,8 +247,14 @@ jobs:
           image="system-images;android-29;default;x86_64"
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           "$tools/sdkmanager" "$image" emulator < <(yes) > /dev/null
+          export ANDROID_AVD_HOME="$HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME" out
           echo no | "$tools/avdmanager" create avd --force --name check --package "$image"
-          "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > out/emulator.log 2>&1 &
+          sleep 60
+          tail -n 40 out/emulator.log
+          "$ANDROID_HOME/platform-tools/adb" devices
+          kill -0 $!
           adb="$ANDROID_HOME/platform-tools/adb"
           timeout 600 "$adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
           "$adb" shell getprop ro.build.version.release
@@ -256,7 +262,6 @@ jobs:
           "$adb" logcat -c
           "$adb" shell am start -W -n editor.app/.MainActivity
           sleep 30
-          mkdir out
           "$adb" exec-out screencap -p > out/screen.png
           "$adb" logcat -d > out/logcat.txt
           echo "pid: $("$adb" shell pidof editor.app)"
