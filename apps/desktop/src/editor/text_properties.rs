@@ -22,8 +22,8 @@ use super::look_edits::{
     stepped, switch_effect, to_rgb,
 };
 use super::property_parts::{
-    History, color_circle, field, label, picker_chip, rainbow, row, stepper, swatch_ring,
-    switch_row, toggle, toggle_group,
+    FIELD_HEIGHT, History, color_circle, field, label, picker_chip, rainbow, row, stepper,
+    swatch_ring, switch_row, toggle, toggle_group,
 };
 use super::style_sample::{caption_sample, sample, title_sample};
 use super::text_panel::STYLES as TITLE_STYLES;
@@ -949,6 +949,7 @@ impl Render for TextProperties {
                         Select::new(&self.font)
                             .xsmall()
                             .px(px(12.0))
+                            .h(px(FIELD_HEIGHT))
                             .appearance(false)
                             .accessibility_label(tr("Font", "Шрифт"))
                             .menu_max_h(px(FONT_MENU_HEIGHT)),
@@ -969,6 +970,7 @@ impl Render for TextProperties {
                                 Select::new(&self.weight)
                                     .xsmall()
                                     .px(px(12.0))
+                                    .h(px(FIELD_HEIGHT))
                                     .appearance(false)
                                     .accessibility_label(tr("Weight", "Толщина")),
                             )
