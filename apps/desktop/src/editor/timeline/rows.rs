@@ -1,12 +1,14 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use editor_core::{Item, Track, TrackKind, Video};
+use editor_core::{Item, Overlay, Track, TrackKind, Video};
 use gpui::{Bounds, Pixels, Point, Size, point, px, size};
 use gpui_component::scroll::ScrollbarHandle;
 
 const TEXT_HEIGHT: f32 = 28.0;
 const OVERLAY_HEIGHT: f32 = 32.0;
+/// Between overlays of the same moment.
+const LANE_GAP: f32 = 2.0;
 pub const FILM_HEIGHT: f32 = 64.0;
 const SOUND_HEIGHT: f32 = 36.0;
 pub const ROW_GAP: f32 = 4.0;
@@ -18,6 +20,12 @@ pub struct Row {
     /// From the top of the first row.
     pub top: f32,
     pub height: f32,
+}
+
+impl Row {
+    pub fn contains(&self, y: f32) -> bool {
+        (self.top..self.top + self.height).contains(&y)
+    }
 }
 
 /// How far the rows are scrolled, shared with the scrollbar.
@@ -61,6 +69,8 @@ pub enum Toward {
 pub struct Rows {
     pub list: Vec<Row>,
     pub height: f32,
+    /// The lane of each overlay, counted from the bottom of their row.
+    lanes: Vec<u32>,
 }
 
 impl Rows {
@@ -70,7 +80,10 @@ impl Rows {
         let has_captions = !video.captions.is_empty() || tracks.captions != Track::default();
         let has_overlays = !video.overlays.is_empty() || tracks.overlays != Track::default();
         let has_music = !video.music.is_empty() || !tracks.music.is_empty();
-        let mut rows = Self::default();
+        let mut rows = Self {
+            lanes: lanes(&video.overlays),
+            ..Self::default()
+        };
 
         if has_text {
             for track in (0..video.track_count(TrackKind::Text)).rev() {
@@ -84,7 +97,9 @@ impl Rows {
             rows.push(TrackKind::Effects, 0, TEXT_HEIGHT);
         }
         if has_overlays {
-            rows.push(TrackKind::Overlays, 0, OVERLAY_HEIGHT);
+            let above = rows.lanes.iter().copied().max().unwrap_or(0);
+            let height = OVERLAY_HEIGHT + above as f32 * (OVERLAY_HEIGHT + LANE_GAP);
+            rows.push(TrackKind::Overlays, 0, height);
         }
         rows.push(TrackKind::Main, 0, FILM_HEIGHT);
         if has_music {
@@ -107,10 +122,7 @@ impl Rows {
     }
 
     pub fn at(&self, y: f32) -> Option<Row> {
-        self.list
-            .iter()
-            .find(|row| (row.top..row.top + row.height).contains(&y))
-            .copied()
+        self.list.iter().find(|row| row.contains(y)).copied()
     }
 
     pub fn get(&self, kind: TrackKind, track: u32) -> Option<Row> {
@@ -160,10 +172,23 @@ impl Rows {
             .map(|(.., item)| *item)
     }
 
+    /// Where the item is: its track's row, and for an overlay its own lane of that row.
     pub fn of_item(&self, video: &Video, item: Item) -> Option<Row> {
         match item {
             Item::Clip(_) => self.get(TrackKind::Main, 0),
-            Item::Overlay(_) => self.get(TrackKind::Overlays, 0),
+            Item::Overlay(overlay_id) => {
+                let at = video
+                    .overlays
+                    .iter()
+                    .position(|overlay| overlay.overlay_id == overlay_id)?;
+                let from_bottom = *self.lanes.get(at)? as f32 * (OVERLAY_HEIGHT + LANE_GAP);
+                let row = self.get(TrackKind::Overlays, 0)?;
+                Some(Row {
+                    top: row.top + row.height - OVERLAY_HEIGHT - from_bottom,
+                    height: OVERLAY_HEIGHT,
+                    ..row
+                })
+            }
             Item::Caption(_) => self.get(TrackKind::Captions, 0),
             Item::Effect(_) => self.get(TrackKind::Effects, 0),
             Item::Title(title_id) => {
@@ -182,4 +207,22 @@ impl Rows {
             }
         }
     }
+}
+
+/// The lane of each overlay. One goes above every earlier one it shares a moment with, which is
+/// how the picture stacks them.
+fn lanes(overlays: &[Overlay]) -> Vec<u32> {
+    let mut lanes: Vec<u32> = Vec::with_capacity(overlays.len());
+    for overlay in overlays {
+        let end = overlay.start + overlay.duration;
+        let lane = overlays
+            .iter()
+            .zip(&lanes)
+            .filter(|(below, _)| below.start < end && overlay.start < below.start + below.duration)
+            .map(|(_, lane)| lane + 1)
+            .max();
+        lanes.push(lane.unwrap_or(0));
+    }
+
+    lanes
 }

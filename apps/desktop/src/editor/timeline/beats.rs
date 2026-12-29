@@ -123,6 +123,7 @@ impl TimelineView {
     /// A trim moves the cut after the clip: forward with its end, backward with its start.
     pub(super) fn snapped_trim(
         &self,
+        start: i64,
         cut: i64,
         edge: Edge,
         by: i64,
@@ -132,15 +133,20 @@ impl TimelineView {
         if !self.is_snapping {
             return by;
         }
-        let toward = match edge {
-            Edge::Start => -1,
-            Edge::End => 1,
+        // `grabbed` is the edge under the pointer: the start of the clip, or the cut after it.
+        let (grabbed, toward) = match edge {
+            Edge::Start => (start, -1),
+            Edge::End => (cut, 1),
         };
         let reach = scale.frames_in(SNAP_REACH);
-        self.beats_near(self.session.read(cx), cut + toward * by, reach, &[])
+        let session = self.session.read(cx);
+        let to_playhead = session.playback.read(cx).frame() - (grabbed + by);
+        self.beats_near(session, cut + toward * by, reach, &[])
+            .map(|off| toward * off)
+            .chain([to_playhead])
             .filter(|off| off.abs() <= reach)
             .min_by_key(|off| off.abs())
-            .map_or(by, |off| by + toward * off)
+            .map_or(by, |off| by + off)
     }
 
     pub(in crate::editor) fn cut_by(

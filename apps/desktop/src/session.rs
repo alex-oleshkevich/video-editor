@@ -44,6 +44,7 @@ const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
 const MIN_THUMBNAIL_MICROS: i64 = 500_000;
 const QUIETEST_PEAK: u8 = 12;
+const NAMED_REFUSED_FILES: usize = 3;
 const EXPORT_POLL_MILLIS: u64 = 100;
 const IMPORT_POLL_MILLIS: u64 = 100;
 const FREEZE_MICROS: i64 = 1_000_000;
@@ -253,8 +254,8 @@ pub struct Session {
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
     pub restored_chat: Vec<ChatMessage>,
-    /// The clip whose screen color the next click on the source picture gives.
-    pub screen_pick: Option<ClipId>,
+    /// Whose screen color the next click on the source picture gives.
+    pub screen_pick: Option<Target>,
     source_picture_job: Option<Task<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
@@ -1094,6 +1095,8 @@ impl Session {
         // What the last import could not do is old news now.
         self.message = None;
         let stop = self.start_import(cx);
+        // The person may open another video while the files are copied.
+        let video_id = self.video_id;
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
@@ -1104,6 +1107,8 @@ impl Session {
                 AddTo::Media => None,
             };
             let mut has_added_media = false;
+            // Music is cut to the length of the video, so sounds wait for the pictures.
+            let mut sounds = Vec::new();
             for path in paths {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -1117,15 +1122,22 @@ impl Session {
                     copy_into_project(&session, folder, path, None, stop.clone(), cx).await;
 
                 match imported {
+                    Ok(media)
+                        if matches!(to, AddTo::Video(_)) && media.kind == MediaKind::Audio =>
+                    {
+                        sounds.push(media);
+                    }
                     Ok(media) => {
                         let _ = session.update_in(cx, |session, window, cx| match to {
                             AddTo::Media => {
                                 session.add_source(&media, window, cx);
                                 has_added_media = true;
                             }
-                            AddTo::Video(_) => session.join_step(&mut step, cx, |session, cx| {
-                                after = session.add_media(media, after, window, cx);
-                            }),
+                            AddTo::Video(_) => {
+                                session.join_step(&mut step, video_id, cx, |session, cx| {
+                                    after = session.add_media(video_id, media, after, window, cx);
+                                });
+                            }
                         });
                     }
                     Err(error) => {
@@ -1139,6 +1151,13 @@ impl Session {
                 }
             }
 
+            let _ = session.update_in(cx, |session, window, cx| {
+                for media in sounds {
+                    session.join_step(&mut step, video_id, cx, |session, cx| {
+                        session.add_media(video_id, media, after, window, cx);
+                    });
+                }
+            });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
                 if has_added_media {
@@ -1190,26 +1209,27 @@ impl Session {
     fn join_step(
         &mut self,
         step: &mut Option<SystemTime>,
+        video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
     ) {
-        let before = self.newest_step();
+        let before = self.newest_step(video_id);
         add(self, cx);
-        let added = self.newest_step();
+        let added = self.newest_step(video_id);
         if added == before {
             return;
         }
         // An edit the person made while the files were copied stays a step of its own.
         if step.is_some() && *step == before {
-            self.editor.join_last_step(self.video_id);
+            self.editor.join_last_step(video_id);
             self.save_soon(cx);
         }
         *step = added;
     }
 
-    fn newest_step(&self) -> Option<SystemTime> {
-        let last = self.editor.applied(self.video_id).checked_sub(1)?;
-        let entry = self.editor.entries(self.video_id).get(last)?;
+    fn newest_step(&self, video_id: VideoId) -> Option<SystemTime> {
+        let last = self.editor.applied(video_id).checked_sub(1)?;
+        let entry = self.editor.entries(video_id).get(last)?;
 
         Some(entry.at)
     }
@@ -1324,19 +1344,31 @@ impl Session {
     /// Returns the clip the next file of the same import goes after.
     fn add_media(
         &mut self,
+        video_id: VideoId,
         media: Media,
         after: Option<ClipId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ClipId> {
         self.add_source(&media, window, cx);
-        let clips = &self.video().clips;
+        // A video deleted while the files were copied leaves the file in the media.
+        let video = self.project().video(video_id)?;
         let index = after
-            .and_then(|after| clips.iter().position(|clip| clip.clip_id == after))
-            .map_or(clips.len(), |before| before + 1);
-        self.add_to_timeline(&media, index, window, cx);
+            .and_then(|after| video.clips.iter().position(|clip| clip.clip_id == after))
+            .map_or(video.clips.len(), |before| before + 1);
+        // The playhead belongs to the open video; another one takes music from its start.
+        let playhead = if video_id == self.video_id {
+            self.playback.read(cx).frame()
+        } else {
+            0
+        };
+        let operation = Self::placement(video, &media, index, None, playhead);
+        self.apply(operation, window, cx);
 
-        after.and_then(|_| self.video().clips.get(index).map(|clip| clip.clip_id))
+        after.and_then(|_| {
+            let clips = &self.project().video(video_id)?.clips;
+            clips.get(index).map(|clip| clip.clip_id)
+        })
     }
 
     /// A recorded voice goes on a sound track of its own, from where it was started.
@@ -1418,12 +1450,23 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let video = self.video();
-        let video_id = self.video_id;
+        let playhead = self.playback.read(cx).frame();
+        let operation = Self::placement(self.video(), media, index, range, playhead);
+        self.apply(operation, window, cx);
+    }
+
+    /// Sound becomes music at `playhead`, anything else a clip at `index`.
+    fn placement(
+        video: &Video,
+        media: &Media,
+        index: usize,
+        range: Option<&Range<i64>>,
+        playhead: i64,
+    ) -> Operation {
+        let video_id = video.video_id;
         let (source_start, length) = Self::source_range(media, video.frame_rate, range);
 
-        let operation = if media.kind == MediaKind::Audio {
-            let playhead = self.playback.read(cx).frame();
+        if media.kind == MediaKind::Audio {
             let (start, duration, track) = video.place_for_music(playhead, length);
             Operation::AddMusic {
                 video_id,
@@ -1450,9 +1493,7 @@ impl Session {
                 index,
                 clip: Clip::new(media.media_id, source_start, length),
             }
-        };
-
-        self.apply(operation, window, cx);
+        }
     }
 
     /// Puts a video or a picture of the project above the video, at the playhead.
@@ -2296,11 +2337,23 @@ pub fn refused_text(refused: &[String]) -> String {
             Language::English => format!("Could not open “{name}”. The file may be damaged"),
             Language::Russian => format!("Не удалось открыть «{name}». Возможно, файл повреждён"),
         },
-        [name, rest @ ..] => match Language::current() {
-            Language::English => format!("Could not open “{name}” and {} more", rest.len()),
-            Language::Russian => format!("Не удалось открыть «{name}» и ещё {}", rest.len()),
-        },
         [] => String::new(),
+        names => {
+            let (named, rest) = names.split_at(names.len().min(NAMED_REFUSED_FILES));
+            let rest = rest.len();
+            match Language::current() {
+                Language::English => {
+                    let named = named.join("”, “");
+                    let more = (rest > 0).then(|| format!(" and {rest} more"));
+                    format!("Could not open “{named}”{}", more.unwrap_or_default())
+                }
+                Language::Russian => {
+                    let named = named.join("», «");
+                    let more = (rest > 0).then(|| format!(" и ещё {rest}"));
+                    format!("Не удалось открыть «{named}»{}", more.unwrap_or_default())
+                }
+            }
+        }
     }
 }
 

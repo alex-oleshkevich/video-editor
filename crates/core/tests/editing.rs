@@ -5,9 +5,9 @@ use editor_core::{
     ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
     Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
     Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
-    StickerAppearance, StickerKind, Target, TimeBase, Track, TrackKind, Transition, TransitionKind,
-    TransitionSound, Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip,
-    value_at,
+    StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase, Title, TitleId,
+    TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
+    VideoStyle, can_replace, sent_range, split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -1006,6 +1006,51 @@ fn a_paste_goes_to_the_playhead() {
     assert_ne!(after.clips[2].clip_id, video.clips[0].clip_id);
     assert_ne!(after.captions[1].caption_id, video.captions[0].caption_id);
     assert_eq!(durations(&editor), [30, 30, 30]);
+}
+
+// Titles pasted near the end start early enough to keep their lengths and spacing.
+// GIVEN a 450 frame video with 90 frame titles at frames 48 and 228
+// WHEN both are copied and pasted at frame 400
+// THEN the new titles start at frames 180 and 360 AND each still lasts 90 frames
+// AND one undo removes both
+#[test]
+fn a_paste_near_the_end_keeps_the_group_together() {
+    let (mut editor, video_id) = project_with_clips(&[150, 150, 150]);
+    for start in [48, 228] {
+        let title = Title {
+            title_id: TitleId::new(),
+            start,
+            duration: 90,
+            text: "Помол".into(),
+            style: TitleStyle::Large,
+            center_x: 500,
+            center_y: 500,
+            scale_percent: 100,
+            look: TextLook::default(),
+            track: 0,
+            animation: TextAnimation::default(),
+        };
+        editor
+            .apply(Operation::AddTitle { video_id, title })
+            .unwrap();
+    }
+    let before = editor.project().videos[0].clone();
+    let items: Vec<Item> = before
+        .titles
+        .iter()
+        .map(|title| Item::Title(title.title_id))
+        .collect();
+
+    let (operation, _) = before.paste(&before.copy(&items), 400);
+    editor.apply(operation).unwrap();
+
+    let pasted: Vec<(i64, i64)> = editor.project().videos[0].titles[2..]
+        .iter()
+        .map(|title| (title.start, title.duration))
+        .collect();
+    assert_eq!(pasted, [(180, 90), (360, 90)]);
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0], before);
 }
 
 // Clips moved together keep their order.
