@@ -212,3 +212,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
+
+      - name: Record the release in Denrei
+        env:
+          DENREI_API_KEY: ${{ secrets.DENREI_API_KEY }}
+          DENREI_WORKSPACE: ${{ vars.DENREI_WORKSPACE }}
+        run: |
+          if [ -z "$DENREI_API_KEY" ] || [ -z "$DENREI_WORKSPACE" ]; then
+            echo "::notice::Set the secret DENREI_API_KEY and the variable DENREI_WORKSPACE to record releases."
+            exit 0
+          fi
+          releases="https://denrei.dev/api/workspaces/$DENREI_WORKSPACE/projects/01a2ad3b-c67c-7052-91e9-4b13a2383f72/releases"
+          id=$(curl --fail-with-body --silent --show-error --header "Authorization: Bearer $DENREI_API_KEY" \
+            --get --data-urlencode "version=${GITHUB_REF_NAME#v}" "$releases" |
+            jq -er 'if length == 1 then .[0].release_id else error("Expected one release with this version") end')
+          curl --fail-with-body --silent --show-error --header "Authorization: Bearer $DENREI_API_KEY" \
+            --header 'Content-Type: application/json' --data '{}' "$releases/$id/ship"
