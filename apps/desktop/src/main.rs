@@ -14,6 +14,7 @@ mod grid;
 mod insert;
 mod language;
 mod library;
+mod mac_menu;
 mod media_library;
 mod parts;
 mod playback;
@@ -98,6 +99,9 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     assets::load_fonts(cx)?;
     gpui_component::init(cx);
     theme::init(cx);
+    if cfg!(target_os = "macos") {
+        mac_menu::init(cx);
+    }
     editor::bind_keys(cx);
     creation::init(cx);
     media_library::init(cx);

@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
+use crate::mac_menu;
 use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
 use crate::theme;
 
@@ -447,6 +448,9 @@ impl SettingsView {
     ) {
         language.use_everywhere();
         window.set_window_title(tr("Video Editor", "Видеоредактор"));
+        if cfg!(target_os = "macos") {
+            mac_menu::set_menus(cx);
+        }
         cx.refresh_windows();
         Settings::change(|settings| settings.language = language, cx);
     }
