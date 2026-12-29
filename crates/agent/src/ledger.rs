@@ -16,7 +16,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
-use crate::models::{MAX_CALL_MICRO_DOLLARS, Model, Work};
+use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
 const SCHEMA_VERSION: i64 = 4;
@@ -1572,10 +1572,12 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 fn check_cost_hold(connection: &Connection) -> Result<(), LedgerError> {
     let increased = connection
         .query_row(
-            "SELECT call_id, cost FROM calls WHERE cost > estimate
+            "SELECT call_id, cost FROM calls
+            WHERE (cost + ?1 - 1) / ?1 > (estimate + ?1 - 1) / ?1
             AND cost > COALESCE(accepted_cost, 0)
             ORDER BY at, call_id LIMIT 1",
-            [],
+            // Both are shown rounded up to cents: equal there, there is nothing to ask.
+            [MICRO_DOLLARS_PER_CENT],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;

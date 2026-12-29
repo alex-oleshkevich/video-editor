@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::caption::MAX_PAUSE_MICROS;
 use crate::operation::Operation;
 use crate::platform::{Platform, PlatformRules, PlatformTable};
-use crate::project::{Caption, CaptionId, TitleId, TrackKind, Video};
+use crate::project::{Caption, CaptionId, MusicId, TitleId, TrackKind, Video};
 use crate::time::FrameRate;
 
 const SLOW_START_MICROS: i64 = 1_500_000;
@@ -90,6 +90,10 @@ pub enum Problem {
     },
     TooLong {
         platforms: Vec<(Platform, PlatformRules)>,
+    },
+    /// Music that starts at or after the end of the video, so it is not heard.
+    MusicPastEnd {
+        music_id: MusicId,
     },
 }
 
@@ -248,6 +252,18 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
             },
         });
     }
+
+    let end = video.duration();
+    let unheard = video.music.iter().filter(|music| {
+        let track = video.tracks.get(TrackKind::Music, music.track);
+        !track.is_muted && end > 0 && music.start >= end
+    });
+    findings.extend(unheard.map(|music| Finding {
+        at: end,
+        problem: Problem::MusicPastEnd {
+            music_id: music.music_id,
+        },
+    }));
 
     findings.sort_by_key(|finding| finding.at);
     findings
