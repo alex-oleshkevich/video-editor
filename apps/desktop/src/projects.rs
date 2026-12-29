@@ -13,7 +13,7 @@ use gpui::{
     WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem, ShowContextMenu};
 use gpui_component::tooltip::Tooltip;
 
 use manage::{Renaming, copy_bar};
@@ -57,6 +57,8 @@ pub struct ProjectsView {
     search: Entity<InputState>,
     previews: Entity<Previews>,
     focus: FocusHandle,
+    /// Never focused: the current card carries it, so Shift+F10 reaches the menu of that card.
+    current_card: FocusHandle,
     /// Holds the keyboard when there is no list to hold it, so that Tab starts somewhere.
     page: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -86,6 +88,7 @@ impl ProjectsView {
         let previews = cx.new(|_| Previews::default());
         let previewed = cx.observe(&previews, |_, _, cx| cx.notify());
         let focus = cx.focus_handle().tab_stop(true);
+        let current_card = cx.focus_handle();
         let page = cx.focus_handle();
         window.focus(&page, cx);
 
@@ -100,6 +103,7 @@ impl ProjectsView {
             search,
             previews,
             focus,
+            current_card,
             page,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: [searched, previewed, copied, duplicated],
@@ -256,6 +260,10 @@ impl ProjectsView {
             let (folder, is_broken) = (card.folder.clone(), card.problem.is_some());
             match event.keystroke.key.as_str() {
                 "enter" | "space" => self.open_card(index, window, cx),
+                "f10" if event.keystroke.modifiers.shift => {
+                    self.current_card
+                        .dispatch_action(&ShowContextMenu, window, cx);
+                }
                 "delete" | "backspace" if is_broken => self.forget(&folder, window, cx),
                 "delete" | "backspace" => self.ask_to_delete(folder, window, cx),
                 "f2" if !is_broken => self.rename_card(folder, window, cx),
@@ -444,6 +452,8 @@ impl ProjectsView {
                     .text_color(theme::muted())
                     .child(detail),
             );
+        let is_current = position == self.cursor.unwrap_or(0);
+        let shown = shown.children(is_current.then(|| div().track_focus(&self.current_card)));
         // A project that cannot be read keeps only "Remove from list".
         if card.problem.is_some() {
             return Some(shown.into_any_element());
