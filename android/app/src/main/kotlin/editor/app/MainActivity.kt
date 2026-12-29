@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 
 class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
@@ -62,7 +61,7 @@ private fun App(model: AppModel) {
                 ProjectsScreen(
                     projects,
                     model.importing,
-                    model.problem?.let { stringResource(it) },
+                    model.problem,
                     onOpen = model::open,
                     onCreate = { mediaPicker.launch(request) },
                     onImport = { folderPicker.launch(null) },

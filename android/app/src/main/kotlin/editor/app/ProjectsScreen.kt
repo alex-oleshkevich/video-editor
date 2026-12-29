@@ -2,6 +2,7 @@ package editor.app
 
 import android.graphics.BitmapFactory
 import android.text.format.DateUtils
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -63,7 +64,7 @@ private const val COPIED_ALPHA = 0.45f
 fun ProjectsScreen(
     projects: List<ProjectCard>,
     importing: ImportedProject?,
-    problem: String?,
+    @StringRes problem: Int?,
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
     onImport: () -> Unit,
@@ -100,9 +101,13 @@ fun ProjectsScreen(
             }
         }
     }
-    if (problem != null && !isMenuOpen) {
+    if (problem == R.string.not_saved && !isMenuOpen) {
+        Sheet(stringResource(R.string.not_done), onProblemSeen) {
+            Text(stringResource(problem), style = Type.body)
+        }
+    } else if (problem != null && !isMenuOpen) {
         Sheet(stringResource(R.string.project_not_added), onProblemSeen) {
-            Text(problem, style = Type.body)
+            Text(stringResource(problem), style = Type.body)
             Spacer(Modifier.height(24.dp))
             PrimaryButton(stringResource(R.string.choose_video), {
                 onProblemSeen()

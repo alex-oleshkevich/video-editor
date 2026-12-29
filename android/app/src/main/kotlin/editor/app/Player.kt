@@ -277,7 +277,10 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     /** Writes the edits made so far, without a wait for more of them. */
     fun save() {
-        edits.launch { write() }
+        edits.launch {
+            write()
+            saveCover()
+        }
     }
 
     /** `onClosed` runs on the thread of the player, after the last edit went to the disk or could not. */
@@ -287,7 +290,7 @@ class Player(context: Context, folder: File, private val cover: File) {
         thread.execute {
             // The writer keeps what it could not write, so the next save tries again.
             val isSaved = runCatching { NativeSession.save() }.isSuccess
-            session?.use { if (isEdited) runCatching { it.saveCover(cover) } }
+            session?.use { saveCover() }
             onClosed(isSaved)
         }
         thread.shutdown()
@@ -331,6 +334,10 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     private fun write() {
         runCatching { NativeSession.save() }.onFailure { problem = R.string.not_saved }
+    }
+
+    private fun saveCover() {
+        if (isEdited) runCatching { session?.saveCover(cover) }
     }
 
     private fun showFrame(shown: () -> Long = { frame }) {
