@@ -71,6 +71,10 @@ pub fn describe_review(video: &Video, findings: &[Finding]) -> String {
                 "The sound is loud, {lufs:.0} LUFS; platforms play about -14. Fix: set_audio \
                  with a lower volume_percent on the clips and the music."
             ),
+            Problem::MusicPastEnd { music_id } => format!(
+                "Music {music_id} starts after the end of the video and is not heard. Fix: \
+                 delete_sound, and add it again earlier if it is wanted."
+            ),
             Problem::TooLong { platforms } => {
                 let longest: Vec<String> = platforms
                     .iter()

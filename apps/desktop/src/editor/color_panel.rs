@@ -14,12 +14,12 @@ use gpui::{
     px,
 };
 
-use super::effects_panel::{clip_picture, resolved};
-use super::panel::{clips_target_line, labelled_slider, panel_shell, sample_tile, slide};
+use super::effects_panel::{apply_choice, clip_picture, layer_step, resolved};
+use super::panel::{labelled_slider, look_target_line, panel_shell, sample_tile};
 use crate::color_match;
 use crate::files::render_image;
 use crate::language::{Label, tr};
-use crate::parts::{Slider, icon, plain_button, quiet_button, revealed, wide_button};
+use crate::parts::{SlidePhase, Slider, icon, plain_button, quiet_button, revealed, wide_button};
 use crate::session::{Panel, Session, one_step};
 use crate::theme;
 
@@ -101,6 +101,13 @@ const FINE: [ColorValue; 8] = [
         |color| &mut color.fade,
     ),
 ];
+
+pub(super) fn filter_name(kind: FilterKind) -> &'static str {
+    FILTERS
+        .iter()
+        .find(|(filter, _)| *filter == kind)
+        .map_or_else(|| tr("Filter", "Фильтр"), |(_, name)| name.text())
+}
 
 pub(super) fn signed(value: i32) -> String {
     if value > 0 {
@@ -249,7 +256,11 @@ impl ColorPanel {
 
     fn take_picked_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        if session.panel != Some(Panel::Color) {
+        // A layer and a range take the choices, so no clip waits to be picked.
+        if session.panel != Some(Panel::Color)
+            || session.selected_effect().is_some()
+            || session.range().is_some()
+        {
             self.matching = None;
         }
         let Some((clip_ids, _)) = &self.matching else {
@@ -409,8 +420,12 @@ impl ColorPanel {
             .into_any_element()
     }
 
-    fn filters(&self, clip: &Clip, targets: &Rc<[ClipId]>, cx: &mut Context<Self>) -> AnyElement {
-        let current = clip.filter;
+    fn filters(
+        &self,
+        current: Option<Filter>,
+        targets: &Rc<[ClipId]>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tiles = (0..).zip(FILTERS).map(|(index, (kind, name))| {
             let is_current = current.is_some_and(|filter| filter.kind == kind);
             let filter = (!is_current).then_some(Filter {
@@ -424,18 +439,22 @@ impl ColorPanel {
             let tile = sample_tile(name.text(), sample, is_current, TILE_WIDTH, TILE_HEIGHT)
                 .items_center()
                 .on_click(cx.listener(move |panel, _, window, cx| {
-                    let session = panel.session.read(cx);
-                    let video_id = session.video_id();
-                    let operation = session.for_clips(&targets, |clip| {
-                        Some(Operation::SetClipFilter {
-                            video_id,
-                            clip_id: clip.clip_id,
-                            filter,
-                        })
+                    panel.session.update(cx, |session, cx| {
+                        let video_id = session.video_id();
+                        let operation =
+                            layer_step(session, |layer| layer.filter = filter).or_else(|| {
+                                session.for_clips(&targets, |clip| {
+                                    Some(Operation::SetClipFilter {
+                                        video_id,
+                                        clip_id: clip.clip_id,
+                                        filter,
+                                    })
+                                })
+                            });
+                        if let Some(operation) = operation {
+                            apply_choice(session, operation, SlidePhase::Start, window, cx);
+                        }
                     });
-                    if let Some(operation) = operation {
-                        panel.apply(operation, window, cx);
-                    }
                 }));
             revealed(("reveal-filter", index), &self.filters_scroll, tile)
         });
@@ -461,19 +480,26 @@ impl ColorPanel {
                 session.update(cx, |session, cx| {
                     let video_id = session.video_id();
                     let strength_percent = (position * 100.0).round() as u32;
+                    let operation = layer_step(session, |layer| {
+                        if let Some(filter) = &mut layer.filter {
+                            filter.strength_percent = strength_percent;
+                        }
+                    })
                     // Each clip keeps its own kind, and one without a filter gets none.
-                    let operation = session.for_clips(&targets, |clip| {
-                        Some(Operation::SetClipFilter {
-                            video_id,
-                            clip_id: clip.clip_id,
-                            filter: Some(Filter {
-                                strength_percent,
-                                ..clip.filter?
-                            }),
+                    .or_else(|| {
+                        session.for_clips(&targets, |clip| {
+                            Some(Operation::SetClipFilter {
+                                video_id,
+                                clip_id: clip.clip_id,
+                                filter: Some(Filter {
+                                    strength_percent,
+                                    ..clip.filter?
+                                }),
+                            })
                         })
                     });
                     if let Some(operation) = operation {
-                        slide(session, operation, phase, window, cx);
+                        apply_choice(session, operation, phase, window, cx);
                     }
                 });
             },
@@ -482,10 +508,15 @@ impl ColorPanel {
         labelled_slider(label, format!("{strength}%"), slider)
     }
 
-    fn value(&self, clip: &Clip, targets: &Rc<[ClipId]>, (id, name, field): ColorValue) -> Div {
+    fn value(
+        &self,
+        color: ColorAdjustment,
+        targets: &Rc<[ClipId]>,
+        (id, name, field): ColorValue,
+    ) -> Div {
         let session = self.session.clone();
         let targets = targets.clone();
-        let mut read = clip.color;
+        let mut read = color;
         let value = *field(&mut read);
         let shown = signed(value);
         let position = (value as f32 + COLOR_LIMIT) / (2.0 * COLOR_LIMIT);
@@ -497,17 +528,20 @@ impl ColorPanel {
                 let value = (position * 2.0 * COLOR_LIMIT - COLOR_LIMIT).round() as i32;
                 session.update(cx, |session, cx| {
                     let video_id = session.video_id();
-                    let operation = session.for_clips(&targets, |clip| {
-                        let mut color = clip.color;
-                        *field(&mut color) = value;
-                        Some(Operation::SetClipColor {
-                            video_id,
-                            clip_id: clip.clip_id,
-                            color,
-                        })
-                    });
+                    let operation = layer_step(session, |layer| *field(&mut layer.color) = value)
+                        .or_else(|| {
+                            session.for_clips(&targets, |clip| {
+                                let mut color = clip.color;
+                                *field(&mut color) = value;
+                                Some(Operation::SetClipColor {
+                                    video_id,
+                                    clip_id: clip.clip_id,
+                                    color,
+                                })
+                            })
+                        });
                     if let Some(operation) = operation {
-                        slide(session, operation, phase, window, cx);
+                        apply_choice(session, operation, phase, window, cx);
                     }
                 });
             },
@@ -517,7 +551,14 @@ impl ColorPanel {
         labelled_slider(name.text(), shown, slider)
     }
 
-    fn fine_tuning(&self, clip: &Clip, targets: &Rc<[ClipId]>, cx: &mut Context<Self>) -> Div {
+    /// `clip` is the one to spread over all clips; a layer and a range have none.
+    fn fine_tuning(
+        &self,
+        color: ColorAdjustment,
+        clip: Option<&Clip>,
+        targets: &Rc<[ClipId]>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let is_open = IS_FINE_TUNING_OPEN.load(Ordering::Relaxed);
         let name = tr("Fine tuning", "Точная настройка");
         let chevron = if is_open {
@@ -545,14 +586,14 @@ impl ColorPanel {
                 revealed(
                     ("reveal-fine", index),
                     &self.scroll,
-                    self.value(clip, targets, value),
+                    self.value(color, targets, value),
                 )
             }))
-            .child(revealed(
-                "reveal-everywhere",
-                &self.scroll,
-                self.everywhere(clip, cx),
-            ))
+            .children(
+                clip.map(|clip| {
+                    revealed("reveal-everywhere", &self.scroll, self.everywhere(clip, cx))
+                }),
+            )
             .children(
                 self.reset(targets, cx)
                     .map(|reset| revealed("reveal-color-reset", &self.scroll, reset)),
@@ -598,24 +639,34 @@ impl ColorPanel {
     fn reset(&self, targets: &[ClipId], cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         let video_id = session.video_id();
-        let operation = session.for_clips(targets, |clip| {
-            let is_changed = clip.color != ColorAdjustment::default() || clip.filter.is_some();
-            let clip_id = clip.clip_id;
-            is_changed.then(|| Operation::Batch {
-                operations: vec![
-                    Operation::SetClipColor {
-                        video_id,
-                        clip_id,
-                        color: ColorAdjustment::default(),
-                    },
-                    Operation::SetClipFilter {
-                        video_id,
-                        clip_id,
-                        filter: None,
-                    },
-                ],
-            })
-        })?;
+        let is_changed = |color: ColorAdjustment, filter: Option<Filter>| {
+            color != ColorAdjustment::default() || filter.is_some()
+        };
+        let operation = match session.selected_effect() {
+            Some(layer) if is_changed(layer.color, layer.filter) => layer_step(session, |layer| {
+                layer.color = ColorAdjustment::default();
+                layer.filter = None;
+            }),
+            Some(_) => None,
+            None if session.range().is_some() => None,
+            None => session.for_clips(targets, |clip| {
+                let clip_id = clip.clip_id;
+                is_changed(clip.color, clip.filter).then(|| Operation::Batch {
+                    operations: vec![
+                        Operation::SetClipColor {
+                            video_id,
+                            clip_id,
+                            color: ColorAdjustment::default(),
+                        },
+                        Operation::SetClipFilter {
+                            video_id,
+                            clip_id,
+                            filter: None,
+                        },
+                    ],
+                })
+            }),
+        }?;
         let button = quiet_button("reset-color", tr("Reset", "Сбросить"))
             .mx_0()
             .w_full()
@@ -630,33 +681,36 @@ impl ColorPanel {
     fn controls(&self, clip: &Clip, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let targets: Rc<[ClipId]> = session.look_targets(cx).into();
-        let target = clips_target_line(session);
-        let strength = clip
-            .filter
-            .map(|filter| self.strength(targets.clone(), filter.strength_percent));
+        let target = look_target_line(session);
+        let (color, filter, is_on_clips) = match session.selected_effect() {
+            Some(layer) => (layer.color, layer.filter, false),
+            None if session.range().is_some() => (ColorAdjustment::default(), None, false),
+            None => (clip.color, clip.filter, true),
+        };
+        let strength = filter.map(|filter| self.strength(targets.clone(), filter.strength_percent));
 
         div()
             .flex()
             .flex_col()
             .gap(px(16.0))
             .child(target)
-            .child(self.automatic(&targets, cx))
-            .children(self.note.map(|note| {
+            .children(is_on_clips.then(|| self.automatic(&targets, cx)))
+            .children(self.note.filter(|_| is_on_clips).map(|note| {
                 div()
                     .text_size(px(12.0))
                     .text_color(theme::muted())
                     .child(note.text())
             }))
-            .child(self.filters(clip, &targets, cx))
+            .child(self.filters(filter, &targets, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .children(strength)
-                    .children(BASIC.map(|value| self.value(clip, &targets, value))),
+                    .children(BASIC.map(|value| self.value(color, &targets, value))),
             )
-            .child(self.fine_tuning(clip, &targets, cx))
+            .child(self.fine_tuning(color, is_on_clips.then_some(clip), &targets, cx))
             .into_any_element()
     }
 }

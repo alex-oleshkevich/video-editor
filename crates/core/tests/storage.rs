@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, CaptionWord, Clip, ColorAdjustment, Editor, FrameRate, GeneratedVariant,
-    Media, MediaId, MediaKind, Operation, Placement, Project, SaveQueue, StorageError, TextLook,
-    TimeBase, Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project,
-    media_path, save_project,
+    Caption, CaptionId, CaptionWord, Clip, ColorAdjustment, Editor, EffectId, EffectLayer, Filter,
+    FilterKind, FrameRate, GeneratedVariant, Media, MediaId, MediaKind, Operation, Placement,
+    Project, SaveQueue, StorageError, TextLook, TimeBase, Title, TitleId, TitleStyle, Track,
+    Tracks, Transition, folder_inside, load_project, media_path, save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -56,6 +56,67 @@ fn a_saved_project_loads_back() {
 
     assert_eq!(load_project(&folder).unwrap(), project);
     fs::remove_dir_all(folder).unwrap();
+}
+
+// An effect layer can hold a filter alone.
+// GIVEN a layer with the warm filter and no effect
+// WHEN the project is saved and loaded
+// THEN the file names no kind and no color for it
+// AND the loaded project is the saved one
+#[test]
+fn a_layer_with_a_filter_and_no_effect_is_saved_and_read_back() {
+    let folder = temporary_folder("layer-filter");
+    let project = project_with_a_filter_layer();
+
+    save_project(&folder, &project).unwrap();
+
+    let json = fs::read_to_string(folder.join("project.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let layer = &saved["videos"][0]["effects"][0];
+    assert!(layer.get("kind").is_none() && layer.get("color").is_none());
+    assert_eq!(load_project(&folder).unwrap(), project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A project file is not trusted.
+// GIVEN a saved layer whose brightness is edited to 101
+// WHEN the project is loaded
+// THEN the load is refused as damaged
+#[test]
+fn a_layer_with_a_color_out_of_range_is_refused_on_load() {
+    let folder = temporary_folder("layer-color");
+    let mut json = serde_json::to_value(project_with_a_filter_layer()).unwrap();
+    json["videos"][0]["effects"][0]["color"] =
+        serde_json::json!({"brightness": 101, "contrast": 0, "saturation": 0, "temperature": 0});
+    fs::write(
+        folder.join("project.json"),
+        serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        load_project(&folder),
+        Err(StorageError::Damaged(_))
+    ));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+fn project_with_a_filter_layer() -> Project {
+    let mut project = Project::new("Кофе");
+    project.videos[0].effects.push(EffectLayer {
+        effect_id: EffectId::new(),
+        start: 0,
+        duration: 30,
+        kind: None,
+        strength_percent: 100,
+        filter: Some(Filter {
+            kind: FilterKind::Warm,
+            strength_percent: 80,
+        }),
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    });
+    project
 }
 
 // A moved project keeps its redo steps, even if a save was interrupted.

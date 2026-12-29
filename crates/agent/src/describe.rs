@@ -4,8 +4,8 @@ use crate::cut::word_id;
 use crate::edit::checked_micros;
 use anyhow::{Context, Result, ensure};
 use editor_core::{
-    Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Track, TrackKind, Video,
-    VideoId,
+    ColorAdjustment, Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Track,
+    TrackKind, Video, VideoId,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -390,6 +390,12 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
                 "effect_id": layer.effect_id, "kind": layer.kind, "strength_percent": layer.strength_percent,
                 "from_ms": ms(layer.start), "to_ms": ms(layer.end()),
             });
+            if let Some(filter) = layer.filter {
+                effect["filter"] = json!(filter);
+            }
+            if layer.color != ColorAdjustment::default() {
+                effect["color"] = json!(layer.color);
+            }
             add_motion(&mut effect, video, &layer.keyframes, (0, 0));
             effect
         }).collect::<Vec<_>>());
@@ -621,7 +627,20 @@ fn describe_item(video: &Video, item: Item) -> Option<String> {
     let (name, words) = match item {
         Item::Clip(clip_id) => (format!("clip {clip_id} on the main track"), None),
         Item::Overlay(overlay_id) => (format!("overlay {overlay_id} above the video"), None),
-        Item::Effect(effect_id) => (format!("effect layer {effect_id}"), None),
+        Item::Effect(effect_id) => {
+            let layer = video
+                .effects
+                .iter()
+                .find(|other| other.effect_id == effect_id)?;
+            let mut name = format!("effect layer {effect_id}");
+            if let Some(filter) = layer.filter {
+                name.push_str(&format!(", filter {}", json!(filter)));
+            }
+            if layer.color != ColorAdjustment::default() {
+                name.push_str(&format!(", color {}", json!(layer.color)));
+            }
+            (name, None)
+        }
         Item::Title(title_id) => {
             let title = video
                 .titles

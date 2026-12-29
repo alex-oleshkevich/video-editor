@@ -76,7 +76,7 @@
 - **Дорожки и видео:** `add_track`, `delete_track`, `add_video`, `rename_video`
 - **Показать человеку:** `show`
 - **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
-- **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `add_caption`, `set_caption`, `delete_captions`
+- **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `add_effect_layer`, `set_effect_layer`, `delete_effect_layer`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `add_caption`, `set_caption`, `delete_captions`
 - **Звук:** `set_audio`, `add_sound`, `detach_audio`, `even_loudness`
 - **Медиатека и наложения:** `add_sticker`, `search_library`, `add_overlay`, `search_memes`, `add_meme`
 - **Создавать, платно:** `estimate`, `generate_video`, `edit_video`, `generate_image`, `generate_voice`, `generate_music`, `generate_sound`
@@ -108,9 +108,11 @@
 | `move_clip` | `clip_id`, `to_index` |
 | `delete_clips` | `clip_ids` |
 | `set_speed` | `clip_id`, `speed_percent` |
+| `set_look` | `style`; `from_ms` и `to_ms` (оба или ни одного) ставят стиль только на этот отрезок и режут клипы по его краям |
 | `set_color` | `clip_id`, `brightness`, `contrast`, `saturation`, `temperature`, `exposure`, `highlights`, `shadows`, `whites`, `blacks`, `tint`, `vibrance`, `fade`, `filter` (`kind` или `none`, `strength_percent`) |
 | `match_color` | `clip_id`, `like_clip_id` |
 | `set_effect` | `clip_id`, `kind` или `null`, `strength_percent` |
+| `add_effect_layer`, `set_effect_layer` | `from_ms`, `to_ms`, `kind`, `strength_percent`, `filter` (как в `set_color`), `color` (его 12 значений); у `set_effect_layer` ещё `effect_id`, пропущенное остаётся. Так часть ролика получает фильтр или цвет без разрезания клипов. Слой без эффекта, фильтра и цвета не добавляется |
 | `set_transition` | `clip_id`, `kind` или `null`, `duration_ms`, `sound` (необязателен: `none` или вид перехода) |
 | `add_text` | `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, необязательный `track` |
 | `set_text` | `title_id`, `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, `animation` (`in`, `out` — `kind` и `duration_ms`; `loop` — только `kind`; `{}` убирает), `track`. Дорожка считается с нуля и должна быть; занятая заменяется самой нижней свободной, как при перетаскивании |

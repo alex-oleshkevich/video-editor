@@ -458,7 +458,10 @@ impl Session {
     pub fn select_effect(&mut self, effect_id: EffectId, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_effect = Some(effect_id);
-        self.panel = Some(Panel::Effects);
+        // The color panel edits a layer too.
+        if self.panel != Some(Panel::Color) {
+            self.panel = Some(Panel::Effects);
+        }
         cx.notify();
     }
 
@@ -756,7 +759,17 @@ impl Session {
     }
 
     pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.go_to(self.video_id, applied);
+        self.go_to_video(self.video_id, applied, window, cx);
+    }
+
+    pub fn go_to_video(
+        &mut self,
+        video_id: VideoId,
+        applied: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.go_to(video_id, applied);
         self.finish_edit(Ok(()), window, cx);
     }
 

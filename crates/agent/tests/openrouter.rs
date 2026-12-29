@@ -884,7 +884,8 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         let job = if request.line.contains("/content") {
             return Answer::Bytes(b"mp4".to_vec());
         } else if request.line.starts_with("POST") {
-            json!({ "status": "pending", "polling_url": format!("{base}videos/job") })
+            json!({ "status": "pending", "polling_url": format!("{base}videos/job"),
+                "generation_id": "gen-video" })
         } else if done.load(Ordering::SeqCst) {
             json!({ "status": "completed", "unsigned_urls": [format!("{base}videos/job/content")],
                 "usage": { "cost": 0.25 } })
@@ -913,6 +914,16 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         () = polling => {}
     }
     writer.execute_batch("COMMIT").unwrap();
+    // A job that never ends can still be looked up by its id.
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    let generation: String = receipts
+        .query_row(
+            "SELECT generation_id FROM generations WHERE call_id = ?1",
+            [&call_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, "gen-video");
 
     is_done.store(true, Ordering::SeqCst);
     let reopened = folder.ledger();

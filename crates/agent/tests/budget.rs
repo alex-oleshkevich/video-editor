@@ -115,6 +115,25 @@ fn the_strictest_limit_wins_and_a_dear_call_is_confirmed() {
     assert_eq!(ledger.spent_this_month().unwrap(), 1_100_000);
 }
 
+// Only a price that reads higher stops the spending.
+// GIVEN a call reserved at $0.347520, shown as $0.35
+// WHEN it costs $0.35
+// THEN the exact cost is written and the next call passes
+// AND after a call that costs a cent more the next one is refused
+#[test]
+fn a_price_above_the_estimate_is_questioned_only_when_it_reads_higher() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(10 * DOLLAR)).unwrap();
+    let reserve = || ledger.reserve(charge("a/model", 347_520), None);
+
+    reserve().unwrap().settle(350_000, Some(1)).unwrap();
+
+    assert_eq!(ledger.spent_this_month().unwrap(), 350_000);
+    reserve().unwrap().settle(350_001, Some(1)).unwrap();
+    assert!(matches!(reserve(), Err(LedgerError::CostIncreased { .. })));
+}
+
 // One yes does not pay for more than it named.
 // GIVEN a question above $0.10 and a yes for $0.70 in one task
 // WHEN chat calls of $0.40 use it

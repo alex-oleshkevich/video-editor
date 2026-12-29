@@ -489,11 +489,15 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<SetEffect>("set_effect", "Puts one effect on a clip, or removes it."),
         tool::<SetLook>(
             "set_look",
-            "Applies one style to the whole video and keeps the clip settings that were changed by hand.",
+            "Applies one style to the whole video and keeps the clip settings that were changed by hand. \
+             With from_ms and to_ms it styles that range only: clips are cut at its edges, and inside \
+             it the style replaces color, camera moves, transitions between its clips and the look of \
+             its captions.",
         ),
         tool::<AddEffectLayer>(
             "add_effect_layer",
-            "Adds an effect over the composed video in a time range.",
+            "Adds an effect, a filter or color values over the composed video in a time range. \
+             This is how to give a part of the video a filter or a color without cutting clips.",
         ),
         tool::<SetEffectLayer>(
             "set_effect_layer",

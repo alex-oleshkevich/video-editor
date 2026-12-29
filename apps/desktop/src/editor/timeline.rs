@@ -2462,7 +2462,11 @@ impl Render for PlayheadView {
         };
         // Under the bar of the range, the head of the playhead starts below it.
         let head_top = match (x, bar) {
-            (Some(x), Some((left, right))) if (left..=right).contains(&x) => RULER_TOP + BAR_HEIGHT,
+            (Some(x), Some((left, right)))
+                if x + HEAD_WIDTH / 2.0 > left && x - HEAD_WIDTH / 2.0 < right =>
+            {
+                RULER_TOP + BAR_HEIGHT
+            }
             _ => PLAYHEAD_TOP,
         };
         let labels = self

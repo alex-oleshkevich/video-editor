@@ -14,7 +14,9 @@ use crate::look::TextLook;
 use crate::operation::{
     MAX_SPEED_PERCENT, MAX_VOLUME_PERCENT, MAX_WORDS_PER_LINE, MIN_SPEED_PERCENT,
 };
-use crate::operation::{bad_camera, bad_keyframes, bad_volume_points};
+use crate::operation::{
+    bad_camera, bad_keyframes, bad_volume_points, checked_color, checked_filter,
+};
 use crate::placement::{CENTER_LIMIT, Target};
 use crate::project::MAX_GENERATED_VARIANTS;
 use crate::project::{
@@ -569,6 +571,8 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
             effect_ids.insert(layer.effect_id)
                 && is_span(layer.start, layer.duration)
                 && layer.strength_percent <= 100
+                && checked_color(layer.color).is_ok()
+                && checked_filter(layer.filter).is_ok()
                 && layer.keyframes.len() <= crate::operation::MAX_KEYFRAMES
                 && layer.keyframes.iter().all(|keyframe| {
                     keyframe.at.unsigned_abs() <= crate::operation::MAX_KEYFRAME_AT

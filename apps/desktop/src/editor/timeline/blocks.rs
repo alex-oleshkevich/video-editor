@@ -1,18 +1,19 @@
 use std::sync::Arc;
 
-use editor_core::Item;
+use editor_core::{ColorAdjustment, EffectLayer, Item};
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
     RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     prelude::*, px,
 };
 
+use super::super::color_panel::filter_name;
 use super::super::effects_panel::effect_name;
 use super::super::text_panel::sticker_name;
 use super::super::{TogglePlayback, toggle_playback};
 use super::rows::Rows;
 use super::{HANDLE_WIDTH, HEADS_WIDTH, Scale};
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{icon, plain_button};
 use crate::session::Session;
 use crate::theme;
@@ -129,7 +130,7 @@ pub fn blocks(
             Item::Effect(layer.effect_id),
             layer.start,
             layer.duration,
-            effect_name(layer.kind),
+            &layer_name(layer),
             None,
         );
     }
@@ -151,6 +152,24 @@ pub fn blocks(
     // edges here and keeps its place in the order of the keyboard.
     blocks.sort_by_key(|block| block.is_selected && !matches!(block.item, Item::Clip(_)));
     blocks
+}
+
+fn layer_name(layer: &EffectLayer) -> String {
+    let effect = layer.kind.map(effect_name);
+    let filter = layer.filter.map(|filter| filter_name(filter.kind));
+    match (effect, filter) {
+        (Some(effect), Some(filter)) => match Language::current() {
+            Language::English => format!("{effect}, {filter} filter"),
+            Language::Russian => format!("{effect}, фильтр «{filter}»"),
+        },
+        (None, Some(filter)) => match Language::current() {
+            Language::English => format!("{filter} filter"),
+            Language::Russian => format!("Фильтр «{filter}»"),
+        },
+        (Some(effect), None) => effect.to_owned(),
+        (None, None) if layer.color != ColorAdjustment::default() => tr("Color", "Цвет").to_owned(),
+        (None, None) => tr("Empty block", "Пустой блок").to_owned(),
+    }
 }
 
 pub(super) struct DragBlocks {
