@@ -1,3 +1,4 @@
+mod saved;
 mod ship;
 mod shots;
 
@@ -5,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, ErrorKind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,8 @@ use editor_agent::{
     describe_project, describe_view, read_key,
 };
 use editor_core::{
-    Author, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable, Project,
-    ReplySteps, VideoId,
+    Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
+    Project, ReplySteps, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
@@ -234,6 +235,8 @@ pub struct Exchange {
     plan_waits: bool,
     /// The person agreed to the plan this message carries out.
     is_agreed: bool,
+    /// Read back from the project: there is nothing of it to send again.
+    pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
     yes: Option<Yes>,
     screen: Screen,
@@ -378,11 +381,15 @@ pub struct Assistant {
     polling: Option<Task<()>>,
     saving_stop: bool,
     stop_reported: bool,
+    /// The turns as the project's chat file has them.
+    saved_turns: Vec<(TurnState, Option<PlanState>)>,
+    chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
+    _turns: Subscription,
 }
 
 impl Assistant {
-    pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<Session>, saved: Vec<ChatMessage>, cx: &mut Context<Self>) -> Self {
         let exports = cx.subscribe(
             &session,
             |assistant, _, notice: &crate::session::ExportNotice, cx| {
@@ -396,9 +403,14 @@ impl Assistant {
                 }
             },
         );
-        Self {
+        let agent = cx.global::<Settings>().agent.kind();
+        let exchanges = saved
+            .into_iter()
+            .map(|message| Exchange::restored(message, agent))
+            .collect();
+        let mut assistant = Self {
             session,
-            exchanges: Vec::new(),
+            exchanges,
             running: None,
             spent_before: 0,
             task_limit: None,
@@ -408,8 +420,14 @@ impl Assistant {
             answered_at: None,
             saving_stop: false,
             stop_reported: false,
+            saved_turns: Vec::new(),
+            chat_revision: Arc::default(),
             _exports: exports,
-        }
+            _turns: cx.observe_self(Self::save_chat),
+        };
+        assistant.saved_turns = assistant.turns();
+
+        assistant
     }
 
     pub fn is_busy(&self) -> bool {
@@ -574,7 +592,7 @@ impl Assistant {
         };
 
         let settings = cx.global::<Settings>();
-        let (kind, command) = (settings.agent.kind, settings.agent.command());
+        let (kind, command) = (settings.agent.kind(), settings.agent.command());
         if let Some(warning_command) = command.as_ref()
             && warning_command.needs_start_warning()
             && !cx
@@ -657,7 +675,12 @@ impl Assistant {
                 first.video_id == video_id && first.screen.is_selection_in(session.video())
             })
             .map_or_else(|| screen_of(session, cx), |first| first.screen.clone());
-        let playhead = screen.playhead;
+        let shown_frame = screen.shown_frame(session.video());
+        let shown_at = if shown_frame == screen.playhead {
+            "at the playhead"
+        } else {
+            "in the middle of what is selected"
+        };
 
         // A new offer covers what an older one did; clicking both would pay twice.
         for exchange in &mut self.exchanges {
@@ -719,6 +742,7 @@ impl Assistant {
             ),
             plan_waits: false,
             is_agreed: agreed.is_some(),
+            is_restored: false,
             yes: (!matches!(consent, Consent::Unasked)).then(|| settings::advice().yes()),
             screen: screen.clone(),
         });
@@ -744,17 +768,17 @@ impl Assistant {
                     folder,
                     project,
                     video_id,
-                    &[playhead],
+                    &[shown_frame],
                     FRAME_EDGE,
                     video_pictures,
                 )
                 .ok()
                 .and_then(|mut frames| frames.pop());
                 if frame_png.is_some() {
-                    view.push_str(
-                        "\nThe attached picture is the app's frame at the playhead. The person \
-                         sent no picture.",
-                    );
+                    view.push_str(&format!(
+                        "\nThe attached picture is the app's frame {shown_at}. The person sent no \
+                         picture.",
+                    ));
                 }
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
@@ -1680,7 +1704,7 @@ impl Assistant {
                     exchange.plan_waits = true;
                 }
                 let chosen = cx.global::<Settings>().models.clone();
-                let is_paid = cx.global::<Settings>().agent.kind == AgentKind::BuiltIn;
+                let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -2426,8 +2450,9 @@ impl Assistant {
 }
 
 fn screen_of(session: &Session, cx: &App) -> Screen {
-    let selected = match session.selected_captions() {
-        Some(CaptionSelection::Track) => Selected::CaptionTrack,
+    let selected = match (session.range(), session.selected_captions()) {
+        (Some((start, end)), _) => Selected::Range(start, end),
+        (None, Some(CaptionSelection::Track)) => Selected::CaptionTrack,
         _ => Selected::Items(session.picked()),
     };
     let left_panel = session.panel.map(|panel| match panel {

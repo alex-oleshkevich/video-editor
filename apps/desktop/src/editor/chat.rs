@@ -81,7 +81,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let assistant = cx.new(|cx| Assistant::new(session.clone(), cx));
+        let saved = session.update(cx, |session, _| std::mem::take(&mut session.restored_chat));
+        let assistant = cx.new(|cx| Assistant::new(session.clone(), saved, cx));
         let idea = session.update(cx, |session, _| std::mem::take(&mut session.starting_idea));
         let message = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
@@ -452,6 +453,7 @@ impl ChatView {
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
             .children(problem(exchange))
+            .children(self.settings_link(index, exchange, cx))
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
             .children(self.send_again(index, exchange, cx))
@@ -817,7 +819,7 @@ impl ChatView {
         );
         // While spending is paused only the pause card has a way forward.
         let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
-        if !is_last || !has_failed || is_question || is_paused {
+        if !is_last || !has_failed || is_question || exchange.is_restored || is_paused {
             return None;
         }
 
@@ -909,6 +911,36 @@ impl ChatView {
                                 .child(label)
                         }),
                 ),
+        )
+    }
+
+    /// Under an error whose text sends the person to the settings.
+    fn settings_link(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
+        let is_for_settings = matches!(
+            exchange.state,
+            TurnState::Stopped(AgentFailure::NotAsking | AgentFailure::ProgramNotFound)
+        );
+        if !is_last || !is_for_settings || exchange.problem.is_some() {
+            return None;
+        }
+
+        let label = tr("Open settings", "Открыть настройки");
+        Some(
+            choice(("open-settings", index), label)
+                .self_start()
+                .mt(px(12.0))
+                .border_1()
+                .border_color(theme::track())
+                .on_click(cx.listener(|chat, _, window, cx| {
+                    chat.answer(Answer::Settings, window, cx);
+                }))
+                .child(label),
         )
     }
 
@@ -1367,10 +1399,11 @@ impl Render for ChatView {
         let is_busy = assistant.is_busy();
         let cents =
             (assistant.spent_micro_dollars() + MICRO_DOLLARS_PER_CENT / 2) / MICRO_DOLLARS_PER_CENT;
-        let agent_kind = cx.global::<Settings>().agent.kind;
+        let agent_kind = cx.global::<Settings>().agent.kind();
         let task = assistant
             .exchanges
             .last()
+            .filter(|task| !task.is_restored)
             .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
         let below = if let Some(exchange) = task {
             let spent = format!(

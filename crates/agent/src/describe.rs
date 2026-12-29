@@ -2,7 +2,8 @@ use std::ops::Range;
 
 use crate::cut::word_id;
 use editor_core::{
-    Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Video, VideoId,
+    ColorAdjustment, Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Video,
+    VideoId,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +29,8 @@ pub struct Screen {
 pub enum Selected {
     Items(Vec<Item>),
     CaptionTrack,
+    /// Frames of the video, the end left out.
+    Range(i64, i64),
 }
 
 impl Screen {
@@ -35,7 +38,26 @@ impl Screen {
         match &self.selected {
             Selected::Items(items) => items.iter().all(|item| video.span(*item).is_some()),
             Selected::CaptionTrack => !video.captions.is_empty(),
+            Selected::Range(_, end) => *end <= video.duration(),
         }
+    }
+
+    /// The frame that goes with a message: the playhead, or the middle of the selection when the
+    /// playhead is outside it.
+    pub fn shown_frame(&self, video: &Video) -> i64 {
+        let spans: Vec<(i64, i64)> = match &self.selected {
+            Selected::Items(items) => items.iter().filter_map(|item| video.span(*item)).collect(),
+            Selected::CaptionTrack => Vec::new(),
+            Selected::Range(start, end) => vec![(*start, *end)],
+        };
+        let is_inside = |(start, end): &(i64, i64)| (*start..*end).contains(&self.playhead);
+        if spans.iter().any(is_inside) {
+            return self.playhead;
+        }
+
+        spans.first().map_or(self.playhead, |(start, end)| {
+            ((start + end) / 2).min(video.duration() - 1).max(0)
+        })
     }
 }
 
@@ -47,8 +69,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
     let ms = |frames| millis(video, frames);
 
     let media: Vec<Value> = project
-        .media
-        .iter()
+        .listed_media()
         .map(|media| {
             json!({
                 "media_id": media.media_id,
@@ -279,6 +300,12 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
                 "effect_id": layer.effect_id, "kind": layer.kind, "strength_percent": layer.strength_percent,
                 "from_ms": ms(layer.start), "to_ms": ms(layer.end()),
             });
+            if let Some(filter) = layer.filter {
+                effect["filter"] = json!(filter);
+            }
+            if layer.color != ColorAdjustment::default() {
+                effect["color"] = json!(layer.color);
+            }
             add_motion(&mut effect, video, &layer.keyframes, (0, 0));
             effect
         }).collect::<Vec<_>>());
@@ -356,6 +383,23 @@ pub fn describe_view(
             format!("the whole caption track, {} phrases", video.captions.len())
         }
         Selected::Items(items) => describe_items(video, items),
+        Selected::Range(start, end) => {
+            let inside: Vec<Item> = video
+                .items()
+                .into_iter()
+                .filter(|item| {
+                    video
+                        .span(*item)
+                        .is_some_and(|(from, to)| from < *end && *start < to)
+                })
+                .collect();
+            format!(
+                "the range of the video from {} ms to {} ms, with {}",
+                millis(video, *start),
+                millis(video, *end),
+                describe_items(video, &inside)
+            )
+        }
     };
     let under_playhead: Vec<Item> = video
         .items()
@@ -424,7 +468,20 @@ fn describe_item(video: &Video, item: Item) -> Option<String> {
     let (name, words) = match item {
         Item::Clip(clip_id) => (format!("clip {clip_id} on the main track"), None),
         Item::Overlay(overlay_id) => (format!("overlay {overlay_id} above the video"), None),
-        Item::Effect(effect_id) => (format!("effect layer {effect_id}"), None),
+        Item::Effect(effect_id) => {
+            let layer = video
+                .effects
+                .iter()
+                .find(|other| other.effect_id == effect_id)?;
+            let mut name = format!("effect layer {effect_id}");
+            if let Some(filter) = layer.filter {
+                name.push_str(&format!(", filter {}", json!(filter)));
+            }
+            if layer.color != ColorAdjustment::default() {
+                name.push_str(&format!(", color {}", json!(layer.color)));
+            }
+            (name, None)
+        }
         Item::Title(title_id) => {
             let title = video
                 .titles

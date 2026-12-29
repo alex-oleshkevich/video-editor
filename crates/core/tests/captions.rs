@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use editor_core::{
     Caption, CaptionId, Clip, Editor, Media, MediaId, MediaKind, Operation, Project, SpokenWord,
-    TimeBase, captions_from_speech, find_key_words,
+    TimeBase, captions_from_speech, find_key_words, slow_fast_captions,
 };
 
 fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
@@ -22,6 +22,7 @@ fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips = clips
         .iter()
@@ -309,4 +310,63 @@ fn key_words_are_numbers_names_and_long_words() {
     assert_eq!(marked[0].key_words(), [2, 5]);
     assert_eq!(marked[1].key_words(), [4, 6]);
     assert!(find_key_words(&marked).is_empty());
+}
+
+fn phrase(start: i64, duration: i64, text: &str) -> Caption {
+    Caption {
+        caption_id: CaptionId::new(),
+        start,
+        duration,
+        text: text.into(),
+        look: None,
+        style: None,
+        words: Vec::new(),
+    }
+}
+
+// Captions that are too fast to read get more time, and no word changes.
+// GIVEN a 24-character caption of 1 second with a second of free time after it
+// AND a 24-character caption of 1 second right before a short caption of 2 seconds
+// WHEN the fast captions are slowed
+// THEN the first is held longer and the second is joined with its neighbour
+// AND one undo brings the three captions back
+#[test]
+fn a_fast_caption_takes_the_free_time_or_joins_its_neighbour() {
+    let (mut project, _) = project_with_clips(&[(0, 300, 100)]);
+    let text = "abcdefghijk abcdefghijkl";
+    project.videos[0].captions = vec![
+        phrase(0, 30, text),
+        phrase(90, 30, text),
+        phrase(120, 60, "и всё"),
+    ];
+    let before = project.videos[0].captions.clone();
+    let video_id = project.videos[0].video_id;
+    let mut editor = Editor::new(project);
+
+    let operations = slow_fast_captions(&editor.project().videos[0], None);
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let captions = &editor.project().videos[0].captions;
+    let texts: Vec<&str> = captions
+        .iter()
+        .map(|caption| caption.text.as_str())
+        .collect();
+    assert_eq!(texts, [text, "abcdefghijk abcdefghijkl и всё"]);
+    assert!(captions[0].duration > 30 && captions[0].duration <= 90);
+    assert_eq!((captions[1].start, captions[1].duration), (90, 90));
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].captions, before);
+}
+
+// A fast caption that neither helps is left as it is.
+// GIVEN two 24-character captions of 1 second each, back to back, at the end of a 2-second video
+// WHEN the fast captions are slowed
+// THEN nothing is changed
+#[test]
+fn a_passage_too_fast_as_a_whole_is_left_alone() {
+    let (mut project, _) = project_with_clips(&[(0, 60, 100)]);
+    let text = "abcdefghijk abcdefghijkl";
+    project.videos[0].captions = vec![phrase(0, 30, text), phrase(30, 30, text)];
+
+    assert!(slow_fast_captions(&project.videos[0], None).is_empty());
 }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video};
 
-const MAX_PAUSE_MICROS: i64 = 600_000;
+pub(crate) const MAX_PAUSE_MICROS: i64 = 600_000;
 const HOLD_MICROS: i64 = 300_000;
 /// Two lines of the usual caption size.
 const MAX_CAPTION_CHARS: usize = 40;

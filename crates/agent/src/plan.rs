@@ -55,6 +55,19 @@ impl ProposePlan {
     }
 }
 
+/// Steps read back from a saved chat, cut to what a new plan may hold: the file may be anyone's.
+pub fn saved_steps(texts: Vec<String>) -> Vec<PlanStep> {
+    texts
+        .into_iter()
+        .take(MAX_STEPS)
+        .map(|text| PlanStep {
+            text: text.chars().take(MAX_STEP_CHARS).collect(),
+            media_id: None,
+            at_ms: None,
+        })
+        .collect()
+}
+
 /// How far the agent has changed the video for one message.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Changes {

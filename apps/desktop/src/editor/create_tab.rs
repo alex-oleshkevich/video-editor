@@ -1139,8 +1139,7 @@ impl CreateTab {
         )
     }
 
-    /// Puts a variant on the timeline: a change takes its clip's place, the rest goes after
-    /// the selected clip.
+    /// Puts a variant on the timeline: a change takes its clip's place, the rest is inserted.
     fn insert(
         &mut self,
         media_id: MediaId,
@@ -1157,10 +1156,7 @@ impl CreateTab {
             let Some(media) = session.project().media(media_id).cloned() else {
                 return;
             };
-            let index = session
-                .selected_clip()
-                .map_or(session.video().clips.len(), |placed| placed.index + 1);
-            session.add_to_timeline(&media, index, window, cx);
+            session.insert_media(&media, None, window, cx);
         });
     }
 

@@ -28,7 +28,9 @@ pub const PORTRAIT_FRAME: (u32, u32) = (1080, 1350);
 pub const SQUARE_FRAME: (u32, u32) = (1080, 1080);
 pub const WIDE_FRAME: (u32, u32) = (1920, 1080);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
     Reels,

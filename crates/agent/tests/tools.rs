@@ -14,7 +14,7 @@ use editor_agent::{
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Edge,
     Editor, EffectKind, Item, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Overlay,
-    OverlayId, Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
+    OverlayId, Platform, Project, TimeBase, Title, TitleId, TitleStyle, TransitionKind, Video,
 };
 use serde_json::json;
 
@@ -166,6 +166,7 @@ fn sample() -> Sample {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     let music_id = MusicId::new();
     let video = &mut project.videos[0];
@@ -267,6 +268,31 @@ fn set_format_can_fit_all_clips_in_one_edit() {
 
     project.videos[0].tracks.main.is_locked = true;
     assert!(request.operation(&project, video_id).is_err());
+}
+
+// The platform changes with the format, and only a 9:16 frame takes one.
+// GIVEN a video for Reels
+// WHEN set_format requests 9:16 for TikTok
+// THEN the video is for TikTok and one undo restores the project
+// AND 1:1 for TikTok is refused
+#[test]
+fn set_format_takes_a_platform_only_with_a_tall_frame() {
+    let project = sample().project;
+    let video_id = project.videos[0].video_id;
+    let request = |format: &str| {
+        let arguments = json!({"format": format, "platform": "tiktok"});
+        EditRequest::SetFormat(serde_json::from_value(arguments).unwrap())
+    };
+    let mut editor = Editor::new(project.clone());
+    editor
+        .apply(request("9:16").operation(&project, video_id).unwrap())
+        .unwrap();
+
+    let video = editor.project().video(video_id).unwrap();
+    assert_eq!(video.platform, Some(Platform::TikTok));
+    editor.undo(video_id);
+    assert_eq!(editor.project().as_ref(), &project);
+    assert!(request("1:1").operation(&project, video_id).is_err());
 }
 
 // Every edit tool changes the project the way its parameters say, in milliseconds.
@@ -1058,6 +1084,39 @@ fn the_view_names_the_selection_and_keeps_its_words_as_data() {
     );
 }
 
+// "What is there?" about a range picked on the timeline reaches the agent with its times and items.
+// GIVEN the range from 3000 ms to 4000 ms, over the second clip, and the playhead at the start
+// WHEN the view for the agent is written
+// THEN it names the range and the clip in it, and not the title before it
+// AND the frame to attach is in the middle of the range
+#[test]
+fn the_view_names_the_range_and_what_is_in_it() {
+    let sample = sample();
+    let video = &sample.project.videos[0];
+    let screen = Screen {
+        selected: Selected::Range(90, 120),
+        playhead: 0,
+        left_panel: None,
+        open: None,
+    };
+
+    let view = describe_view(
+        &sample.project,
+        video.video_id,
+        &screen,
+        &Default::default(),
+    );
+
+    let selected = view
+        .lines()
+        .find(|line| line.starts_with("Selected:"))
+        .unwrap();
+    assert!(selected.contains("from 3000 ms to 4000 ms"));
+    assert!(selected.contains(&sample.second.to_string()));
+    assert!(!selected.contains(&sample.title_id.to_string()));
+    assert_eq!(screen.shown_frame(video), 105);
+}
+
 // The agent marks key words and gives one phrase its own style with plain parameters.
 // GIVEN a caption "Grind first" written by hand
 // WHEN set_caption names word 1 as key and the marker style
@@ -1136,4 +1195,24 @@ fn a_cut_leaves_no_piece_that_would_jump() {
         panic!("not a cut");
     };
     assert_eq!(ranges, vec![(75, 147)]);
+}
+
+// An effect layer needs something to show.
+// GIVEN a six-second video
+// WHEN a layer is added over 1 to 2 s with only the warm filter, and then with nothing
+// THEN the first is a layer with the filter and no effect
+// AND the second is refused
+#[test]
+fn an_effect_layer_takes_a_filter_alone_and_is_refused_when_empty() {
+    let sample = sample();
+    let add = |arguments| {
+        let request = serde_json::from_value(arguments).unwrap();
+        edited(&sample, EditRequest::AddEffectLayer(request))
+    };
+
+    let video = add(json!({"filter": {"kind": "warm"}, "from_ms": 1000, "to_ms": 2000})).unwrap();
+
+    let layer = &video.effects[0];
+    assert_eq!((layer.kind, layer.filter.is_some()), (None, true));
+    assert!(add(json!({"from_ms": 1000, "to_ms": 2000})).is_err());
 }

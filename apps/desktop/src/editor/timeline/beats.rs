@@ -3,18 +3,20 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use editor_agent::AlreadyOnBeat;
-use editor_core::{Edge, Item, MediaId, MusicClip, TimeBase, TrackKind, Video};
-use gpui::{App, AppContext, Context, Window};
+use editor_core::{Edge, Item, MediaId, MusicClip, Operation, TimeBase, TrackKind, Video, VideoId};
+use gpui::{App, AppContext, Context, Subscription, Window};
 
 use super::pointing::SNAP_REACH;
 use super::{Scale, TimelineView};
 use crate::session::Session;
-use crate::{cut, language::tr};
+use crate::{cut, language::Language, language::tr};
 
 #[derive(Default)]
 pub(super) struct BeatMarks {
     by_media: HashMap<MediaId, Arc<[i64]>>,
     is_reading: bool,
+    /// A cut that was asked for while the beats were being read.
+    waiting_cut: Option<Subscription>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +124,7 @@ impl TimelineView {
     /// A trim moves the cut after the clip: forward with its end, backward with its start.
     pub(super) fn snapped_trim(
         &self,
+        start: i64,
         cut: i64,
         edge: Edge,
         by: i64,
@@ -131,15 +134,20 @@ impl TimelineView {
         if !self.is_snapping {
             return by;
         }
-        let toward = match edge {
-            Edge::Start => -1,
-            Edge::End => 1,
+        // `grabbed` is the edge under the pointer: the start of the clip, or the cut after it.
+        let (grabbed, toward) = match edge {
+            Edge::Start => (start, -1),
+            Edge::End => (cut, 1),
         };
         let reach = scale.frames_in(SNAP_REACH);
-        self.beats_near(self.session.read(cx), cut + toward * by, reach, &[])
+        let session = self.session.read(cx);
+        let to_playhead = session.playback.read(cx).frame() - (grabbed + by);
+        self.beats_near(session, cut + toward * by, reach, &[])
+            .map(|off| toward * off)
+            .chain([to_playhead])
             .filter(|off| off.abs() <= reach)
             .min_by_key(|off| off.abs())
-            .map_or(by, |off| by + toward * off)
+            .map_or(by, |off| by + off)
     }
 
     pub(in crate::editor) fn cut_by(
@@ -168,7 +176,8 @@ impl TimelineView {
         });
         if matches!(by, CutBy::Beats) && beat_source.is_none() {
             let message = if music.is_some() && self.beats.is_reading {
-                tr("Finding beats…", "Ищем бит…")
+                self.cut_when_read(video_id, window, cx);
+                finding_beats()
             } else {
                 tr(
                     "No beats found to cut to",
@@ -207,18 +216,32 @@ impl TimelineView {
                 session.message = None;
                 let is_on_beat = cut.as_ref().is_err_and(|error| error.is::<AlreadyOnBeat>());
                 if let Ok(Some(operation)) = cut {
+                    let moved = match &operation {
+                        Operation::CutRanges { ranges, .. } => Some(ranges.len()),
+                        _ => None,
+                    };
                     session.apply(operation, window, cx);
+                    // A refused edit has its own message.
+                    if let Some(moved) = moved
+                        && session.message.is_none()
+                    {
+                        session.done_message = Some(match Language::current() {
+                            Language::English => format!("Cuts moved to the beat: {moved}"),
+                            Language::Russian => format!("Склеек подвинуто под бит: {moved}"),
+                        });
+                        cx.notify();
+                    }
                     return;
                 }
                 session.message = Some(
                     match (by, has_captions) {
                         (CutBy::Scenes, false) => tr(
-                            "No scene change to cut at outside words. Speech needs captions first",
-                            "Нет смены сцен вне слов. Для речи сначала нужны субтитры",
+                            "Nothing to cut: the picture does not change between phrases. Make captions first, so that speech is known",
+                            "Резать нечего: в паузах кадр не меняется. Сначала сделайте субтитры, чтобы знать, где речь",
                         ),
                         (CutBy::Scenes, true) => tr(
-                            "No scene change to cut at outside words",
-                            "Нет смены сцен вне слов",
+                            "Nothing to cut: the picture does not change between phrases",
+                            "Резать нечего: в паузах между фразами кадр не меняется",
                         ),
                         (CutBy::Beats, _) if is_on_beat => tr(
                             "The cuts are already on the beat",
@@ -240,4 +263,31 @@ impl TimelineView {
         })
         .detach();
     }
+}
+
+impl TimelineView {
+    fn cut_when_read(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        let timeline = cx.entity();
+        let read = cx.observe_in(&timeline, window, move |timeline, _, window, cx| {
+            let is_same_video = timeline.session.read(cx).video_id() == video_id;
+            if is_same_video && timeline.beats.is_reading {
+                return;
+            }
+            timeline.beats.waiting_cut = None;
+            timeline.session.update(cx, |session, cx| {
+                if session.message.as_deref() == Some(finding_beats()) {
+                    session.message = None;
+                    cx.notify();
+                }
+            });
+            if is_same_video {
+                timeline.cut_by(CutBy::Beats, window, cx);
+            }
+        });
+        self.beats.waiting_cut = Some(read);
+    }
+}
+
+fn finding_beats() -> &'static str {
+    tr("Finding beats…", "Ищем бит…")
 }

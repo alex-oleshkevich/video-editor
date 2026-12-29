@@ -241,6 +241,7 @@ fn speech_gives_words_with_times() {
         is_background: false,
         model: variable("EDITOR_SPEECH_MODEL"),
         language: None,
+        own_language: None,
     };
     assert!(LOCAL_MODELS.iter().any(|model| {
         speech
@@ -302,6 +303,7 @@ fn speech_cache_resumes_and_replaces_damaged_pieces() {
     let mut speech = SpeechOptions {
         model: variable("EDITOR_SPEECH_MODEL"),
         language: None,
+        own_language: None,
         cache_folder: None,
         on_piece: None,
         is_background: false,

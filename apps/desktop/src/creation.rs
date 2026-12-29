@@ -364,6 +364,7 @@ pub enum State {
         offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
+        cheaper: Option<Quote>,
     },
     Failed {
         problem: Problem,
@@ -431,6 +432,16 @@ pub struct Quote {
 }
 
 impl Job {
+    /// What the whole job costs with the model of "Cheaper model", when that helps.
+    pub fn cheaper_micro_dollars(&self) -> Option<i64> {
+        let State::OverLimit { cheaper, .. } = &self.state else {
+            return None;
+        };
+        let quote = cheaper.as_ref()?;
+
+        Some(quote.estimate.saturating_mul(self.variants.into()))
+    }
+
     /// The person pressed a button of this job, which is their yes to what it does.
     fn say_yes(&mut self) {
         if let Some(asked) = &mut self.asked_by {
@@ -571,14 +582,19 @@ pub fn jobs(cx: &App) -> Entity<Jobs> {
     cx.global::<Creations>().0.clone()
 }
 
-/// The person's choice of the settings, else the automatic one. Not every editor can extend.
+/// The person's choice of the settings, else the automatic one. A job is `Fast` only after "Cheaper
+/// model", which passes the choice by. Not every editor can extend.
 pub fn model_for<'a>(
     catalog: &'a Catalog,
     chosen: &BTreeMap<String, String>,
     order: &Order,
     thoroughness: Thoroughness,
 ) -> Option<&'a Model> {
-    let model = account::model_for(catalog, chosen, order.work(), thoroughness)?;
+    let model = if thoroughness == Thoroughness::Fast {
+        catalog.automatic(order.work(), thoroughness)
+    } else {
+        account::model_for(catalog, chosen, order.work(), thoroughness)
+    }?;
     let is_extension = order.change.as_ref().is_some_and(|c| c.is_extension);
     let extends = |model: &Model| model.tasks.iter().any(|task| task == "extend");
     if !is_extension || extends(model) {
@@ -589,6 +605,26 @@ pub fn model_for<'a>(
         .for_work(Work::EditVideo)
         .filter(|model| extends(model))
         .min_by_key(|model| order.estimate(model).unwrap_or(i64::MAX))
+}
+
+/// The offer of the model of "Cheaper model"; none for a job that is on it already.
+fn cheaper_quote(
+    catalog: &Catalog,
+    chosen: &BTreeMap<String, String>,
+    order: &Order,
+    thoroughness: Thoroughness,
+) -> Option<Quote> {
+    if thoroughness == Thoroughness::Fast {
+        return None;
+    }
+    let model = model_for(catalog, chosen, order, Thoroughness::Fast)
+        .filter(|model| order.fits_frames(model))?;
+
+    order.quote(model)
+}
+
+fn is_cheaper_and_fits(total: i64, stopped_micro_dollars: i64, left_micro_dollars: i64) -> bool {
+    total < stopped_micro_dollars && total <= left_micro_dollars
 }
 
 /// What an agent asked for, with all it takes to turn it into an order.
@@ -1375,9 +1411,15 @@ impl Jobs {
                 })
                 .await;
             let finished = match prepared {
-                Ok((prepared, catalog, call)) => in_background(call.make(prepared, catalog))
-                    .await
-                    .unwrap_or(Err(Stop::Failed(Problem::Refused, 0))),
+                Ok((prepared, catalog, call)) => {
+                    let cheaper = catalog.as_ref().and_then(|catalog| {
+                        cheaper_quote(catalog, &call.chosen, &call.order, call.thoroughness)
+                    });
+                    in_background(call.make(prepared, catalog))
+                        .await
+                        .unwrap_or(Err(Stop::Failed(Problem::Refused, 0)))
+                        .map_err(|stop| stop.with_cheaper(cheaper, 1))
+                }
                 Err(problem) => Err(Stop::Failed(problem, 0)),
             };
             let finished = match finished {
@@ -1523,11 +1565,13 @@ impl Jobs {
                     offer,
                     left_micro_dollars,
                     estimate_micro_dollars,
+                    cheaper,
                 } => State::OverLimit {
                     scope,
                     offer,
                     left_micro_dollars,
                     estimate_micro_dollars,
+                    cheaper,
                 },
                 Stop::Failed(problem, cost_micro_dollars) => State::Failed {
                     problem,
@@ -1743,8 +1787,13 @@ impl Jobs {
 
     pub fn use_cheaper_model(&mut self, job_id: u64, cx: &mut Context<Self>) {
         if let Some(job) = self.job_mut(job_id)
-            && matches!(job.state, State::OverLimit { .. })
+            && let State::OverLimit {
+                cheaper: Some(quote),
+                ..
+            } = &job.state
         {
+            // The button showed this price, so it is what the person agreed to.
+            job.quote = Some(quote.clone());
             job.thoroughness = Thoroughness::Fast;
             job.say_yes();
             self.run(job_id, None, cx);
@@ -1898,6 +1947,7 @@ enum Stop {
         offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
+        cheaper: Option<Quote>,
     },
     Failed(Problem, i64),
     /// There is nothing left of the job.
@@ -1930,11 +1980,31 @@ impl From<LedgerError> for Stop {
                 offer,
                 left_micro_dollars,
                 estimate_micro_dollars,
+                cheaper: None,
             },
             LedgerError::NoPrice => Self::Failed(Problem::NoPrice, 0),
             LedgerError::UnconfirmedPayment => Self::Failed(Problem::UnconfirmedPayment, 0),
             _ => Self::Failed(Problem::NoBudget, 0),
         }
+    }
+}
+
+impl Stop {
+    fn with_cheaper(mut self, offered: Option<Quote>, variants: u32) -> Self {
+        if let Self::OverLimit {
+            left_micro_dollars,
+            estimate_micro_dollars,
+            cheaper,
+            ..
+        } = &mut self
+        {
+            *cheaper = offered.filter(|quote| {
+                let total = quote.estimate.saturating_mul(variants.into());
+                is_cheaper_and_fits(total, *estimate_micro_dollars, *left_micro_dollars)
+            });
+        }
+
+        self
     }
 }
 
@@ -2114,16 +2184,20 @@ impl Call {
         let catalog =
             account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
+        let cheaper = cheaper_quote(&catalog, &self.chosen, &self.order, self.thoroughness);
         let request = self.order.video_request(model);
 
-        Ok(prepared.ledger.hold(
-            &self.task_id,
-            &self.project_id,
-            model,
-            &request,
-            count,
-            self.confirmation.as_mut(),
-        )?)
+        prepared
+            .ledger
+            .hold(
+                &self.task_id,
+                &self.project_id,
+                model,
+                &request,
+                count,
+                self.confirmation.as_mut(),
+            )
+            .map_err(|error| Stop::from(error).with_cheaper(cheaper, count))
     }
 
     // Written before the request leaves, so a restart knows what was paid for.
@@ -2538,7 +2612,83 @@ fn change_records(change: impl FnOnce(&mut Vec<Record>)) -> std::io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Quote, Record, State};
+    use std::collections::BTreeMap;
+
+    use editor_agent::{Catalog, Model, Price, Thoroughness, Work};
+
+    use super::{Kind, Order, Quote, Record, State, cheaper_quote, is_cheaper_and_fits, model_for};
+
+    const CHEAP_PICO_PER_SECOND: u64 = 10_000_000_000;
+    const DEAR_PICO_PER_SECOND: u64 = 100_000_000_000;
+
+    fn video_model(model_id: &str, pico_per_second: u64) -> Model {
+        Model {
+            model_id: model_id.into(),
+            name: model_id.into(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            parameters: Vec::new(),
+            max_output_tokens: 0,
+            price: Price::Video(vec![("duration_seconds".into(), pico_per_second)]),
+            durations: Vec::new(),
+            resolutions: Vec::new(),
+            tasks: Vec::new(),
+            required_inputs: Vec::new(),
+            frame_images: Vec::new(),
+        }
+    }
+
+    fn a_pick_of_the_dear_model() -> (Catalog, BTreeMap<String, String>, Order) {
+        let catalog = Catalog {
+            fetched_at: 0,
+            models: vec![
+                video_model("dear", DEAR_PICO_PER_SECOND),
+                video_model("cheap", CHEAP_PICO_PER_SECOND),
+            ],
+        };
+        let chosen = BTreeMap::from([(Work::CreateVideo.name().into(), "dear".into())]);
+        let mut order = Order::new(Kind::Video, "sea".into(), "9:16");
+        order.seconds = 5;
+
+        (catalog, chosen, order)
+    }
+
+    // "Cheaper model" passes the person's pick by.
+    // GIVEN two video models and the dear one picked in the settings
+    // WHEN a job asks for its model
+    // THEN a Fast job gets the cheaper one
+    // AND a Normal job gets the pick
+    #[test]
+    fn a_fast_job_does_not_use_the_picked_model() {
+        let (catalog, chosen, order) = a_pick_of_the_dear_model();
+        let id = |thoroughness| {
+            model_for(&catalog, &chosen, &order, thoroughness).map(|model| model.model_id.as_str())
+        };
+
+        assert_eq!(id(Thoroughness::Fast), Some("cheap"));
+        assert_eq!(id(Thoroughness::Normal), Some("dear"));
+    }
+
+    // "Cheaper model" is offered only when it leads somewhere.
+    // GIVEN a job stopped at $0.50 on the dear model
+    // WHEN a $0.05 model is listed and $0.10 is left
+    // THEN the offer is made
+    // AND not when $0.01 is left, no cheaper model is listed or the job is on it already
+    #[test]
+    fn a_cheaper_model_is_offered_only_when_it_fits() {
+        let (mut catalog, chosen, order) = a_pick_of_the_dear_model();
+        let offer = |catalog: &Catalog, thoroughness| {
+            cheaper_quote(catalog, &chosen, &order, thoroughness).map(|quote| quote.estimate)
+        };
+
+        assert_eq!(offer(&catalog, Thoroughness::Normal), Some(50_000));
+        assert!(is_cheaper_and_fits(50_000, 500_000, 100_000));
+        assert!(!is_cheaper_and_fits(50_000, 500_000, 10_000));
+        assert_eq!(offer(&catalog, Thoroughness::Fast), None);
+        catalog.models.retain(|model| model.model_id == "dear");
+        assert_eq!(offer(&catalog, Thoroughness::Normal), Some(500_000));
+        assert!(!is_cheaper_and_fits(500_000, 500_000, 1_000_000));
+    }
 
     #[test]
     fn purchase_must_fit_the_model_and_price_the_person_saw() {

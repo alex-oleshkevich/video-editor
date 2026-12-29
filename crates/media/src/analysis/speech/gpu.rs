@@ -18,7 +18,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 const PIECE_TIMEOUT: Duration = Duration::from_secs(180);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-type Request = (Option<String>, Vec<f32>);
+/// The chosen language, the person's own one and the sound.
+type Request = (Option<String>, Option<String>, Vec<f32>);
 
 pub(super) struct Worker {
     child: Child,
@@ -70,10 +71,13 @@ impl Worker {
         &self,
         samples: &[f32],
         language: Option<&str>,
+        own_language: Option<&str>,
         cancel: &AtomicBool,
     ) -> Option<RecognisedPiece> {
+        let language = language.map(str::to_owned);
+        let own_language = own_language.map(str::to_owned);
         self.requests
-            .send((language.map(str::to_owned), samples.to_vec()))
+            .send((language, own_language, samples.to_vec()))
             .ok()?;
         let started = Instant::now();
         while !cancel.load(Ordering::Relaxed) && started.elapsed() < PIECE_TIMEOUT {
@@ -137,9 +141,16 @@ fn run() -> Result<()> {
     };
     let mut state = open_state(&model, Some(device.id))?;
     let cancel = AtomicBool::new(false);
-    for (language, samples) in pending {
+    for (language, own_language, samples) in pending {
         ensure!(samples.len() <= MAX_PIECE, "invalid speech piece length");
-        let piece = recognise_piece(&mut state, &samples, language.as_deref(), threads, &cancel)?;
+        let piece = recognise_piece(
+            &mut state,
+            &samples,
+            language.as_deref(),
+            own_language.as_deref(),
+            threads,
+            &cancel,
+        )?;
         write_message(&mut std::io::stdout().lock(), &piece)?;
     }
     Ok(())

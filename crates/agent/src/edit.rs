@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use editor_core::{
-    Border, Camera, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Crop, Edge, Effect,
-    EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing, GreenScreen,
-    Item, Keyframe, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation, Overlay, OverlayId,
-    PORTRAIT_FRAME, PlacedClip, Placement, Project, Property, SQUARE_FRAME, SoundItem, TALL_FRAME,
-    Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind, Transition,
-    TransitionKind, TransitionSound, Video, VideoId, WIDE_FRAME, framed, value_at,
+    Border, Camera, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, ColorAdjustment, Crop,
+    Edge, Effect, EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter, FilterKind, Framing,
+    GreenScreen, Item, Keyframe, MediaId, MediaKind, Motion, MusicClip, MusicId, Operation,
+    Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform, Project, Property,
+    SQUARE_FRAME, SoundItem, TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title,
+    TitleId, TitleStyle, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
+    WIDE_FRAME, framed, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -143,6 +144,8 @@ pub struct SetProgressBar {
 #[serde(deny_unknown_fields)]
 pub struct SetLook {
     pub style: editor_core::VideoStyle,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -218,6 +221,7 @@ pub enum FrameFormat {
 pub struct SetFormat {
     pub format: FrameFormat,
     pub fit: Option<FormatFit>,
+    pub platform: Option<Platform>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -281,6 +285,18 @@ pub struct FilterChoice {
     pub strength_percent: Option<u32>,
 }
 
+impl FilterChoice {
+    fn filter(self) -> Option<Filter> {
+        match self.kind {
+            FilterName::Filter(kind) => Some(Filter {
+                kind,
+                strength_percent: self.strength_percent.unwrap_or(100),
+            }),
+            FilterName::Without(NoFilter::None) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(untagged, expecting = "there is no such filter")]
 pub enum FilterName {
@@ -324,6 +340,56 @@ pub struct SetColor {
     #[schemars(range(min = -100, max = 100), description = "Positive lifts blacks and softens whites, 0 changes nothing")]
     pub fade: Option<i32>,
     pub filter: Option<FilterChoice>,
+}
+
+/// The color values of an effect layer, named as in `SetColor`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ColorValues {
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub brightness: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub contrast: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub saturation: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "Positive is warmer, 0 changes nothing")]
+    pub temperature: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub exposure: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub highlights: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub shadows: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub whites: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub blacks: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "Positive is more magenta, 0 changes nothing")]
+    pub tint: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "0 changes nothing")]
+    pub vibrance: Option<i32>,
+    #[schemars(range(min = -100, max = 100), description = "Positive lifts blacks and softens whites, 0 changes nothing")]
+    pub fade: Option<i32>,
+}
+
+impl ColorValues {
+    /// A value left out stays as `color` has it.
+    fn over(self, color: ColorAdjustment) -> ColorAdjustment {
+        ColorAdjustment {
+            brightness: self.brightness.unwrap_or(color.brightness),
+            contrast: self.contrast.unwrap_or(color.contrast),
+            saturation: self.saturation.unwrap_or(color.saturation),
+            temperature: self.temperature.unwrap_or(color.temperature),
+            exposure: self.exposure.unwrap_or(color.exposure),
+            highlights: self.highlights.unwrap_or(color.highlights),
+            shadows: self.shadows.unwrap_or(color.shadows),
+            whites: self.whites.unwrap_or(color.whites),
+            blacks: self.blacks.unwrap_or(color.blacks),
+            tint: self.tint.unwrap_or(color.tint),
+            vibrance: self.vibrance.unwrap_or(color.vibrance),
+            fade: self.fade.unwrap_or(color.fade),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -842,10 +908,29 @@ impl EditRequest {
                     track,
                 }
             }
-            Self::SetLook(SetLook { style }) => Operation::SetLook { video_id, style },
+            Self::SetLook(SetLook {
+                style,
+                from_ms,
+                to_ms,
+            }) => {
+                ensure!(
+                    from_ms.is_some() == to_ms.is_some(),
+                    "give both from_ms and to_ms, or neither"
+                );
+                let range = from_ms.zip(to_ms);
+                Operation::SetLook {
+                    video_id,
+                    style,
+                    range: range
+                        .map(|(from, to)| anyhow::Ok((frame(from)?, frame(to)?)))
+                        .transpose()?,
+                }
+            }
             Self::AddEffectLayer(AddEffectLayer {
                 kind,
                 strength_percent,
+                filter,
+                color,
                 from_ms,
                 to_ms,
             }) => {
@@ -854,22 +939,30 @@ impl EditRequest {
                     start >= 0 && start + duration <= video.duration(),
                     "the effect range is outside the video"
                 );
-                Operation::AddEffectLayer {
-                    video_id,
-                    layer: EffectLayer {
-                        effect_id: EffectId::new(),
-                        start,
-                        duration,
-                        kind,
-                        strength_percent: strength_percent.unwrap_or(100),
-                        keyframes: Vec::new(),
-                    },
-                }
+                let layer = EffectLayer {
+                    effect_id: EffectId::new(),
+                    start,
+                    duration,
+                    kind,
+                    strength_percent: strength_percent.unwrap_or(100),
+                    filter: filter.and_then(FilterChoice::filter),
+                    color: color.unwrap_or_default().over(ColorAdjustment::default()),
+                    keyframes: Vec::new(),
+                };
+                ensure!(
+                    layer.kind.is_some()
+                        || layer.filter.is_some()
+                        || layer.color != ColorAdjustment::default(),
+                    "give kind, filter or color: a layer without them changes nothing"
+                );
+                Operation::AddEffectLayer { video_id, layer }
             }
             Self::SetEffectLayer(SetEffectLayer {
                 effect_id,
                 kind,
                 strength_percent,
+                filter,
+                color,
                 from_ms,
                 to_ms,
             }) => {
@@ -885,8 +978,12 @@ impl EditRequest {
                     0
                 };
                 let mut layer = layer.with_span(start, duration, head);
-                layer.kind = kind.unwrap_or(layer.kind);
+                layer.kind = kind.or(layer.kind);
                 layer.strength_percent = strength_percent.unwrap_or(layer.strength_percent);
+                if let Some(choice) = filter {
+                    layer.filter = choice.filter();
+                }
+                layer.color = color.unwrap_or_default().over(layer.color);
                 Operation::SetEffectLayer { video_id, layer }
             }
             Self::DeleteEffectLayer(DeleteEffectLayer { effect_id }) => {
@@ -940,8 +1037,16 @@ impl EditRequest {
                     .collect();
                 Operation::Batch { operations }
             }
-            Self::SetFormat(SetFormat { format, fit }) => {
+            Self::SetFormat(SetFormat {
+                format,
+                fit,
+                platform,
+            }) => {
                 ensure!(!video.tracks.main.is_locked, "the main track is locked");
+                ensure!(
+                    platform.is_none() || format == FrameFormat::Tall,
+                    "Reels, TikTok, Stories and Shorts need the 9:16 format; nothing was changed"
+                );
                 let (width, height) = match format {
                     FrameFormat::Tall => TALL_FRAME,
                     FrameFormat::Portrait => PORTRAIT_FRAME,
@@ -952,7 +1057,7 @@ impl EditRequest {
                     video_id,
                     width,
                     height,
-                    platform: video.platform,
+                    platform: platform.or(video.platform),
                 };
                 let Some(fit) = fit else {
                     return Ok(format);
@@ -1026,17 +1131,10 @@ impl EditRequest {
                 let Some(choice) = request.filter else {
                     return Ok(color);
                 };
-                let filter = match choice.kind {
-                    FilterName::Filter(kind) => Some(Filter {
-                        kind,
-                        strength_percent: choice.strength_percent.unwrap_or(100),
-                    }),
-                    FilterName::Without(NoFilter::None) => None,
-                };
                 let filter = Operation::SetClipFilter {
                     video_id,
                     clip_id: request.clip_id,
-                    filter,
+                    filter: choice.filter(),
                 };
                 // A call for the filter alone reads as that in the history.
                 if is_same_color {
@@ -1490,9 +1588,11 @@ fn one_step(mut operations: Vec<Operation>, or_else: &'static str) -> Result<Ope
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddEffectLayer {
-    pub kind: EffectKind,
+    pub kind: Option<EffectKind>,
     #[schemars(range(min = 0, max = 100))]
     pub strength_percent: Option<u32>,
+    pub filter: Option<FilterChoice>,
+    pub color: Option<ColorValues>,
     pub from_ms: i64,
     pub to_ms: i64,
 }
@@ -1505,6 +1605,8 @@ pub struct SetEffectLayer {
     pub kind: Option<EffectKind>,
     #[schemars(range(min = 0, max = 100))]
     pub strength_percent: Option<u32>,
+    pub filter: Option<FilterChoice>,
+    pub color: Option<ColorValues>,
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
 }

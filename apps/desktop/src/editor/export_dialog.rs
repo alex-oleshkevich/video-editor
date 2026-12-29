@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use editor_core::{MediaId, MediaKind, Operation, Platform, Problem, Project, VideoId};
+use editor_core::{
+    Finding, MediaId, MediaKind, Operation, Platform, Problem, Project, VideoId, slow_fast_captions,
+};
 use editor_engine::{
     ExportFailure, ExportReadFailure, ExportStatus, PartsCut, PictureSize, VideoParts,
     cover_picture, sample_picture_size, timed_parts, video_pictures,
@@ -32,7 +34,8 @@ use super::export_fields::{
     CONTROL_WIDTH, Choice, ChoiceField, ITEM_HEIGHT, LIST_WIDTH, OpenList, row,
 };
 use super::{
-    CloseTop, DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, move_dialog_focus,
+    CloseTop, ConfirmDialog, DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl,
+    move_dialog_focus,
 };
 use crate::files::{self, render_image};
 use crate::language::{Label, Language, tr};
@@ -42,17 +45,18 @@ use crate::parts::{
 };
 use crate::projects::plural;
 use crate::review::{self, Remark};
-use crate::session::{ExportState, Session};
+use crate::session::{ExportState, Session, lost_source};
 use crate::settings::Settings;
 use crate::theme;
 
 const DIALOG_WIDTH: f32 = 800.0;
-const DIALOG_HEIGHT: f32 = 576.0;
+pub(super) const DIALOG_HEIGHT: f32 = 576.0;
 const PLATFORM_WIDTH: f32 = 560.0;
 const PLATFORM_CONTENT_WIDTH: f32 = 512.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const REMARK_HEIGHT: f32 = 32.0;
-const MAX_REMARKS_VISIBLE: f32 = 6.0;
+// With more, the open list would push the export button below the smallest window.
+const MAX_REMARKS_VISIBLE: f32 = 3.5;
 const SMALL_BUTTON_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 8.0;
 const COVER_BUTTON_TOP: f32 = 24.0;
@@ -68,6 +72,8 @@ const FOOTER_TOP: f32 = 508.0;
 const BUTTON_HEIGHT: f32 = 40.0;
 const FIELD_WIDTH: f32 = 232.0;
 const PLATFORM_ROW_HEIGHT: f32 = 52.0;
+/// Room for the parts of a long video and the button under them, which come and go.
+const STORIES_PARTS_ROW_HEIGHT: f32 = 78.0;
 const PLATFORM_DETAIL_WIDTH: f32 = 290.0;
 const PLATFORM_LABEL_INSET: f32 = 24.0;
 const SECONDS_PER_MINUTE: u32 = 60;
@@ -121,9 +127,15 @@ type Trial = (VideoCodec, u32, u32, bool);
 /// What the settings really cost on this video, tried on a few pieces of it.
 struct SizeSample {
     of: SampleOf,
-    picture: Option<PictureSize>,
+    picture: Sampled,
     is_wanted: Arc<AtomicBool>,
     _task: Task<()>,
+}
+
+enum Sampled {
+    Running,
+    /// `None` when the pieces could not be tried.
+    Done(Option<PictureSize>),
 }
 
 /// Everything that changes what a frame of the picture costs.
@@ -173,6 +185,8 @@ pub struct ExportDialog {
     analysis_revision: usize,
     /// The check before export of the project as it was when it ran.
     remarks: Vec<Remark>,
+    /// The frame and the name of a file of the video that is gone.
+    lost: Option<(i64, String)>,
     is_all_remarks: bool,
     checked: Arc<Project>,
     check_job: Option<Task<()>>,
@@ -235,6 +249,7 @@ impl ExportDialog {
             is_by_time: false,
             analysis_revision,
             remarks: Vec::new(),
+            lost: None,
             is_all_remarks: false,
             checked,
             check_job: None,
@@ -257,13 +272,18 @@ impl ExportDialog {
         let platforms = cx.global::<Settings>().platforms.clone();
         self.checked = project.clone();
         self.remarks.clear();
+        self.lost = None;
         self.check_job = Some(cx.spawn(async move |dialog, cx| {
-            let found = cx
+            let (lost, found) = cx
                 .background_spawn(async move {
-                    review::remarks(&folder, &project, video_id, &platforms)
+                    let lost = lost_source(&project, video_id, &folder);
+                    let found = review::remarks(&folder, &project, video_id, &platforms);
+
+                    (lost, found)
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
+                dialog.lost = lost;
                 // A video that cannot be checked has its own message when it is exported.
                 dialog.remarks = found.unwrap_or_default();
                 cx.notify();
@@ -304,6 +324,14 @@ impl ExportDialog {
             return None;
         }
         let fixes: Vec<Operation> = remarks.iter().filter_map(|(_, fix)| fix.clone()).collect();
+        // Two fast captions may want the same neighbour: all of them are worked out in one go.
+        let is_fast = |finding: &Finding| matches!(finding.problem, Problem::FastCaption { .. });
+        let has_fast = remarks.iter().any(|(finding, _)| is_fast(finding));
+        let other_fixes: Vec<Operation> = remarks
+            .iter()
+            .filter(|(finding, _)| !is_fast(finding))
+            .filter_map(|(_, fix)| fix.clone())
+            .collect();
         let more = remarks.len().saturating_sub(MAX_REMARKS_SHOWN);
         let shown = if self.is_all_remarks {
             remarks.len()
@@ -371,8 +399,11 @@ impl ExportDialog {
             small(raised_button("fix-all", tr("Fix all", "Исправить всё")))
                 .ml_auto()
                 .on_click(cx.listener(move |dialog, _, window, cx| {
-                    let operations = fixes.clone();
+                    let mut operations = other_fixes.clone();
                     dialog.session.update(cx, |session, cx| {
+                        if has_fast {
+                            operations.extend(slow_fast_captions(session.video(), None));
+                        }
                         session.apply(Operation::Batch { operations }, window, cx);
                     });
                 }))
@@ -577,12 +608,19 @@ impl ExportDialog {
             )
     }
 
+    /// The video is longer than Stories takes in one file.
+    fn takes_parts(&self, cx: &App) -> bool {
+        let video = self.session.read(cx).video();
+        let longest = i64::from(stories_seconds(cx)) * MICROS_PER_SECOND;
+
+        video.duration() > video.frame_rate.micros_to_frames(longest)
+    }
+
     fn find_stories_parts(&mut self, cx: &mut Context<Self>) {
+        let takes_parts = self.takes_parts(cx);
         let session = self.session.read(cx);
-        let video = session.video();
         let seconds = stories_seconds(cx);
-        let longest = i64::from(seconds) * 1_000_000;
-        if video.duration() <= video.frame_rate.micros_to_frames(longest) {
+        if !takes_parts {
             self.stories = Some(VideoParts::default());
             return;
         }
@@ -797,16 +835,16 @@ impl ExportDialog {
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
-                // Without a sample the dialog keeps the figure it worked out.
+                // Without a sample the dialog shows the figure it works out.
                 if let Some(sample) = dialog.size_sample.as_mut() {
-                    sample.picture = measured.ok().flatten();
+                    sample.picture = Sampled::Done(measured.ok().flatten());
                     cx.notify();
                 }
             });
         });
         self.size_sample = Some(SizeSample {
             of,
-            picture: None,
+            picture: Sampled::Running,
             is_wanted,
             _task: task,
         });
@@ -816,7 +854,27 @@ impl ExportDialog {
         self.size_sample
             .as_ref()
             .filter(|_| settings.content.has_video() && !settings.content.is_still())
-            .and_then(|sample| sample.picture)
+            .and_then(|sample| match sample.picture {
+                Sampled::Done(picture) => picture,
+                Sampled::Running => None,
+            })
+    }
+
+    /// No size is shown yet: a figure worked out now would change by itself a moment later.
+    fn is_measuring(&self, settings: &ExportSettings, cx: &App) -> bool {
+        if !settings.content.has_video() || settings.content.is_still() {
+            return false;
+        }
+        let short_side = self.shown_choice().short_side;
+
+        match self.can_encode(settings.video_codec, short_side, settings.is_hdr, cx) {
+            None => true,
+            Some(false) => false,
+            Some(true) => self
+                .size_sample
+                .as_ref()
+                .is_none_or(|sample| matches!(sample.picture, Sampled::Running)),
+        }
     }
 
     fn estimated_bytes(&self, settings: &ExportSettings, frames: i64) -> u64 {
@@ -1018,6 +1076,10 @@ impl ExportDialog {
 
     /// Why the export cannot start.
     fn blocker(&self, cx: &App) -> Option<SharedString> {
+        if let Some((_, name)) = &self.lost {
+            let lost = tr("A file is missing:", "Пропал файл:");
+            return Some(format!("{lost} {name}").into());
+        }
         let settings = self.settings(cx);
         let choice = self.shown_choice();
         if settings.content.has_video()
@@ -1064,6 +1126,22 @@ impl ExportDialog {
                 (is_chosen && limits.exceeded_export_limit(platform, video).is_none())
                     .then_some(platform)
             })
+    }
+
+    /// Enter exports, unless an open list or a control reached by the keyboard takes it.
+    fn confirm(&mut self, _: &ConfirmDialog, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.upgrade();
+        let clicked = editor.and_then(|editor| editor.read(cx).clicked_focus.clone());
+        let is_free = window.focused(cx).is_none_or(|focused| {
+            focused == self.focus
+                || focused == self.name.focus_handle(cx)
+                || Some(focused) == clicked
+        });
+        if self.open.is_some() || !is_free {
+            cx.propagate();
+            return;
+        }
+        self.start(window, cx);
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1593,17 +1671,21 @@ impl ExportDialog {
 
     fn platform_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let stories = self.stories_detail(cx);
-        let remarks = self.remark_list(cx);
         let mut by_time = self.by_time_button(cx);
+        let takes_parts = self.takes_parts(cx);
         let settings = self.settings(cx);
         let video = self.session.read(cx).video();
         let limits = &cx.global::<Settings>().platforms;
         let micros = video.frame_rate.frames_to_micros(video.duration());
-        let seconds = (micros as u64 + 500_000) / 1_000_000;
-        let duration = format!("{}:{:02}", seconds / 60, seconds % 60);
+        let duration = clock_text(micros / MICROS_PER_SECOND);
         let resolution = format!("{} × {}", settings.width, settings.height);
         let frames = settings.frame_rate.micros_to_frames(micros);
-        let megabytes = (self.estimated_bytes(&settings, frames) / BYTES_PER_MEGABYTE).max(1);
+        let megabytes = if self.is_measuring(&settings, cx) {
+            "…".to_owned()
+        } else {
+            let bytes = self.estimated_bytes(&settings, frames);
+            (bytes / BYTES_PER_MEGABYTE).max(1).to_string()
+        };
         let size = format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"));
         let refusals = Platform::ALL.map(|platform| limits.exceeded_export_limit(platform, video));
         let is_wide = video.is_wide();
@@ -1656,8 +1738,13 @@ impl ExportDialog {
                     .as_ref()
                     .map_or_else(|| name.to_owned(), |detail| format!("{name}, {detail}"));
                 let dialog = cx.weak_entity();
+                let height = if platform == Platform::Stories && takes_parts {
+                    STORIES_PARTS_ROW_HEIGHT
+                } else {
+                    PLATFORM_ROW_HEIGHT
+                };
                 div()
-                    .min_h(px(PLATFORM_ROW_HEIGHT))
+                    .min_h(px(height))
                     .py(px(4.0))
                     .flex()
                     .items_center()
@@ -1704,7 +1791,6 @@ impl ExportDialog {
             .w(px(PLATFORM_CONTENT_WIDTH))
             .children(rows)
             .children(youtube)
-            .children(remarks)
             .child(
                 div().flex().py(px(SECTION_GAP)).child(
                     raised_button("export-custom", custom)
@@ -1737,13 +1823,18 @@ impl ExportDialog {
         } else {
             (bytes / BYTES_PER_MEGABYTE, tr("about", "около"))
         };
-        let size = format!("{word} {}\u{a0}{}", megabytes.max(1), tr("MB", "МБ"));
+        let megabytes = if self.is_measuring(&settings, cx) {
+            "…".to_owned()
+        } else {
+            megabytes.max(1).to_string()
+        };
+        let size = format!("{word} {megabytes}\u{a0}{}", tr("MB", "МБ"));
 
         if settings.content.is_still() {
             return format!("{}, {size}", tr("One frame", "Один кадр"));
         }
 
-        let seconds = (micros as u64 + 500_000) / 1_000_000;
+        let seconds = (micros / MICROS_PER_SECOND) as u64;
         let length = match Language::current() {
             Language::English if seconds == 1 => "1 second".to_owned(),
             Language::English => format!("{seconds} seconds"),
@@ -1824,20 +1915,31 @@ impl ExportDialog {
                     .min_w_0()
                     .line_height(px(18.0))
                     .children(warning.map(|warning| {
+                        let show = self.lost.as_ref().map(|&(frame, _)| {
+                            raised_button("show-lost", tr("Show", "Показать"))
+                                .h(px(SMALL_BUTTON_HEIGHT))
+                                .on_click(cx.listener(move |dialog, _, window, cx| {
+                                    dialog.show(frame, window, cx);
+                                }))
+                        });
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .child(icon("warning", px(14.0), theme::text()))
-                            .child(div().min_w_0().child(warning))
+                            .child(div().min_w_0().line_clamp(2).text_ellipsis().child(warning))
+                            .children(show)
                     }))
                     // A blocker may take both lines, and there is nothing to say about the file.
                     .children((!is_blocked).then(|| {
                         div().text_color(theme::muted()).child(if self.is_custom {
                             self.summary(cx)
                         } else {
-                            tr("In the project’s Videos folder", "В папку «Видео» проекта")
-                                .to_owned()
+                            tr(
+                                "In the project’s “renders” folder",
+                                "В папку «renders» проекта",
+                            )
+                            .to_owned()
                         })
                     })),
             )
@@ -1932,6 +2034,7 @@ impl Render for ExportDialog {
         } else {
             self.platform_page(cx)
         };
+        let remarks = (!self.is_custom).then(|| self.remark_list(cx)).flatten();
 
         popover_surface()
             .track_focus(&self.focus)
@@ -1942,6 +2045,7 @@ impl Render for ExportDialog {
             .on_action(cx.listener(|dialog, _: &PreviousControl, window, cx| {
                 dialog.move_focus(Window::focus_prev, window, cx);
             }))
+            .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(|dialog, _: &CloseTop, window, cx| {
                 if dialog.open.is_some() {
                     dialog.close_list(window, cx);
@@ -2018,6 +2122,10 @@ impl Render for ExportDialog {
             })
             .child(page)
             .child(self.footer(cx))
+            // Below the button, so that what the check finds never moves it.
+            .children(
+                remarks.map(|remarks| div().mx(px(EDGE)).pb(px(SECTION_GAP * 2.0)).child(remarks)),
+            )
             .child(
                 raised_button("choose-cover", tr("Cover image", "Картинка обложки"))
                     .absolute()

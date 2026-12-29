@@ -305,9 +305,20 @@ pub fn can_encode_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr
             is_loudness_even: false,
             still_frame: 0,
         };
-        let can = encoder_names(video_codec, is_hdr)
-            .iter()
-            .any(|name| try_encoder(name, &settings, false).is_ok());
+        let small = ExportSettings {
+            width: TRIAL_WIDTH,
+            height: TRIAL_HEIGHT,
+            ..settings.clone()
+        };
+        let can = encoder_names(video_codec, is_hdr).iter().any(|name| {
+            // SVT-AV1 takes every size of the export list, and its trial at 4K holds gigabytes.
+            let settings = if *name == "libsvtav1" {
+                &small
+            } else {
+                &settings
+            };
+            try_encoder(name, settings, false).is_ok()
+        });
         TRIED
             .get_or_init(Mutex::default)
             .lock()

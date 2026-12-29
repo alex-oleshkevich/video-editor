@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, Clip, ColorAdjustment, Editor, FrameRate, GeneratedVariant, Media, MediaId,
-    MediaKind, Operation, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase, Title,
-    TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
-    save_project,
+    Caption, CaptionId, CaptionWord, Clip, ColorAdjustment, Editor, EffectId, EffectLayer, Filter,
+    FilterKind, FrameRate, GeneratedVariant, Media, MediaId, MediaKind, Operation, Placement,
+    Project, SaveQueue, StorageError, TextLook, TimeBase, Title, TitleId, TitleStyle, Track,
+    Tracks, Transition, folder_inside, load_project, media_path, save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -56,6 +56,67 @@ fn a_saved_project_loads_back() {
 
     assert_eq!(load_project(&folder).unwrap(), project);
     fs::remove_dir_all(folder).unwrap();
+}
+
+// An effect layer can hold a filter alone.
+// GIVEN a layer with the warm filter and no effect
+// WHEN the project is saved and loaded
+// THEN the file names no kind and no color for it
+// AND the loaded project is the saved one
+#[test]
+fn a_layer_with_a_filter_and_no_effect_is_saved_and_read_back() {
+    let folder = temporary_folder("layer-filter");
+    let project = project_with_a_filter_layer();
+
+    save_project(&folder, &project).unwrap();
+
+    let json = fs::read_to_string(folder.join("project.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let layer = &saved["videos"][0]["effects"][0];
+    assert!(layer.get("kind").is_none() && layer.get("color").is_none());
+    assert_eq!(load_project(&folder).unwrap(), project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A project file is not trusted.
+// GIVEN a saved layer whose brightness is edited to 101
+// WHEN the project is loaded
+// THEN the load is refused as damaged
+#[test]
+fn a_layer_with_a_color_out_of_range_is_refused_on_load() {
+    let folder = temporary_folder("layer-color");
+    let mut json = serde_json::to_value(project_with_a_filter_layer()).unwrap();
+    json["videos"][0]["effects"][0]["color"] =
+        serde_json::json!({"brightness": 101, "contrast": 0, "saturation": 0, "temperature": 0});
+    fs::write(
+        folder.join("project.json"),
+        serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        load_project(&folder),
+        Err(StorageError::Damaged(_))
+    ));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+fn project_with_a_filter_layer() -> Project {
+    let mut project = Project::new("Кофе");
+    project.videos[0].effects.push(EffectLayer {
+        effect_id: EffectId::new(),
+        start: 0,
+        duration: 30,
+        kind: None,
+        strength_percent: 100,
+        filter: Some(Filter {
+            kind: FilterKind::Warm,
+            strength_percent: 80,
+        }),
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    });
+    project
 }
 
 // A moved project keeps its redo steps, even if a save was interrupted.
@@ -108,6 +169,109 @@ fn history_moves_with_the_project_and_keeps_newer_steps() {
     assert!(opened.editor.entries(video_id).is_empty());
     drop(opened);
     fs::remove_dir_all(root).unwrap();
+}
+
+const LARGE_HISTORY_STEPS: usize = 40;
+
+/// Each step holds the video twice, about 500 KB, so 40 steps pass the 16 MiB of the history file.
+fn editor_with_a_large_history() -> Editor {
+    let mut project = Project::new("Project");
+    let video = &mut project.videos[0];
+    let word = CaptionWord {
+        start: 0,
+        duration: 30,
+        text: "a".repeat(500),
+        is_key: false,
+    };
+    video.captions.push(Caption {
+        caption_id: CaptionId::new(),
+        start: 0,
+        duration: 30,
+        text: "Words".into(),
+        look: None,
+        style: None,
+        words: vec![word; 500],
+    });
+    let video_id = video.video_id;
+    let mut editor = Editor::new(project);
+    for step in 1..=LARGE_HISTORY_STEPS {
+        editor
+            .apply(Operation::RenameVideo {
+                video_id,
+                name: format!("Step {step}"),
+            })
+            .unwrap();
+    }
+
+    editor
+}
+
+fn saved_and_opened(folder: &std::path::Path, editor: Editor) -> Editor {
+    let saves = SaveQueue::new();
+    saves.put_editor(folder.to_owned(), editor);
+    assert!(saves.write().is_empty());
+
+    SaveQueue::new().open(folder).unwrap().editor
+}
+
+// A history too large for its file keeps the newest steps.
+// GIVEN 40 edits of a video whose history is over 16 MiB
+// WHEN the project is saved and opened again
+// THEN the project is the current one and the newest steps can be undone
+// AND the oldest steps are gone
+#[test]
+fn a_large_history_keeps_the_newest_steps() {
+    let folder = temporary_folder("large-history");
+    let editor = editor_with_a_large_history();
+    let current = editor.project().clone();
+    let video_id = current.videos[0].video_id;
+
+    let mut opened = saved_and_opened(&folder, editor);
+
+    assert_eq!(opened.project(), &current);
+    let kept = opened.entries(video_id).len();
+    assert!((1..LARGE_HISTORY_STEPS).contains(&kept), "{kept} steps");
+    assert_eq!(opened.applied(video_id), kept);
+    opened.undo(video_id);
+    assert_eq!(opened.project().videos[0].name, "Step 39");
+    opened.go_to(video_id, 0);
+    let oldest = format!("Step {}", LARGE_HISTORY_STEPS - kept);
+    assert_eq!(opened.project().videos[0].name, oldest);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A history too large for its file keeps the position after many undos.
+// GIVEN the same 40 edits, with 20 or all 40 of them undone
+// WHEN the project is saved and opened again
+// THEN it opens at the same step and the next edit can be redone
+// AND with all of them undone the nearest edits are kept and the farthest are gone
+#[test]
+fn a_large_history_keeps_its_position_after_undos() {
+    let folder = temporary_folder("large-redo-history");
+    for position in [20, 0] {
+        let mut editor = editor_with_a_large_history();
+        let video_id = editor.project().videos[0].video_id;
+        editor.go_to(video_id, position);
+        let current = editor.project().clone();
+
+        let mut opened = saved_and_opened(&folder, editor);
+
+        assert_eq!(opened.project(), &current);
+        assert_eq!(opened.can_undo(video_id), position > 0);
+        let kept = opened.entries(video_id).len();
+        assert!((1..LARGE_HISTORY_STEPS).contains(&kept), "{kept} steps");
+        opened.redo(video_id);
+        let next = format!("Step {}", position + 1);
+        assert_eq!(opened.project().videos[0].name, next);
+        opened.go_to(video_id, kept);
+        let last = if position == 0 {
+            kept
+        } else {
+            LARGE_HISTORY_STEPS
+        };
+        assert_eq!(opened.project().videos[0].name, format!("Step {last}"));
+    }
+    fs::remove_dir_all(folder).unwrap();
 }
 
 // Projects in the 8c35429 format keep their original bytes.
@@ -190,6 +354,7 @@ fn generated_sources_variants_and_cover_survive_a_save() {
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     };
     let media_id = MediaId::new();
     let cover = Media {
@@ -320,6 +485,7 @@ fn clip_fit_and_center_are_validated_on_load() {
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     let mut clip = Clip::new(media_id, 0, 30);
     clip.placement = Some(Placement::default());
@@ -383,6 +549,7 @@ fn finish_details_round_trip_and_separate_undos_restore_the_old_project() {
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips.push(Clip::new(media_id, 0, 30));
     let video_id = project.videos[0].video_id;

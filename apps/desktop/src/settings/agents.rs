@@ -167,28 +167,48 @@ pub struct Found {
     lacks_node: bool,
 }
 
+impl Found {
+    /// Reads the folders of the PATH: not for the UI thread.
+    fn look() -> Self {
+        let has_node = find_program("npx");
+        let has_claude = find_program("claude");
+        let agents = KINDS
+            .into_iter()
+            .filter(|kind| {
+                kind.setup()
+                    .is_some_and(|setup| find_program(setup.program))
+                    && (*kind != AgentKind::ClaudeCode || has_node)
+            })
+            .collect();
+
+        Self {
+            agents,
+            lacks_node: has_claude && !has_node,
+        }
+    }
+
+    /// For a person who has not picked an agent.
+    fn default_agent(&self) -> AgentKind {
+        [AgentKind::ClaudeCode, AgentKind::Codex]
+            .into_iter()
+            .find(|kind| self.agents.contains(kind))
+            .unwrap_or(AgentKind::BuiltIn)
+    }
+}
+
+pub fn find_installed_agent(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let found = cx.background_spawn(async { Found::look() }).await;
+        cx.update(|cx| cx.global_mut::<Settings>().agent.installed = found.default_agent());
+    })
+    .detach();
+}
+
 pub fn look_for_programs(cx: &mut Context<SettingsView>) {
     cx.spawn(async move |view, cx| {
-        let found = cx
-            .background_spawn(async {
-                let has_node = find_program("npx");
-                let has_claude = find_program("claude");
-                let agents = KINDS
-                    .into_iter()
-                    .filter(|kind| {
-                        kind.setup()
-                            .is_some_and(|setup| find_program(setup.program))
-                            && (*kind != AgentKind::ClaudeCode || has_node)
-                    })
-                    .collect();
-
-                Found {
-                    agents,
-                    lacks_node: has_claude && !has_node,
-                }
-            })
-            .await;
+        let found = cx.background_spawn(async { Found::look() }).await;
         let _ = view.update(cx, |view, cx| {
+            cx.global_mut::<Settings>().agent.installed = found.default_agent();
             view.found = Some(found);
             cx.notify();
         });
@@ -305,7 +325,7 @@ fn under_row() -> Div {
 
 impl SettingsView {
     pub(super) fn agent_page(&self, cx: &mut Context<Self>) -> Div {
-        let current = cx.global::<Settings>().agent.kind;
+        let current = cx.global::<Settings>().agent.kind();
         let is_found = |kind: &AgentKind| {
             self.found
                 .as_ref()
@@ -354,6 +374,8 @@ impl SettingsView {
                     .gap(px(4.0))
                     .children(rows),
             )
+            // Creating needs this key whatever agent edits.
+            .child(div().mt(px(16.0)).pr(px(12.0)).child(self.key.clone()))
             .children(can_add)
             .child(self.plan_switch(cx).pr(px(12.0)))
     }
@@ -381,7 +403,7 @@ impl SettingsView {
             .min_w_0()
             .h_full()
             .on_click(cx.listener(move |_, _, _, cx| {
-                Settings::change(|settings| settings.agent.kind = kind, cx);
+                Settings::change(|settings| settings.agent.chosen = Some(kind), cx);
                 cx.notify();
             }))
             .child(
@@ -421,7 +443,7 @@ impl SettingsView {
 
     fn chosen_part(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
         match kind {
-            AgentKind::BuiltIn => Some(under_row().py(px(12.0)).child(self.key.clone())),
+            AgentKind::BuiltIn => None,
             AgentKind::Other => {
                 let label = tr("Agent command", "Команда агента");
                 let command = Input::new(&self.command)
@@ -511,7 +533,7 @@ impl SettingsView {
 
     fn last_start(&self, kind: AgentKind, cx: &Context<Self>) -> Option<LastStart> {
         let mut agent = cx.global::<Settings>().agent.clone();
-        agent.kind = kind;
+        agent.chosen = Some(kind);
         let command = agent.command()?;
 
         cx.try_global::<AgentStarts>()?.0.get(&command).copied()
@@ -655,7 +677,7 @@ impl SettingsView {
     /// Forgets how the last start ended and looks for the programs once more.
     fn check_again(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
         let mut agent = cx.global::<Settings>().agent.clone();
-        agent.kind = kind;
+        agent.chosen = Some(kind);
         if let Some(command) = agent.command() {
             cx.default_global::<AgentStarts>().0.remove(&command);
         }

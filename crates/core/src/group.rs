@@ -210,9 +210,18 @@ impl Video {
             .placed_clips()
             .take_while(|placed| placed.start + placed.clip.duration / 2 < at)
             .count();
-        // What was copied with clips stays where it was against them.
+        let overlays = copied.overlays.iter().map(|one| one.start + one.duration);
+        let titles = copied.titles.iter().map(|one| one.start + one.duration);
+        let captions = copied.captions.iter().map(|one| one.start + one.duration);
+        let effects = copied.effects.iter().map(|one| one.start + one.duration);
+        // Sounds are left out: a long one may be cut at the end, and must not pull the rest back.
+        let group_end = overlays.chain(titles).chain(captions).chain(effects).max();
+        // What was copied with clips stays where it was against them. Without clips, a group that
+        // fits into the video starts early enough to keep its lengths and spacing.
         let at = match self.placed_clips().nth(index) {
-            _ if copied.clips.is_empty() => at,
+            _ if copied.clips.is_empty() => group_end
+                .filter(|end| *end <= self.duration())
+                .map_or(at, |end| at.min(self.duration() - end)),
             Some(placed) => placed.start,
             None => self.duration(),
         };
@@ -403,6 +412,24 @@ impl Video {
             edge,
             by,
         })
+    }
+
+    /// The step that cuts the clips at both ends of a range. `None` when both are on cuts.
+    pub fn split_at_edges(&self, from: i64, to: i64) -> Option<Operation> {
+        // The later edge first: the first piece of a split keeps the id and the start of the clip.
+        let operations: Vec<Operation> = [to, from]
+            .into_iter()
+            .filter_map(|frame| {
+                let placed = self.clip_at(frame)?;
+                (frame > placed.start).then(|| Operation::SplitClip {
+                    video_id: self.video_id,
+                    clip_id: placed.clip.clip_id,
+                    at: frame - placed.start,
+                })
+            })
+            .collect();
+
+        (!operations.is_empty()).then_some(Operation::Batch { operations })
     }
 
     /// The cut before or after `frame`, the ends of the video included.

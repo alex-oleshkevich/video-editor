@@ -393,6 +393,10 @@ impl CaptionsPanel {
                     None => return true,
                     Some(Ok(_)) => {
                         self.model = Some(model);
+                        self.session.update(cx, |session, cx| {
+                            session.has_speech_model = Some(true);
+                            cx.notify();
+                        });
                         self.recognise(window, cx);
                     }
                     Some(Err(_)) => self.speech = Speech::DownloadFailed(model),
@@ -741,11 +745,41 @@ impl CaptionsPanel {
             }
         };
 
-        let content = (0_usize..)
-            .zip(content)
-            .map(|(index, child)| revealed(("reveal-speech", index), &self.styles_scroll, child));
-
         div().mt(px(12.0)).children(content).into_any_element()
+    }
+
+    /// None unless recognition can be started now.
+    fn language_choice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let session = self.session.read(cx);
+        let is_offered = match self.speech {
+            Speech::Idle | Speech::Silent => true,
+            Speech::Replacing(_) => self.speech_video != session.video_id(),
+            _ => false,
+        };
+        if !is_offered || audible(session.project(), session.video_id()).is_empty() {
+            return None;
+        }
+
+        let panel = cx.weak_entity();
+        let language = Segmented::new(
+            "speech-language",
+            LANGUAGES.map(|(_, name)| name.text()),
+            self.language,
+            move |index, _, cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.language = index;
+                    cx.notify();
+                });
+            },
+        );
+        let label = tr("Language of the speech", "Язык речи");
+
+        Some(
+            div()
+                .mt(px(12.0))
+                .child(div().mb(px(8.0)).text_color(theme::muted()).child(label))
+                .child(language),
+        )
     }
 
     fn start_controls(&self, has_phrases: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -764,22 +798,7 @@ impl CaptionsPanel {
             ))];
         }
 
-        let panel = cx.weak_entity();
-        let language = Segmented::new(
-            "speech-language",
-            LANGUAGES.map(|(_, name)| name.text()),
-            self.language,
-            move |index, _, cx| {
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.language = index;
-                    cx.notify();
-                });
-            },
-        );
-        let mut controls = vec![
-            muted(tr("Language of the speech", "Язык речи")),
-            div().mb(px(8.0)).child(language).into_any_element(),
-        ];
+        let mut controls = Vec::new();
 
         if self.model.is_some() {
             let label = if self.tab == SPEECH_TAB {
@@ -900,7 +919,7 @@ impl CaptionsPanel {
         }
 
         let has_clips = !video.clips.is_empty();
-        let hint = (count == 0).then_some(tr(
+        let hint = (count == 0 && matches!(self.speech, Speech::Idle)).then_some(tr(
             "Move the playhead to where the speech starts and add a phrase",
             "Поставьте бегунок туда, где начинается речь, и добавьте фразу",
         ));
@@ -963,7 +982,12 @@ impl CaptionsPanel {
             .flex()
             .flex_col()
             .when(is_missing, |body| {
-                body.child(div().px(px(20.0)).child(self.speech_box(has_phrases, cx)))
+                body.child(
+                    div()
+                        .px(px(20.0))
+                        .children(self.language_choice(cx))
+                        .child(self.speech_box(has_phrases, cx)),
+                )
             })
             .child(div().flex_1().min_h_0().child(self.speech_tab.clone()))
             .into_any_element()
@@ -989,21 +1013,41 @@ impl CaptionsPanel {
             })
             .collect();
 
+        let language = has_clips
+            .then(|| self.language_choice(cx))
+            .flatten()
+            .map(|choice| revealed("reveal-speech-language", &self.styles_scroll, choice));
+        // Pinned under the styles, so that its button is never below the fold.
+        let speech = has_clips.then(|| {
+            div()
+                .flex_none()
+                .px(px(20.0))
+                .pb(px(12.0))
+                .child(self.speech_box(has_phrases, cx))
+        });
+
         div()
-            .id("caption-styles")
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.styles_scroll)
-            .px(px(20.0))
-            .pb(px(20.0))
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .grid()
-                    .grid_cols(STYLE_COLUMNS)
-                    .gap(px(8.0))
-                    .children(styles),
+                    .id("caption-styles")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.styles_scroll)
+                    .px(px(20.0))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(STYLE_COLUMNS)
+                            .gap(px(8.0))
+                            .children(styles),
+                    )
+                    .children(language),
             )
-            .when(has_clips, |tab| tab.child(self.speech_box(has_phrases, cx)))
+            .children(speech)
             .into_any_element()
     }
 
@@ -1256,16 +1300,26 @@ impl Render for CaptionsPanel {
                     cx.processor(|panel, index, window, cx| panel.row(index, window, cx)),
                 )
                 .size_full();
+                let has_phrases = !self.session.read(cx).video().captions.is_empty();
+                let speech = (!matches!(self.speech, Speech::Idle)).then(|| {
+                    div()
+                        .flex_none()
+                        .px(px(20.0))
+                        .pb(px(12.0))
+                        .child(self.speech_box(has_phrases, cx))
+                });
+                let phrases = div().relative().flex_1().min_h_0().child(rows).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(Scrollbar::vertical(&self.list).mode(ScrollbarMode::Always)),
+                );
                 div()
-                    .relative()
                     .size_full()
-                    .child(rows)
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(Scrollbar::vertical(&self.list).mode(ScrollbarMode::Always)),
-                    )
+                    .flex()
+                    .flex_col()
+                    .children(speech)
+                    .child(phrases)
                     .into_any_element()
             }
             SPEECH_TAB => self.speech_body(cx),
