@@ -408,7 +408,7 @@ pub struct Job {
     task: Option<Task<()>>,
     quote: Option<Quote>,
     /// Videos this job is still to buy; above one, their money is held as a whole first.
-    variants: u32,
+    pub variants: u32,
     held: Option<Hold>,
 }
 
@@ -433,9 +433,9 @@ impl Quote {
         self.model_id == model_id && estimate <= self.estimate
     }
 
-    fn ask(&self, previous: Option<&Self>) -> State {
+    fn ask(&self, previous: Option<&Self>, variants: u32) -> State {
         State::Ask {
-            estimate_micro_dollars: self.estimate,
+            estimate_micro_dollars: self.estimate * i64::from(variants),
             new_model: previous
                 .filter(|previous| previous.model_id != self.model_id)
                 .map(|_| self.model_name.clone()),
@@ -724,12 +724,18 @@ pub fn aspect_ratio(width: u32, height: u32) -> &'static str {
 }
 
 /// What the agent is told about a job it started.
-pub fn started(job_id: u64, estimate_micro_dollars: i64) -> String {
-    format!(
+pub fn started(job_id: u64, estimate_micro_dollars: i64, variants: u32) -> String {
+    let mut text = format!(
         "Job {job_id} started, estimated {}. It runs in the background and the app asks the person \
          first when the price is high. get_project shows its state.",
-        dollars(estimate_micro_dollars)
-    )
+        dollars(estimate_micro_dollars * i64::from(variants))
+    );
+    if variants > 1 {
+        text.push_str(&format!(
+            " It makes {variants} variants, each a job of its own, paid for together."
+        ));
+    }
+    text
 }
 
 /// The project with nothing over the picture: what a model may see.
@@ -1113,6 +1119,7 @@ impl Jobs {
         &mut self,
         order: Order,
         quote: Quote,
+        variants: u32,
         session: &Entity<Session>,
         cx: &mut Context<Self>,
     ) -> u64 {
@@ -1133,7 +1140,7 @@ impl Jobs {
             folder,
             project_id,
             task_id,
-            1,
+            variants,
             None,
             cx,
         )
@@ -1159,7 +1166,7 @@ impl Jobs {
             job.asked_by = asked_by;
             job.variants = variants;
             if needs_approval {
-                job.state = quote.ask(previous);
+                job.state = quote.ask(previous, variants);
             }
             job.quote = Some(quote);
         }
@@ -1417,7 +1424,7 @@ impl Jobs {
                     new_model: None,
                 },
                 Stop::QuoteChanged(quote) => {
-                    let state = quote.ask(job.quote.as_ref());
+                    let state = quote.ask(job.quote.as_ref(), job.variants);
                     job.quote = Some(quote);
                     state
                 }
@@ -2424,7 +2431,7 @@ mod tests {
         assert!(quote.covers("one", 190_000));
         assert!(!quote.covers("one", 210_000));
         assert!(matches!(
-            quote.ask(Some(&quote)),
+            quote.ask(Some(&quote), 1),
             State::Ask {
                 new_model: None,
                 ..
@@ -2435,7 +2442,7 @@ mod tests {
             ..quote.clone()
         };
         assert!(
-            matches!(quote.ask(Some(&previous)), State::Ask { new_model: Some(name), .. } if name == "Model One")
+            matches!(quote.ask(Some(&previous), 1), State::Ask { new_model: Some(name), .. } if name == "Model One")
         );
         assert!(!quote.covers("two", 190_000));
     }

@@ -634,7 +634,8 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         server.client().chat(checked(reserved), |_| {}).await,
         Err(ApiError::ModelRefused(400))
     ));
-    let reopened = folder.ledger();
+    // This test keeps the lookup lock on purpose, so a refused call does not wait a minute.
+    let reopened = folder.ledger().with_wait(Duration::from_secs(1));
     assert_eq!(
         reopened.unanswered_payment().unwrap(),
         Some((call_id.clone(), estimate))

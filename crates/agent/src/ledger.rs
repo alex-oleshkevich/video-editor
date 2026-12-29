@@ -533,6 +533,7 @@ fn retry_writes(store: Weak<Mutex<Store>>) {
 pub struct Ledger {
     store: Arc<Mutex<Store>>,
     file: Arc<Path>,
+    wait: Duration,
 }
 
 impl Ledger {
@@ -621,7 +622,15 @@ impl Ledger {
                 is_retrying: false,
             })),
             file: file.into(),
+            wait: WRITE_WAIT,
         })
+    }
+
+    /// How long a paid call waits for a busy budget before it is refused. The app keeps the
+    /// default; tests take a short one.
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -639,7 +648,7 @@ impl Ledger {
                 Ok(()) => return Ok(store),
                 Err(error)
                     if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                        && since.elapsed() < WRITE_WAIT =>
+                        && since.elapsed() < self.wait =>
                 {
                     drop(store);
                     off_runtime(|| thread::sleep(OPEN_DELAY));
@@ -675,7 +684,7 @@ impl Ledger {
                 }
                 Err(error) => error,
             };
-            if !is_busy(&failed) || started.elapsed() >= WRITE_WAIT {
+            if !is_busy(&failed) || started.elapsed() >= self.wait {
                 return Err(failed);
             }
             drop(store);
@@ -947,7 +956,7 @@ impl Ledger {
                 under_way.try_lock_shared(),
                 Err(std::fs::TryLockError::WouldBlock)
             );
-            if is_looked_up || started.elapsed() >= SCAN_WAIT {
+            if is_looked_up || started.elapsed() >= SCAN_WAIT.min(self.wait) {
                 return Err(LedgerError::PaymentLookup);
             }
             drop(under_way);

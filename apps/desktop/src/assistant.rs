@@ -983,10 +983,8 @@ impl Assistant {
 
     /// What became of the edits of a message, in all the videos it changed.
     pub fn change(&self, exchange: &Exchange, session: &Session) -> Option<Change> {
-        let changes = exchange
-            .edited
-            .iter()
-            .map(|&video_id| change_of(video_id, exchange.message_id, session));
+        let changes = videos_changed(exchange, session)
+            .map(|video_id| change_of(video_id, exchange.message_id, session));
 
         changes.reduce(|whole, next| match (whole, next) {
             (Change::Applied { can_undo: first }, Change::Applied { can_undo: second }) => {
@@ -1010,10 +1008,7 @@ impl Assistant {
             return;
         }
         let session = self.session.read(cx);
-        let applied: Vec<VideoId> = exchange
-            .edited
-            .iter()
-            .copied()
+        let applied: Vec<VideoId> = videos_changed(exchange, session)
             .filter(|&video_id| change_of(video_id, exchange.message_id, session) != Change::Undone)
             .collect();
         for video_id in applied {
@@ -1456,6 +1451,7 @@ impl Assistant {
                     frame: session.read(cx).playback.read(cx).frame(),
                 };
                 let quote_key = (video_id, what, request.clone());
+                let variants = request.variant_count.unwrap_or(1);
                 let asked = Asked {
                     folder: folder.clone(),
                     project: project.clone(),
@@ -1475,7 +1471,7 @@ impl Assistant {
                         Ok((_, quote)) if is_estimate => {
                             let text = format!(
                                 "About {} with {}. Nothing was started.",
-                                editor_agent::dollars(quote.estimate),
+                                editor_agent::dollars(quote.estimate * i64::from(variants)),
                                 quote.model_name,
                             );
                             if let Some(exchange) = assistant.exchanges.last_mut() {
@@ -1512,7 +1508,7 @@ impl Assistant {
                                     folder,
                                     project_id,
                                     task_id,
-                                    1,
+                                    variants,
                                     asked_by,
                                     cx,
                                 );
@@ -1523,7 +1519,7 @@ impl Assistant {
                             {
                                 exchange.creations.push(submission);
                             }
-                            let mut text = started(job_id, estimate);
+                            let mut text = started(job_id, estimate, variants);
                             if is_effect {
                                 text.push_str(SOUND_PLACED_BY_ITSELF);
                             }
@@ -2653,6 +2649,20 @@ fn plan_confirmation_requires_an_unqualified_yes() {
     ] {
         assert!(!confirms_plan(text), "{text}");
     }
+}
+
+// A paid result can land in a video that the message did not edit itself.
+fn videos_changed<'a>(
+    exchange: &'a Exchange,
+    session: &'a Session,
+) -> impl Iterator<Item = VideoId> + 'a {
+    let author = Author::Agent(exchange.message_id);
+    let videos = session.project().videos.iter();
+
+    videos.map(|video| video.video_id).filter(move |&video_id| {
+        let entries = session.editor().entries(video_id);
+        exchange.edited.contains(&video_id) || entries.iter().any(|entry| entry.author == author)
+    })
 }
 
 fn change_of(video_id: VideoId, message_id: MessageId, session: &Session) -> Change {

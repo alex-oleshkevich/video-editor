@@ -118,6 +118,8 @@ struct Estimate {
     from_media_id: Option<MediaId>,
     from_ms: Option<i64>,
     to_ms: Option<i64>,
+    #[schemars(description = "Videos to price at once, 1 to 3")]
+    variant_count: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -262,6 +264,18 @@ struct SelectVideo {
 
 fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
     let schema = schema_for!(T).as_object().cloned().unwrap_or_default();
+    Tool::new(name, description, schema)
+}
+
+/// A creation tool that makes one result: it does not offer `variant_count`.
+fn single_result(name: &'static str, description: &'static str) -> Tool {
+    let mut schema = schema_for!(CreateRequest)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+        properties.remove("variant_count");
+    }
     Tool::new(name, description, schema)
 }
 
@@ -491,23 +505,23 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Starts making a video with a paid model and returns at once. duration_ms is its \
              length; from_media_id with from_ms and to_ms gives its first and last frame.",
         ),
-        tool::<CreateRequest>(
+        single_result(
             "edit_video",
             "Starts changing a range of a video with a paid model: background, object or style. \
              A duration_ms longer than the range makes it longer instead. The sound stays the \
              original. To put the result in a clip's place, give from_ms = its source_from_ms and \
              to_ms = source_from_ms + length_ms times its speed.",
         ),
-        tool::<CreateRequest>(
+        single_result(
             "generate_image",
             "Starts making a picture with a paid model. from_media_id with from_ms gives a frame \
              to start from.",
         ),
-        tool::<CreateRequest>(
+        single_result(
             "generate_music",
             "Starts making music with a paid model; duration_ms is its length.",
         ),
-        tool::<CreateRequest>(
+        single_result(
             "generate_sound",
             "Starts making a sound effect with a paid model; duration_ms is its length.",
         ),
@@ -792,6 +806,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
                 from_media_id,
                 from_ms,
                 to_ms,
+                variant_count,
             } = parsed(arguments)?;
             let request = CreateRequest {
                 prompt,
@@ -799,6 +814,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
                 from_media_id,
                 from_ms,
                 to_ms,
+                variant_count,
             };
             create(what, request, true)
         }
