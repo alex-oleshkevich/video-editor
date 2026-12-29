@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -12,10 +13,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
-use super::panel::{labelled_slider, panel_shell, sample_tile, slide};
+use super::panel::{
+    clips_target_line, labelled_slider, panel_shell, sample_tile, slide, target_line,
+};
 use crate::files::render_image;
 use crate::language::{Label, tr};
-use crate::parts::{Segmented, Slider, revealed, wide_button};
+use crate::parts::{Segmented, Slider, revealed, span_text, wide_button};
 use crate::session::{Panel, Session};
 use crate::theme;
 
@@ -303,9 +306,9 @@ impl EffectsPanel {
         &self,
         clip: &Clip,
         layer: Option<&EffectLayer>,
+        targets: Rc<[ClipId]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let clip_id = clip.clip_id;
         let effect_id = layer.map(|layer| layer.effect_id);
         let current = layer
             .map(|layer| Effect {
@@ -321,6 +324,8 @@ impl EffectsPanel {
                     .map_or(DEFAULT_STRENGTH, |effect| effect.strength_percent),
             });
 
+            let targets = targets.clone();
+
             let tile = self.tile(index, name, is_current).on_click(cx.listener(
                 move |panel, _, window, cx| {
                     panel.session.update(cx, |session, cx| {
@@ -329,21 +334,25 @@ impl EffectsPanel {
                             .selected_effect()
                             .filter(|layer| Some(layer.effect_id) == effect_id)
                         {
-                            Some(layer) => Operation::SetEffectLayer {
+                            Some(layer) => Some(Operation::SetEffectLayer {
                                 video_id,
                                 layer: EffectLayer {
                                     kind,
                                     ..layer.clone()
                                 },
-                            },
-                            None if effect_id.is_some() => return,
-                            None => Operation::SetClipEffect {
-                                video_id,
-                                clip_id,
-                                effect,
-                            },
+                            }),
+                            None if effect_id.is_some() => None,
+                            None => session.for_clips(&targets, |clip| {
+                                Some(Operation::SetClipEffect {
+                                    video_id,
+                                    clip_id: clip.clip_id,
+                                    effect,
+                                })
+                            }),
                         };
-                        session.apply(operation, window, cx);
+                        if let Some(operation) = operation {
+                            session.apply(operation, window, cx);
+                        }
                     });
                 },
             ));
@@ -357,9 +366,8 @@ impl EffectsPanel {
             .into_any_element()
     }
 
-    fn strength_slider(&self, clip_id: ClipId, effect: Effect) -> impl IntoElement + use<> {
+    fn strength_slider(&self, targets: Rc<[ClipId]>, strength: u32) -> impl IntoElement + use<> {
         let session = self.session.clone();
-        let strength = effect.strength_percent;
 
         let label = tr("Strength", "Сила");
         let slider = Slider::new(
@@ -368,15 +376,22 @@ impl EffectsPanel {
             strength as f32 / 100.0,
             move |position, phase, window, cx| {
                 session.update(cx, |session, cx| {
-                    let operation = Operation::SetClipEffect {
-                        video_id: session.video_id(),
-                        clip_id,
-                        effect: Some(Effect {
-                            strength_percent: (position * 100.0).round() as u32,
-                            ..effect
-                        }),
-                    };
-                    slide(session, operation, phase, window, cx);
+                    let video_id = session.video_id();
+                    let strength_percent = (position * 100.0).round() as u32;
+                    // Each clip keeps its own kind, and one without an effect gets none.
+                    let operation = session.for_clips(&targets, |clip| {
+                        Some(Operation::SetClipEffect {
+                            video_id,
+                            clip_id: clip.clip_id,
+                            effect: Some(Effect {
+                                strength_percent,
+                                ..clip.effect?
+                            }),
+                        })
+                    });
+                    if let Some(operation) = operation {
+                        slide(session, operation, phase, window, cx);
+                    }
                 });
             },
         );
@@ -544,6 +559,14 @@ impl Render for EffectsPanel {
         let session = self.session.read(cx);
         let clip = session.current_clip(cx).map(|placed| placed.clip.clone());
         let layer = session.selected_effect().cloned();
+        let targets: Rc<[ClipId]> = session.look_targets(cx).into();
+        let target = match &layer {
+            Some(layer) => {
+                let time = span_text(session.video().frame_rate, layer.start, layer.end());
+                target_line("effects", tr("Effect layer", "Слой эффекта"), Some(time))
+            }
+            None => clips_target_line(session),
+        };
         // Under the tiles, not inside them: it stays in sight while they scroll. A mirror is
         // either there or not.
         let strength = layer
@@ -555,7 +578,7 @@ impl Render for EffectsPanel {
                         .effect
                         .filter(|effect| effect.kind != EffectKind::Mirror)?;
                     Some(
-                        self.strength_slider(clip.clip_id, effect)
+                        self.strength_slider(targets.clone(), effect.strength_percent)
                             .into_any_element(),
                     )
                 })
@@ -567,10 +590,11 @@ impl Render for EffectsPanel {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .child(target)
                     .when(layer.is_none(), |panel| {
                         panel.child(self.add_layer(kind, cx))
                     })
-                    .child(self.effects(&clip, layer.as_ref(), cx))
+                    .child(self.effects(&clip, layer.as_ref(), targets, cx))
                     .into_any_element()
             }
             None => hint(tr("Add a video first", "Сначала добавьте видео")),

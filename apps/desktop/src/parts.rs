@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use editor_core::{Media, MediaKind};
+use editor_core::{FrameRate, Media, MediaKind};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Decorations, Div, ElementId, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -657,6 +657,13 @@ pub fn clock_text(seconds: i64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// `0:05 – 0:09`, from one frame of the video to another.
+pub fn span_text(frame_rate: FrameRate, from: i64, to: i64) -> String {
+    let time = |frame| clock_text(frame_rate.frames_to_micros(frame) / 1_000_000);
+
+    format!("{} – {}", time(from), time(to))
 }
 
 pub fn search_field(input: &Entity<InputState>, width: f32) -> Div {

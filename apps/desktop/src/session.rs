@@ -500,10 +500,35 @@ impl Session {
         media_path(&self.folder, &media.file)
     }
 
-    /// The clip the color panel changes: the selected one, or the one on the screen.
+    /// The clips a color, a filter or an effect goes to: the selected ones, or the one on the screen.
+    pub fn look_targets(&self, cx: &App) -> Vec<ClipId> {
+        let picked = self.picked_clips();
+        if !picked.is_empty() {
+            return picked;
+        }
+        let under = self.video().clip_at(self.playback.read(cx).frame());
+
+        under
+            .map(|placed| placed.clip.clip_id)
+            .into_iter()
+            .collect()
+    }
+
+    /// The first of them, whose values the panels show.
     pub fn current_clip(&self, cx: &App) -> Option<PlacedClip<'_>> {
-        self.selected_clip()
-            .or_else(|| self.video().clip_at(self.playback.read(cx).frame()))
+        self.video().placed_clip(*self.look_targets(cx).first()?)
+    }
+
+    /// `change` made to each of the clips, as one step of the history.
+    pub fn for_clips(
+        &self,
+        clip_ids: &[ClipId],
+        change: impl Fn(&Clip) -> Option<Operation>,
+    ) -> Option<Operation> {
+        let clips = self.video().clips.iter();
+        let chosen = clips.filter(|clip| clip_ids.contains(&clip.clip_id));
+
+        one_step(chosen.filter_map(change).collect())
     }
 
     /// The two clips at the cut that is closest to the playhead.
@@ -627,13 +652,10 @@ impl Session {
     /// The selected clips other than the one whose properties are shown.
     pub fn settings_targets(&self) -> Vec<ClipId> {
         let from = self.selected_clip().map(|placed| placed.clip.clip_id);
-        self.picked()
-            .into_iter()
-            .filter_map(|item| match item {
-                Item::Clip(clip_id) if Some(clip_id) != from => Some(clip_id),
-                _ => None,
-            })
-            .collect()
+        let mut targets = self.picked_clips();
+        targets.retain(|clip_id| Some(*clip_id) != from);
+
+        targets
     }
 
     /// Colour, frame and effects of the shown clip go to the other selected clips in one step.
@@ -2343,6 +2365,14 @@ impl Export {
             self.edit.clone(),
         )
     }
+}
+
+pub fn one_step(mut operations: Vec<Operation>) -> Option<Operation> {
+    if operations.len() < 2 {
+        return operations.pop();
+    }
+
+    Some(Operation::Batch { operations })
 }
 
 fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {

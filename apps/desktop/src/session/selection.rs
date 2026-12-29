@@ -42,6 +42,16 @@ impl Session {
             .collect()
     }
 
+    pub fn picked_clips(&self) -> Vec<ClipId> {
+        self.picked()
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Clip(clip_id) => Some(clip_id),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn select_item(&mut self, item: Item, cx: &mut Context<Self>) {
         match item {
             Item::Clip(clip_id) => self.select(Some(clip_id), cx),
@@ -100,15 +110,7 @@ impl Session {
     }
 
     fn split_operation(&self, split: Split) -> Option<Operation> {
-        let clip_ids: Vec<ClipId> = self
-            .picked()
-            .iter()
-            .filter_map(|item| match item {
-                Item::Clip(clip_id) => Some(*clip_id),
-                _ => None,
-            })
-            .collect();
-        let pair = clip_ids.try_into().ok()?;
+        let pair = self.picked_clips().try_into().ok()?;
 
         split_screen(self.project(), self.video_id, pair, split).ok()
     }
