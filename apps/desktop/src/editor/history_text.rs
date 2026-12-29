@@ -238,6 +238,14 @@ pub fn sentence(operation: &Operation) -> String {
             | [last] => {
                 return sentence(last);
             }
+            [
+                Operation::UpdateCaption { .. },
+                Operation::AddCaption { .. },
+            ] => tr("Split a phrase", "Фраза разделена"),
+            [
+                Operation::UpdateCaption { .. },
+                Operation::DeleteCaption { .. },
+            ] => tr("Joined two phrases", "Фразы соединены"),
             _ => return batch_sentence(operations),
         },
     };

@@ -30,7 +30,7 @@ use super::crop;
 use super::dragged::{DraggedFile, DraggedMedia};
 use super::menus;
 use super::track_heads;
-use super::{DeleteClip, EditText};
+use super::{DeleteClip, EditText, JoinPhrases};
 use super::{
     NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, toggle_playback,
 };
@@ -256,13 +256,22 @@ pub struct TimelineView {
     beats: BeatMarks,
     clip_waves: ClipWaves,
     drag_blocks: Option<(DragBlockLayout, Entity<blocks::DragBlocks>)>,
+    /// Whether the split button was drawn as ready.
+    offers_split: bool,
     _session_changed: Subscription,
+    _playhead_moved: Subscription,
 }
 
 impl TimelineView {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         let playback = session.read(cx).playback.clone();
         let timeline = cx.entity();
+        // The view is cached, and the playhead alone does not draw it again.
+        let playhead_moved = cx.observe(&playback, |timeline, _, cx| {
+            if timeline.can_split(cx) != timeline.offers_split {
+                cx.notify();
+            }
+        });
 
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
@@ -276,6 +285,8 @@ impl TimelineView {
                 cx.notify();
             }),
             drag_blocks: None,
+            offers_split: false,
+            _playhead_moved: playhead_moved,
             session,
             zoom: FIT_ZOOM,
             fitted: Fitted::default(),
@@ -1086,6 +1097,19 @@ impl TimelineView {
             .collect()
     }
 
+    /// What `split_at_playhead` cuts: with nothing picked, the clip under the playhead.
+    fn can_split(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        let frame = session.playback.read(cx).frame();
+        if let Some(phrase) = session.selected_phrase() {
+            return phrase.split(frame).is_some();
+        }
+        match session.selected_effect() {
+            Some(layer) => layer.start < frame && frame < layer.end(),
+            None => session.selected_music().is_some() || !session.video().clips.is_empty(),
+        }
+    }
+
     fn tools(&self, has_picked: bool, can_split: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let act = |act: fn(&mut Session, &mut Window, &mut Context<Session>)| {
             cx.listener(move |timeline, _, window, cx| {
@@ -1108,9 +1132,14 @@ impl TimelineView {
         let by_scene = tr("Cut by scene", "Монтаж по сценам");
         let by_beat = tr("Cut by beat", "Монтаж под бит");
         let has_clips = !session.video().clips.is_empty();
+        let is_phrase = session.selected_phrase().is_some();
+        let can_join = session.joined_phrase().is_some();
+        let join = tr("Join with the next", "Соединить со следующей");
+        let shows_split = is_phrase || can_split || !has_picked;
 
         let tools = [
-            (can_split || !has_picked, split, FREQUENT),
+            (shows_split, split, FREQUENT),
+            (is_phrase, join, COMMON),
             (is_clip, freeze, COMMON),
             (is_clip, crop_clip, FREQUENT),
             (is_clip, rotate, COMMON),
@@ -1173,10 +1202,16 @@ impl TimelineView {
             .top(px(CONTROLS_TOP))
             .flex()
             .gap(px(4.0))
-            .when(can_split || !has_picked, |tools| {
+            .when(shows_split, |tools| {
                 tools.child(
                     action("split", "split", split, FREQUENT, can_split)
                         .on_click(act(Session::split_at_playhead)),
+                )
+            })
+            .when(is_phrase, |tools| {
+                tools.child(
+                    action("join", "merge", join, COMMON, can_join)
+                        .on_click(act(Session::join_phrases)),
                 )
             })
             .when(is_clip, |tools| {
@@ -2132,15 +2167,8 @@ impl Render for TimelineView {
                 ))
             })
             .collect();
-        let session = self.session.read(cx);
-        // What `split_at_playhead` cuts: with nothing picked, the clip under the playhead.
-        let can_split = match session.selected_effect() {
-            Some(layer) => {
-                let frame = session.playback.read(cx).frame();
-                layer.start < frame && frame < layer.end()
-            }
-            None => session.selected_music().is_some() || !session.video().clips.is_empty(),
-        };
+        let can_split = self.can_split(cx);
+        self.offers_split = can_split;
         let timeline = cx.weak_entity();
         let rows_view = self.rows_scroll.view.clone();
         let is_dragging = self.drag.is_some();
