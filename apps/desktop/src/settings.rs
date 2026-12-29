@@ -36,7 +36,7 @@ use budget::BudgetPage;
 use key::KeyField;
 use models::ModelsPage;
 
-const PAGE_BLEED: f32 = 6.0;
+const PAGE_BLEED: f32 = 16.0;
 static ADVICE: Mutex<Advice> = Mutex::new(Advice::new());
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -658,7 +658,7 @@ impl Render for SettingsView {
                         div()
                             .id("settings-pages")
                             .h_full()
-                            // Quiet buttons hang over the edge of the page by their padding.
+                            // Agent cards and quiet buttons hang over the edge of the page by their padding.
                             .px(px(PAGE_BLEED))
                             .overflow_y_scroll()
                             .child(content.w(px(520.0)).py(px(28.0))),
