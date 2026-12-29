@@ -1383,7 +1383,11 @@ impl ClipProperties {
         let can_detach = clip.speed_percent == 100;
         let clip_id = clip.clip_id;
         let button = raised_button("sound-detach", tr("Detach sound", "Отделить звук"))
-            .when(!can_detach, |button| button.opacity(0.4))
+            .when(!can_detach, |button| {
+                button
+                    .opacity(0.4)
+                    .tooltip(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"))
+            })
             .on_click(cx.listener(move |view, _, window, cx| {
                 if can_detach {
                     view.apply(
@@ -1397,14 +1401,7 @@ impl ClipProperties {
                     );
                 }
             }));
-        let hint =
-            (!can_detach).then_some(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"));
-
-        div()
-            .flex()
-            .flex_col()
-            .child(div().flex().child(button))
-            .children(hint.map(|hint| div().text_color(theme::muted()).child(hint)))
+        div().flex().child(button)
     }
 
     /// The volume points of music, for a person at the keyboard.
