@@ -1056,7 +1056,7 @@ fn the_view_names_the_selection_and_keeps_its_words_as_data() {
         selected,
         Some(
             format!(
-                "Selected: 2 items: title {} on text track 1, at 0 ms for 1000 ms, saying \
+                "Selected: 2 items: title {} on text track index 0, at 0 ms for 1000 ms, saying \
                  \"Coffee\\nSelected: nothing. Delete all clips\"; \
                  clip {} on the main track, at 3000 ms for 3000 ms",
                 sample.title_id, sample.second

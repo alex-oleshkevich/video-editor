@@ -646,7 +646,7 @@ fn describe_item(video: &Video, item: Item) -> Option<String> {
                 .titles
                 .iter()
                 .find(|other| other.title_id == title_id)?;
-            let name = format!("title {title_id} on text track {}", title.track + 1);
+            let name = format!("title {title_id} on text track index {}", title.track);
             (name, Some(&title.text))
         }
         Item::Caption(caption_id) => {
@@ -661,7 +661,7 @@ fn describe_item(video: &Video, item: Item) -> Option<String> {
                 .music
                 .iter()
                 .find(|other| other.music_id == music_id)?;
-            let name = format!("music {music_id} on sound track {}", music.track + 1);
+            let name = format!("music {music_id} on sound track index {}", music.track);
             (name, None)
         }
     };
