@@ -1,4 +1,7 @@
-use crate::project::{Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Project, Video};
+use crate::animation::Property;
+use crate::project::{
+    Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Overlay, Project, Video,
+};
 use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
@@ -122,8 +125,9 @@ fn cut_own_sounds(project: &Project, video: &mut Video, cuts: &Cuts) {
     video.music.extend(pieces);
 }
 
-/// Takes the ranges out of the video. Clips are trimmed or split, captions lose the words that are
-/// gone, and everything else stays on the picture it starts on with its own length.
+/// Takes the ranges out of the video. Clips are trimmed or split, and captions lose the words that are
+/// gone. Titles, effects, pictures and silent overlays get shorter by what is cut under them. What is
+/// heard keeps its length and stays on the picture it starts on.
 pub(crate) fn cut_ranges(
     project: &Project,
     video: &mut Video,
@@ -150,22 +154,45 @@ pub(crate) fn cut_ranges(
     video
         .music
         .retain(|music| !cuts.removes(music.start, music.duration));
+    video
+        .effects
+        .retain(|layer| !cuts.removes(layer.start, layer.duration));
 
+    let is_track_heard =
+        !video.tracks.overlays.is_silent() && video.tracks.overlays.volume_percent > 0;
     for overlay in &mut video.overlays {
+        let media = project.media(overlay.media_id);
+        let is_heard = is_track_heard
+            && media.is_some_and(|media| media.has_audio)
+            && (overlay.volume_percent > 0
+                || overlay
+                    .keyframes
+                    .iter()
+                    .any(|key| key.property == Property::VolumePercent));
+        if !is_heard {
+            let source = media.filter(|media| media.kind != MediaKind::Image);
+            cut_silent_overlay(overlay, source, &cuts, video.frame_rate);
+        }
         overlay.start = cuts.map(overlay.start);
         overlay.duration = overlay.duration.min(end - overlay.start);
     }
     for title in &mut video.titles {
-        title.start = cuts.map(title.start);
+        let start = cuts.map(title.start);
+        title.duration = cuts.map(title.start + title.duration).min(end) - start;
+        title.start = start;
     }
     for music in &mut video.music {
         music.start = cuts.map(music.start);
     }
-    // Two items of one track must not lie on each other after they move closer.
-    let titles: Vec<(u32, i64)> = video.titles.iter().map(|t| (t.track, t.start)).collect();
-    for title in &mut video.titles {
-        title.duration = room(&titles, title.track, title.start, title.duration, end);
+    for layer in &mut video.effects {
+        let start = cuts.map(layer.start);
+        for point in &mut layer.keyframes {
+            point.at = cuts.map(layer.start + point.at) - start;
+        }
+        layer.duration = cuts.map(layer.end()) - start;
+        layer.start = start;
     }
+    // Two sounds of one track must not lie on each other after they move closer.
     let music: Vec<(u32, i64)> = video.music.iter().map(|m| (m.track, m.start)).collect();
     for item in &mut video.music {
         item.duration = room(&music, item.track, item.start, item.duration, end);
@@ -180,6 +207,33 @@ pub(crate) fn cut_ranges(
     video.markers.dedup();
 
     true
+}
+
+/// Its start stays for the caller to move.
+fn cut_silent_overlay(
+    overlay: &mut Overlay,
+    source: Option<&Media>,
+    cuts: &Cuts,
+    frame_rate: FrameRate,
+) {
+    let start = overlay.start;
+    let head = cuts
+        .0
+        .iter()
+        .find(|&&(from, to)| (from..to).contains(&start))
+        .map_or(0, |&(_, to)| to - start);
+
+    if let Some(media) = source {
+        overlay.source_start += media.time_base.ticks_of_frames(head, frame_rate, 100);
+    }
+    for point in &mut overlay.keyframes {
+        point.at = if point.at < head {
+            point.at - head
+        } else {
+            cuts.map(start + point.at) - cuts.map(start)
+        };
+    }
+    overlay.duration = cuts.map(start + overlay.duration) - cuts.map(start);
 }
 
 fn room(starts: &[(u32, i64)], track: u32, start: i64, duration: i64, end: i64) -> i64 {

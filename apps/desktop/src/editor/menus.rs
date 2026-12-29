@@ -3,9 +3,9 @@ use gpui::{Action, App, Context, Entity};
 use gpui_component::menu::PopupMenu;
 
 use super::{
-    CopyItems, CutItems, DeleteClip, DuplicateItems, FitTimeline, MuteItems, PasteItems, SelectAll,
-    ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, ToggleFullScreen, ToggleMarker,
-    TogglePlayback, ToggleSnapping, TrimEnd, TrimStart,
+    ClearRange, CopyItems, CutItems, DeleteClip, DuplicateItems, FitTimeline, MuteItems,
+    PasteItems, SelectAll, ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked,
+    ToggleFullScreen, ToggleMarker, TogglePlayback, ToggleSnapping, TrimEnd, TrimStart,
 };
 use crate::language::tr;
 use crate::session::Session;
@@ -62,7 +62,15 @@ pub fn on_timeline(
     cx: &Context<PopupMenu>,
 ) -> PopupMenu {
     let picked = session.read(cx).picked();
-    let menu = if picked.is_empty() {
+    let menu = if session.read(cx).range().is_some() {
+        let menu = with(
+            menu,
+            tr("Split at the edges", "Разрезать по краям"),
+            SplitClip,
+        );
+        let menu = with(menu, tr("Delete", "Удалить"), DeleteClip);
+        with(menu, tr("Clear", "Снять"), ClearRange)
+    } else if picked.is_empty() {
         let menu = with(
             menu,
             tr("Paste at the playhead", "Вставить на бегунке"),

@@ -592,6 +592,7 @@ fn project_with(file: PathBuf) -> Project {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips.push(Clip::new(media_id, 0, 30));
 

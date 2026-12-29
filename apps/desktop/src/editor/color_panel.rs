@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
-use editor_core::{Clip, ClipId, ColorAdjustment, Filter, FilterKind, Operation, Project, VideoId};
+use anyhow::{Context as _, Result};
+use editor_core::{
+    Clip, ClipId, ColorAdjustment, Filter, FilterKind, Item, Operation, Project, VideoId,
+};
 use editor_engine::{ClipPicture, look_samples};
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, IntoElement, KeyDownEvent, ParentElement,
@@ -12,12 +15,12 @@ use gpui::{
 };
 
 use super::effects_panel::{clip_picture, resolved};
-use super::panel::{labelled_slider, panel_shell, sample_tile, slide};
+use super::panel::{clips_target_line, labelled_slider, panel_shell, sample_tile, slide};
 use crate::color_match;
 use crate::files::render_image;
 use crate::language::{Label, tr};
 use crate::parts::{Slider, icon, plain_button, quiet_button, revealed, wide_button};
-use crate::session::{Panel, Session};
+use crate::session::{Panel, Session, one_step};
 use crate::theme;
 
 const TILE_WIDTH: f32 = 59.0;
@@ -114,8 +117,8 @@ pub struct ColorPanel {
     samples: Vec<Option<Arc<RenderImage>>>,
     subject: Option<ClipPicture>,
     is_sampling: bool,
-    /// The clip that waits for the person to pick the clip to look like, and where the playhead was.
-    matching: Option<(ClipId, i64)>,
+    /// The clips that wait for the person to pick the clip to look like, and where the playhead was.
+    matching: Option<(Vec<ClipId>, i64)>,
     note: Option<Label>,
     /// The line shown while waiting for a clip, so that Enter reaches it.
     waiting_focus: FocusHandle,
@@ -249,30 +252,44 @@ impl ColorPanel {
         if session.panel != Some(Panel::Color) {
             self.matching = None;
         }
-        let Some((clip_id, _)) = self.matching else {
+        let Some((clip_ids, _)) = &self.matching else {
             return;
         };
-        let picked = session.selected_clip().map(|placed| placed.clip.clip_id);
-        if let Some(like_clip_id) = picked.filter(|picked| *picked != clip_id) {
+        // A plain click leaves one clip selected. The only clip that waits is not a pick.
+        if let [Item::Clip(like_clip_id)] = session.picked()[..]
+            && clip_ids[..] != [like_clip_id]
+        {
             self.look_like(like_clip_id, window, cx);
         }
     }
 
     fn look_like(&mut self, like_clip_id: ClipId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((clip_id, frame)) = self.matching.take() else {
+        let Some((clip_ids, frame)) = self.matching.take() else {
             return;
         };
+        let changed: Vec<ClipId> = clip_ids
+            .iter()
+            .copied()
+            .filter(|clip_id| *clip_id != like_clip_id)
+            .collect();
         self.measure(
             move |folder, project, video_id| {
-                color_match::like(&folder, &project, video_id, clip_id, like_clip_id)
+                let operations = changed
+                    .into_iter()
+                    .map(|clip_id| {
+                        color_match::like(&folder, &project, video_id, clip_id, like_clip_id)
+                    })
+                    .collect::<Result<_>>()?;
+                one_step(operations).context("no clip to change")
             },
             window,
             cx,
         );
-        // The person picked a clip to read from, and goes on with the one they were changing.
+        // The person picked a clip to read from, and goes on with the ones they were changing.
         let session = self.session.clone();
         window.defer(cx, move |window, cx| {
-            session.update(cx, |session, cx| session.select(Some(clip_id), cx));
+            let items = clip_ids.into_iter().map(Item::Clip).collect();
+            session.update(cx, |session, cx| session.pick(items, cx));
             let playback = session.read(cx).playback.clone();
             playback.update(cx, |playback, cx| playback.seek(frame, window, cx));
         });
@@ -319,7 +336,7 @@ impl ColorPanel {
             .update(cx, |session, cx| session.apply(operation, window, cx));
     }
 
-    fn automatic(&self, clip_id: ClipId, cx: &mut Context<Self>) -> AnyElement {
+    fn automatic(&self, targets: &Rc<[ClipId]>, cx: &mut Context<Self>) -> AnyElement {
         if self.matching.is_some() {
             let text = tr(
                 "Pick a clip: click or Enter · Esc",
@@ -342,8 +359,8 @@ impl ColorPanel {
                     let frame = session.playback.read(cx).frame();
                     let under = session.video().clip_at(frame);
                     let under = under.map(|placed| placed.clip.clip_id);
-                    if let Some(((clip_id, _), like_clip_id)) = panel.matching.zip(under)
-                        && clip_id != like_clip_id
+                    if let Some(((clip_ids, _), like_clip_id)) = panel.matching.as_ref().zip(under)
+                        && clip_ids[..] != [like_clip_id]
                     {
                         panel.look_like(like_clip_id, window, cx);
                         cx.stop_propagation();
@@ -353,14 +370,20 @@ impl ColorPanel {
         }
 
         let auto_name = tr("Auto", "Авто");
+        let (measured, matched) = (targets.clone(), targets.clone());
         let auto = wide_button("color-auto", auto_name)
             .w(px(88.0))
             .h(px(BUTTON_HEIGHT))
             .child(auto_name)
             .on_click(cx.listener(move |panel, _, window, cx| {
+                let clip_ids = measured.to_vec();
                 panel.measure(
                     move |folder, project, video_id| {
-                        color_match::auto(&folder, &project, video_id, clip_id)
+                        let operations = clip_ids
+                            .into_iter()
+                            .map(|clip_id| color_match::auto(&folder, &project, video_id, clip_id))
+                            .collect::<Result<_>>()?;
+                        one_step(operations).context("no clip to measure")
                     },
                     window,
                     cx,
@@ -374,7 +397,7 @@ impl ColorPanel {
             .on_click(cx.listener(move |panel, _, window, cx| {
                 window.focus(&panel.waiting_focus, cx);
                 let frame = panel.session.read(cx).playback.read(cx).frame();
-                panel.matching = Some((clip_id, frame));
+                panel.matching = Some((matched.to_vec(), frame));
                 cx.notify();
             }));
 
@@ -386,8 +409,7 @@ impl ColorPanel {
             .into_any_element()
     }
 
-    fn filters(&self, clip: &Clip, cx: &mut Context<Self>) -> AnyElement {
-        let clip_id = clip.clip_id;
+    fn filters(&self, clip: &Clip, targets: &Rc<[ClipId]>, cx: &mut Context<Self>) -> AnyElement {
         let current = clip.filter;
         let tiles = (0..).zip(FILTERS).map(|(index, (kind, name))| {
             let is_current = current.is_some_and(|filter| filter.kind == kind);
@@ -397,16 +419,23 @@ impl ColorPanel {
                     .map_or(DEFAULT_STRENGTH, |filter| filter.strength_percent),
             });
             let sample = self.samples.get(index).cloned().flatten();
+            let targets = targets.clone();
 
             let tile = sample_tile(name.text(), sample, is_current, TILE_WIDTH, TILE_HEIGHT)
                 .items_center()
                 .on_click(cx.listener(move |panel, _, window, cx| {
-                    let operation = Operation::SetClipFilter {
-                        video_id: panel.session.read(cx).video_id(),
-                        clip_id,
-                        filter,
-                    };
-                    panel.apply(operation, window, cx);
+                    let session = panel.session.read(cx);
+                    let video_id = session.video_id();
+                    let operation = session.for_clips(&targets, |clip| {
+                        Some(Operation::SetClipFilter {
+                            video_id,
+                            clip_id: clip.clip_id,
+                            filter,
+                        })
+                    });
+                    if let Some(operation) = operation {
+                        panel.apply(operation, window, cx);
+                    }
                 }));
             revealed(("reveal-filter", index), &self.filters_scroll, tile)
         });
@@ -421,25 +450,31 @@ impl ColorPanel {
             .into_any_element()
     }
 
-    fn strength(&self, clip_id: ClipId, filter: Filter) -> Div {
+    fn strength(&self, targets: Rc<[ClipId]>, strength: u32) -> Div {
         let session = self.session.clone();
         let label = tr("Strength", "Сила");
-        let strength = filter.strength_percent;
         let slider = Slider::new(
             "filter-strength",
             label,
             strength as f32 / 100.0,
             move |position, phase, window, cx| {
                 session.update(cx, |session, cx| {
-                    let operation = Operation::SetClipFilter {
-                        video_id: session.video_id(),
-                        clip_id,
-                        filter: Some(Filter {
-                            strength_percent: (position * 100.0).round() as u32,
-                            ..filter
-                        }),
-                    };
-                    slide(session, operation, phase, window, cx);
+                    let video_id = session.video_id();
+                    let strength_percent = (position * 100.0).round() as u32;
+                    // Each clip keeps its own kind, and one without a filter gets none.
+                    let operation = session.for_clips(&targets, |clip| {
+                        Some(Operation::SetClipFilter {
+                            video_id,
+                            clip_id: clip.clip_id,
+                            filter: Some(Filter {
+                                strength_percent,
+                                ..clip.filter?
+                            }),
+                        })
+                    });
+                    if let Some(operation) = operation {
+                        slide(session, operation, phase, window, cx);
+                    }
                 });
             },
         );
@@ -447,11 +482,10 @@ impl ColorPanel {
         labelled_slider(label, format!("{strength}%"), slider)
     }
 
-    fn value(&self, clip: &Clip, (id, name, field): ColorValue) -> Div {
+    fn value(&self, clip: &Clip, targets: &Rc<[ClipId]>, (id, name, field): ColorValue) -> Div {
         let session = self.session.clone();
-        let clip_id = clip.clip_id;
-        let color = clip.color;
-        let mut read = color;
+        let targets = targets.clone();
+        let mut read = clip.color;
         let value = *field(&mut read);
         let shown = signed(value);
         let position = (value as f32 + COLOR_LIMIT) / (2.0 * COLOR_LIMIT);
@@ -460,15 +494,21 @@ impl ColorPanel {
             name.text(),
             position,
             move |position, phase, window, cx| {
-                let mut color = color;
-                *field(&mut color) = (position * 2.0 * COLOR_LIMIT - COLOR_LIMIT).round() as i32;
+                let value = (position * 2.0 * COLOR_LIMIT - COLOR_LIMIT).round() as i32;
                 session.update(cx, |session, cx| {
-                    let operation = Operation::SetClipColor {
-                        video_id: session.video_id(),
-                        clip_id,
-                        color,
-                    };
-                    slide(session, operation, phase, window, cx);
+                    let video_id = session.video_id();
+                    let operation = session.for_clips(&targets, |clip| {
+                        let mut color = clip.color;
+                        *field(&mut color) = value;
+                        Some(Operation::SetClipColor {
+                            video_id,
+                            clip_id: clip.clip_id,
+                            color,
+                        })
+                    });
+                    if let Some(operation) = operation {
+                        slide(session, operation, phase, window, cx);
+                    }
                 });
             },
         )
@@ -477,7 +517,7 @@ impl ColorPanel {
         labelled_slider(name.text(), shown, slider)
     }
 
-    fn fine_tuning(&self, clip: &Clip, cx: &mut Context<Self>) -> Div {
+    fn fine_tuning(&self, clip: &Clip, targets: &Rc<[ClipId]>, cx: &mut Context<Self>) -> Div {
         let is_open = IS_FINE_TUNING_OPEN.load(Ordering::Relaxed);
         let name = tr("Fine tuning", "Точная настройка");
         let chevron = if is_open {
@@ -505,7 +545,7 @@ impl ColorPanel {
                 revealed(
                     ("reveal-fine", index),
                     &self.scroll,
-                    self.value(clip, value),
+                    self.value(clip, targets, value),
                 )
             }))
             .child(revealed(
@@ -513,12 +553,9 @@ impl ColorPanel {
                 &self.scroll,
                 self.everywhere(clip, cx),
             ))
-            .when(
-                clip.color != ColorAdjustment::default() || clip.filter.is_some(),
-                |section| {
-                    let reset = self.reset(clip.clip_id, cx);
-                    section.child(revealed("reveal-color-reset", &self.scroll, reset))
-                },
+            .children(
+                self.reset(targets, cx)
+                    .map(|reset| revealed("reveal-color-reset", &self.scroll, reset)),
             )
     }
 
@@ -557,14 +594,15 @@ impl ColorPanel {
             .into_any_element()
     }
 
-    fn reset(&self, clip_id: ClipId, cx: &mut Context<Self>) -> AnyElement {
-        quiet_button("reset-color", tr("Reset", "Сбросить"))
-            .mx_0()
-            .w_full()
-            .justify_center()
-            .on_click(cx.listener(move |panel, _, window, cx| {
-                let video_id = panel.session.read(cx).video_id();
-                let operations = vec![
+    /// `None` when there is nothing to reset.
+    fn reset(&self, targets: &[ClipId], cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
+        let operation = session.for_clips(targets, |clip| {
+            let is_changed = clip.color != ColorAdjustment::default() || clip.filter.is_some();
+            let clip_id = clip.clip_id;
+            is_changed.then(|| Operation::Batch {
+                operations: vec![
                     Operation::SetClipColor {
                         video_id,
                         clip_id,
@@ -575,38 +613,50 @@ impl ColorPanel {
                         clip_id,
                         filter: None,
                     },
-                ];
-                panel.apply(Operation::Batch { operations }, window, cx);
-            }))
-            .into_any_element()
+                ],
+            })
+        })?;
+        let button = quiet_button("reset-color", tr("Reset", "Сбросить"))
+            .mx_0()
+            .w_full()
+            .justify_center()
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.apply(operation.clone(), window, cx);
+            }));
+
+        Some(button.into_any_element())
     }
 
     fn controls(&self, clip: &Clip, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let targets: Rc<[ClipId]> = session.look_targets(cx).into();
+        let target = clips_target_line(session);
         let strength = clip
             .filter
-            .map(|filter| self.strength(clip.clip_id, filter));
+            .map(|filter| self.strength(targets.clone(), filter.strength_percent));
 
         div()
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(self.automatic(clip.clip_id, cx))
+            .child(target)
+            .child(self.automatic(&targets, cx))
             .children(self.note.map(|note| {
                 div()
                     .text_size(px(12.0))
                     .text_color(theme::muted())
                     .child(note.text())
             }))
-            .child(self.filters(clip, cx))
+            .child(self.filters(clip, &targets, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .children(strength)
-                    .children(BASIC.map(|value| self.value(clip, value))),
+                    .children(BASIC.map(|value| self.value(clip, &targets, value))),
             )
-            .child(self.fine_tuning(clip, cx))
+            .child(self.fine_tuning(clip, &targets, cx))
             .into_any_element()
     }
 }

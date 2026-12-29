@@ -28,6 +28,8 @@ pub struct Screen {
 pub enum Selected {
     Items(Vec<Item>),
     CaptionTrack,
+    /// Frames of the video, the end left out.
+    Range(i64, i64),
 }
 
 impl Screen {
@@ -35,7 +37,26 @@ impl Screen {
         match &self.selected {
             Selected::Items(items) => items.iter().all(|item| video.span(*item).is_some()),
             Selected::CaptionTrack => !video.captions.is_empty(),
+            Selected::Range(_, end) => *end <= video.duration(),
         }
+    }
+
+    /// The frame that goes with a message: the playhead, or the middle of the selection when the
+    /// playhead is outside it.
+    pub fn shown_frame(&self, video: &Video) -> i64 {
+        let spans: Vec<(i64, i64)> = match &self.selected {
+            Selected::Items(items) => items.iter().filter_map(|item| video.span(*item)).collect(),
+            Selected::CaptionTrack => Vec::new(),
+            Selected::Range(start, end) => vec![(*start, *end)],
+        };
+        let is_inside = |(start, end): &(i64, i64)| (*start..*end).contains(&self.playhead);
+        if spans.iter().any(is_inside) {
+            return self.playhead;
+        }
+
+        spans.first().map_or(self.playhead, |(start, end)| {
+            ((start + end) / 2).min(video.duration() - 1).max(0)
+        })
     }
 }
 
@@ -47,8 +68,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
     let ms = |frames| millis(video, frames);
 
     let media: Vec<Value> = project
-        .media
-        .iter()
+        .listed_media()
         .map(|media| {
             json!({
                 "media_id": media.media_id,
@@ -356,6 +376,23 @@ pub fn describe_view(
             format!("the whole caption track, {} phrases", video.captions.len())
         }
         Selected::Items(items) => describe_items(video, items),
+        Selected::Range(start, end) => {
+            let inside: Vec<Item> = video
+                .items()
+                .into_iter()
+                .filter(|item| {
+                    video
+                        .span(*item)
+                        .is_some_and(|(from, to)| from < *end && *start < to)
+                })
+                .collect();
+            format!(
+                "the range of the video from {} ms to {} ms, with {}",
+                millis(video, *start),
+                millis(video, *end),
+                describe_items(video, &inside)
+            )
+        }
     };
     let under_playhead: Vec<Item> = video
         .items()

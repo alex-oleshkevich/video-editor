@@ -608,9 +608,13 @@ impl Gpu {
                 let overlay = picture.overlay;
                 let frame = picture.frame;
                 let spot = overlay_spot(&picture.pose, picture::upright_size(frame), width, height);
+                let mut placement = overlay.placement.unwrap_or_default();
+                if let Some(sticker) = overlay.sticker {
+                    placement.has_shadow = sticker.has_shadow;
+                }
                 let mut drawing = layer::drawing(
                     spot,
-                    &overlay.placement.unwrap_or_default(),
+                    &placement,
                     &picture.pose,
                     overlay.green_screen,
                     picture.screen,

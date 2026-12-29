@@ -35,7 +35,7 @@ pub fn loudness(
     is_cancelled: &AtomicBool,
 ) -> Result<Option<f64>> {
     let mut meter = meter(Mode::I)?;
-    for_each_block(mixer, pairs, is_cancelled, |block| {
+    for_each_block(mixer, 0, pairs, is_cancelled, |block| {
         Ok(meter.add_frames_f32(block)?)
     })?;
     let loudness = meter.loudness_global()?;
@@ -68,16 +68,17 @@ pub struct Leveler {
 }
 
 impl Leveler {
-    /// Mixes the first `pairs` sample pairs to measure them and leaves the mixer at the start.
-    /// `None` for silence, which has no loudness to change.
+    /// Mixes `pairs` sample pairs from the frame `start` to measure them and leaves the mixer
+    /// there. Silence and a part too short to measure keep their loudness, with the peaks limited.
     pub fn measure(
         mixer: &mut AudioMixer,
+        start: i64,
         pairs: i64,
         is_cancelled: &AtomicBool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         let mut meter = meter(Mode::I | Mode::TRUE_PEAK)?;
         let mut peaks = Vec::new();
-        for_each_block(mixer, pairs, is_cancelled, |block| {
+        for_each_block(mixer, start, pairs, is_cancelled, |block| {
             meter.add_frames_f32(block)?;
             let peak = meter.prev_true_peak(0)?.max(meter.prev_true_peak(1)?);
             peaks.push(peak as f32);
@@ -85,19 +86,19 @@ impl Leveler {
         })?;
         let loudness = meter.loudness_global()?;
         if !loudness.is_finite() {
-            return Ok(None);
+            return Ok(Self::new(1.0, &peaks));
         }
 
         let gain_db = (TARGET_LUFS - loudness).min(MAX_GAIN_DB);
         let mut leveler = Self::new(decibels(gain_db), &peaks);
         if leveler.envelope.iter().all(|&gain| gain >= 1.0) {
-            return Ok(Some(leveler));
+            return Ok(leveler);
         }
 
         // The limiter takes some loudness away: measure what is left and make up for it.
         let mut meter = self::meter(Mode::I)?;
         let mut limited = Vec::new();
-        for_each_block(mixer, pairs, is_cancelled, |block| {
+        for_each_block(mixer, start, pairs, is_cancelled, |block| {
             limited.clear();
             limited.extend_from_slice(block);
             leveler.apply(&mut limited);
@@ -107,7 +108,7 @@ impl Leveler {
         let lost = TARGET_LUFS - meter.loudness_global()?;
         let gain_db = (gain_db + lost.max(0.0)).min(MAX_GAIN_DB);
 
-        Ok(Some(Self::new(decibels(gain_db), &peaks)))
+        Ok(Self::new(decibels(gain_db), &peaks))
     }
 
     fn new(gain: f32, peaks: &[f32]) -> Self {
@@ -165,6 +166,7 @@ fn decibels(value: f64) -> f32 {
 
 fn for_each_block(
     mixer: &mut AudioMixer,
+    start: i64,
     pairs: i64,
     is_cancelled: &AtomicBool,
     mut read: impl FnMut(&[f32]) -> Result<()>,
@@ -172,7 +174,7 @@ fn for_each_block(
     let mut block = vec![0.0; BLOCK_PAIRS * 2];
     let mut left = usize::try_from(pairs)?;
 
-    mixer.seek(0)?;
+    mixer.seek(start)?;
     while left > 0 {
         if is_cancelled.load(Ordering::Relaxed) {
             bail!("the export was cancelled");
@@ -182,7 +184,7 @@ fn for_each_block(
         read(&block[..count * 2])?;
         left -= count;
     }
-    mixer.seek(0)
+    mixer.seek(start)
 }
 
 /// What brings the quiet clips up to the loudest of them.

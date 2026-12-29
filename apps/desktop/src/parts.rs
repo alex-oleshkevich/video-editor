@@ -1,15 +1,16 @@
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use editor_core::{Media, MediaKind};
+use editor_core::{FrameRate, Media, MediaKind};
 use gpui::{
-    AnyElement, App, ClickEvent, Decorations, Div, ElementId, Empty, Entity, Focusable, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels,
-    RenderImage, RenderOnce, ScrollHandle, SharedString, Size, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, Svg, Window,
-    WindowControlArea,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Decorations, Div, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce,
+    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
+    Styled, StyledImage, Svg, Transformation, Window, WindowControlArea,
     accesskit::{Role, Toggled},
-    canvas, div, img, point,
+    canvas, div, img, percentage, point,
     prelude::*,
     px, size, svg,
 };
@@ -28,6 +29,7 @@ const CLOSE_WIDTH: Pixels = px(40.0);
 const KNOB_SIZE: f32 = 12.0;
 const SLIDER_HEIGHT: Pixels = px(28.0);
 const SLIDER_STEP: f32 = 0.05;
+const SPIN_MILLIS: u64 = 1000;
 pub const TILE_WIDTH: f32 = 126.0;
 pub const TILE_HEIGHT: f32 = 96.0;
 
@@ -37,6 +39,26 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
         .size(size)
         .flex_none()
         .text_color(color)
+}
+
+/// The mark of work that goes on. The id is that of its turn, so it is unique among its neighbors.
+pub fn spinner(id: impl Into<ElementId>) -> Div {
+    div()
+        .relative()
+        .size(px(16.0))
+        .flex_none()
+        .child(icon("spinner-track", px(16.0), theme::track()))
+        .child(
+            icon("spinner", px(16.0), theme::text())
+                .absolute()
+                .top_0()
+                .left_0()
+                .with_animation(
+                    id,
+                    Animation::new(Duration::from_millis(SPIN_MILLIS)).repeat(),
+                    |arc, turn| arc.with_transformation(Transformation::rotate(percentage(turn))),
+                ),
+        )
 }
 
 pub fn window_room(window: &Window) -> Size<Pixels> {
@@ -303,7 +325,39 @@ pub enum SlidePhase {
 }
 
 #[derive(Clone)]
-struct SliderDrag(ElementId);
+struct SliderState {
+    bounds: gpui::Bounds<Pixels>,
+    focus: FocusHandle,
+    /// The pointer went down on the slider and is still down.
+    is_held: bool,
+}
+
+fn slider_value(x: Pixels, bounds: gpui::Bounds<Pixels>) -> f32 {
+    let room = f32::from(bounds.size.width) - KNOB_SIZE;
+    ((f32::from(x - bounds.left()) - KNOB_SIZE / 2.0) / room).clamp(0.0, 1.0)
+}
+
+/// Follows the pointer of a held slider. A drag of GPUI would draw the whole window on every move.
+fn follow_slider(state: Entity<SliderState>, on_slide: OnSlide, window: &mut Window) {
+    let held = state.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        let slider = held.read(cx);
+        if !phase.capture() || !slider.is_held {
+            return;
+        }
+        if event.pressed_button == Some(MouseButton::Left) {
+            let value = slider_value(event.position.x, slider.bounds);
+            on_slide(value, SlidePhase::Move, window, cx);
+        } else {
+            held.update(cx, |slider, _| slider.is_held = false);
+        }
+    });
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+        if phase.capture() {
+            state.update(cx, |slider, _| slider.is_held = false);
+        }
+    });
+}
 
 /// The value is from 0 to 1.
 #[derive(IntoElement)]
@@ -340,22 +394,18 @@ impl Slider {
 
 impl RenderOnce for Slider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| {
-            (gpui::Bounds::default(), cx.focus_handle().tab_stop(true))
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| SliderState {
+            bounds: gpui::Bounds::default(),
+            focus: cx.focus_handle().tab_stop(true),
+            is_held: false,
         });
-        let focus = state.read(cx).1.clone();
+        let focus = state.read(cx).focus.clone();
         let value = self.value;
         let is_centered = self.is_centered;
-        let position_to_value = |x: Pixels, bounds: gpui::Bounds<Pixels>| {
-            let room = f32::from(bounds.size.width) - KNOB_SIZE;
-            ((f32::from(x - bounds.left()) - KNOB_SIZE / 2.0) / room).clamp(0.0, 1.0)
-        };
 
         let on_down = self.on_slide.clone();
         let on_move = self.on_slide.clone();
         let on_key = self.on_slide;
-        let drag = SliderDrag(self.id.clone());
-        let drag_id = self.id.clone();
 
         div()
             .id(self.id)
@@ -375,16 +425,14 @@ impl RenderOnce for Slider {
                 let state = state.clone();
                 move |event, window, cx| {
                     window.focus(&focus, cx);
-                    let value = position_to_value(event.position.x, state.read(cx).0);
+                    // The redraw is what starts following the pointer.
+                    state.update(cx, |slider, cx| {
+                        slider.is_held = true;
+                        cx.notify();
+                    });
+                    let value = slider_value(event.position.x, state.read(cx).bounds);
                     on_down(value, SlidePhase::Start, window, cx);
                     cx.stop_propagation();
-                }
-            })
-            .on_drag(drag, |_, _, _, cx| cx.new(|_| Empty))
-            .on_drag_move::<SliderDrag>(move |event, window, cx| {
-                if event.drag(cx).0 == drag_id {
-                    let value = position_to_value(event.event.position.x, event.bounds);
-                    on_move(value, SlidePhase::Move, window, cx);
                 }
             })
             .on_key_down(move |event, window, cx| {
@@ -403,8 +451,16 @@ impl RenderOnce for Slider {
             })
             .child(
                 gpui::canvas(
-                    move |new_bounds, _, cx| state.update(cx, |state, _| state.0 = new_bounds),
-                    move |bounds, (), window, _| paint_slider(bounds, value, is_centered, window),
+                    {
+                        let state = state.clone();
+                        move |bounds, _, cx| state.update(cx, |slider, _| slider.bounds = bounds)
+                    },
+                    move |bounds, (), window, cx| {
+                        paint_slider(bounds, value, is_centered, window);
+                        if state.read(cx).is_held {
+                            follow_slider(state, on_move, window);
+                        }
+                    },
                 )
                 .size_full(),
             )
@@ -601,6 +657,13 @@ pub fn clock_text(seconds: i64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// `0:05 – 0:09`, from one frame of the video to another.
+pub fn span_text(frame_rate: FrameRate, from: i64, to: i64) -> String {
+    let time = |frame| clock_text(frame_rate.frames_to_micros(frame) / 1_000_000);
+
+    format!("{} – {}", time(from), time(to))
 }
 
 pub fn search_field(input: &Entity<InputState>, width: f32) -> Div {

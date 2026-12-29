@@ -4,15 +4,14 @@ mod shot_card;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::MediaId;
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Transformation,
-    WeakEntity, Window, div, img, percentage, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::Size;
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -32,7 +31,7 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, switch,
+    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner, switch,
 };
 use crate::session::Session;
 use crate::settings::{AgentKind, Page, Settings, model_picker};
@@ -42,7 +41,6 @@ const INPUT_LINES: usize = 6;
 const STEP_HEIGHT: f32 = 32.0;
 const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
-const SPIN_MILLIS: u64 = 1000;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
 
@@ -84,7 +82,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let assistant = cx.new(|cx| Assistant::new(session.clone(), cx));
+        let saved = session.update(cx, |session, _| std::mem::take(&mut session.restored_chat));
+        let assistant = cx.new(|cx| Assistant::new(session.clone(), saved, cx));
         let idea = session.update(cx, |session, _| std::mem::take(&mut session.starting_idea));
         let message = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
@@ -415,6 +414,7 @@ impl ChatView {
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
             .children(problem(exchange))
+            .children(self.settings_link(index, exchange, cx))
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
             .children(self.send_again(index, exchange, cx))
@@ -696,7 +696,7 @@ impl ChatView {
                     | Problem::TooManySteps
             )
         );
-        if !is_last || !has_failed || is_question {
+        if !is_last || !has_failed || is_question || exchange.is_restored {
             return None;
         }
 
@@ -788,6 +788,36 @@ impl ChatView {
                                 .child(label)
                         }),
                 ),
+        )
+    }
+
+    /// Under an error whose text sends the person to the settings.
+    fn settings_link(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
+        let is_for_settings = matches!(
+            exchange.state,
+            TurnState::Stopped(AgentFailure::NotAsking | AgentFailure::ProgramNotFound)
+        );
+        if !is_last || !is_for_settings || exchange.problem.is_some() {
+            return None;
+        }
+
+        let label = tr("Open settings", "Открыть настройки");
+        Some(
+            choice(("open-settings", index), label)
+                .self_start()
+                .mt(px(12.0))
+                .border_1()
+                .border_color(theme::track())
+                .on_click(cx.listener(|chat, _, window, cx| {
+                    chat.answer(Answer::Settings, window, cx);
+                }))
+                .child(label),
         )
     }
 
@@ -1056,25 +1086,7 @@ fn steps(exchange: &Exchange) -> Div {
 
 fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {
     let mark = if is_running {
-        div()
-            .relative()
-            .size(px(16.0))
-            .flex_none()
-            .child(icon("spinner-track", px(16.0), theme::track()))
-            .child(
-                icon("spinner", px(16.0), theme::text())
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .with_animation(
-                        ("spinner", index),
-                        Animation::new(Duration::from_millis(SPIN_MILLIS)).repeat(),
-                        |arc, turn| {
-                            arc.with_transformation(Transformation::rotate(percentage(turn)))
-                        },
-                    ),
-            )
-            .into_any_element()
+        spinner(("spinner", index)).into_any_element()
     } else {
         icon("check", px(16.0), theme::muted()).into_any_element()
     };
@@ -1235,10 +1247,11 @@ impl Render for ChatView {
         let is_busy = assistant.is_busy();
         let cents =
             (assistant.spent_micro_dollars() + MICRO_DOLLARS_PER_CENT / 2) / MICRO_DOLLARS_PER_CENT;
-        let agent_kind = cx.global::<Settings>().agent.kind;
+        let agent_kind = cx.global::<Settings>().agent.kind();
         let task = assistant
             .exchanges
             .last()
+            .filter(|task| !task.is_restored)
             .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
         let below = if let Some(exchange) = task {
             let spent = format!(

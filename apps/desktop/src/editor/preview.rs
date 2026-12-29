@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, ClipId, GreenScreen, MediaKind, Operation, Overlay, ProgressBar, Target,
-    Title, TrackKind, VideoId,
+    CameraKind, CaptionId, GreenScreen, MediaKind, Operation, Overlay, ProgressBar, Target, Title,
+    TrackKind, VideoId,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
 use gpui::{
@@ -656,6 +656,7 @@ impl Render for PreviewView {
             .filter(|_| !is_empty && playback.failure.is_none());
         let has_failed = playback.failure.is_some();
         let copying = session.importing().filter(|_| is_empty).cloned();
+        let project_has_media = session.project().listed_media().next().is_some();
         let broken_file = match playback.failure {
             Some(PlayerFailure::Frame(frame)) => video
                 .clip_at(frame)
@@ -675,6 +676,14 @@ impl Render for PreviewView {
             Some(failure_text(broken_file).into_any_element())
         } else if let Some((name, percent)) = copying {
             Some(copying_text(name, percent).into_any_element())
+        } else if is_empty && project_has_media {
+            Some(
+                tr(
+                    "Add a file from Media with “+” or drag it to the timeline",
+                    "Добавьте файл из «Медиа» кнопкой «+» или перетащите на таймлайн",
+                )
+                .into_any_element(),
+            )
         } else if is_empty {
             Some(tr("Drop videos here", "Перетащите сюда видео").into_any_element())
         } else if self.show_loading {
@@ -852,7 +861,7 @@ impl Render for PreviewView {
                     .inset_0()
                     .overflow_hidden()
                     .bg(theme::black())
-                    .when_some(screen_pick, |view, clip_id| {
+                    .when_some(screen_pick, |view, target| {
                         view.cursor(CursorStyle::Crosshair).on_mouse_down(
                             MouseButton::Left,
                             move |event, window, cx| {
@@ -863,12 +872,12 @@ impl Render for PreviewView {
                                 let inside = event.position - area.origin;
                                 let at =
                                     point(inside.x / area.size.width, inside.y / area.size.height);
-                                pick_color(&pick_session, clip_id, &sample, at, window, cx);
+                                pick_color(&pick_session, target, &sample, at, window, cx);
                                 cx.stop_propagation();
                             },
                         )
                     })
-                    .when_some(aim_focus.zip(screen_pick), |view, (focus, clip_id)| {
+                    .when_some(aim_focus.zip(screen_pick), |view, (focus, target)| {
                         let sample = key_sample.clone();
                         let session = key_session.clone();
                         view.key_context(COLOR_PICK_CONTEXT)
@@ -897,7 +906,7 @@ impl Render for PreviewView {
                                         "down" => (0.0, step),
                                         "enter" | "space" => {
                                             let at = aim.at;
-                                            pick_color(&session, clip_id, &sample, at, window, cx);
+                                            pick_color(&session, target, &sample, at, window, cx);
                                             cx.stop_propagation();
                                             return;
                                         }
@@ -963,7 +972,7 @@ impl Render for PreviewView {
 
 fn pick_color(
     session: &Entity<Session>,
-    clip_id: ClipId,
+    target: Target,
     sample: &RenderImage,
     at: Point<f32>,
     window: &mut Window,
@@ -982,16 +991,23 @@ fn pick_color(
     };
     let color = u32::from_be_bytes([0, pixel[2], pixel[1], pixel[0]]);
     session.update(cx, |session, cx| {
-        let Some(screen) = session
-            .video()
-            .placed_clip(clip_id)
-            .and_then(|placed| placed.clip.green_screen)
-        else {
+        let video = session.video();
+        let screen = match target {
+            Target::ClipId(clip_id) => video
+                .placed_clip(clip_id)
+                .and_then(|placed| placed.clip.green_screen),
+            Target::OverlayId(overlay_id) => video
+                .overlays
+                .iter()
+                .find(|overlay| overlay.overlay_id == overlay_id)
+                .and_then(|overlay| overlay.green_screen),
+        };
+        let Some(screen) = screen else {
             return;
         };
         let operation = Operation::SetGreenScreen {
             video_id: session.video_id(),
-            target: Target::ClipId(clip_id),
+            target,
             green_screen: Some(GreenScreen {
                 color: Some(color),
                 ..screen

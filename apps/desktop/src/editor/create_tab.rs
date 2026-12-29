@@ -20,8 +20,8 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use super::EditorView;
 use super::chat::price_up;
 use super::created::{
-    act_button, aside_note, card, cost_increased, muted, question, show_clip, show_version,
-    use_variant, variant_picture,
+    act_button, aside_note, card, cost_increased, create_label, muted, question, show_clip,
+    show_version, use_variant, variant_picture,
 };
 use super::sound_panel::wave;
 use crate::account::KEY_CHANGES;
@@ -32,7 +32,7 @@ use crate::creation::{
 };
 use crate::language::tr;
 use crate::parts::{
-    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, switch,
+    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, spinner, switch,
     wide_button,
 };
 use crate::playback::Listening;
@@ -83,12 +83,16 @@ pub struct CreateTab {
     mode: usize,
     is_extension: bool,
     seconds: u32,
+    /// How many videos one order makes.
+    variants: u32,
     fits_video: bool,
     /// Off again after each order: the consent is for one change.
     may_change_face: bool,
     has_voice: bool,
     first_frame: Option<Frame>,
     last_frame: Option<Frame>,
+    // Indexed by `FrameSlot`: that frame is being drawn.
+    is_taking: [bool; 2],
     selected: Option<MediaId>,
     /// The job whose cancel waits for the person's yes.
     cancelling: Option<u64>,
@@ -157,11 +161,13 @@ impl CreateTab {
             mode: 0,
             is_extension: false,
             seconds: WANTED_SECONDS[1],
+            variants: 1,
             fits_video: true,
             may_change_face: false,
             has_voice: false,
             first_frame: None,
             last_frame: None,
+            is_taking: [false; 2],
             selected: None,
             cancelling: None,
             listening: Listening::default(),
@@ -330,10 +336,20 @@ impl CreateTab {
         self.start(order, quote, cx);
     }
 
+    // Only a new video comes in variants.
+    fn variants_of(&self, order: &Order) -> u32 {
+        if order.kind == Kind::Video && order.change.is_none() {
+            self.variants
+        } else {
+            1
+        }
+    }
+
     fn start(&mut self, order: Order, quote: crate::creation::Quote, cx: &mut Context<Self>) {
+        let variants = self.variants_of(&order);
         let session = self.session.clone();
         self.jobs.update(cx, |jobs, cx| {
-            jobs.start(order, quote, &session, cx);
+            jobs.start(order, quote, variants, &session, cx);
         });
     }
 
@@ -378,6 +394,10 @@ impl CreateTab {
 
     /// Takes the frame under the playhead, as the person sees it, or gives the taken one up.
     fn toggle_frame(&mut self, slot: FrameSlot, cx: &mut Context<Self>) {
+        if self.is_taking[slot as usize] {
+            return;
+        }
+
         let frame = match slot {
             FrameSlot::First => &mut self.first_frame,
             FrameSlot::Last => &mut self.last_frame,
@@ -400,6 +420,8 @@ impl CreateTab {
             session.project().clone(),
             session.video_id(),
         );
+        self.is_taking[slot as usize] = true;
+        cx.notify();
 
         cx.spawn(async move |tab, cx| {
             let png = cx
@@ -426,6 +448,7 @@ impl CreateTab {
                     FrameSlot::First => tab.first_frame = frame,
                     FrameSlot::Last => tab.last_frame = frame,
                 }
+                tab.is_taking[slot as usize] = false;
                 cx.notify();
             });
         })
@@ -445,8 +468,10 @@ impl CreateTab {
                 &self.last_frame,
             ),
         };
+        let is_taking = self.is_taking[slot as usize];
         // A second click gives the taken frame up.
         let label = match frame {
+            None if is_taking => format!("{name}. {}", tr("Taking the frame", "Снимаю кадр")),
             Some(frame) => format!(
                 "{name} {}. {}",
                 clock_text(frame.seconds),
@@ -455,6 +480,7 @@ impl CreateTab {
             None => format!("{name}. {}", tr("Take the one on screen", "Взять с экрана")),
         };
         let lead = match frame {
+            None if is_taking => spinner(id).into_any_element(),
             Some(frame) => img(frame.picture.clone())
                 .w(px(THUMB_WIDTH))
                 .h(px(THUMB_HEIGHT))
@@ -585,6 +611,24 @@ impl CreateTab {
                 },
             ));
         }
+        if is_video {
+            let tab = cx.weak_entity();
+            form = form.child(Segmented::new(
+                "create-variants",
+                [
+                    tr("1 video", "1 вариант"),
+                    tr("2 videos", "2 варианта"),
+                    tr("3 videos", "3 варианта"),
+                ],
+                self.variants as usize - 1,
+                move |index, _, cx| {
+                    let _ = tab.update(cx, |tab, cx| {
+                        tab.variants = index as u32 + 1;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
         if kind == Kind::Music {
             let tab = cx.weak_entity();
             form = form.child(Segmented::new(
@@ -663,11 +707,8 @@ impl CreateTab {
             };
             return muted(text).into_any_element();
         };
-        let label = format!(
-            "{} {}",
-            tr("Create for", "Создать за"),
-            price_up(price.estimate)
-        );
+        let variants = self.variants_of(&order);
+        let label = create_label(variants, price.estimate * i64::from(variants));
 
         primary_button("create", label)
             .w_full()
@@ -916,7 +957,7 @@ impl CreateTab {
                         format!(
                             "{} · {}",
                             tr("Retry", "Повторить"),
-                            price_up(quote.estimate)
+                            price_up(quote.estimate * i64::from(job.variants))
                         )
                     },
                 );
@@ -1051,8 +1092,7 @@ impl CreateTab {
         )
     }
 
-    /// Puts a variant on the timeline: a change takes its clip's place, the rest goes after
-    /// the selected clip.
+    /// Puts a variant on the timeline: a change takes its clip's place, the rest is inserted.
     fn insert(
         &mut self,
         media_id: MediaId,
@@ -1069,10 +1109,7 @@ impl CreateTab {
             let Some(media) = session.project().media(media_id).cloned() else {
                 return;
             };
-            let index = session
-                .selected_clip()
-                .map_or(session.video().clips.len(), |placed| placed.index + 1);
-            session.add_to_timeline(&media, index, window, cx);
+            session.insert_media(&media, None, window, cx);
         });
     }
 

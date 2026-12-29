@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use editor_agent::shake_times;
 use editor_core::{
     Border, Camera, CameraKind, Clip, ClipBackground, ClipId, Crop, FrameRate, Framing,
-    GreenScreen, Keyframe, Media, MediaKind, MusicClip, MusicId, Operation, Overlay, Placement,
-    Property, Rgb, SoundItem, Target, VideoId, framed, value_at,
+    GreenScreen, Item, Keyframe, Media, MediaKind, MusicClip, MusicId, Operation, Overlay,
+    Placement, Property, Rgb, SoundItem, Target, VideoId, framed, value_at,
 };
-use editor_engine::clip_covers;
+use editor_engine::{clip_covers, overlay_ticks};
 use gpui::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
+    ParentElement, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, Window, div, img, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -21,13 +21,15 @@ use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
 use super::property_parts::{History, color_circle, picker_chip, row, switch_row};
 use crate::cut;
-use crate::language::{Label, tr};
+use crate::language::{Label, decimal, tr};
 use crate::parts::{
     Rows, Segmented, SlidePhase, Slider, clock_text, icon, icon_button, is_news, plain_button,
     raised_button, revealed, rows,
 };
 use crate::session::Session;
 use crate::theme;
+
+mod sticker;
 
 const LABEL_WIDTH: f32 = 112.0;
 const SAMPLE_SCREEN_HEIGHT: u32 = 720;
@@ -37,9 +39,12 @@ const MAX_VOLUME: f32 = 200.0;
 const MAX_FADE_SECONDS: i64 = 5;
 const POINT_STEP_MICROS: i64 = 100_000;
 pub(super) const MAX_MUSIC_VOLUME: f32 = 100.0;
-const MIN_SPEED: f32 = 25.0;
-const MAX_SPEED: f32 = 400.0;
+const MIN_SPEED: f32 = 10.0;
+const MAX_SPEED: f32 = 1000.0;
 const SPEED_STEP: f32 = 5.0;
+const NORMAL_SPEED_POSITION: f32 = 0.5;
+/// Less than one arrow key press, or the keyboard could not leave the normal speed.
+const NORMAL_SPEED_PULL: f32 = 0.015;
 const MIN_SCALE: f32 = 10.0;
 const MAX_SCALE: f32 = 400.0;
 const MAX_TURN: f32 = 180.0;
@@ -100,6 +105,14 @@ enum Subject {
 }
 
 impl Subject {
+    fn item(&self) -> Item {
+        match self {
+            Self::Clip(clip) => Item::Clip(clip.clip_id),
+            Self::Overlay(overlay) => Item::Overlay(overlay.overlay_id),
+            Self::Music(music) => Item::Music(music.music_id),
+        }
+    }
+
     /// What a frame and a green screen belong to; music has neither.
     fn target(&self) -> Option<Target> {
         match self {
@@ -219,8 +232,13 @@ impl ClipProperties {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let colors = PAINTS.map(|_| cx.new(|cx| ColorPickerState::new(window, cx)));
         let mut shown = None;
+        let mut opened = None;
         let mut changed = vec![cx.observe_in(&session, window, move |view, _, window, cx| {
             let subject = view.subject(cx);
+            // Another item is shown from its first row.
+            if is_news(&mut opened, subject.as_ref().map(Subject::item)) {
+                view.scroll.set_offset(Point::default());
+            }
             let session = view.session.read(cx);
             let video = session.video();
             let media = subject.as_ref().and_then(|subject| {
@@ -739,7 +757,7 @@ impl ClipProperties {
             let display = match property {
                 Property::CenterX | Property::CenterY => {
                     let number = format!("{:.1}", f64::from(value) / THOUSANDTHS_PER_PERCENT);
-                    format!("{} %", number.replace('.', tr(".", ",")))
+                    format!("{} %", decimal(number))
                 }
                 Property::OpacityPercent => format!("{} %", max - value),
                 Property::ScalePercent | Property::VolumePercent => {
@@ -1527,7 +1545,7 @@ impl ClipProperties {
         let slider = |id, name, is_start: bool| {
             let frames = if is_start { fade_in } else { fade_out };
             let micros = frame_rate.frames_to_micros(frames);
-            let number = format!("{:.1}", micros as f64 / 1_000_000.0).replace('.', tr(".", ","));
+            let number = decimal(format!("{:.1}", micros as f64 / 1_000_000.0));
             self.slider(
                 id,
                 name,
@@ -1563,10 +1581,16 @@ impl ClipProperties {
         let speed = self.slider(
             "clip-speed",
             tr("Pace", "Темп"),
-            format!("{}×", f64::from(clip.speed_percent) / 100.0),
+            format!("{}×", decimal(f64::from(clip.speed_percent) / 100.0)),
             position,
             false,
             move |position, session| {
+                let is_near_normal = (position - NORMAL_SPEED_POSITION).abs() < NORMAL_SPEED_PULL;
+                let position = if is_near_normal {
+                    NORMAL_SPEED_POSITION
+                } else {
+                    position
+                };
                 let speed = MIN_SPEED * (MAX_SPEED / MIN_SPEED).powf(position);
                 Operation::SetClipSpeed {
                     video_id: session.video_id(),
@@ -1695,40 +1719,48 @@ impl ClipProperties {
         let name = tr("Screen color", "Цвет экрана");
         let own = picker_chip(&self.colors[Paint::Screen as usize], name, face);
 
-        let pick = match target {
-            Target::ClipId(clip_id) => {
-                let label = tr("Pick color on video", "Взять цвет с видео");
-                Some(
-                    raised_button("pick-screen-color", label).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.session.update(cx, |session, cx| {
-                                let video = session.video();
-                                let Some(placed) = video.placed_clip(clip_id) else {
-                                    return;
-                                };
-                                let clip = placed.clip;
-                                let Some(media) = session.project().media(clip.media_id) else {
-                                    return;
-                                };
-                                let frame = session.playback.read(cx).frame();
-                                let local = (frame - placed.start).clamp(0, clip.duration - 1);
-                                let ticks =
-                                    clip.source_ticks_at(local, video.frame_rate, media.time_base);
-                                session.preview_source(
-                                    clip.media_id,
-                                    ticks,
-                                    SAMPLE_SCREEN_HEIGHT,
-                                    cx,
-                                );
-                                session.screen_pick = Some(clip_id);
-                                cx.notify();
-                            });
-                        },
-                    )),
-                )
-            }
-            _ => None,
-        };
+        let label = tr("Pick color on video", "Взять цвет с видео");
+        let pick = raised_button("pick-screen-color", label).on_click(cx.listener(
+            move |view, _, _, cx| {
+                view.session.update(cx, |session, cx| {
+                    let video = session.video();
+                    let frame = session.playback.read(cx).frame();
+                    let (media_id, ticks) = match target {
+                        Target::ClipId(clip_id) => {
+                            let Some(placed) = video.placed_clip(clip_id) else {
+                                return;
+                            };
+                            let clip = placed.clip;
+                            let Some(media) = session.project().media(clip.media_id) else {
+                                return;
+                            };
+                            let local = (frame - placed.start).clamp(0, clip.duration - 1);
+                            let ticks =
+                                clip.source_ticks_at(local, video.frame_rate, media.time_base);
+                            (clip.media_id, ticks)
+                        }
+                        Target::OverlayId(overlay_id) => {
+                            let Some(overlay) = video
+                                .overlays
+                                .iter()
+                                .find(|overlay| overlay.overlay_id == overlay_id)
+                            else {
+                                return;
+                            };
+                            let Some(media) = session.project().media(overlay.media_id) else {
+                                return;
+                            };
+                            let local = (frame - overlay.start).clamp(0, overlay.duration - 1);
+                            let ticks = overlay_ticks(video, media, overlay, local);
+                            (overlay.media_id, ticks)
+                        }
+                    };
+                    session.preview_source(media_id, ticks, SAMPLE_SCREEN_HEIGHT, cx);
+                    session.screen_pick = Some(target);
+                    cx.notify();
+                });
+            },
+        ));
         let label = if self.session.read(cx).compare.is_some() {
             tr("Hide before and after", "Скрыть «до и после»")
         } else {
@@ -1778,14 +1810,7 @@ impl ClipProperties {
         section
             .children(sliders)
             .child(row(tr("Color", "Цвет")).child(automatic).child(own))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(pick)
-                    .child(compare),
-            )
+            .child(div().flex().flex_col().gap_2().child(pick).child(compare))
     }
 }
 
@@ -1854,10 +1879,11 @@ impl Render for ClipProperties {
             if matches!(subject, Subject::Clip(_)) && !session.settings_targets().is_empty() {
                 let label = tr(
                     "Copy settings to selected clips",
-                    "Копировать настройки на выбранные клипы",
+                    "Копировать на выбранные клипы",
                 );
-                let copy = plain_button("copy-clip-settings", label)
-                    .child(label)
+                let copy = raised_button("copy-clip-settings", label)
+                    .self_start()
+                    .mt(px(12.0))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.session
                             .update(cx, |session, cx| session.copy_settings(window, cx));
@@ -1866,6 +1892,14 @@ impl Render for ClipProperties {
             } else {
                 content
             };
+        if let Subject::Overlay(overlay) = &subject
+            && let Some(sticker) = overlay.sticker
+            && let Some(target) = target
+        {
+            let sections = self.sticker(overlay, sticker, target, &media, cx);
+            return scrolled(content.children(ruled(sections)));
+        }
+
         let mut sections = Vec::new();
         if let Some(target) = target {
             sections.push(self.frame(&subject, target, &media, cx));
@@ -1882,16 +1916,21 @@ impl Render for ClipProperties {
             sections.push(self.more(&subject, target, &media, has_gaps, cx));
             sections.push(self.green_screen(&subject, target, cx));
         }
-        let last = sections.len().saturating_sub(1);
-
-        scrolled(
-            content.children(sections.into_iter().enumerate().map(|(index, section)| {
-                section.when(index < last, |section| {
-                    section.border_b_1().border_color(theme::line())
-                })
-            })),
-        )
+        scrolled(content.children(ruled(sections)))
     }
+}
+
+/// The sections with a line between each two.
+fn ruled(sections: Vec<Rows>) -> impl Iterator<Item = Rows> {
+    let last = sections.len().saturating_sub(1);
+    sections
+        .into_iter()
+        .enumerate()
+        .map(move |(index, section)| {
+            section.when(index < last, |section| {
+                section.border_b_1().border_color(theme::line())
+            })
+        })
 }
 
 /// The points with one more at `at`, as loud as the sound is there.

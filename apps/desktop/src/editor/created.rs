@@ -1,4 +1,4 @@
-use editor_agent::{Scope, Thoroughness, dollars};
+use editor_agent::{Scope, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
@@ -15,6 +15,17 @@ use crate::theme;
 
 const MICRO_DOLLARS_PER_DOLLAR: i64 = 1_000_000;
 
+/// The button that agrees to a price, which is that of all the variants together.
+pub(super) fn create_label(variants: u32, total_micro_dollars: i64) -> String {
+    let price = price_up(total_micro_dollars);
+    if variants > 1 {
+        let videos = tr("videos for", "варианта за");
+        format!("{} {variants} {videos} {price}", tr("Create", "Создать"))
+    } else {
+        format!("{} {price}", tr("Create for", "Создать за"))
+    }
+}
+
 /// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
 pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
     let job_id = job.job_id;
@@ -30,6 +41,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             new_model,
         } => {
             let price = price_up(*estimate_micro_dollars);
+            let create = create_label(job.variants, *estimate_micro_dollars);
             let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
             if let Some(model) = new_model {
                 text = format!(
@@ -40,11 +52,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             (
                 text,
                 vec![
-                    act(
-                        "job-allow",
-                        format!("{} {price}", tr("Create for", "Создать за")),
-                        Jobs::allow,
-                    ),
+                    act("job-allow", create, Jobs::allow),
                     act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
                 ],
             )
@@ -80,8 +88,9 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                     Jobs::discard,
                 ),
             ];
-            if job.thoroughness != Thoroughness::Fast {
-                let label = tr("Cheaper model", "Модель дешевле").into();
+            if let Some(price) = job.cheaper_micro_dollars() {
+                let label = tr("Cheaper model", "Модель дешевле");
+                let label = format!("{label}, {}", price_up(price));
                 actions.insert(1, act("job-cheaper", label, Jobs::use_cheaper_model));
             }
             (text, actions)

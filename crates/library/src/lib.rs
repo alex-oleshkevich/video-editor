@@ -10,7 +10,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use ulid::Ulid;
 
-pub use copy::{CopyError, copy_in, copy_out, remove_leftovers};
+pub use copy::{CopyError, copy_in, copy_out, copy_project, remove_leftovers};
 use terms::{score, strength, words};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -305,7 +305,7 @@ impl Library {
             "SELECT {COLUMNS}, items_search.text FROM items \
              JOIN items_search ON items_search.library_id = items.library_id \
              WHERE {of_filter} AND (?2 IS NULL OR kind = ?2) \
-             ORDER BY added_at DESC, items.library_id DESC LIMIT ?1"
+             ORDER BY added_at DESC, items.rowid DESC LIMIT ?1"
         ))?;
         let rows = statement.query_map(params![most, kind.map(kind_name)], |row| {
             Ok((read_item(row)?, row.get::<_, String>(TEXT_COLUMN)?))

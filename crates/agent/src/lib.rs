@@ -55,7 +55,7 @@ pub use permission::{
     FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, PermissionFile, PermissionKind, PermissionRequest,
     Refused,
 };
-pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes};
+pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
 pub use requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
     SourceVideo, Submission, VideoRequest,
@@ -107,7 +107,7 @@ pub struct Message {
     pub text: String,
     /// What the person looks at, from `describe_view`.
     pub view: String,
-    /// The frame under the playhead.
+    /// The frame of `Screen::shown_frame`.
     pub frame_png: Option<Vec<u8>>,
 }
 

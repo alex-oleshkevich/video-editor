@@ -15,11 +15,12 @@ use crate::operation::{
     MAX_SPEED_PERCENT, MAX_VOLUME_PERCENT, MAX_WORDS_PER_LINE, MIN_SPEED_PERCENT,
 };
 use crate::operation::{bad_camera, bad_keyframes, bad_volume_points};
-use crate::placement::{CENTER_LIMIT, ClipBackground, Target};
+use crate::placement::{CENTER_LIMIT, Target};
 use crate::project::MAX_GENERATED_VARIANTS;
 use crate::project::{
     CaptionWord, MAX_TRACKS, MediaKind, Project, SCHEMA_VERSION, Track, TrackKind, Video,
 };
+use crate::sticker::Sticker;
 use crate::time::TimeBase;
 
 const PROJECT_FILE: &str = "project.json";
@@ -28,7 +29,7 @@ const LOCK_FILE: &str = "project.lock";
 pub const MAX_MEDIA_MICROS: i64 = 1000 * 60 * 60 * 1_000_000;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_FRAME_SIDE: u32 = 8192;
-pub(crate) const MIN_FRAME_SIDE: u32 = 16;
+pub const MIN_FRAME_SIDE: u32 = 16;
 pub(crate) const MAX_FRAMES: i64 = 60 * 60 * 60 * 24;
 const MAX_CAPTION_WORDS: usize = 500;
 const MAX_WORD_CHARS: usize = 500;
@@ -437,15 +438,7 @@ pub(crate) fn validate(project: &Project) -> Result<(), StorageError> {
             return Err(damaged("generated variants"));
         }
         let uses_known_media = video
-            .clips
-            .iter()
-            .map(|clip| clip.media_id)
-            .chain(video.music.iter().map(|music| music.media_id))
-            .chain(video.overlays.iter().map(|overlay| overlay.media_id))
-            .chain(video.clips.iter().filter_map(|clip| match clip.background {
-                Some(ClipBackground::Image { media_id }) => Some(media_id),
-                _ => None,
-            }))
+            .media_ids()
             .all(|media_id| media_ids.contains_key(&media_id));
         if !uses_known_media {
             return Err(damaged("a clip without media"));
@@ -471,6 +464,18 @@ pub(crate) fn validate(project: &Project) -> Result<(), StorageError> {
         if !sources.all(|(media_id, start)| is_source_time(media_ids[&media_id].time_base, start)) {
             return Err(damaged("a position in the source"));
         }
+    }
+
+    let is_canvas = |media_id| media_ids[&media_id].is_sticker_canvas();
+    let stickers_fit = project.videos.iter().all(|video| {
+        video.clips.iter().all(|clip| !is_canvas(clip.media_id))
+            && video.overlays.iter().all(|overlay| {
+                overlay.sticker.is_some() == is_canvas(overlay.media_id)
+                    && overlay.sticker.is_none_or(Sticker::is_valid)
+            })
+    });
+    if !stickers_fit {
+        return Err(damaged("a sticker"));
     }
 
     Ok(())
