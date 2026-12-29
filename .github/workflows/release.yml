@@ -78,7 +78,7 @@ jobs:
         with:
           name: video-editor-macos-arm64
           path: |
-            ~/ffmpeg-macos/video-editor-macos-arm64.zip
+            ~/ffmpeg-macos/video-editor-macos-arm64.dmg
             ~/ffmpeg-macos/video-editor-macos-arm64-sources.tar.gz
           if-no-files-found: error
           retention-days: 7

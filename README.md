@@ -37,6 +37,14 @@ open "target/macos/app/Video Editor.app"
 
 Если сборка не прошла, пришлите `target/macos/build.log`; повторный `just package-macos` продолжает с того же места. Если программа собралась, но не открывается, пришлите то, что напечатает `"target/macos/app/Video Editor.app/Contents/MacOS/video-editor"`.
 
+## Установка на Mac
+
+Откройте `video-editor-macos-arm64.dmg` из [релиза](https://github.com/alex-oleshkevich/video-editor/releases) и перетащите Video Editor на значок Applications. Подписи Apple у программы пока нет, поэтому macOS предложит переместить её в Корзину. Нажмите не «Переместить в Корзину», а «Готово», затем «Системные настройки → Конфиденциальность и безопасность → Всё равно открыть». Или после копирования выполните в Терминале:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Video Editor.app"
+```
+
 ## Релиз
 
 Поставьте версию в `Cargo.toml`, закоммитьте и отправьте тег с той же версией:

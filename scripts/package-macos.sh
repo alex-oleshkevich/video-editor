@@ -124,9 +124,12 @@ for file in "$binary" "$frameworks/"*.dylib; do
 done
 
 # ditto keeps the permissions and the signature; a plain upload would lose them.
-ditto -c -k --keepParent "$app" "$work/video-editor-macos-arm64.zip"
+mkdir "$stage/dmg"
+ditto "$app" "$stage/dmg/Video Editor.app"
+ln -s /Applications "$stage/dmg/Applications"
+hdiutil create -volname "Video Editor" -srcfolder "$stage/dmg" -format UDZO -ov "$work/video-editor-macos-arm64.dmg"
 tar -C "$stage" -czf "$work/$sources.tar.gz" "$sources"
 rm -rf -- "$work/app"
 mkdir "$work/app"
 mv "$app" "$work/app/"
-printf 'built: %s\n' "$work/app/Video Editor.app" "$work/video-editor-macos-arm64.zip" "$work/$sources.tar.gz"
+printf 'built: %s\n' "$work/app/Video Editor.app" "$work/video-editor-macos-arm64.dmg" "$work/$sources.tar.gz"
