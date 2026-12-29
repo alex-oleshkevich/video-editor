@@ -9,6 +9,7 @@ use crate::group::Item;
 use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
+use crate::sticker::Sticker;
 use crate::storage::{MAX_FRAME_SIDE, MIN_FRAME_SIDE};
 use crate::style::{StyleOverride, VideoStyle};
 use crate::text_animation::TextAnimation;
@@ -825,6 +826,9 @@ pub struct Overlay {
     /// Steady noise is taken out of its sound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_denoised: bool,
+    /// Drawn in place of its media, which is then the sticker canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<Sticker>,
 }
 
 impl Overlay {
@@ -846,6 +850,7 @@ impl Overlay {
             fade_in: 0,
             fade_out: 0,
             is_denoised: false,
+            sticker: None,
         }
     }
 }
@@ -1210,6 +1215,9 @@ impl Video {
             }
         }
         for overlay in &mut self.overlays {
+            if let Some(sticker) = &mut overlay.sticker {
+                sticker.appear_frames = convert(sticker.appear_frames);
+            }
             move_span(&mut overlay.start, &mut overlay.duration);
             for keyframe in &mut overlay.keyframes {
                 keyframe.at = convert(keyframe.at);

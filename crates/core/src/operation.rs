@@ -759,6 +759,9 @@ impl Operation {
                     ..current.clips[index].clone()
                 };
                 let source_starts_in_bounds = match source.kind {
+                    MediaKind::Image if source.is_sticker_canvas() => {
+                        return Err(OperationError::WrongMediaKind);
+                    }
                     MediaKind::Image => *source_start == 0,
                     MediaKind::Video => (0..source.duration).contains(source_start),
                     MediaKind::Audio => return Err(OperationError::WrongMediaKind),
@@ -1203,7 +1206,7 @@ fn insert_clip(
     clip: &Clip,
 ) -> Result<(), OperationError> {
     let media = media(project, clip.media_id)?;
-    if media.kind == MediaKind::Audio {
+    if media.kind == MediaKind::Audio || media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
     }
 
@@ -2059,8 +2062,12 @@ fn checked_title(video: &Video, title: &Title) -> Result<(), OperationError> {
 }
 
 fn checked_overlay(video: &Video, media: &Media, overlay: &Overlay) -> Result<(), OperationError> {
-    if media.kind == MediaKind::Audio {
+    // A sticker and the canvas go together.
+    if media.kind == MediaKind::Audio || overlay.sticker.is_some() != media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
+    }
+    if overlay.sticker.is_some_and(|sticker| !sticker.is_valid()) {
+        return Err(OperationError::OutOfRange("sticker"));
     }
     checked_span(video, overlay.start, overlay.duration)?;
     checked_volume(overlay.volume_percent)?;

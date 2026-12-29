@@ -120,6 +120,7 @@ fn layers(compositor: &mut Compositor, clip: &VideoFrame) -> Result<()> {
         green_screen,
         is_denoised: false,
         is_cut_out: false,
+        sticker: None,
         placement: Some(Placement {
             has_shadow,
             ..Placement::default()

@@ -12,6 +12,7 @@ cosmic-text.workspace = true
 editor-core.workspace = true
 icu_properties.workspace = true
 pollster.workspace = true
+resvg.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
 wgpu.workspace = true

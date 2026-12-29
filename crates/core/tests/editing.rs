@@ -4,9 +4,9 @@ use editor_core::{
     Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
     ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
     Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
-    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target, TimeBase,
-    Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
-    can_replace, split_screen, swap_clip, value_at,
+    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
+    StickerAppearance, StickerKind, Target, TimeBase, Track, TrackKind, Transition, TransitionKind,
+    TransitionSound, Video, VideoId, VideoStyle, can_replace, split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -482,6 +482,7 @@ fn an_overlay_follows_its_clip() {
         fade_out: 0,
         is_denoised: false,
         is_cut_out: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -538,6 +539,7 @@ fn a_placement_is_set_on_a_clip_and_an_overlay() {
         fade_in: 0,
         fade_out: 0,
         is_denoised: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -1663,4 +1665,47 @@ fn split_does_not_restart_the_camera_move() {
 
         assert_eq!(poses(&editor), whole, "{camera:?}");
     }
+}
+
+// A sticker is drawn from its own fields and only ever sits on the sticker canvas.
+// GIVEN a project with a video and the sticker canvas
+// WHEN a sticker is put on the canvas, on the video, and the canvas is used as a clip
+// THEN only the first is taken
+#[test]
+fn a_sticker_sits_only_on_the_canvas() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let film_id = editor.project().videos[0].clips[0].media_id;
+    let canvas = Media::sticker_canvas();
+    let canvas_id = canvas.media_id;
+    editor.apply(Operation::AddMedia { media: canvas }).unwrap();
+    let sticker = |media_id| Overlay {
+        sticker: Some(Sticker {
+            kind: StickerKind::Check,
+            color: StickerKind::Check.color(),
+            thickness: 6,
+            has_shadow: true,
+            appearance: StickerAppearance::Drawn,
+            appear_frames: 15,
+        }),
+        ..Overlay::new(media_id, 0, 30, false)
+    };
+
+    editor
+        .apply(Operation::AddOverlay {
+            video_id,
+            overlay: sticker(canvas_id),
+        })
+        .unwrap();
+    let on_film = editor.apply(Operation::AddOverlay {
+        video_id,
+        overlay: sticker(film_id),
+    });
+    let as_clip = editor.apply(Operation::InsertClip {
+        video_id,
+        index: 0,
+        clip: Clip::new(canvas_id, 0, 30),
+    });
+
+    assert_eq!(on_film, Err(OperationError::WrongMediaKind));
+    assert_eq!(as_clip, Err(OperationError::WrongMediaKind));
 }
