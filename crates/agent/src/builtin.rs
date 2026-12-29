@@ -12,7 +12,7 @@ use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars, reads_higher};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
-use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
+use crate::tools::{INSTRUCTIONS, action, built_in, reply_timeout, tools};
 use crate::{AgentEvent, AgentFailure, Message, ToolCall, ToolReply, TurnEnd};
 
 const MAX_STEPS: u32 = 40;
@@ -453,9 +453,13 @@ impl Session {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
         };
-        let action = arguments
-            .map_err(anyhow::Error::from)
-            .and_then(|arguments| action(&tool_use.name, arguments))
+        let arguments = arguments.map_err(|error| error.to_string())?;
+        if let Some(answer) = built_in(&tool_use.name, &arguments) {
+            return answer
+                .map(|text| (text.to_owned(), Vec::new()))
+                .map_err(|error| error.to_string());
+        }
+        let action = action(&tool_use.name, arguments)
             .map_err(|error| error.to_string())?
             .ok_or("unknown tool")?;
 
