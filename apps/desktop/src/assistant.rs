@@ -94,6 +94,10 @@ pub enum StepKind {
     Media,
     Search,
     Memes,
+    AddVideo,
+    Show,
+    Stop,
+    SaveToLibrary,
 }
 
 /// What the agent wants to do before a big edit.
@@ -1454,7 +1458,7 @@ impl Assistant {
                 }
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
-                self.answer(StepKind::Project, text, Vec::new(), reply, cx);
+                self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
             }
             ToolAction::Show(show) => {
                 let open = session.read(cx);
@@ -1478,7 +1482,7 @@ impl Assistant {
                 session.update(cx, |session, cx| {
                     session.show(items, frame, show.is_playing, window, cx);
                 });
-                self.answer(StepKind::Project, "Shown".into(), Vec::new(), reply, cx);
+                self.answer(StepKind::Show, "Shown".into(), Vec::new(), reply, cx);
             }
             ToolAction::GetExportStatus => {
                 let session = session.read(cx);
@@ -1936,11 +1940,14 @@ impl Assistant {
             ToolAction::CancelExport => {
                 let stopped =
                     session.update(cx, |session, cx| session.cancel_video_exports(video_id, cx));
-                let text = match stopped {
-                    0 => "No export of this video is queued or running".into(),
-                    count => format!("Stopped exports: {count}"),
+                let (step, text) = match stopped {
+                    0 => (
+                        StepKind::Project,
+                        "No export of this video is queued or running".into(),
+                    ),
+                    count => (StepKind::Stop, format!("Stopped exports: {count}")),
                 };
-                self.answer(StepKind::Project, text, Vec::new(), reply, cx);
+                self.answer(step, text, Vec::new(), reply, cx);
             }
             ToolAction::CancelCreation { job_id } => {
                 let folder = session.read(cx).folder().to_owned();
@@ -1969,7 +1976,7 @@ impl Assistant {
                         return;
                     }
                     let _ = assistant.update(cx, |assistant, cx| {
-                        assistant.answer(StepKind::Create, text.into(), Vec::new(), reply, cx);
+                        assistant.answer(StepKind::Stop, text.into(), Vec::new(), reply, cx);
                     });
                 })
                 .detach();
@@ -1995,7 +2002,7 @@ impl Assistant {
                 let Some(saving) = saving else {
                     if session.read(cx).library_saves.get(&media_id) == Some(&LibrarySave::Saved) {
                         let text = "It is in the library already".into();
-                        self.answer(StepKind::Media, text, Vec::new(), reply, cx);
+                        self.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
                     } else {
                         let why = "It is being saved to the library now";
                         let _ = reply.send(ToolReply::Refused(why.into()));
@@ -2011,7 +2018,7 @@ impl Assistant {
                     }
                     let _ = assistant.update(cx, |assistant, cx| {
                         let text = "Saved to the library".into();
-                        assistant.answer(StepKind::Media, text, Vec::new(), reply, cx);
+                        assistant.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
                     });
                 })
                 .detach();
