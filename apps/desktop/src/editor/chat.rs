@@ -51,6 +51,7 @@ enum Answer {
     Allow,
     Refuse,
     Settings,
+    Models,
     Continue,
 }
 
@@ -881,6 +882,10 @@ impl ChatView {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
             }
+            Problem::ModelGone => {
+                let label = tr("Choose a model", "Выбрать модель").to_owned();
+                vec![(Answer::Models, label)]
+            }
             Problem::TooManySteps => {
                 vec![(Answer::Continue, tr("Continue", "Продолжить").to_owned())]
             }
@@ -921,11 +926,17 @@ impl ChatView {
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
-            Answer::Settings => window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.show_settings_page(Page::Agent, window, cx);
+            Answer::Settings | Answer::Models => {
+                let page = match answer {
+                    Answer::Models => Page::Models,
+                    _ => Page::Agent,
+                };
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.show_settings_page(page, window, cx);
+                    });
                 });
-            }),
+            }
         });
     }
 
@@ -1133,6 +1144,10 @@ fn problem_text(problem: &Problem) -> String {
         Problem::RateLimit => tr(
             "OpenRouter asks to wait. Send again in a minute",
             "OpenRouter просит подождать. Отправьте ещё раз через минуту",
+        ),
+        Problem::ModelGone => tr(
+            "This model is not available now. Choose another chat model in Settings",
+            "Эта модель сейчас недоступна. Выберите другую модель чата в настройках",
         ),
         Problem::Model => tr(
             "The model did not answer. Send again",

@@ -171,6 +171,7 @@ pub enum Problem {
     Timeout,
     RateLimit,
     Model,
+    ModelGone,
     TooManySteps,
     NoBudget,
     UnconfirmedPayment,
@@ -2623,6 +2624,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::Timeout) => Problem::Timeout,
         Halt::Api(ApiError::RateLimit) => Problem::RateLimit,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
+        Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,
     }
