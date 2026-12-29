@@ -204,6 +204,7 @@ impl TimelineView {
                     return;
                 }
                 session.message = None;
+                session.done_message = None;
                 if let Ok(Some(operation)) = cut {
                     let moved = match &operation {
                         Operation::CutRanges { ranges, .. } => Some(ranges.len()),
@@ -214,7 +215,7 @@ impl TimelineView {
                     if let Some(moved) = moved
                         && session.message.is_none()
                     {
-                        session.message = Some(match Language::current() {
+                        session.done_message = Some(match Language::current() {
                             Language::English => format!("Cuts moved to the beat: {moved}"),
                             Language::Russian => format!("Склеек подвинуто под бит: {moved}"),
                         });

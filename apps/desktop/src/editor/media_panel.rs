@@ -208,10 +208,7 @@ impl MediaPanel {
                         let Some(media) = session.project().media(media_id).cloned() else {
                             return;
                         };
-                        let index = session
-                            .selected_clip()
-                            .map_or(session.video().clips.len(), |placed| placed.index + 1);
-                        session.add_source_range(&media, index, Some(&range), window, cx);
+                        session.insert_media(&media, Some(&range), window, cx);
                     });
                 })),
             )
@@ -324,13 +321,9 @@ impl MediaPanel {
         .detach();
     }
 
-    /// After the selected clip, or at the end.
     fn insert(&mut self, media: &Media, window: &mut Window, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
-            let index = session
-                .selected_clip()
-                .map_or(session.video().clips.len(), |placed| placed.index + 1);
-            session.add_to_timeline(media, index, window, cx);
+            session.insert_media(media, None, window, cx);
         });
     }
 

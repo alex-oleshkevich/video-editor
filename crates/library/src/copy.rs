@@ -131,9 +131,10 @@ pub fn copy_project(
         .and_then(|()| {
             let project_id = load_project(target)?.project_id.to_string();
             // The queue carries the undo history over to the new id too.
-            SaveQueue::new().change(target, &project_id, |project| {
-                project.project_id = ProjectId::new();
-                project.name = name.to_owned();
+            SaveQueue::new().change_editor(target, &project_id, |editor| {
+                editor.set_project_id(ProjectId::new());
+                editor.rename_project(name.to_owned());
+                Ok(())
             })
         });
 

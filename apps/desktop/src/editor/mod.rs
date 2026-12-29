@@ -47,7 +47,7 @@ mod video_list;
 
 use std::time::Duration;
 
-use editor_core::{Edge, Split};
+use editor_core::{Edge, Split, VideoId};
 
 use gpui::profiler::{FrameDurationSnapshot, InputLatencySnapshot};
 use gpui::{
@@ -268,6 +268,8 @@ pub struct EditorView {
     overlay: Option<Overlay>,
     /// The video whose name is being typed in the list.
     renaming_video: Option<video_list::Renaming>,
+    /// The row the keys come back to after a rename or a question.
+    listed_row: Option<(VideoId, FocusHandle)>,
     /// Run from the palette in this session, the last one first.
     recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
@@ -381,6 +383,7 @@ impl EditorView {
             transitions_panel: cx.new(|cx| TransitionsPanel::new(session.clone(), cx)),
             overlay: None,
             renaming_video: None,
+            listed_row: None,
             recent_commands: Vec::new(),
             files: None,
             full_screen: None,
@@ -796,7 +799,15 @@ impl EditorView {
                 .to_owned(),
             )
         } else {
-            session.message.clone()
+            session
+                .message
+                .clone()
+                .or_else(|| session.done_message.clone())
+        };
+        let mark = if is_unsaved || session.message.is_some() {
+            "warning"
+        } else {
+            "check"
         };
         let message = message.map(|message| {
             let button = if is_unsaved {
@@ -808,6 +819,7 @@ impl EditorView {
                     |editor, _, _, cx| {
                         editor.session.update(cx, |session, cx| {
                             session.message = None;
+                            session.done_message = None;
                             cx.notify();
                         });
                     },
@@ -822,7 +834,7 @@ impl EditorView {
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(icon("warning", px(20.0), theme::text()))
+                .child(icon(mark, px(20.0), theme::text()))
                 .child(div().w(px(360.0)).whitespace_normal().child(message))
                 .child(button.mx_0().px(px(8.0)))
         });

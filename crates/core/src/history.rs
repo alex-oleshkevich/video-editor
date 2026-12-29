@@ -205,6 +205,35 @@ impl Editor {
         Arc::make_mut(&mut self.project)
     }
 
+    pub fn set_project_id(&mut self, project_id: ProjectId) {
+        self.project_mut().project_id = project_id;
+    }
+
+    /// A lone video that carries the project's name takes the new one too.
+    pub fn rename_project(&mut self, name: String) {
+        let project = Arc::make_mut(&mut self.project);
+        let old = std::mem::replace(&mut project.name, name.clone());
+        let [video] = project.videos.as_mut_slice() else {
+            return;
+        };
+        if video.name != old {
+            return;
+        }
+        video.name.clone_from(&name);
+        // A history that does not match its video is dropped, and undo must not restore the name.
+        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video.video_id) else {
+            return;
+        };
+        for entry in &mut history.entries {
+            let entry = Arc::make_mut(entry);
+            for snapshot in [&mut entry.before, &mut entry.after] {
+                if snapshot.name == old {
+                    snapshot.name.clone_from(&name);
+                }
+            }
+        }
+    }
+
     pub fn entries(&self, video_id: VideoId) -> &[Arc<HistoryEntry>] {
         self.histories
             .get(&video_id)

@@ -1867,7 +1867,7 @@ impl Render for ClipProperties {
             if matches!(subject, Subject::Clip(_)) && !session.settings_targets().is_empty() {
                 let label = tr(
                     "Copy settings to selected clips",
-                    "Копировать настройки на выбранные клипы",
+                    "Копировать на выбранные клипы",
                 );
                 let copy = raised_button("copy-clip-settings", label)
                     .self_start()

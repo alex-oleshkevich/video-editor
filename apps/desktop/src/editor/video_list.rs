@@ -62,7 +62,11 @@ impl EditorView {
                 editor.end_video_rename(window, cx);
             }
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.row_focus(video_id, cx);
         self.renaming_video = Some(Renaming {
             video_id,
             input,
@@ -76,10 +80,11 @@ impl EditorView {
             return;
         };
         cx.notify();
+        // After a click elsewhere the keys stay where the person put them.
         if renaming.input.focus_handle(cx).is_focused(window)
-            && let Some(Overlay::Videos(focus)) = &self.overlay
+            && let Some((_, row)) = &self.listed_row
         {
-            window.focus(focus, cx);
+            window.focus(row, cx);
         }
         let written = renaming.input.read(cx).value();
         let name: String = written.trim().chars().take(MAX_VIDEO_NAME_CHARS).collect();
@@ -95,6 +100,14 @@ impl EditorView {
             }
             session.apply(Operation::RenameVideo { video_id, name }, window, cx);
         });
+    }
+
+    /// Gives the row of a video a focus of its own, so that the keys can come back to it.
+    fn row_focus(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> FocusHandle {
+        let row = cx.focus_handle().tab_stop(true);
+        self.listed_row = Some((video_id, row.clone()));
+        cx.notify();
+        row
     }
 
     fn duplicate_listed(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
@@ -120,9 +133,13 @@ impl EditorView {
         }
         .into();
         let session = self.session.clone();
+        let editor = cx.weak_entity();
+        // The question gives the focus back here.
+        let row = self.row_focus(video_id, cx);
+        window.focus(&row, cx);
 
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let session = session.clone();
+            let (session, editor) = (session.clone(), editor.clone());
             dialog
                 .confirm()
                 .centered()
@@ -135,6 +152,13 @@ impl EditorView {
                 .cancel_text(tr("Cancel", "Отмена"))
                 .on_ok(move |_, window, cx| {
                     session.update(cx, |session, cx| session.delete_video(video_id, window, cx));
+                    // The row is gone: the focus goes to the row of the video now open.
+                    let open = session.read(cx).video_id();
+                    let _ = editor.update(cx, |editor, _| {
+                        if let Some((listed, _)) = &mut editor.listed_row {
+                            *listed = open;
+                        }
+                    });
                     true
                 })
         });
@@ -242,6 +266,12 @@ impl EditorView {
             .px(px(8.0))
             .gap(px(12.0))
             .when(is_open, |row| row.bg(theme::raised()))
+            .when_some(
+                self.listed_row
+                    .as_ref()
+                    .filter(|(listed, _)| *listed == video_id),
+                |row, (_, focus)| row.track_focus(focus),
+            )
             .when(renaming.is_none(), |row| {
                 row.on_click(cx.listener(move |editor, _, window, cx| {
                     editor.open_video(video_id, window, cx);

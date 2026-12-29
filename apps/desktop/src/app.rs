@@ -42,7 +42,7 @@ struct CloseQuestion {
 
 #[derive(Clone)]
 enum CloseReason {
-    /// An export or a copy of files is under way. The flag: going back, not closing the window.
+    /// An export, a copy of files or a voice recording is under way. The flag: going back, not closing the window.
     Busy(Option<Entity<Session>>, bool),
     NotSaved(Option<Entity<Session>>),
 }
@@ -57,7 +57,7 @@ fn is_busy(session: Option<&Entity<Session>>, is_returning: bool, cx: &App) -> b
     is_duplicating
         || session.is_some_and(|session| {
             let session = session.read(cx);
-            session.is_exporting() || session.is_importing()
+            session.is_exporting() || session.is_importing() || session.is_recording()
         })
 }
 
@@ -66,11 +66,28 @@ fn busy_question(
     session: Option<&Session>,
     is_duplicating: bool,
     is_returning: bool,
-) -> (&'static str, &'static str, &'static str, &'static str) {
+) -> (&'static str, String, &'static str, &'static str) {
     let is_exporting = session.is_some_and(Session::is_exporting);
     let is_importing = session.is_some_and(Session::is_importing);
+    let is_recording = session.is_some_and(Session::is_recording);
+    if is_recording && !is_exporting && !is_importing && !is_duplicating {
+        return (
+            tr("A voice is being recorded", "Идёт запись голоса"),
+            tr(
+                "If you leave, the recording is lost",
+                "Если выйти, запись не сохранится",
+            )
+            .to_owned(),
+            tr("Leave without it", "Выйти без записи"),
+            tr("Keep recording", "Продолжить запись"),
+        );
+    }
 
-    match (is_exporting, is_importing || is_duplicating, is_returning) {
+    let (title, message, lose, keep) = match (
+        is_exporting,
+        is_importing || is_duplicating,
+        is_returning,
+    ) {
         (true, false, false) => (
             tr("A video is being exported", "Видео ещё экспортируется"),
             tr(
@@ -140,7 +157,19 @@ fn busy_question(
             tr("Stop both and go back", "Прервать всё и вернуться"),
             tr("Keep them running", "Дождаться"),
         ),
-    }
+    };
+    // The recording is named too, whatever else runs.
+    let message = if is_recording {
+        let lost = tr(
+            "The voice recording is lost too",
+            "Запись голоса тоже не сохранится",
+        );
+        format!("{message}. {lost}")
+    } else {
+        message.to_owned()
+    };
+
+    (title, message, lose, keep)
 }
 
 impl Global for OpenWorkspace {}
@@ -316,7 +345,8 @@ impl Workspace {
                 tr(
                     "Closing now loses unsaved changes. Check the disk before retrying",
                     "Если закрыть окно сейчас, несохранённые правки пропадут. Проверьте диск перед повтором",
-                ),
+                )
+                .to_owned(),
                 tr("Close without saving", "Закрыть без сохранения"),
                 tr("Retry", "Повторить"),
             ),

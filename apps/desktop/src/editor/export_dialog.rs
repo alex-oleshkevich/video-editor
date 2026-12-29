@@ -1671,7 +1671,6 @@ impl ExportDialog {
 
     fn platform_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let stories = self.stories_detail(cx);
-        let remarks = self.remark_list(cx);
         let mut by_time = self.by_time_button(cx);
         let takes_parts = self.takes_parts(cx);
         let settings = self.settings(cx);
@@ -1792,7 +1791,6 @@ impl ExportDialog {
             .w(px(PLATFORM_CONTENT_WIDTH))
             .children(rows)
             .children(youtube)
-            .children(remarks)
             .child(
                 div().flex().py(px(SECTION_GAP)).child(
                     raised_button("export-custom", custom)
@@ -2032,6 +2030,7 @@ impl Render for ExportDialog {
         } else {
             self.platform_page(cx)
         };
+        let remarks = (!self.is_custom).then(|| self.remark_list(cx)).flatten();
 
         popover_surface()
             .track_focus(&self.focus)
@@ -2119,6 +2118,10 @@ impl Render for ExportDialog {
             })
             .child(page)
             .child(self.footer(cx))
+            // Below the button, so that what the check finds never moves it.
+            .children(
+                remarks.map(|remarks| div().mx(px(EDGE)).pb(px(SECTION_GAP * 2.0)).child(remarks)),
+            )
             .child(
                 raised_button("choose-cover", tr("Cover image", "Картинка обложки"))
                     .absolute()

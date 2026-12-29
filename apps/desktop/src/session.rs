@@ -58,7 +58,10 @@ pub fn open_project(folder: &Path) -> Result<OpenedProject, StorageError> {
 /// Renames a project that is not open; its folder stays.
 pub fn rename_project(folder: &Path, name: String) -> Result<(), StorageError> {
     let project_id = load_project(folder)?.project_id.to_string();
-    SAVES.change(folder, &project_id, |project| project.name = name)
+    SAVES.change_editor(folder, &project_id, |editor| {
+        editor.rename_project(name);
+        Ok(())
+    })
 }
 
 pub fn add_to_closed(
@@ -252,6 +255,10 @@ pub struct Session {
     source_picture_job: Option<Task<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
+    /// The wav of a voice take that is not on the timeline yet.
+    pub voice_take: Option<PathBuf>,
+    /// News of something done. An error in `message` covers it.
+    pub done_message: Option<String>,
     /// The file being copied into the project and how much of it is there, in percent.
     importing: Option<(SharedString, u64)>,
     /// The additions of files still under way: one for all the files added together.
@@ -325,6 +332,8 @@ impl Session {
                 source_picture_job: None,
                 exports: Vec::new(),
                 message: None,
+                voice_take: None,
+                done_message: None,
                 importing: None,
                 running_imports: 0,
                 import_stop: Arc::default(),
@@ -1018,9 +1027,19 @@ impl Session {
         self.import_stop = Arc::default();
         // Held until the copies end: a file that just landed still has to reach the project.
         let held = cx.entity();
+        // The person chose to leave without a take that is not on the timeline.
+        let take = self.voice_take.take();
 
         cx.spawn(async move |session, cx| {
             let executor = cx.background_executor().clone();
+            if let Some(take) = take {
+                let removed = executor
+                    .spawn(async move { std::fs::remove_file(take) })
+                    .await;
+                if removed.is_err() {
+                    tracing::warn!("cannot remove a dropped voice take");
+                }
+            }
             while held.read_with(cx, |session, _| session.is_importing())
                 || jobs
                     .iter()
@@ -1133,6 +1152,10 @@ impl Session {
         .detach();
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.voice_take.is_some()
+    }
+
     /// Whether files are still being added. Leaving now would lose them.
     pub fn is_importing(&self) -> bool {
         self.running_imports > 0
@@ -1191,7 +1214,7 @@ impl Session {
         }
     }
 
-    /// A meme goes over the video at the playhead; anything else joins the end of it.
+    /// A meme goes over the video at the playhead; anything else goes into it.
     pub fn insert_from_library(
         &mut self,
         media: Media,
@@ -1204,16 +1227,33 @@ impl Session {
                 self.analyse(&media, cx);
             }
             self.add_overlay(media, window, cx);
-        } else if media.kind == MediaKind::Audio {
-            self.add_media(media, None, window, cx);
         } else {
-            self.add_source(&media, window, cx);
-            let index = cut_near(self.video(), self.playback.read(cx).frame());
-            self.add_to_timeline(&media, index, window, cx);
-            if let Some(clip) = self.video().clips.get(index) {
-                let clip_id = clip.clip_id;
-                self.pick(vec![Item::Clip(clip_id)], cx);
-            }
+            self.insert_media(&media, None, window, cx);
+        }
+    }
+
+    /// After the selected clip, otherwise at the cut near the playhead. The new clip is then
+    /// selected, so the next one follows it. Sound becomes music and leaves the selection.
+    pub fn insert_media(
+        &mut self,
+        media: &Media,
+        range: Option<&Range<i64>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = match self.selected_clip() {
+            Some(placed) => placed.index + 1,
+            None => cut_near(self.video(), self.playback.read(cx).frame()),
+        };
+        self.add_source(media, window, cx);
+        let count = self.video().clips.len();
+        self.add_source_range(media, index, range, window, cx);
+        // No new clip: it is music, or the edit was refused.
+        if self.video().clips.len() > count
+            && let Some(clip) = self.video().clips.get(index)
+        {
+            let clip_id = clip.clip_id;
+            self.pick(vec![Item::Clip(clip_id)], cx);
         }
     }
 

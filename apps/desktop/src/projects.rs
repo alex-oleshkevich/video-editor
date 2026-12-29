@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 
 use manage::{Renaming, copy_bar};
 pub use manage::{duplication, init};
@@ -32,6 +33,8 @@ use crate::settings::Settings;
 use crate::theme;
 
 const COVER_HEIGHT: f32 = 317.0;
+const NAME_LINES: usize = 2;
+const NAME_LINE_HEIGHT: f32 = 18.0;
 const ROW_HEIGHT: f32 = 401.0;
 const ACTION_HEIGHT: f32 = 96.0;
 const ACTION_ICON_SIZE: f32 = 48.0;
@@ -115,8 +118,13 @@ impl ProjectsView {
                 })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| {
+                let pointed = view.cursor.and_then(|at| view.card_at(at));
+                let pointed = pointed.map(|card| card.folder.clone());
                 view.cards = Some(cards);
                 view.filter(cx);
+                if let Some(folder) = pointed {
+                    view.point_at(&folder);
+                }
                 // Unless the keyboard has moved on meanwhile.
                 if view.page.is_focused(window) {
                     view.focus_home(window, cx);
@@ -124,6 +132,16 @@ impl ProjectsView {
             });
         })
         .detach();
+    }
+
+    fn card_at(&self, position: usize) -> Option<&ProjectCard> {
+        self.cards.as_ref()?.get(*self.shown.get(position)?)
+    }
+
+    /// Puts the ring on the card of a project.
+    fn point_at(&mut self, folder: &Path) {
+        self.cursor = (0..self.shown.len())
+            .find(|&at| self.card_at(at).is_some_and(|card| card.folder == folder));
     }
 
     /// The list of projects, or the page itself when there is none.
@@ -380,11 +398,23 @@ impl ProjectsView {
             Some(renaming) => div()
                 .mt(px(8.0))
                 .on_action(cx.listener(|view, _: &Escape, window, cx| view.end_rename(window, cx)))
-                .child(Input::new(&renaming.input)),
-            None => div()
-                .mt(px(8.0))
-                .truncate()
-                .child(SharedString::from(card.name.clone())),
+                .child(Input::new(&renaming.input))
+                .into_any_element(),
+            None => {
+                let whole = SharedString::from(card.name.clone());
+                div()
+                    .id("project-name")
+                    .mt(px(8.0))
+                    .line_height(px(NAME_LINE_HEIGHT))
+                    .line_clamp(NAME_LINES)
+                    .text_ellipsis()
+                    .tooltip({
+                        let whole = whole.clone();
+                        move |window, cx| Tooltip::new(whole.clone()).build(window, cx)
+                    })
+                    .child(whole)
+                    .into_any_element()
+            }
         };
         let shown = div()
             .id(("project", position))
@@ -739,7 +769,7 @@ pub fn message_bar(message: String, is_problem: bool) -> Div {
             px(20.0),
             theme::text(),
         ))
-        .child(div().flex_1().child(message))
+        .child(div().flex_1().min_w_0().whitespace_normal().child(message))
 }
 
 pub fn day_text(changed_at: SystemTime) -> String {

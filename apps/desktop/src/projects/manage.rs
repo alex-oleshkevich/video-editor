@@ -186,7 +186,12 @@ impl ProjectsView {
                 view.end_rename(window, cx);
             }
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.message = None;
+        self.point_at(&folder);
         self.renaming = Some(Renaming {
             folder,
             input,
@@ -243,6 +248,8 @@ impl ProjectsView {
         let Some(original) = self.name_of(&folder) else {
             return;
         };
+        self.message = None;
+        cx.notify();
         duplication(cx).update(cx, |duplication, cx| {
             duplication.start(folder, original, cx);
         });
@@ -276,6 +283,11 @@ impl ProjectsView {
         }
         .into();
         let view = cx.weak_entity();
+        self.message = None;
+        // The question gives the focus back to the list, with the ring on this card.
+        self.point_at(&folder);
+        window.focus(&self.focus, cx);
+        cx.notify();
 
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let (view, folder) = (view.clone(), folder.clone());

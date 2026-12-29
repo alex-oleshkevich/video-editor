@@ -98,6 +98,10 @@ impl VoiceTab {
 
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.start_dubbing(window, cx));
+        self.session.update(cx, |session, cx| {
+            session.voice_take = Some(path.clone());
+            cx.notify();
+        });
         self.take = Take::Recording {
             recording,
             path,
@@ -160,11 +164,16 @@ impl VoiceTab {
             let _ = tab.update_in(cx, |tab, window, cx| {
                 tab.take = Take::Idle;
                 tab.failure = failure;
-                if let Some(media) = media {
-                    tab.session.update(cx, |session, cx| {
+                tab.session.update(cx, |session, cx| {
+                    // Gone when the person left without it, and then its file is removed.
+                    let is_wanted = session.voice_take.take().is_some();
+                    if let Some(media) = media
+                        && is_wanted
+                    {
                         session.add_recording(media, at_frame, window, cx);
-                    });
-                }
+                    }
+                    cx.notify();
+                });
                 cx.notify();
             });
         })

@@ -1694,3 +1694,26 @@ fn undo_brings_a_removed_file_back() {
 
     assert_eq!(editor.project().listed_media().count(), 1);
 }
+
+// A lone video that carries the project's name is renamed with the project.
+// GIVEN a project with its one video of the same name, split once
+// WHEN the project is renamed "Sea" and the split is undone
+// THEN the project and the video are named "Sea"
+#[test]
+fn a_lone_video_takes_the_new_project_name() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 10,
+        })
+        .unwrap();
+
+    editor.rename_project("Sea".to_owned());
+    editor.undo(video_id);
+
+    assert_eq!(editor.project().name, "Sea");
+    assert_eq!(editor.project().videos[0].name, "Sea");
+}
