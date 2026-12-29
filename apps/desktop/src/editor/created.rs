@@ -8,12 +8,10 @@ use gpui::{
 use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
 use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{button, icon, quiet_button};
 use crate::session::Session;
 use crate::theme;
-
-const MICRO_DOLLARS_PER_DOLLAR: i64 = 1_000_000;
 
 /// The button that agrees to a price, which is that of all the variants together.
 pub(super) fn create_label(variants: u32, total_micro_dollars: i64) -> String {
@@ -94,8 +92,17 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             }
             (text, actions)
         }
-        State::CostIncreased { cost, .. } => (
-            cost_increased(*cost),
+        State::CostIncreased { cost, estimate, .. } => (
+            format!(
+                "{} {}",
+                earlier_charge(*cost, *estimate),
+                tr(
+                    "Continue accepts that charge and creates this. Remove drops this request, \
+                     and the next paid request asks again",
+                    "«Продолжить» принимает то списание и создаёт это. «Убрать» снимает этот \
+                     запрос, а следующий платный спросит снова",
+                ),
+            ),
             vec![
                 act(
                     "accept-cost",
@@ -115,6 +122,19 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
         format!("{}. {waits}", text.trim_end_matches('.')),
         actions,
     ))
+}
+
+/// What keeps spending stopped: a charge of before, not the request that shows it.
+pub fn earlier_charge(cost: i64, estimate: i64) -> String {
+    let (cost, estimate) = (price_up(cost), price_up(estimate));
+    match Language::current() {
+        Language::English => {
+            format!("An earlier paid request cost {cost}, more than the estimate of {estimate}.")
+        }
+        Language::Russian => {
+            format!("Прошлый платный запрос стоил {cost}, это больше оценки {estimate}.")
+        }
+    }
 }
 
 pub fn cost_increased(cost: i64) -> String {
@@ -173,12 +193,11 @@ pub fn unanswered_payment(cx: &App) -> Option<Div> {
             "Расходы приостановлены. Учтите полную оценку в бюджете, чтобы продолжить.",
         )
     };
-    let amount = format!(
-        "${}.{:06}",
-        estimate / MICRO_DOLLARS_PER_DOLLAR,
-        estimate % MICRO_DOLLARS_PER_DOLLAR,
+    let label = format!(
+        "{} {}",
+        crate::language::tr("Count", "Учесть"),
+        price_up(estimate)
     );
-    let label = format!("{} {amount}", crate::language::tr("Count", "Учесть"));
     Some(card(
         "warning",
         title.into(),

@@ -19,8 +19,8 @@ use gpui_component::label::Label;
 use gpui_component::text::{MarkdownExtensions, TextView};
 
 use super::created::{
-    act_button, aside_note, cost_increased, question, show_clip, show_version, use_variant,
-    variant_picture,
+    act_button, aside_note, cost_increased, earlier_charge, question, show_clip, show_version,
+    use_variant, variant_picture,
 };
 use super::history_text::EditKind;
 use crate::app::Workspace;
@@ -1015,7 +1015,15 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
-        Problem::CostIncreased { cost, .. } => return cost_increased(*cost),
+        Problem::CostIncreased { cost, estimate, .. } => {
+            let buttons = tr(
+                "Continue accepts that charge and goes on. Finish without this buys nothing, \
+                 and the next paid request asks again",
+                "«Продолжить» принимает то списание и идёт дальше. «Закончить без этого» ничего \
+                 не покупает, а следующий платный запрос спросит снова",
+            );
+            return format!("{} {buttons}.", earlier_charge(*cost, *estimate));
+        }
         Problem::OverLimit {
             scope,
             left_micro_dollars,
