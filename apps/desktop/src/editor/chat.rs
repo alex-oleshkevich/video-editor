@@ -694,7 +694,9 @@ impl ChatView {
                     | Problem::TooManySteps
             )
         );
-        if !is_last || !has_failed || is_question {
+        // While spending is paused only the pause card has a way forward.
+        let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
+        if !is_last || !has_failed || is_question || is_paused {
             return None;
         }
 
