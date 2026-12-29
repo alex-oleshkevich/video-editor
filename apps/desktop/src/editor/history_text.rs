@@ -188,6 +188,12 @@ pub fn sentence(operation: &Operation) -> String {
             return named(tr("Changed text", "Изменён текст"), &title.text);
         }
         Operation::DeleteTitle { .. } => tr("Removed text", "Убран текст"),
+        Operation::AddOverlay { overlay, .. } if overlay.sticker.is_some() => {
+            tr("Added a sticker", "Добавлен стикер")
+        }
+        Operation::UpdateOverlay { overlay, .. } if overlay.sticker.is_some() => {
+            tr("Changed a sticker", "Изменён стикер")
+        }
         Operation::AddOverlay { .. } => tr("Added on top of the video", "Добавлено поверх видео"),
         Operation::UpdateOverlay { .. } => {
             tr("Changed what is on top", "Изменено то, что поверх видео")

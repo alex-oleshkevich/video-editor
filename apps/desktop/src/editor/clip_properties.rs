@@ -29,6 +29,8 @@ use crate::parts::{
 use crate::session::Session;
 use crate::theme;
 
+mod sticker;
+
 const LABEL_WIDTH: f32 = 112.0;
 const SAMPLE_SCREEN_HEIGHT: u32 = 720;
 const BACKGROUND_MENU_HEIGHT: f32 = 320.0;
@@ -1880,6 +1882,14 @@ impl Render for ClipProperties {
             } else {
                 content
             };
+        if let Subject::Overlay(overlay) = &subject
+            && let Some(sticker) = overlay.sticker
+            && let Some(target) = target
+        {
+            let sections = self.sticker(overlay, sticker, target, &media, cx);
+            return scrolled(content.children(ruled(sections)));
+        }
+
         let mut sections = Vec::new();
         if let Some(target) = target {
             sections.push(self.frame(&subject, target, &media, cx));
@@ -1896,16 +1906,21 @@ impl Render for ClipProperties {
             sections.push(self.more(&subject, target, &media, has_gaps, cx));
             sections.push(self.green_screen(&subject, target, cx));
         }
-        let last = sections.len().saturating_sub(1);
-
-        scrolled(
-            content.children(sections.into_iter().enumerate().map(|(index, section)| {
-                section.when(index < last, |section| {
-                    section.border_b_1().border_color(theme::line())
-                })
-            })),
-        )
+        scrolled(content.children(ruled(sections)))
     }
+}
+
+/// The sections with a line between each two.
+fn ruled(sections: Vec<Rows>) -> impl Iterator<Item = Rows> {
+    let last = sections.len().saturating_sub(1);
+    sections
+        .into_iter()
+        .enumerate()
+        .map(move |(index, section)| {
+            section.when(index < last, |section| {
+                section.border_b_1().border_color(theme::line())
+            })
+        })
 }
 
 /// The points with one more at `at`, as loud as the sound is there.

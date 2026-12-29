@@ -25,7 +25,7 @@ use gpui::{
 };
 
 use crate::creation::{Change, Place, arrival};
-use crate::echo::Echo;
+use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch};
 use crate::editor::track_name;
 use crate::files;
@@ -34,6 +34,7 @@ use crate::playback::Playback;
 use crate::settings::Settings;
 
 mod selection;
+mod sticker;
 
 pub use selection::DropPlace;
 
@@ -235,6 +236,8 @@ pub struct Session {
     pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
     pub is_typed: bool,
+    /// The step of a drag changed nothing the timeline shows.
+    pub is_look_only: bool,
     pub echo: Entity<Echo>,
     pub playback: Entity<Playback>,
     filmstrips: HashMap<MediaId, Filmstrip>,
@@ -312,6 +315,7 @@ impl Session {
                 is_typing_requested: false,
                 is_media_revealed: false,
                 is_typed: false,
+                is_look_only: false,
                 echo: {
                     let session = cx.entity();
                     cx.new(|cx| Echo::new(&session, &playback, cx))
@@ -649,8 +653,14 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         // A refused step keeps the last good one: the edge simply stops under the mouse.
+        let before = self.project().clone();
         match self.editor.replace_last(operation) {
-            Ok(true) => self.finish_operation(Ok(()), window, cx),
+            Ok(true) => {
+                let video = before.video(self.video_id);
+                self.is_look_only =
+                    video.is_some_and(|before| differ_only_in_looks(before, self.video()));
+                self.finish_operation(Ok(()), window, cx);
+            }
             Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
                 self.finish_operation(Err(error), window, cx);
             }
@@ -1551,6 +1561,9 @@ impl Session {
     }
 
     fn analyse(&mut self, media: &Media, cx: &mut Context<Self>) {
+        if media.is_sticker_canvas() {
+            return;
+        }
         let Some(path) = media_path(&self.folder, &media.file) else {
             return;
         };

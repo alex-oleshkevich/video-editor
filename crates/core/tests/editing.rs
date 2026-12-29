@@ -4,9 +4,10 @@ use editor_core::{
     Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
     ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
     Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
-    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Target, TimeBase,
-    Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
-    can_replace, split_screen, swap_clip, value_at,
+    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
+    StickerAppearance, StickerKind, Target, TimeBase, Track, TrackKind, Transition, TransitionKind,
+    TransitionSound, Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip,
+    value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -510,6 +511,7 @@ fn an_overlay_follows_its_clip() {
         fade_out: 0,
         is_denoised: false,
         is_cut_out: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -566,6 +568,7 @@ fn a_placement_is_set_on_a_clip_and_an_overlay() {
         fade_in: 0,
         fade_out: 0,
         is_denoised: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -1716,4 +1719,112 @@ fn a_lone_video_takes_the_new_project_name() {
 
     assert_eq!(editor.project().name, "Sea");
     assert_eq!(editor.project().videos[0].name, "Sea");
+}
+
+// A sticker is drawn from its own fields and only ever sits on the sticker canvas.
+// GIVEN a project with a video and the sticker canvas
+// WHEN a sticker is put on the canvas, on the video, and the canvas is used as a clip
+// THEN only the first is taken
+#[test]
+fn a_sticker_sits_only_on_the_canvas() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let film_id = editor.project().videos[0].clips[0].media_id;
+    let canvas = Media::sticker_canvas();
+    let canvas_id = canvas.media_id;
+    editor.apply(Operation::AddMedia { media: canvas }).unwrap();
+    let sticker = |media_id| Overlay {
+        sticker: Some(Sticker {
+            kind: StickerKind::Check,
+            color: StickerKind::Check.color(),
+            thickness: 6,
+            has_shadow: true,
+            appearance: StickerAppearance::Drawn,
+            appear_frames: 15,
+        }),
+        ..Overlay::new(media_id, 0, 30, false)
+    };
+
+    editor
+        .apply(Operation::AddOverlay {
+            video_id,
+            overlay: sticker(canvas_id),
+        })
+        .unwrap();
+    let on_film = editor.apply(Operation::AddOverlay {
+        video_id,
+        overlay: sticker(film_id),
+    });
+    let as_clip = editor.apply(Operation::InsertClip {
+        video_id,
+        index: 0,
+        clip: Clip::new(canvas_id, 0, 30),
+    });
+
+    assert_eq!(on_film, Err(OperationError::WrongMediaKind));
+    assert_eq!(as_clip, Err(OperationError::WrongMediaKind));
+}
+
+// GIVEN a caption with sound times
+// WHEN a word is typed into it and erased again in one run of typing
+// THEN its words and their times are the ones from before
+#[test]
+fn a_caption_typed_and_erased_again_keeps_its_words() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 5,
+        text: text.into(),
+        is_key: false,
+    };
+    let spoken = vec![word(0, "grind"), word(5, "fresh")];
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 5,
+        duration: 10,
+        text: "grind fresh".into(),
+        look: None,
+        style: None,
+        words: spoken.clone(),
+    };
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    // As the text field does it: the caption of this moment with the new text.
+    let typed = |editor: &Editor, text: &str| Operation::UpdateCaption {
+        video_id,
+        caption: Caption {
+            text: text.into(),
+            ..editor.project().videos[0].captions[0].clone()
+        },
+    };
+
+    editor.apply(typed(&editor, "grind it fresh")).unwrap();
+    editor.replace_last(typed(&editor, "grind fresh")).unwrap();
+
+    assert_eq!(editor.project().videos[0].captions[0].words, spoken);
+}
+
+// Muted speech never leaves the computer with the range.
+// GIVEN a clip
+// WHEN it or the main track is muted
+// THEN the range a model gets is not heard, and the copy of it is not muted
+#[test]
+fn a_muted_range_goes_to_a_model_without_its_sound() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let is_heard = |project: &Project| {
+        let clip = &project.videos[0].clips[1];
+        sent_range(project, video_id, clip).unwrap().is_heard
+    };
+    assert!(is_heard(&project));
+
+    project.videos[0].clips[1].is_muted = true;
+    assert!(!is_heard(&project));
+    let range = sent_range(&project, video_id, &project.videos[0].clips[1]).unwrap();
+    assert_eq!(range.project.videos[0].clips.len(), 1);
+    assert!(!range.project.videos[0].clips[0].is_muted);
+
+    project.videos[0].clips[1].is_muted = false;
+    project.videos[0].tracks.main.is_muted = true;
+    assert!(!is_heard(&project));
 }

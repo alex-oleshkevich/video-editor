@@ -4,12 +4,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use editor_core::{
     Background, CaptionStyle, Clip, ColorAdjustment, ColorInfo, Crop, Effect, EffectKind,
     FrameRate, Framing, GreenScreen, Matrix, MediaId, Motion, Outline, Overlay, OverlayId,
-    PixelLayout, Placement, ProgressBar, Rotation, Shade, TextEffect, TextLook, TextPose, Title,
-    TitleId, TitleStyle, Transfer, TransitionKind, VideoFrame, apple_log_to_srgb, framed,
+    PixelLayout, Placement, ProgressBar, Rotation, Shade, Sticker, StickerAppearance, StickerKind,
+    TextEffect, TextLook, TextPose, Title, TitleId, TitleStyle, Transfer, TransitionKind,
+    VideoFrame, apple_log_to_srgb, framed,
 };
 use editor_render::{
     Backdrop, CaptionLayer, ClipLayout, Compositor, FrameScene, Incoming, Output, OverlayPicture,
-    Picture, RenderedFrame, TitleRuler, clip_corners, screen_color,
+    Picture, RenderedFrame, TitleRuler, clip_corners, screen_color, sticker_frame,
 };
 
 const BARS: [[u8; 3]; 8] = [
@@ -620,6 +621,7 @@ fn full_frame_overlay(green_screen: Option<GreenScreen>) -> Overlay {
         fade_out: 0,
         is_denoised: false,
         is_cut_out: false,
+        sticker: None,
     }
 }
 
@@ -1221,4 +1223,52 @@ fn an_apple_log_gray_card_renders_as_18_percent_gray() {
     assert!(shown[0].abs_diff(118) <= 2, "gray {}", shown[0]);
     let read = apple_log_to_srgb([f32::from(CARD) / 255.0; 3]);
     assert!((read[0] * 255.0 - f32::from(shown[0])).abs() <= 2.0);
+}
+
+// Every sticker of the set is drawn, and a drawn one comes in line by line.
+// GIVEN each kind of sticker that is drawn over ten frames
+// WHEN it is drawn at its first, fifth and tenth frame
+// THEN it shows nothing, then a part, then the whole drawing
+#[test]
+fn every_sticker_is_drawn_bit_by_bit() {
+    let kinds = [
+        StickerKind::ArrowCurved,
+        StickerKind::ArrowStraight,
+        StickerKind::ArrowWavy,
+        StickerKind::ArrowDown,
+        StickerKind::Ellipse,
+        StickerKind::Underline,
+        StickerKind::Marker,
+        StickerKind::Burst,
+        StickerKind::Square,
+        StickerKind::Corners,
+        StickerKind::Dashed,
+        StickerKind::Circle,
+        StickerKind::Check,
+        StickerKind::Cross,
+        StickerKind::Exclaim,
+        StickerKind::Heart,
+    ];
+    for kind in kinds {
+        let sticker = Sticker {
+            kind,
+            color: kind.color(),
+            thickness: 6,
+            has_shadow: false,
+            appearance: StickerAppearance::Drawn,
+            appear_frames: 10,
+        };
+        let overlay = Overlay::new(MediaId::new(), 0, 30, false);
+        let ink = |frames_in| {
+            let drawing = sticker_frame(&overlay, sticker, frames_in, (540, 960)).unwrap();
+            drawing
+                .luma
+                .chunks(4)
+                .filter(|pixel| pixel[3] > 128)
+                .count()
+        };
+
+        assert_eq!(ink(0), 0, "{kind:?}");
+        assert!(0 < ink(5) && ink(5) < ink(10), "{kind:?}");
+    }
 }

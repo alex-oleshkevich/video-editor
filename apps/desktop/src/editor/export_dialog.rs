@@ -1899,9 +1899,9 @@ impl ExportDialog {
             _ => tr("Export", "Экспортировать").into(),
         };
         let can_start = self.can_start(cx);
-        let warning = self
-            .blocker(cx)
-            .or_else(|| self.correction.map(|text| text.text().into()));
+        let blocker = self.blocker(cx);
+        let is_blocked = blocker.is_some();
+        let warning = blocker.or_else(|| self.correction.map(|text| text.text().into()));
         let row = div()
             .w_full()
             .h(px(BUTTON_HEIGHT))
@@ -1911,6 +1911,7 @@ impl ExportDialog {
             .gap(px(16.0))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .line_height(px(18.0))
                     .children(warning.map(|warning| {
@@ -1926,17 +1927,20 @@ impl ExportDialog {
                             .items_center()
                             .gap(px(6.0))
                             .child(icon("warning", px(14.0), theme::text()))
-                            .child(div().min_w_0().truncate().child(warning))
+                            .child(div().min_w_0().line_clamp(2).text_ellipsis().child(warning))
                             .children(show)
                     }))
-                    .child(div().text_color(theme::muted()).child(if self.is_custom {
-                        self.summary(cx)
-                    } else {
-                        tr(
-                            "In the project’s “renders” folder",
-                            "В папку «renders» проекта",
-                        )
-                        .to_owned()
+                    // A blocker may take both lines, and there is nothing to say about the file.
+                    .children((!is_blocked).then(|| {
+                        div().text_color(theme::muted()).child(if self.is_custom {
+                            self.summary(cx)
+                        } else {
+                            tr(
+                                "In the project’s “renders” folder",
+                                "В папку «renders» проекта",
+                            )
+                            .to_owned()
+                        })
                     })),
             )
             .child(

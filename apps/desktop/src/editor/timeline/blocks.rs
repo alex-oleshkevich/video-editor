@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use super::super::effects_panel::effect_name;
+use super::super::text_panel::sticker_name;
 use super::super::{TogglePlayback, toggle_playback};
 use super::rows::Rows;
 use super::{HANDLE_WIDTH, HEADS_WIDTH, Scale};
@@ -124,9 +125,12 @@ pub fn blocks(
     }
     for overlay in &video.overlays {
         let item = Item::Overlay(overlay.overlay_id);
-        let name = project
-            .media(overlay.media_id)
-            .map(|media| media.name.as_str());
+        let name = match overlay.sticker {
+            Some(sticker) => Some(sticker_name(sticker.kind)),
+            None => project
+                .media(overlay.media_id)
+                .map(|media| media.name.as_str()),
+        };
         let picture = session
             .filmstrip(overlay.media_id)
             .and_then(|strip| strip.at(overlay.source_start))

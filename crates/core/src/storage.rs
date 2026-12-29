@@ -20,6 +20,7 @@ use crate::project::MAX_GENERATED_VARIANTS;
 use crate::project::{
     CaptionWord, MAX_TRACKS, MediaKind, Project, SCHEMA_VERSION, Track, TrackKind, Video,
 };
+use crate::sticker::Sticker;
 use crate::time::TimeBase;
 
 const PROJECT_FILE: &str = "project.json";
@@ -463,6 +464,18 @@ pub(crate) fn validate(project: &Project) -> Result<(), StorageError> {
         if !sources.all(|(media_id, start)| is_source_time(media_ids[&media_id].time_base, start)) {
             return Err(damaged("a position in the source"));
         }
+    }
+
+    let is_canvas = |media_id| media_ids[&media_id].is_sticker_canvas();
+    let stickers_fit = project.videos.iter().all(|video| {
+        video.clips.iter().all(|clip| !is_canvas(clip.media_id))
+            && video.overlays.iter().all(|overlay| {
+                overlay.sticker.is_some() == is_canvas(overlay.media_id)
+                    && overlay.sticker.is_none_or(Sticker::is_valid)
+            })
+    });
+    if !stickers_fit {
+        return Err(damaged("a sticker"));
     }
 
     Ok(())

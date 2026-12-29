@@ -13,7 +13,9 @@ mod placement;
 mod platform;
 mod project;
 mod review;
+mod sent;
 mod split;
+mod sticker;
 mod storage;
 mod style;
 mod subtitle;
@@ -56,7 +58,12 @@ pub use project::{
     VideoId,
 };
 pub use review::{Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions};
+pub use sent::{SentRange, sent_range};
 pub use split::{Split, split_screen};
+pub use sticker::{
+    MAX_STICKER_THICKNESS, STICKER_CANVAS_FILE, STICKER_CANVAS_SVG, Sticker, StickerAppearance,
+    StickerKind,
+};
 pub use storage::{
     MAX_MEDIA_MICROS, OpenedProject, ProjectHold, SaveQueue, StorageError, folder_inside,
     load_project, media_path, project_json, read_project, save_project,

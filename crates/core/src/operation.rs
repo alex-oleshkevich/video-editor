@@ -800,6 +800,9 @@ impl Operation {
                     ..current.clips[index].clone()
                 };
                 let source_starts_in_bounds = match source.kind {
+                    MediaKind::Image if source.is_sticker_canvas() => {
+                        return Err(OperationError::WrongMediaKind);
+                    }
                     MediaKind::Image => *source_start == 0,
                     MediaKind::Video => (0..source.duration).contains(source_start),
                     MediaKind::Audio => return Err(OperationError::WrongMediaKind),
@@ -911,20 +914,25 @@ impl Operation {
                     .iter_mut()
                     .find(|current| current.caption_id == caption.caption_id)
                     .ok_or(OperationError::NotFound("caption"))?;
+                let is_of_text = caption
+                    .words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .eq(text.split_whitespace());
                 let words = if text == current.text {
-                    let mut words = caption.words.clone();
+                    // A run of typing that came back still holds the words of a step between.
+                    let mut words = if is_of_text {
+                        caption.words.clone()
+                    } else {
+                        current.words.clone()
+                    };
                     // A start moved alone leaves the sound where it was.
                     let end = |caption: &Caption| caption.start + caption.duration;
                     if end(current) == end(caption) {
                         move_words(&mut words, 1, 1, caption.start - current.start);
                     }
                     words
-                } else if caption
-                    .words
-                    .iter()
-                    .map(|word| word.text.as_str())
-                    .eq(text.split_whitespace())
-                {
+                } else if is_of_text {
                     caption.words.clone()
                 } else {
                     retimed_words(&current.words, &text)
@@ -1244,7 +1252,7 @@ fn insert_clip(
     clip: &Clip,
 ) -> Result<(), OperationError> {
     let media = media(project, clip.media_id)?;
-    if media.kind == MediaKind::Audio {
+    if media.kind == MediaKind::Audio || media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
     }
 
@@ -2100,8 +2108,12 @@ fn checked_title(video: &Video, title: &Title) -> Result<(), OperationError> {
 }
 
 fn checked_overlay(video: &Video, media: &Media, overlay: &Overlay) -> Result<(), OperationError> {
-    if media.kind == MediaKind::Audio {
+    // A sticker and the canvas go together.
+    if media.kind == MediaKind::Audio || overlay.sticker.is_some() != media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
+    }
+    if overlay.sticker.is_some_and(|sticker| !sticker.is_valid()) {
+        return Err(OperationError::OutOfRange("sticker"));
     }
     checked_span(video, overlay.start, overlay.duration)?;
     checked_volume(overlay.volume_percent)?;
