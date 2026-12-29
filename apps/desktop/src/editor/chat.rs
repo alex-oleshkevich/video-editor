@@ -745,8 +745,15 @@ impl ChatView {
                 .gap_x(px(8.0))
                 .text_size(px(13.0))
                 .text_color(theme::muted())
-                .child(icon(mark, px(16.0), theme::muted()))
-                .child(text)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .max_w_full()
+                        .child(icon(mark, px(16.0), theme::muted()))
+                        .child(div().min_w_0().child(text)),
+                )
                 .children(undo),
         )
     }
