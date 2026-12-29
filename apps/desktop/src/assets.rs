@@ -99,15 +99,21 @@ const NAME_FILES: [&[u8]; 3] = [
     include_bytes!("../../../assets/fonts/names/NunitoName.ttf"),
 ];
 
-const EMOJI_FONT: &[u8] =
-    include_bytes!("../../../assets/fonts/noto-color-emoji/NotoColorEmoji.ttf");
+#[cfg(not(target_os = "macos"))]
+const EMOJI_FONT: Option<&[u8]> = Some(include_bytes!(
+    "../../../assets/fonts/noto-color-emoji/NotoColorEmoji.ttf"
+));
+
+/// Core Graphics refuses this bitmap font from memory; macOS draws emoji with its own.
+#[cfg(target_os = "macos")]
+const EMOJI_FONT: Option<&[u8]> = None;
 
 pub fn load_fonts(cx: &App) -> Result<()> {
     cx.text_system().add_fonts(
         FONT_FILES
             .into_iter()
             .chain(NAME_FILES)
-            .chain(std::iter::once(EMOJI_FONT))
+            .chain(EMOJI_FONT)
             .map(Cow::Borrowed)
             .collect(),
     )
