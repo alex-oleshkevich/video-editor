@@ -645,6 +645,14 @@ impl ChatView {
         let more = change.by_person + change.by_agent;
         let is_only_mine = change.by_agent == 0;
         let (mark, text): (_, SharedString) = match (change.is_applied, change.is_undone) {
+            (false, false) => (
+                "history",
+                tr(
+                    "These edits are no longer in the history",
+                    "Этих правок уже нет в истории",
+                )
+                .into(),
+            ),
             (true, true) => (
                 "check",
                 tr(

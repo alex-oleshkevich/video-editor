@@ -263,11 +263,12 @@ pub struct Change {
 
 impl Change {
     fn of(steps: Option<ReplySteps>) -> Self {
-        // No step is kept when a new edit dropped the undone ones.
+        // No step is kept: the history is full, or a new edit dropped the undone ones. Which of the
+        // two is not known, so it is not called undone.
         let Some(steps) = steps else {
             return Self {
                 is_applied: false,
-                is_undone: true,
+                is_undone: false,
                 by_person: 0,
                 by_agent: 0,
             };
