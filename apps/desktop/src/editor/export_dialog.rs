@@ -56,7 +56,7 @@ const PLATFORM_CONTENT_WIDTH: f32 = 512.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const REMARK_HEIGHT: f32 = 32.0;
 // With more, the open list would push the export button below the smallest window.
-const MAX_REMARKS_VISIBLE: f32 = 4.0;
+const MAX_REMARKS_VISIBLE: f32 = 3.5;
 const SMALL_BUTTON_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 8.0;
 const COVER_BUTTON_TOP: f32 = 24.0;
