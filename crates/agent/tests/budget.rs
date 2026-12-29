@@ -140,7 +140,8 @@ fn a_price_above_the_estimate_is_questioned_only_when_it_reads_higher() {
 // WHEN the person turned questions off and a call of $0.70 is reserved
 // THEN it passes without a yes
 // AND a call of $0.300001, over what is left, is refused
-// AND once the switch is on again, a call of $0.700000 needs the person's yes
+// AND once the switch is on again, a call of $0.200000, below the question, needs the yes
+// AND so it does when there is no question above any price
 #[test]
 fn without_questions_the_limit_still_holds() {
     let folder = Folder::new();
@@ -162,12 +163,15 @@ fn without_questions_the_limit_still_holds() {
     ));
 
     with_threshold.task = Some(10 * DOLLAR);
-    set_limits(&ledger, with_threshold).unwrap();
-    let mut on_again = Confirmation::questions_turned_off("task", || false);
-    assert!(matches!(
-        ledger.reserve(charge("a/model", 700_000), Some(&mut on_again)),
-        Err(LedgerError::NeedsConfirmation { .. })
-    ));
+    for threshold in [Some(500_000), None] {
+        with_threshold.confirm_above = threshold;
+        set_limits(&ledger, with_threshold).unwrap();
+        let mut on_again = Confirmation::questions_turned_off("task", || false);
+        assert!(matches!(
+            ledger.reserve(charge("a/model", 200_000), Some(&mut on_again)),
+            Err(LedgerError::NeedsConfirmation { .. })
+        ));
+    }
 }
 
 // Small overruns stop only their own task, once they add up to $0.10.

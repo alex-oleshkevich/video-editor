@@ -675,6 +675,7 @@ struct ToWatch {
 }
 
 /// A look by the watching model, made ready so that its price is exact.
+#[derive(Clone)]
 pub struct Offer {
     catalog_fetched_at: u64,
     pub names: Vec<String>,
@@ -840,14 +841,14 @@ pub async fn watch(
                 continue;
             }
             // The ledger asks about one call, and the person is asked about all that is left.
+            let left = off_runtime(|| {
+                offer.media[index..]
+                    .iter()
+                    .filter(|to_watch| load_notes(&folder, to_watch.media_id).is_none())
+                    .filter_map(|to_watch| offer.model.estimate(request(to_watch).usage()))
+                    .fold(0, i64::saturating_add)
+            });
             if !consent.is_confirmed && !settings::is_unasked(consent.questions_off) {
-                let left = off_runtime(|| {
-                    offer.media[index..]
-                        .iter()
-                        .filter(|to_watch| load_notes(&folder, to_watch.media_id).is_none())
-                        .filter_map(|to_watch| offer.model.estimate(request(to_watch).usage()))
-                        .fold(0, i64::saturating_add)
-                });
                 let limits = off_runtime(|| ledger.limits()).map_err(|_| Problem::NoBudget)?;
                 if let Some(threshold) = limits.confirm_above
                     && left > threshold
@@ -858,7 +859,7 @@ pub async fn watch(
             let request = request(to_watch);
             let price = offer.model.estimate(request.usage());
             if is_held() {
-                return Err(ask(offer.estimate_micro_dollars, 0));
+                return Err(ask(left, 0));
             }
             let sent = consent.questions_off;
             let mut yes = if settings::is_unasked(sent) {
@@ -872,11 +873,17 @@ pub async fn watch(
             };
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
-                .map_err(|error| problem(Halt::Budget(error, None)))?;
+                .map_err(|error| match problem(Halt::Budget(error, None)) {
+                    Problem::Ask {
+                        threshold_micro_dollars,
+                        ..
+                    } => ask(left, threshold_micro_dollars),
+                    other => other,
+                })?;
             // The switch can be turned on while the reservation waits for the budget file.
             if is_held() {
                 reserved.release();
-                return Err(ask(offer.estimate_micro_dollars, 0));
+                return Err(ask(left, 0));
             }
             let estimate = reserved.estimate_micro_dollars();
             let reply = client

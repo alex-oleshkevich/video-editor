@@ -135,7 +135,11 @@ fn activity(assistant: &Assistant) -> Option<Activity> {
         );
         asks_money
             || !exchange.permissions.is_empty()
-            || matches!(exchange.watching, Some(Watching::Offered(_)))
+            || (exchange.is_busy()
+                && matches!(
+                    exchange.watching,
+                    Some(Watching::Offered(_) | Watching::Short { .. })
+                ))
     });
 
     if is_waiting {

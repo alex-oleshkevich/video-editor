@@ -1239,10 +1239,16 @@ impl Ledger {
                         }),
                     });
                 }
+                // Made with questions off and no longer so: it asks, whatever the price.
+                let is_withdrawn = !is_unasked
+                    && confirmation.as_ref().is_some_and(|yes| {
+                        yes.task_id == charge.task_id && matches!(yes.allows, Allows::WhileOff(_))
+                    });
                 let mut used = None;
-                if let Some(threshold) = limits.confirm_above
-                    && total > threshold
-                {
+                let is_dear = limits
+                    .confirm_above
+                    .is_some_and(|threshold| total > threshold);
+                if is_withdrawn || is_dear {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id
                             && match yes.allows {
@@ -1254,7 +1260,8 @@ impl Ledger {
                         return Err(LedgerError::NeedsConfirmation {
                             task_id: charge.task_id,
                             estimate_micro_dollars: total,
-                            threshold_micro_dollars: threshold,
+                            // Never below the price when there is no threshold to name.
+                            threshold_micro_dollars: limits.confirm_above.unwrap_or(total),
                         });
                     };
                     used = Some(yes);

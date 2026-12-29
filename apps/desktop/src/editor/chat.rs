@@ -531,7 +531,10 @@ impl ChatView {
     /// The offer to have the watching model describe source files, and what came of it.
     fn watching(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
         let card = div().mt(px(20.0)).flex().flex_col().gap(px(4.0));
+        // Their buttons answer a call of the agent, so they go with the turn.
+        let is_waited_for = exchange.state == TurnState::Running;
         match exchange.watching.as_ref()? {
+            Watching::Offered(_) | Watching::Short { .. } if !is_waited_for => None,
             Watching::Offered(offer) => {
                 let names = offer.names.join(", ");
                 let text = match Language::current() {
@@ -592,9 +595,9 @@ impl ChatView {
                     let label = tr("Cheaper model", "Модель дешевле");
                     let label = format!("{label}, {}", price_up(price));
                     choice(("watch-cheaper", index), label.clone())
-                        .on_click(cx.listener(move |chat, _, window, cx| {
+                        .on_click(cx.listener(move |chat, _, _, cx| {
                             chat.assistant.update(cx, |assistant, cx| {
-                                assistant.watch_cheaper(index, window, cx);
+                                assistant.watch_cheaper(index, cx);
                             });
                         }))
                         .child(label)
@@ -604,9 +607,9 @@ impl ChatView {
                     card.child(div().mb(px(8.0)).child(problem_text(problem)))
                         .child(
                             choice(("watch-raise", index), add.clone())
-                                .on_click(cx.listener(move |chat, _, window, cx| {
+                                .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.assistant.update(cx, |assistant, cx| {
-                                        assistant.raise_for_watching(index, window, cx);
+                                        assistant.raise_for_watching(index, cx);
                                     });
                                 }))
                                 .child(add),
@@ -1130,14 +1133,17 @@ fn problem_text(problem: &Problem) -> String {
         } => {
             let price = price_up(*estimate_micro_dollars);
             let threshold = dollars(*threshold_micro_dollars);
-            return if is_russian {
-                format!(
+            // Asked because the switch went on: nothing was above what the person set.
+            let is_above = estimate_micro_dollars > threshold_micro_dollars;
+            return match (is_russian, is_above) {
+                (true, true) => format!(
                     "Следующий шаг стоит до {price}. Вы просили спрашивать, если дороже {threshold}."
-                )
-            } else {
-                format!(
+                ),
+                (false, true) => format!(
                     "The next step costs up to {price}. You asked to be asked above {threshold}."
-                )
+                ),
+                (true, false) => format!("Следующий шаг стоит до {price}."),
+                (false, false) => format!("The next step costs up to {price}."),
             };
         }
         Problem::NoKey => tr(
@@ -1243,8 +1249,11 @@ fn steps(exchange: &Exchange) -> Div {
     let has_running = watching == Some(true) || exchange.steps.iter().any(|step| step.running > 0);
     let is_quiet = !exchange.is_writing || exchange.is_slow;
     // Nothing spins while the app waits for the person.
-    let waits =
-        !exchange.permissions.is_empty() || matches!(exchange.watching, Some(Watching::Offered(_)));
+    let waits = !exchange.permissions.is_empty()
+        || matches!(
+            exchange.watching,
+            Some(Watching::Offered(_) | Watching::Short { .. })
+        );
     if !has_running && is_quiet && !waits {
         let text = if exchange.state == TurnState::Cancelling {
             tr("Stopping", "Останавливаю")

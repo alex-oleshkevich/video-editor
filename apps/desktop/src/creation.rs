@@ -2028,13 +2028,7 @@ impl Call {
                 call_id = reserved.call_id().to_owned();
                 download = downloads.join(&call_id);
                 let reserved = off_runtime(|| {
-                    self.note(
-                        reserved,
-                        catalog.fetched_at,
-                        &model.model_id,
-                        &downloads,
-                        &ledger,
-                    )
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
                 })?;
                 client.video(reserved, &download).await
             }
@@ -2045,13 +2039,7 @@ impl Call {
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
-                    self.note(
-                        reserved,
-                        catalog.fetched_at,
-                        &model.model_id,
-                        &downloads,
-                        &ledger,
-                    )
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
                 })?;
                 download = downloads.join(&call_id);
                 client.image(reserved, &download).await
@@ -2062,13 +2050,7 @@ impl Call {
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
-                    self.note(
-                        reserved,
-                        catalog.fetched_at,
-                        &model.model_id,
-                        &downloads,
-                        &ledger,
-                    )
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
                 })?;
                 download = downloads.join(&call_id);
                 client.music(reserved, &download).await
@@ -2079,13 +2061,7 @@ impl Call {
                     ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
-                    self.note(
-                        reserved,
-                        catalog.fetched_at,
-                        &model.model_id,
-                        &downloads,
-                        &ledger,
-                    )
+                    self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
                 })?;
                 download = downloads.join(&call_id);
                 client.sound(reserved, &download).await
@@ -2139,23 +2115,13 @@ impl Call {
         })
     }
 
-    /// Whether the switch went on after a price passed without a question, with nobody's yes.
-    fn must_ask_now(&self, ledger: &Ledger, estimate_micro_dollars: i64) -> bool {
-        let was_unasked = self.confirmation.is_none()
+    /// Whether the switch went on for a job that passed without a question, with nobody's yes.
+    fn must_ask_now(&self) -> bool {
+        self.confirmation.is_none()
+            && self.unasked().is_none()
             && self
                 .asked_by
-                .is_some_and(|asked| asked.skips_questions.is_some());
-        if !was_unasked || self.unasked().is_some() {
-            return false;
-        }
-        // Variants were held together, so their sum is what was let through.
-        let variants = self.quote.as_ref().map_or(1, |quote| quote.variants);
-        let total = estimate_micro_dollars.saturating_mul(i64::from(variants));
-        ledger.limits().map_or(true, |limits| {
-            limits
-                .confirm_above
-                .is_some_and(|threshold| total > threshold)
-        })
+                .is_some_and(|asked| asked.skips_questions.is_some())
     }
 
     // It reads the disk and the network, so it is not for the UI thread.
@@ -2184,7 +2150,6 @@ impl Call {
         prices_fetched_at: u64,
         model_id: &str,
         downloads: &Path,
-        ledger: &Ledger,
     ) -> Result<Checked<R>, Stop> {
         let call_id = reserved.call_id();
         let Some(lock) = claim_creation(downloads, call_id) else {
@@ -2229,7 +2194,7 @@ impl Call {
             return Err(Stop::Failed(Problem::AdviceOnly, 0));
         }
         let estimate = reserved.estimate_micro_dollars();
-        if self.must_ask_now(ledger, estimate) {
+        if self.must_ask_now() {
             let _ = remove_record(call_id);
             reserved.release();
             return Err(Stop::Ask(estimate));
