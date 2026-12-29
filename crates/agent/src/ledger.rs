@@ -52,7 +52,7 @@ const CLEAR_UNSENT: &str = "DELETE FROM unsent WHERE call_id = ?1";
 const AGENT_COST: &str = "
 INSERT INTO calls (call_id, task_id, project_id, work, model, at, estimate, cost)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-ON CONFLICT (call_id) DO UPDATE SET cost = excluded.cost";
+ON CONFLICT (call_id) DO UPDATE SET cost = excluded.cost, estimate = excluded.estimate";
 
 // The first values of the settings screen: $2 a task, $5 a project, $30 a month, ask over $0.50.
 const SCHEMA: &str = "
@@ -102,6 +102,8 @@ pub enum LedgerError {
         call_id: String,
         cost: i64,
         estimate: i64,
+        /// `cost` and `estimate` add up several requests of one task.
+        is_sum: bool,
     },
     #[error("the model has no price for this request")]
     NoPrice,
@@ -1422,16 +1424,20 @@ impl Ledger {
         cost: i64,
     ) -> Result<(), LedgerError> {
         let store = self.store_to_write(Instant::now())?;
-        // A sum of small overruns stopped the task: one yes takes all of them.
+        // A sum of small overruns stopped the task: one yes takes all of them, and only while
+        // they add up to what the person saw.
         store.connection.execute(
             "UPDATE calls SET accepted_cost = cost
-            WHERE accepted_cost = ?2 AND cost > estimate
-            AND task_id = (SELECT task_id FROM calls WHERE call_id = ?1 AND accepted_cost = ?2)",
-            params![call_id, UNASKED_COST],
+            WHERE accepted_cost = ?3 AND cost > estimate
+            AND task_id = (SELECT task_id FROM calls WHERE call_id = ?1 AND accepted_cost = ?3)
+            AND ?2 = (SELECT SUM(cost) FROM calls WHERE accepted_cost = ?3 AND cost > estimate
+                AND task_id = (SELECT task_id FROM calls WHERE call_id = ?1))",
+            params![call_id, cost, UNASKED_COST],
         )?;
         store.connection.execute(
-            "UPDATE calls SET accepted_cost = ?2 WHERE call_id = ?1 AND cost = ?2",
-            params![call_id, cost],
+            "UPDATE calls SET accepted_cost = ?2
+            WHERE call_id = ?1 AND cost = ?2 AND accepted_cost IS NOT ?3",
+            params![call_id, cost, UNASKED_COST],
         )?;
         Ok(())
     }
@@ -1639,10 +1645,10 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 // One overrun of a call the person was asked about stops all paid calls. Those of calls made with
 // questions off stop only their own task, once they add up.
 fn check_cost_hold(connection: &Connection, task_id: &str) -> Result<(), LedgerError> {
-    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
     let increased = connection
         .query_row(
-            "SELECT call_id, cost, estimate FROM calls
+            "SELECT call_id, cost, estimate, 0 FROM calls
             WHERE (cost + ?1 - 1) / ?1 > (estimate + ?1 - 1) / ?1
             AND cost > COALESCE(accepted_cost, 0) AND accepted_cost IS NOT ?2
             ORDER BY at, call_id LIMIT 1",
@@ -1654,7 +1660,7 @@ fn check_cost_hold(connection: &Connection, task_id: &str) -> Result<(), LedgerE
     let added_up = || {
         connection
             .query_row(
-                "SELECT MIN(call_id), SUM(cost), SUM(estimate) FROM calls
+                "SELECT MIN(call_id), SUM(cost), SUM(estimate), COUNT(*) > 1 FROM calls
                 WHERE task_id = ?1 AND accepted_cost = ?2 AND cost > estimate
                 GROUP BY task_id HAVING SUM(cost - estimate) >= ?3",
                 params![task_id, UNASKED_COST, UNASKED_OVERRUN_STOP],
@@ -1666,11 +1672,12 @@ fn check_cost_hold(connection: &Connection, task_id: &str) -> Result<(), LedgerE
         Some(one) => Some(one),
         None => added_up()?,
     };
-    if let Some((call_id, cost, estimate)) = increased {
+    if let Some((call_id, cost, estimate, is_sum)) = increased {
         return Err(LedgerError::CostIncreased {
             call_id,
             cost,
             estimate,
+            is_sum,
         });
     }
     Ok(())

@@ -352,6 +352,7 @@ pub enum State {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     /// Waiting for the person's approval before sending.
     Ask {
@@ -1490,10 +1491,12 @@ impl Jobs {
                     call_id,
                     cost,
                     estimate,
+                    is_sum,
                 } => State::CostIncreased {
                     call_id,
                     cost,
                     estimate,
+                    is_sum,
                 },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
@@ -1881,6 +1884,7 @@ enum Stop {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     Ask(i64),
     QuoteChanged(Quote),
@@ -1902,10 +1906,12 @@ impl From<LedgerError> for Stop {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             } => Self::CostIncreased {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,

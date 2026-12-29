@@ -592,9 +592,9 @@ impl ChatView {
                     let label = tr("Cheaper model", "Модель дешевле");
                     let label = format!("{label}, {}", price_up(price));
                     choice(("watch-cheaper", index), label.clone())
-                        .on_click(cx.listener(move |chat, _, _, cx| {
+                        .on_click(cx.listener(move |chat, _, window, cx| {
                             chat.assistant.update(cx, |assistant, cx| {
-                                assistant.watch_cheaper(index, cx);
+                                assistant.watch_cheaper(index, window, cx);
                             });
                         }))
                         .child(label)
@@ -604,9 +604,9 @@ impl ChatView {
                     card.child(div().mb(px(8.0)).child(problem_text(problem)))
                         .child(
                             choice(("watch-raise", index), add.clone())
-                                .on_click(cx.listener(move |chat, _, _, cx| {
+                                .on_click(cx.listener(move |chat, _, window, cx| {
                                     chat.assistant.update(cx, |assistant, cx| {
-                                        assistant.raise_for_watching(index, cx);
+                                        assistant.raise_for_watching(index, window, cx);
                                     });
                                 }))
                                 .child(add),
@@ -1088,14 +1088,19 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
-        Problem::CostIncreased { cost, estimate, .. } => {
+        Problem::CostIncreased {
+            cost,
+            estimate,
+            is_sum,
+            ..
+        } => {
             let buttons = tr(
                 "Continue accepts that charge and goes on. Finish without this buys nothing, \
                  and the next paid request asks again",
                 "«Продолжить» принимает то списание и идёт дальше. «Закончить без этого» ничего \
                  не покупает, а следующий платный запрос спросит снова",
             );
-            return format!("{} {buttons}.", earlier_charge(*cost, *estimate));
+            return format!("{} {buttons}.", earlier_charge(*cost, *estimate, *is_sum));
         }
         Problem::OverLimit {
             scope,

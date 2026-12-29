@@ -115,7 +115,12 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
             }
             (text, actions)
         }
-        State::CostIncreased { cost, estimate, .. } => {
+        State::CostIncreased {
+            cost,
+            estimate,
+            is_sum,
+            ..
+        } => {
             // With no price to show, the run that follows asks for one and buys nothing.
             let (go_on, explained) = match job.agreed_price() {
                 Some(price) => (
@@ -138,7 +143,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
                 ),
             };
             (
-                format!("{} {explained}", earlier_charge(*cost, *estimate)),
+                format!("{} {explained}", earlier_charge(*cost, *estimate, *is_sum)),
                 vec![
                     act("accept-cost", go_on, Jobs::raise_limit),
                     act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
@@ -158,7 +163,18 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
 }
 
 /// What keeps spending stopped: a charge of before, not the request that shows it.
-pub fn earlier_charge(cost: i64, estimate: i64) -> String {
+pub fn earlier_charge(cost: i64, estimate: i64, is_sum: bool) -> String {
+    if is_sum {
+        let more = price_up(cost.saturating_sub(estimate));
+        return match Language::current() {
+            Language::English => {
+                format!("The requests of this task cost {more} more than estimated.")
+            }
+            Language::Russian => {
+                format!("Запросы этой просьбы вышли на {more} дороже оценки.")
+            }
+        };
+    }
     let (cost, estimate) = (price_up(cost), price_up(estimate));
     match Language::current() {
         Language::English => {

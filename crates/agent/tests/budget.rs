@@ -216,6 +216,58 @@ fn old_overruns_do_not_stop_when_questions_are_on_again() {
     assert!(matches!(asked(), Err(LedgerError::CostIncreased { .. })));
 }
 
+// The person accepts the sum they saw, and no more.
+// GIVEN a card for $0.10 of overruns
+// AND another overrun of $0.01 after it
+// WHEN the person accepts what the card showed
+// THEN the task stays stopped, and the new sum is shown
+// AND accepting that sum lets it go on
+#[test]
+fn accepting_takes_only_the_sum_that_was_shown() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(10 * DOLLAR)).unwrap();
+    let shown = || match reserve_unasked(&ledger, "task") {
+        Err(LedgerError::CostIncreased { call_id, cost, .. }) => (call_id, cost),
+        _ => panic!("the task is not stopped"),
+    };
+    let held = reserve_unasked(&ledger, "task").unwrap();
+    overrun(&ledger, 100_000);
+    let (call_id, cost) = shown();
+    held.settle(ESTIMATE + 10_000, Some(1)).unwrap();
+
+    ledger
+        .accept_cost_chosen_by_the_person(&call_id, cost)
+        .unwrap();
+
+    let (call_id, new_cost) = shown();
+    assert_eq!(new_cost, cost + ESTIMATE + 10_000);
+    ledger
+        .accept_cost_chosen_by_the_person(&call_id, new_cost)
+        .unwrap();
+    reserve_unasked(&ledger, "task").unwrap().release();
+}
+
+// What an outside agent reports is its cost so far, not an estimate that a charge went over.
+// GIVEN an agent that reported $0.10 for a task
+// WHEN it reports $0.30
+// THEN a paid call is not stopped
+#[test]
+fn a_growing_report_of_an_outside_agent_stops_nothing() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(10 * DOLLAR)).unwrap();
+
+    ledger.record_agent_cost("task", "project", "agent", 100_000);
+    ledger.record_agent_cost("task", "project", "agent", 300_000);
+
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 300_000);
+    ledger
+        .reserve(charge("a/model", ESTIMATE), None)
+        .unwrap()
+        .release();
+}
+
 fn reserve_unasked(ledger: &Ledger, task_id: &str) -> Result<Reservation, LedgerError> {
     let mut charge = charge("a/model", ESTIMATE);
     charge.task_id = task_id.to_owned();

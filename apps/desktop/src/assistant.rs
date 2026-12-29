@@ -24,7 +24,10 @@ use editor_core::{
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
-use gpui::{App, AppContext, Context, Entity, Global, SharedString, Subscription, Task, Window};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Context, Entity, Global, SharedString, Subscription, Task,
+    Window,
+};
 use gpui_component::WindowExt;
 use image::{ImageFormat, RgbaImage};
 
@@ -199,6 +202,7 @@ pub enum Problem {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     OverLimit {
         scope: Scope,
@@ -212,6 +216,14 @@ pub enum Problem {
         estimate_micro_dollars: i64,
         threshold_micro_dollars: i64,
     },
+}
+
+/// A button on a watch card that was pressed.
+#[derive(Clone, Copy)]
+struct Pressed {
+    yes: Yes,
+    /// The window to send the request again in, when the agent has finished without the watch.
+    resend_in: Option<AnyWindowHandle>,
 }
 
 pub struct Exchange {
@@ -2346,7 +2358,7 @@ impl Assistant {
             return;
         }
         match offer.filter(|_| is_running) {
-            Some(offer) => self.start_watching(exchange_index, Arc::new(offer), false, cx),
+            Some(offer) => self.start_watching(exchange_index, Arc::new(offer), None, cx),
             None => {
                 *watching = None;
                 cx.notify();
@@ -2417,6 +2429,14 @@ impl Assistant {
 
     /// Only the click on the card with the price gets here.
     pub fn allow_watching(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
+        let pressed = Pressed {
+            yes: settings::advice().yes(),
+            resend_in: None,
+        };
+        self.watch_offered(exchange_index, pressed, cx);
+    }
+
+    fn watch_offered(&mut self, exchange_index: usize, pressed: Pressed, cx: &mut Context<Self>) {
         let watching = self
             .exchanges
             .get(exchange_index)
@@ -2425,7 +2445,7 @@ impl Assistant {
             return;
         };
         let offer = offer.clone();
-        self.start_watching(exchange_index, offer, true, cx);
+        self.start_watching(exchange_index, offer, Some(pressed), cx);
     }
 
     /// Without the person's yes the limits and "advice only" decide whether it asks first.
@@ -2433,7 +2453,7 @@ impl Assistant {
         &mut self,
         exchange_index: usize,
         offer: Arc<Offer>,
-        is_confirmed: bool,
+        pressed: Option<Pressed>,
         cx: &mut Context<Self>,
     ) {
         let project_id = self.session.read(cx).project().project_id.to_string();
@@ -2441,12 +2461,8 @@ impl Assistant {
         let exchange = &mut self.exchanges[exchange_index];
         let task_id = exchange.task_id();
         let consent = WatchConsent {
-            is_confirmed,
-            yes: if is_confirmed {
-                Some(settings::advice().yes())
-            } else {
-                exchange.yes
-            },
+            is_confirmed: pressed.is_some(),
+            yes: pressed.map(|pressed| pressed.yes).or(exchange.yes),
             questions_off: exchange.skips_questions,
         };
         let submission = Submission::default();
@@ -2463,7 +2479,8 @@ impl Assistant {
                 consent,
             )
             .await;
-            let _ = assistant.update(cx, |assistant, cx| {
+            let is_watched = looked.is_ok();
+            let finished = assistant.update(cx, |assistant, cx| {
                 assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
                     // The line under the input counts the whole task, so the look too.
@@ -2474,7 +2491,7 @@ impl Assistant {
                     }
                     if !matches!(exchange.watching, Some(Watching::Looking(_))) {
                         cx.notify();
-                        return;
+                        return false;
                     }
                     exchange.watching = Some(match looked {
                         Ok(()) => Watching::Seen,
@@ -2486,12 +2503,34 @@ impl Assistant {
                     });
                 }
                 cx.notify();
+                // The reply ended without the descriptions: only the request again brings them.
+                let is_last = exchange_index + 1 == assistant.exchanges.len();
+                is_watched
+                    && is_last
+                    && matches!(assistant.exchanges[exchange_index].state, TurnState::Done)
             });
+            let resend_in = pressed.and_then(|pressed| pressed.resend_in);
+            if let (Ok(true), Some(window)) = (finished, resend_in) {
+                let _ = window.update(cx, |_, window, cx| {
+                    assistant.update(cx, |assistant, cx| {
+                        assistant.send_again(exchange_index, window, cx);
+                    })
+                });
+            }
         })
         .detach();
     }
 
-    pub fn raise_for_watching(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
+    pub fn raise_for_watching(
+        &mut self,
+        exchange_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed = Pressed {
+            yes: settings::advice().yes(),
+            resend_in: Some(window.window_handle()),
+        };
         let Some(Watching::Short { problem, .. }) = self
             .exchanges
             .get(exchange_index)
@@ -2526,7 +2565,7 @@ impl Assistant {
                     if let Some(call_id) = accepted_call {
                         creation::jobs(cx).update(cx, |jobs, cx| jobs.cost_accepted(&call_id, cx));
                     }
-                    assistant.allow_watching(exchange_index, cx);
+                    assistant.watch_offered(exchange_index, pressed, cx);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "cannot raise the limit");
@@ -2540,7 +2579,16 @@ impl Assistant {
         .detach();
     }
 
-    pub fn watch_cheaper(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
+    pub fn watch_cheaper(
+        &mut self,
+        exchange_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed = Pressed {
+            yes: settings::advice().yes(),
+            resend_in: Some(window.window_handle()),
+        };
         let Some(exchange) = self.exchanges.get_mut(exchange_index) else {
             return;
         };
@@ -2549,7 +2597,7 @@ impl Assistant {
         };
         if let Some(cheaper) = offer.with_cheaper() {
             exchange.watching = Some(Watching::Offered(Arc::new(cheaper)));
-            self.allow_watching(exchange_index, cx);
+            self.watch_offered(exchange_index, pressed, cx);
         }
     }
 
@@ -2825,12 +2873,14 @@ pub(crate) fn problem(halt: Halt) -> Problem {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             },
             _,
         ) => Problem::CostIncreased {
             call_id,
             cost,
             estimate,
+            is_sum,
         },
         Halt::Budget(
             LedgerError::OverLimit {
