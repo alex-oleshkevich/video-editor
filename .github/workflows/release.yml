@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: [t3/public-repo-ci-push]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +15,7 @@ concurrency:
 
 jobs:
   macos:
+    if: github.ref_type == 'tag'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -113,6 +115,7 @@ jobs:
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   linux:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -171,8 +174,7 @@ jobs:
         run: df -h /
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: [macos, linux, android]
+    needs: [android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -189,10 +191,17 @@ jobs:
           path: files
           merge-multiple: true
 
+      - name: Make a throwaway key, for this run only
+        shell: bash
+        run: |
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.p12" -storepass "$password" -alias throwaway \
+              -keyalg RSA -keysize 4096 -validity 1 -dname CN=throwaway
+          echo "ANDROID_KEYSTORE_BASE64=$(base64 -w0 "$RUNNER_TEMP/throwaway.p12")" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
+
       - name: Sign the APK
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: bash scripts/sign-apk.sh files/app-release-unsigned.apk files/video-editor-android.apk
 
       - name: Attest the files
@@ -200,7 +209,63 @@ jobs:
         with:
           subject-path: files/*
 
+      - name: Show what was signed, for this run only
+        shell: bash
+        run: |
+          ls -l files
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 files/video-editor-android.apk | grep -E '\.so|Verification'
+          unzip -l files/video-editor-android.apk | grep -E '\.so'
+
+      - name: Upload the signed APK, for this run only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: files/video-editor-android.apk
+          retention-days: 1
+
       - name: Publish
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
+
+  emulator:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+
+      - name: Open the APK on Android 10, for this run only
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          image="system-images;android-29;default;x86_64"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" "$image" emulator < <(yes) > /dev/null
+          echo no | "$tools/avdmanager" create avd --force --name check --package "$image"
+          "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          adb="$ANDROID_HOME/platform-tools/adb"
+          timeout 600 "$adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          "$adb" shell getprop ro.build.version.release
+          "$adb" install video-editor-android.apk
+          "$adb" logcat -c
+          "$adb" shell am start -W -n editor.app/.MainActivity
+          sleep 30
+          mkdir out
+          "$adb" exec-out screencap -p > out/screen.png
+          "$adb" logcat -d > out/logcat.txt
+          echo "pid: $("$adb" shell pidof editor.app)"
+          if grep -A20 'FATAL EXCEPTION' out/logcat.txt; then exit 1; fi
+
+      - name: Upload what the emulator showed
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulator
+          path: out
+          retention-days: 3
