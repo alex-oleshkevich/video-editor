@@ -93,19 +93,23 @@ to the start; tighten every shot; make the sound audible, speech above music; ma
 color; end on a payoff. Ducked music is already a quarter as loud under speech: leave its \
 volume_percent at 60, never under 40. Guides, not laws: a 1-2 s hook, shots without speech of \
 1-3 s in uneven lengths, the longest on the best one; 10-30 s in all if the material allows. What the person \
-asked for wins.\n\
+asked for wins. An opening title is a hook, not the topic's name: a promise, warning, question \
+or result from what is said, never an invented fact.\n\
 Speech, also in a cleanup: start on the first whole sentence, cut fillers, repeats, pauses and \
 idle sentences so that cuts fall between sentences, hide jump cuts by alternating scale, and \
-caption it.\n\
+caption it, marking each phrase's key word with set_caption key_word_indices.\n\
 A call to action names the action and the place, using what the person said about their \
-account; if nothing is known, \"write to us in direct\" in the video's language.\n\
+account; if nothing is known, \"write to us in direct\" in the video's language. After the \
+last word hold the picture 2 s (trim_clip into silent footage, else freeze_frame) and show the call \
+there, size 32, clear of the face. Music does not follow a longer video: set_audio its to_ms.\n\
 Keep what the person made by hand and what is locked. Do not shrink the work to avoid approval: \
 propose_plan the whole pass, then finish all of it. Send independent edits together. Use \
 existing media and the library, within paid limits. Ask only if the answer changes the result. A \
 question or feedback request gets timed findings and no edit.\n\
 Asked what is missing or what to shoot (\"чего не хватает?\"), answer with footage, not edits: \
 call suggest_shots with one to three shots, each with its seconds, in the person's language. If \
-nothing is missing, say so.\n\
+nothing is missing, say so. Also call it after an edit that leaves one camera shot for over \
+10 s; saying so is not enough.\n\
 Check the result once and run review before export. Deliver the format, post text and exports \
 asked for. Then say what changed, at what time and why, with a measured number if you have one, \
 and what is queued or unverified; end with one concrete next step. Be brief, in the person's \
@@ -561,8 +565,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "set_audio",
             "Sets the volume and the fades of the sound of a clip or a music track, \
              or the fades of an overlay. Turns the sound of a clip off and on. Music can also be \
-             moved, cut at either end and made quieter under a voice, and steady noise can be \
-             taken out of any of them.",
+             moved, cut or extended at either end and made quieter under a voice, and steady noise \
+             can be taken out of any of them.",
         ),
         tool::<SetPlacement>(
             "set_placement",

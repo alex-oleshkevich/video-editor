@@ -77,7 +77,7 @@ pub fn describe_review(video: &Video, findings: &[Finding]) -> String {
                  60 is usual."
             ),
             Problem::QuietEnd => "The last 2 s are almost silent. Fix: set_audio the music \
-                 louder, or trim_clip or delete_clips the silent end."
+                 louder or to a later to_ms, or trim_clip or delete_clips the silent end."
                 .to_owned(),
             Problem::SpeechScrap { clip_id } => format!(
                 "Clip {clip_id} is under a second of speech cut off from both neighbours. Fix: \
