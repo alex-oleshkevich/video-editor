@@ -30,7 +30,7 @@ use super::crop;
 use super::dragged::{DraggedFile, DraggedMedia};
 use super::menus;
 use super::track_heads;
-use super::{DeleteClip, EditText, JoinPhrases};
+use super::{DeleteClip, EditText};
 use super::{
     NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, toggle_playback,
 };
