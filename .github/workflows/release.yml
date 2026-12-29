@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Build the Mac app too
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,6 +19,7 @@ concurrency:
 
 jobs:
   macos:
+    if: github.ref_type == 'tag' || inputs.macos
     runs-on: macos-15
     timeout-minutes: 60
     env:
