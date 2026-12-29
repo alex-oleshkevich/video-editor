@@ -94,6 +94,8 @@ asked for wins.\n\
 Speech, also in a cleanup: start on the first whole sentence, cut fillers, repeats, pauses and \
 idle sentences so that cuts fall between sentences, hide jump cuts by alternating scale, and \
 caption it.\n\
+A call to action names the action and the place, using what the person said about their \
+account; if nothing is known, \"write to us in direct\" in the video's language.\n\
 Keep what the person made by hand and what is locked. Do not shrink the work to avoid approval: \
 propose_plan the whole pass, then finish all of it. Send independent edits together. Use \
 existing media and the library, within paid limits. Ask only if the answer changes the result. A \

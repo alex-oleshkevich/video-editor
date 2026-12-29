@@ -39,9 +39,11 @@ struct Track {
 
 /// What a sound is to the music that gets quieter under a voice.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Voice,
     Ducked,
+    /// Music that is not ducked.
+    Music,
     Other,
 }
 
@@ -150,7 +152,7 @@ impl AudioMixer {
                     match (music.is_voice, music.is_ducked) {
                         (true, _) => Role::Voice,
                         (false, true) => Role::Ducked,
-                        (false, false) => Role::Other,
+                        (false, false) => Role::Music,
                     },
                     music.is_denoised,
                 ),
@@ -318,6 +320,12 @@ impl AudioMixer {
             position: 0,
             scratch: Vec::new(),
         }
+    }
+
+    /// Leaves only the sounds of these roles. The music is still ducked under a voice left out.
+    pub(crate) fn keep(&mut self, roles: &[Role]) {
+        self.tracks.retain(|track| roles.contains(&track.role));
+        self.swooshes.clear();
     }
 
     pub fn seek(&mut self, frame: i64) -> Result<()> {

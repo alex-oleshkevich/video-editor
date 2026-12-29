@@ -9,7 +9,7 @@ use editor_core::{
 };
 use editor_media::{
     AudioCodec, AudioMixer, Content, Decoder, ExportSettings, Exporter, SAMPLE_RATE, VideoCodec,
-    available_codecs, probe, thumbnails, waveform, with_sound_of,
+    available_codecs, balance, probe, thumbnails, waveform, with_sound_of,
 };
 
 const FRAMES: i64 = 60;
@@ -813,6 +813,7 @@ fn a_file_takes_the_sound_of_another() {
 // WHEN the video is mixed from the start and again from 3.5 s
 // THEN the music is under half while the voice speaks AND full before and well after it
 // AND both mixes have the same samples from 3.5 s
+// AND the check finds the music heard at 100 percent and not at 10, and a silent end once it stops
 #[test]
 fn ducked_music_falls_under_a_voice_and_a_seek_changes_nothing() {
     let dir = TempDir::new("duck");
@@ -877,6 +878,23 @@ fn ducked_music_falls_under_a_voice_and_a_seek_changes_nothing() {
     assert!(loudest(&ducked, 3..4) < 0.61);
     assert!(loudest(&alone, 3..4) == loudest(&alone, 1..2));
     assert!(ducked[105 * SAMPLES_PER_FRAME * 2..] == seeked[..]);
+
+    // What the check before export hears of the same video.
+    project.videos[0].clips[0].is_muted = false;
+    let heard = |project: &Project| {
+        balance(&dir.0, &Arc::new(project.clone()), video_id, Some(-14.0)).expect("balance")
+    };
+    let full = heard(&project);
+    assert!(full.music_under_voice_db.is_some_and(|db| db < 22.0));
+    assert!(full.end_under_lu.is_some_and(|lu| lu < 15.0));
+    project.videos[0].music[0].volume_percent = 10;
+    assert!(
+        heard(&project)
+            .music_under_voice_db
+            .is_some_and(|db| db > 22.0)
+    );
+    project.videos[0].music[0].duration = 150;
+    assert!(heard(&project).end_under_lu.is_some_and(|lu| lu > 15.0));
 }
 
 // Noise removal quiets a steady noise and keeps the tone over it, and moves nothing in time.
