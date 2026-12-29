@@ -900,6 +900,7 @@ impl ClipProperties {
                 let clip_id = clip.clip_id;
                 let background = clip.background;
                 let blurred = Some(ClipBackground::Blur);
+                let choices = if offers_blur(clip) { 3 } else { 2 };
                 let selected = match (placement.is_fitted, background == blurred) {
                     (true, true) => 2,
                     (true, false) => 1,
@@ -953,7 +954,9 @@ impl ClipProperties {
                         tr("Fill", "Заполнить"),
                         tr("Fit", "Вписать"),
                         tr("Blur", "Размыть фон"),
-                    ],
+                    ]
+                    .into_iter()
+                    .take(choices),
                     selected,
                     choose,
                 ))
@@ -1124,22 +1127,26 @@ impl ClipProperties {
         let session = self.session.read(cx);
         let video_id = session.video_id();
         let clip_id = clip.clip_id;
-        let selected = match clip.background {
-            None => 0,
-            Some(ClipBackground::Blur) => 1,
-            Some(ClipBackground::Color { .. }) => 2,
-            Some(ClipBackground::Image { .. }) => usize::MAX,
-        };
-        let options = [
+        let offers_blur = offers_blur(clip);
+        let mut options = vec![
             tr("Black", "Чёрный"),
             tr("Blur", "Размытие"),
             tr("Color", "Цвет"),
         ];
+        if !offers_blur {
+            options.remove(1);
+        }
+        let selected = match clip.background {
+            None => 0,
+            Some(ClipBackground::Blur) if offers_blur => 1,
+            Some(ClipBackground::Color { .. }) => options.len() - 1,
+            Some(ClipBackground::Blur | ClipBackground::Image { .. }) => usize::MAX,
+        };
         let view = cx.weak_entity();
         let choose = move |index: usize, window: &mut Window, cx: &mut App| {
             let background = match index {
                 0 => None,
-                1 => Some(ClipBackground::Blur),
+                1 if offers_blur => Some(ClipBackground::Blur),
                 _ => Some(ClipBackground::Color { color: BLACK }),
             };
             let operation = Operation::SetClipBackground {
@@ -1641,12 +1648,28 @@ impl ClipProperties {
             target,
             green_screen,
         };
+        let mut toggled = changed(screen.is_none().then_some(GreenScreen::new(USUAL_STRENGTH)));
+        // A blurred copy of the clip behind it would bring the screen back.
+        if let Subject::Clip(clip) = subject
+            && screen.is_none()
+            && !clip.is_cut_out
+            && clip.background == Some(ClipBackground::Blur)
+        {
+            let black = Operation::SetClipBackground {
+                video_id,
+                clip_id: clip.clip_id,
+                background: None,
+            };
+            toggled = Operation::Batch {
+                operations: vec![toggled, black],
+            };
+        }
         let remove = self.switch(
             "screen",
             tr("Remove the background", "Убрать фон"),
             screen.is_some(),
             None,
-            changed(screen.is_none().then_some(GreenScreen::new(USUAL_STRENGTH))),
+            toggled,
             cx,
         );
         let section = section(tr("Green screen", "Зелёный фон"), &self.scroll).child(remove);
@@ -1918,6 +1941,11 @@ impl Render for ClipProperties {
         }
         scrolled(content.children(ruled(sections)))
     }
+}
+
+/// A blurred copy of a clip with a green screen shows the green again; a cut-out has no screen.
+fn offers_blur(clip: &Clip) -> bool {
+    clip.green_screen.is_none() || clip.is_cut_out
 }
 
 /// The sections with a line between each two.
