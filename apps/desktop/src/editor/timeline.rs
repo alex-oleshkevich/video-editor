@@ -978,7 +978,11 @@ impl TimelineView {
             return Vec::new();
         };
         let session = self.session.read(cx);
-        let Some(row) = rows.get(kind, 0) else {
+        let item = match target {
+            Target::ClipId(clip_id) => Item::Clip(clip_id),
+            Target::OverlayId(overlay_id) => Item::Overlay(overlay_id),
+        };
+        let Some(row) = rows.of_item(session.video(), item) else {
             return Vec::new();
         };
         let Some((start, duration, keys)) = session.keyframes(target) else {

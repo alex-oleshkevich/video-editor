@@ -38,7 +38,7 @@ pub use frame::{
 };
 pub use framing::{Framing, framed};
 pub use group::{Copied, Item};
-pub use history::{Author, Editor, HistoryEntry};
+pub use history::{Author, Editor, HistoryEntry, ReplySteps};
 pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,
     TextLook, Units,

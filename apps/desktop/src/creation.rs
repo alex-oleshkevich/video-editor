@@ -271,7 +271,7 @@ impl Order {
         }
     }
 
-    fn fits_frames(&self, model: &Model) -> bool {
+    pub fn fits_frames(&self, model: &Model) -> bool {
         // A picture request starts from a reference, not from the frames of a video.
         self.kind != Kind::Video
             || model.accepts_frames(self.first_frame.is_some(), self.last_frame.is_some())
@@ -282,6 +282,7 @@ impl Order {
             estimate: self.estimate(model)?,
             model_id: model.model_id.clone(),
             model_name: model.name.clone(),
+            variants: 1,
         })
     }
 }
@@ -424,6 +425,8 @@ pub struct Quote {
     pub model_id: String,
     pub model_name: String,
     pub estimate: i64,
+    /// How many videos at this price were named to the person or the agent.
+    pub variants: u32,
 }
 
 impl Job {
@@ -436,6 +439,12 @@ impl Job {
 }
 
 impl Job {
+    /// The name of the model a new purchase would go to, when it is not the one agreed to.
+    pub fn other_model<'a>(&self, quote: &'a Quote) -> Option<&'a str> {
+        let agreed = self.quote.as_ref()?;
+        (agreed.model_id != quote.model_id).then_some(quote.model_name.as_str())
+    }
+
     fn outcome(&self) -> Option<Result<(), String>> {
         match &self.state {
             State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
@@ -447,8 +456,11 @@ impl Job {
 }
 
 impl Quote {
-    fn covers(&self, model_id: &str, estimate: i64) -> bool {
-        self.model_id == model_id && estimate <= self.estimate
+    /// Neither one video nor all of them may cost more than was named.
+    fn covers(&self, model_id: &str, estimate: i64, variants: u32) -> bool {
+        self.model_id == model_id
+            && estimate <= self.estimate
+            && estimate * i64::from(variants) <= self.estimate * i64::from(self.variants)
     }
 
     fn ask(&self, previous: Option<&Self>, variants: u32) -> State {
@@ -1183,9 +1195,8 @@ impl Jobs {
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let needs_approval = previous.is_some_and(|previous| {
-            !previous.covers(&quote.model_id, quote.estimate * i64::from(variants))
-        });
+        let needs_approval = previous
+            .is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate, variants));
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
             job.variants = variants;
@@ -2000,7 +2011,7 @@ impl Call {
         if !self
             .quote
             .as_ref()
-            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate))
+            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
         {
             return Err(Stop::QuoteChanged(current));
         }
@@ -2454,10 +2465,11 @@ mod tests {
             model_id: "one".into(),
             model_name: "Model One".into(),
             estimate: 200_000,
+            variants: 1,
         };
-        assert!(quote.covers("one", 200_000));
-        assert!(quote.covers("one", 190_000));
-        assert!(!quote.covers("one", 210_000));
+        assert!(quote.covers("one", 200_000, 1));
+        assert!(quote.covers("one", 190_000, 1));
+        assert!(!quote.covers("one", 210_000, 1));
         assert!(matches!(
             quote.ask(Some(&quote), 1),
             State::Ask {
@@ -2472,7 +2484,7 @@ mod tests {
         assert!(
             matches!(quote.ask(Some(&previous), 1), State::Ask { new_model: Some(name), .. } if name == "Model One")
         );
-        assert!(!quote.covers("two", 190_000));
+        assert!(!quote.covers("two", 190_000, 1));
     }
 
     #[test]
