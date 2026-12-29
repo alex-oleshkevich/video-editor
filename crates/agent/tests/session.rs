@@ -158,6 +158,7 @@ fn main() {
             an_editor_tool_waits_for_the_person_who_is_asked();
             an_agent_that_never_asks_waits_for_the_persons_yes();
             an_agent_that_leaves_its_asking_mode_is_stopped();
+            an_agent_with_a_saved_sign_in_is_signed_in_before_the_session();
             #[cfg(unix)]
             codex_starts_with_editor_tools();
             #[cfg(unix)]
@@ -700,6 +701,18 @@ fn an_agent_that_leaves_its_asking_mode_is_stopped() {
     ));
 }
 
+// GIVEN an agent that offers a browser sign-in and a saved one ("cached_token")
+// AND it opens no session before the saved one is used
+// WHEN the person sends a message
+// THEN the agent replies
+fn an_agent_with_a_saved_sign_in_is_signed_in_before_the_session() {
+    let this_program = std::env::current_exe().unwrap();
+    let (agent, events) = start(this_program, &[FAKE_AGENT, "saved-sign-in"]);
+    agent.send(message("cut the pauses"));
+
+    assert_eq!(next_text(&events), "Done.");
+}
+
 // GIVEN a Codex that took another mode than "read-only"
 // WHEN the editor starts it
 // THEN it stops before it gets a message
@@ -850,6 +863,7 @@ fn fake_agent(mode: Option<&str>) {
     let mut client = Value::Null;
     let mut session = Value::Null;
     let mut asking_mode = Value::Null;
+    let mut is_signed_in = false;
 
     loop {
         let request = read(&mut input);
@@ -865,9 +879,23 @@ fn fake_agent(mode: Option<&str>) {
                 if let Some(name) = std::env::args().nth(5) {
                     result["agentInfo"] = json!({ "name": name, "version": "1" });
                 }
+
+                if mode == Some("saved-sign-in") {
+                    result["authMethods"] = json!([
+                        { "id": "grok.com", "name": "Browser" },
+                        { "id": "cached_token", "name": "Saved" },
+                    ]);
+                }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
-            Some("session/new") if mode == Some("signed-out") => {
+            Some("authenticate") => {
+                is_signed_in = params["methodId"] == "cached_token";
+                write(&mut output, json!({ "id": id, "result": {} }));
+            }
+            Some("session/new")
+                if mode == Some("signed-out")
+                    || (mode == Some("saved-sign-in") && !is_signed_in) =>
+            {
                 let error = json!({ "code": -32000, "message": "Authentication required" });
                 write(&mut output, json!({ "id": id, "error": error }));
             }
@@ -914,7 +942,7 @@ fn fake_agent(mode: Option<&str>) {
                     ask_raw(&announced, &asked, &mut input);
                     continue;
                 }
-                if mode == Some("never-asks") {
+                if matches!(mode, Some("never-asks" | "saved-sign-in")) {
                     say("Done.");
                     write(
                         &mut output,
