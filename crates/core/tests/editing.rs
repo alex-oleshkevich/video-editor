@@ -1207,6 +1207,63 @@ fn music_that_ended_with_the_video_still_does() {
     assert_eq!(editor.project().videos[0].music[0].duration, 180);
 }
 
+// Music heard before the video got shorter is still heard.
+// GIVEN clips of 400, 50 and 70 frames and music from frame 460
+// WHEN the first clip is deleted, or set to 1.6x
+// THEN the music moves back by what the video lost, and one undo returns it
+// AND cutting the whole video leaves the music where it is
+#[test]
+fn music_left_past_the_end_moves_back() {
+    let (mut editor, video_id) = project_with_clips(&[400, 50, 70]);
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: editor.project().media[0].media_id,
+        start: 460,
+        duration: 40,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    let before = editor.project().clone();
+    let clip_id = before.videos[0].clips[0].clip_id;
+
+    let shorter = [
+        (Operation::DeleteClip { video_id, clip_id }, 60),
+        (
+            Operation::SetClipSpeed {
+                video_id,
+                clip_id,
+                speed_percent: 160,
+            },
+            310,
+        ),
+    ];
+    for (operation, start) in shorter {
+        editor.apply(operation).unwrap();
+        assert_eq!(editor.project().videos[0].music[0].start, start);
+        editor.undo(video_id);
+        assert_eq!(editor.project(), &before);
+    }
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(0, 520)],
+        })
+        .unwrap();
+    assert_eq!(editor.project().videos[0].music[0].start, 460);
+}
+
 // A locked track refuses the agent and the person alike.
 // GIVEN a video of one clip with a caption on a locked captions track
 // WHEN the agent cuts frames 0 to 30, or the person deletes the caption
