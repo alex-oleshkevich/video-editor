@@ -8,15 +8,17 @@ use std::sync::Arc;
 use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::MediaId;
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window,
+    div, img, prelude::FluentBuilder as _, px,
 };
-use gpui_component::Size;
+use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
+use gpui_component::{Sizable, Size};
 
 use super::created::{
     act_button, aside_note, cost_increased, question, show_clip, show_version, use_variant,
@@ -30,7 +32,7 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner, switch,
+    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::session::Session;
 use crate::settings::{AgentKind, Page, Settings, model_picker};
@@ -42,6 +44,7 @@ const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
+const MODE_MENU_WIDTH: f32 = 230.0;
 
 #[derive(Clone, Copy)]
 enum Answer {
@@ -51,6 +54,7 @@ enum Answer {
     Allow,
     Refuse,
     Settings,
+    Models,
     Continue,
 }
 
@@ -630,7 +634,19 @@ impl ChatView {
                         ),
                 )
             }
-            Watching::Failed(problem) => Some(card.child(problem_text(problem))),
+            Watching::Failed(problem) => {
+                let models = matches!(problem, Problem::NoProvider).then(|| {
+                    let label = open_models_label();
+                    choice(("watch-models", index), label)
+                        .mt(px(8.0))
+                        .on_click(cx.listener(|chat, _, window, cx| {
+                            chat.answer(Answer::Models, window, cx);
+                        }))
+                        .child(label)
+                });
+
+                Some(card.child(problem_text(problem)).children(models))
+            }
         }
     }
 
@@ -834,6 +850,9 @@ impl ChatView {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
             }
+            Problem::NoProvider => {
+                vec![(Answer::Models, open_models_label().to_owned())]
+            }
             Problem::TooManySteps => {
                 vec![(Answer::Continue, tr("Continue", "Продолжить").to_owned())]
             }
@@ -879,6 +898,11 @@ impl ChatView {
                     workspace.show_settings_page(Page::Agent, window, cx);
                 });
             }),
+            Answer::Models => window.defer(cx, move |window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.show_settings_page(Page::Models, window, cx);
+                });
+            }),
         });
     }
 
@@ -916,12 +940,11 @@ impl ChatView {
             .pl(px(4.0))
             .pr(px(8.0))
             .flex()
-            .items_end()
-            .gap(px(4.0))
+            .flex_col()
             .rounded(px(12.0))
             .bg(theme::raised())
             .child(
-                div().flex_1().min_w_0().py(px(5.0)).child(
+                div().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
                         .appearance(false)
                         .text_size(px(15.0))
@@ -929,44 +952,125 @@ impl ChatView {
                         .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
                 ),
             )
-            .child(action)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().mb(px(8.0)).child(mode_menu(cx)))
+                    .child(action),
+            )
             .relative()
             .child(field_ring(&self.message, 12.0))
     }
 }
 
-fn advice_switch(cx: &Context<ChatView>) -> Div {
-    let is_on = cx.global::<Settings>().advises_only;
-    let label = tr("Advice only", "Только советует");
-    let unread = cx.global::<Settings>().was_unreadable.then(|| {
-        tr(
-            "The settings could not be read, so this is on. Check your settings",
-            "Настройки не удалось прочитать, поэтому этот режим включён. Проверьте настройки",
-        )
-    });
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ActsAtOnce,
+    PlansFirst,
+    AdvisesOnly,
+}
 
-    let row = div()
-        .mt(px(12.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_size(px(13.0))
-        .child(label)
-        .child(
-            switch("advises-only", label, is_on).on_click(cx.listener(move |_, _, _, cx| {
-                Settings::change(|settings| settings.advises_only = !is_on, cx);
-                cx.notify();
-            })),
-        );
+impl Mode {
+    const ALL: [Self; 3] = [Self::ActsAtOnce, Self::PlansFirst, Self::AdvisesOnly];
 
-    div().flex_none().child(row).children(unread.map(|unread| {
+    fn of(settings: &Settings) -> Self {
+        if settings.advises_only {
+            Self::AdvisesOnly
+        } else if settings.plans_first {
+            Self::PlansFirst
+        } else {
+            Self::ActsAtOnce
+        }
+    }
+
+    // "Advice only" leaves the choice between the other two as it was.
+    fn choose(self, settings: &mut Settings) {
+        settings.advises_only = self == Self::AdvisesOnly;
+        if self != Self::AdvisesOnly {
+            settings.plans_first = self == Self::PlansFirst;
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ActsAtOnce => tr("Acts at once", "Делает сразу"),
+            Self::PlansFirst => tr("Plan first", "Сначала план"),
+            Self::AdvisesOnly => tr("Advice only", "Только советует"),
+        }
+    }
+
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::ActsAtOnce => tr("Every edit can be undone", "Любую правку можно отменить"),
+            Self::PlansFirst => tr(
+                "Shows the steps and waits for a yes",
+                "Покажет шаги и подождёт «да»",
+            ),
+            Self::AdvisesOnly => tr("Does not change the video", "Видео не меняет"),
+        }
+    }
+}
+
+fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
+    let current = Mode::of(cx.global::<Settings>());
+
+    Button::new("agent-mode")
+        .ghost()
+        .with_size(Size::XSmall)
+        .label(current.name())
+        .accessibility_label(format!(
+            "{}: {}",
+            tr("Agent mode", "Режим агента"),
+            current.name()
+        ))
+        .dropdown_caret(true)
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            Mode::ALL.into_iter().fold(menu, |menu, mode| {
+                let item = PopupMenuItem::element(move |_, _| {
+                    div()
+                        .w(px(MODE_MENU_WIDTH))
+                        .py(px(4.0))
+                        .child(mode.name())
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(theme::muted())
+                                .child(mode.explanation()),
+                        )
+                });
+
+                menu.item(
+                    item.checked(mode == current)
+                        .accessibility_label(format!("{}. {}", mode.name(), mode.explanation()))
+                        .on_click(move |_, window, cx| {
+                            Settings::change(|settings| mode.choose(settings), cx);
+                            window.refresh();
+                        }),
+                )
+            })
+        })
+}
+
+fn unread_settings_warning(cx: &App) -> Option<Div> {
+    cx.global::<Settings>().was_unreadable.then(|| {
         div()
-            .mt(px(4.0))
+            .mt(px(8.0))
+            .flex_none()
             .text_size(px(12.0))
+            .line_height(px(16.0))
             .text_color(theme::muted())
-            .child(unread)
-    }))
+            .child(tr(
+                "The settings could not be read, so “Advice only” is on. Check your settings",
+                "Настройки не удалось прочитать, поэтому включён режим «Только советует». Проверьте настройки",
+            ))
+    })
+}
+
+fn open_models_label() -> &'static str {
+    tr("Choose a model", "Выбрать модель")
 }
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -1082,6 +1186,10 @@ fn problem_text(problem: &Problem) -> String {
         Problem::Model => tr(
             "The model did not answer. Send again",
             "Модель не ответила. Отправьте ещё раз",
+        ),
+        Problem::NoProvider => tr(
+            "No provider offers this model at its usual price now. Choose another model",
+            "Сейчас никто не даёт эту модель по обычной цене. Выберите другую",
         ),
         Problem::TooManySteps => tr(
             "The agent made 40 steps and stopped. Go on?",
@@ -1380,7 +1488,7 @@ impl Render for ChatView {
                     .children(super::created::unanswered_payment(cx)),
             )
             .child(self.input(is_busy, cx))
-            .child(advice_switch(cx))
+            .children(unread_settings_warning(cx))
             .child(
                 div()
                     .mt(px(8.0))

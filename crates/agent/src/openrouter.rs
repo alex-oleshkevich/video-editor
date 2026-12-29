@@ -66,6 +66,8 @@ pub enum ApiError {
     RateLimit,
     #[error("the model refused the request ({0})")]
     ModelRefused(u16),
+    #[error("no provider offers the model under the price limit")]
+    NoProvider,
     #[error("the model did not make the video")]
     JobFailed,
     #[error("the network failed")]
@@ -1090,7 +1092,12 @@ async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
     let is_unrouted = code == 404
         && generation_id.is_none()
         && body["error"]["metadata"]["routing_funnel"].is_array();
-    (status_error(code, is_key_limit), generation_id, is_unrouted)
+    let error = if is_unrouted {
+        ApiError::NoProvider
+    } else {
+        status_error(code, is_key_limit)
+    };
+    (error, generation_id, is_unrouted)
 }
 
 async fn bytes(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, ApiError> {

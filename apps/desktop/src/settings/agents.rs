@@ -331,7 +331,6 @@ impl SettingsView {
                     .children(rows),
             )
             .children(can_add)
-            .child(self.plan_switch(cx).pr(px(12.0)))
     }
 
     fn agent_row(&self, kind: AgentKind, is_current: bool, cx: &mut Context<Self>) -> AnyElement {

@@ -52,6 +52,8 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
                            with suggest, with its time and the reason.";
+const ACTS_AT_ONCE_NOTE: &str = "\nPlans are off: apply the edits, and call propose_plan only if \
+                                 the person asks for a plan.";
 const OTHER_VIDEO: &str = "The person opened another video: nothing was changed. Stop now.";
 const PLAN_WAITS: &str = "The plan waits for the person: nothing was changed. Stop now.";
 const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. Call undo, then \
@@ -169,6 +171,7 @@ pub enum Problem {
     Timeout,
     RateLimit,
     Model,
+    NoProvider,
     TooManySteps,
     NoBudget,
     UnconfirmedPayment,
@@ -722,6 +725,7 @@ impl Assistant {
 
         let needs_start = self.running.is_none();
         let advises_only = self.is_advice_only();
+        let plans_first = cx.global::<Settings>().plans_first;
         let platforms = cx.global::<Settings>().platforms.clone();
         self.preparing = Some(cx.spawn_in(window, async move |assistant, cx| {
             let prepared = cx.background_spawn(async move {
@@ -753,6 +757,8 @@ impl Assistant {
                 }
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
+                } else if !plans_first {
+                    view.push_str(ACTS_AT_ONCE_NOTE);
                 }
                 let task_limit = matches!(config, Config::BuiltIn { .. })
                     .then(|| account::ledger().ok()?.task_limit(&task_id).ok()?)
@@ -1756,7 +1762,7 @@ impl Assistant {
                         | EditRequest::WritePost(_)
                         | EditRequest::SetMarkers(_)
                 );
-                let gate = (!is_agreed && !cx.global::<Settings>().skips_plans).then_some(changes);
+                let gate = (!is_agreed && cx.global::<Settings>().plans_first).then_some(changes);
                 let applied = request
                     .operation(&project, video_id)
                     .map_err(|error| format!("{error:#}"))
@@ -1929,11 +1935,11 @@ impl Assistant {
             let _ = reply.send(ToolReply::Refused(refusal.into()));
             return;
         }
-        let skips_plans = cx.global::<Settings>().skips_plans;
+        let plans_first = cx.global::<Settings>().plans_first;
         let gate = self
             .exchanges
             .last()
-            .filter(|exchange| !exchange.is_agreed && !skips_plans)
+            .filter(|exchange| !exchange.is_agreed && plans_first)
             .map(|exchange| exchange.changes.of(video_id));
         let project = self.session.read(cx).project().clone();
         let applied = prepared.and_then(|(operation, note)| {
@@ -2594,6 +2600,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::Network) => Problem::Network,
         Halt::Api(ApiError::Timeout) => Problem::Timeout,
         Halt::Api(ApiError::RateLimit) => Problem::RateLimit,
+        Halt::Api(ApiError::NoProvider) => Problem::NoProvider,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,

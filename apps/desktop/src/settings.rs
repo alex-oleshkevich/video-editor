@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
-use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
+use crate::parts::{button, icon_button, plain_button, window_bar, window_bar_group};
 use crate::theme;
 
 mod agents;
@@ -56,8 +56,8 @@ pub struct Settings {
     pub projects: Vec<PathBuf>,
     /// Model ids chosen for a kind of work, by `Work::name`; none means automatic.
     pub models: BTreeMap<String, String>,
-    /// The agent edits without showing a plan first.
-    pub skips_plans: bool,
+    /// The agent shows a plan before a big edit and waits.
+    pub plans_first: bool,
     /// The assistant only advises: the app refuses what would change the project or cost money.
     pub advises_only: bool,
     /// The file was there and could not be read, so the switch above is on.
@@ -502,39 +502,6 @@ impl SettingsView {
             .child(page_title(tr("Language", "Язык")))
             .children(languages)
     }
-
-    fn plan_switch(&self, cx: &mut ViewContext<Self>) -> Div {
-        let is_on = !cx.global::<Settings>().skips_plans;
-        let label = tr(
-            "Show a plan before big edits",
-            "Показывать план перед большими правками",
-        );
-
-        let row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(15.0))
-            .child(label)
-            .child(switch("shows-plans", label, is_on).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    Settings::change(|settings| settings.skips_plans = is_on, cx);
-                    cx.notify();
-                },
-            )));
-        let cost = tr(
-            "A plan built as “Thorough” costs about twice as much",
-            "План, собранный «тщательно», стоит примерно вдвое дороже",
-        );
-
-        div().mt(px(32.0)).child(row).child(
-            div()
-                .mt(px(4.0))
-                .line_height(px(18.0))
-                .text_color(theme::muted())
-                .child(cost),
-        )
-    }
 }
 
 fn page_title(title: &'static str) -> Div {
@@ -656,14 +623,14 @@ mod tests {
     // THEN the file has the new height and keeps both switches
     #[test]
     fn a_save_writes_only_what_this_copy_changed() {
-        let before = json!({"advises_only": false, "skips_plans": true, "timeline_height": null});
-        let after = json!({"advises_only": false, "skips_plans": true, "timeline_height": 300.0});
+        let before = json!({"advises_only": false, "plans_first": true, "timeline_height": null});
+        let after = json!({"advises_only": false, "plans_first": true, "timeline_height": 300.0});
         let mut saved =
-            json!({"advises_only": true, "skips_plans": false, "timeline_height": null});
+            json!({"advises_only": true, "plans_first": false, "timeline_height": null});
 
         apply_changes(&mut saved, &before, &after);
 
-        let kept = json!({"advises_only": true, "skips_plans": false, "timeline_height": 300.0});
+        let kept = json!({"advises_only": true, "plans_first": false, "timeline_height": 300.0});
         assert_eq!(saved, kept);
     }
 }

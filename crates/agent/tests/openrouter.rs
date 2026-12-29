@@ -588,6 +588,7 @@ async fn stop_while_the_reservation_waits_sends_nothing() {
 // GIVEN a $0.30 reservation
 // WHEN the provider replies with 402, 422, a 404 or a 404 that found no provider under the price
 // THEN 402 and the routing 404 release it and the others leave the estimate counted
+// AND only the routing 404 says that no provider offers the model
 #[tokio::test]
 async fn only_documented_refusals_release_the_estimate() {
     let unrouted = json!({ "error": { "code": 404, "metadata": { "routing_funnel": [] } } });
@@ -600,17 +601,18 @@ async fn only_documented_refusals_release_the_estimate() {
     ] {
         let folder = Folder::new();
         let ledger = folder.ledger();
+        let is_unrouted = body["error"]["metadata"]["routing_funnel"].is_array();
         let server = Server::start(move |_, _| Answer::Refusal(status, body.clone()));
         let request = video(&ledger);
         let call_id = request.call_id().to_owned();
 
-        assert!(
-            server
-                .client()
-                .video(request, &folder.0.join("video"))
-                .await
-                .is_err()
-        );
+        let sent = server
+            .client()
+            .video(request, &folder.0.join("video"))
+            .await;
+
+        assert_eq!(matches!(sent, Err(ApiError::NoProvider)), is_unrouted);
+        assert!(sent.is_err());
         assert_eq!(ledger.was_free(&call_id).unwrap(), refused);
         assert_eq!(
             ledger.spent_on_task("task").unwrap(),
