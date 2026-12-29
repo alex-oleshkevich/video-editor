@@ -98,7 +98,8 @@ Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skil
 - **The project file format and the agent tools are contracts.** Android, saved projects and outside
   agents depend on them. Before adding, removing or changing a field, name or parameter, propose it,
   then wait.
-- No secrets in the repo, logs or tests.
+- No plain secrets in the repo, logs or tests. A project secret lives in `.secrets/`, encrypted with sops
+  for the recipients in `.sops.yaml`; the keys of the app's users stay in the system keychain.
 - Code, commits, `AGENTS.md` and skills are in US STE English. The spec in `docs/` is in Russian.
 - The UI is in English by default, and the person picks another language in the settings. Every label
   goes through `tr` with its English and Russian text side by side.

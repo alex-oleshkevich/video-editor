@@ -54,7 +54,7 @@ git tag -m v0.1.0 v0.1.0
 git push origin v0.1.0
 ```
 
-GitHub соберёт программу для Mac, Linux и Android и выложит файлы на [страницу релизов](https://github.com/alex-oleshkevich/video-editor/releases). Тег с дефисом, например `v0.1.0-beta.1`, выходит как пробная версия. Если сборка упала, релиз не появится. Когда у GitHub нет свободного Mac, он отменяет сборку через 15 минут: запустите её ещё раз кнопкой «Re-run failed jobs». APK подписывается ключом из секретов репозитория `ANDROID_KEYSTORE_BASE64` и `ANDROID_KEYSTORE_PASSWORD`; без них релиз не выйдет.
+GitHub соберёт программу для Mac, Linux и Android и выложит файлы на [страницу релизов](https://github.com/alex-oleshkevich/video-editor/releases). Тег с дефисом, например `v0.1.0-beta.1`, выходит как пробная версия. Если сборка упала, релиз не появится. Когда у GitHub нет свободного Mac, он отменяет сборку через 15 минут: запустите её ещё раз кнопкой «Re-run failed jobs». APK подписывается ключом из `.secrets/android.yaml`; GitHub открывает этот файл секретом репозитория `SOPS_AGE_KEY`, без него релиз не выйдет.
 
 GitHub подписывает каждый файл релиза: подпись говорит, каким workflow и из какого коммита он собран. Проверить скачанный файл (нужен [GitHub CLI](https://cli.github.com)):
 
@@ -63,6 +63,18 @@ gh attestation verify <файл> --repo alex-oleshkevich/video-editor
 ```
 
 Для Android 10 или новее скачайте `video-editor-android.apk`, откройте его на телефоне и разрешите установку из этого источника.
+
+## Секреты
+
+Секреты лежат в `.secrets/` и зашифрованы [SOPS](https://github.com/getsops/sops) и [age](https://github.com/FiloSottile/age); кто может их открыть, записано в `.sops.yaml`. Репозиторий публичный, поэтому незашифрованный секрет в него попадать не должен.
+
+```sh
+sops edit .secrets/android.yaml                           # посмотреть или изменить
+sops edit .secrets/<имя>.yaml                             # новый файл
+sops updatekeys .secrets/android.yaml                     # после смены списка в .sops.yaml
+```
+
+`android.yaml` хранит ключ подписи APK. Заменить его нельзя: с другим ключом обновление не встанет поверх старой версии.
 
 ## Документы
 

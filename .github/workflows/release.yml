@@ -189,10 +189,12 @@ jobs:
           path: files
           merge-multiple: true
 
+      - name: Install SOPS
+        run: bash scripts/ci-sops.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Sign the APK
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
         run: bash scripts/sign-apk.sh files/app-release-unsigned.apk files/video-editor-android.apk
 
       - name: Attest the files
