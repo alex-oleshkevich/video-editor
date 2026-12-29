@@ -48,8 +48,8 @@ pub use operation::{
 };
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
 pub use platform::{
-    FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules, PlatformTable,
-    SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
+    FRAME_RATES, FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules,
+    PlatformTable, SHORT_SIDES, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
 };
 pub use project::{
     Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ColorAdjustment, Effect, EffectId,

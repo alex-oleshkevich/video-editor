@@ -1871,9 +1871,19 @@ impl Assistant {
             ToolAction::Export {
                 platforms,
                 is_youtube,
+                options,
             } => {
                 let targets = (platforms, is_youtube);
-                self.export(message_id, project, video_id, targets, reply, cx);
+                self.export(message_id, project, video_id, (targets, options), reply, cx);
+            }
+            ToolAction::CancelExport => {
+                let stopped =
+                    session.update(cx, |session, cx| session.cancel_video_exports(video_id, cx));
+                let text = match stopped {
+                    0 => "No export of this video is queued or running".into(),
+                    count => format!("Stopped exports: {count}"),
+                };
+                self.answer(StepKind::Project, text, Vec::new(), reply, cx);
             }
             ToolAction::SuggestShots { shots } => {
                 self.suggest_shots(project, video_id, shots, reply, cx);

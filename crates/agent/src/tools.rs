@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use editor_core::{ClipId, MediaId, MusicId, Platform, VideoId};
+use editor_core::{ClipId, FRAME_RATES, MediaId, MusicId, Platform, SHORT_SIDES, VideoId};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
@@ -35,10 +35,10 @@ use crate::plan::ProposePlan;
 use crate::see::{SearchMedia, ViewMedia};
 use crate::{
     AddCaption, AddClip, AddMeme, AddSound, AddText, AgentEvent, Animate, DeleteCaptions,
-    DeleteClips, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, FreezeFrame, MatchColor,
-    MoveClip, SearchMemes, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect,
-    SetFormat, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, SplitClip, ToolAction,
-    ToolCall, ToolReply, TrimClip,
+    DeleteClips, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, ExportOptions, FreezeFrame,
+    MatchColor, MoveClip, SearchMemes, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
+    SetEffect, SetFormat, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, SplitClip,
+    SubtitleKind, ToolAction, ToolCall, ToolReply, TrimClip,
 };
 
 /// The first argument of the app when an agent starts it for the tools.
@@ -211,6 +211,14 @@ struct Export {
         description = "One or more of reels, tiktok, stories, shorts, youtube (a wide video only)"
     )]
     platforms: Vec<ExportTarget>,
+    #[schemars(description = "Short side in pixels, as in 1080p: 540 to 2160")]
+    height: Option<u32>,
+    #[schemars(description = "24, 25, 30, 50 or 60; the rate of the project when left out")]
+    frame_rate: Option<u32>,
+    #[schemars(range(min = 1, max = 100))]
+    quality_percent: Option<u32>,
+    #[schemars(description = "Also writes the captions of the whole video to a file")]
+    subtitles: Option<SubtitleKind>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -615,6 +623,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Queues files of the current video for the named platforms. The person sees the result \
              in the chat when the files are ready. Saves locally.",
         ),
+        tool::<NoArguments>(
+            "cancel_export",
+            "Stops the queued and running exports of the current video.",
+        ),
         tool::<Suggest>(
             "suggest",
             "Shows up to three follow-up buttons under your finished reply. Each has the plain text \
@@ -972,7 +984,26 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             Ok(Some(ToolAction::Review))
         }
         "export" => {
-            let Export { platforms: targets } = parsed(arguments)?;
+            let Export {
+                platforms: targets,
+                height,
+                frame_rate,
+                quality_percent,
+                subtitles,
+            } = parsed(arguments)?;
+            ensure!(
+                height.is_none_or(|height| SHORT_SIDES.contains(&height)),
+                "height is one of {SHORT_SIDES:?}"
+            );
+            ensure!(
+                frame_rate.is_none_or(|rate| FRAME_RATES.contains(&Some(rate))),
+                "frame_rate is one of {:?}",
+                FRAME_RATES.into_iter().flatten().collect::<Vec<_>>()
+            );
+            ensure!(
+                quality_percent.is_none_or(|quality| (1..=100).contains(&quality)),
+                "quality_percent is from 1 to 100"
+            );
             ensure!(
                 !targets.is_empty() && targets.len() <= MAX_EXPORT_TARGETS,
                 "choose one to five platforms"
@@ -995,7 +1026,17 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             Ok(Some(ToolAction::Export {
                 platforms,
                 is_youtube,
+                options: ExportOptions {
+                    height,
+                    frame_rate,
+                    quality_percent,
+                    subtitles,
+                },
             }))
+        }
+        "cancel_export" => {
+            parsed::<NoArguments>(arguments)?;
+            Ok(Some(ToolAction::CancelExport))
         }
         "suggest" => {
             let Suggest { suggestions } = parsed(arguments)?;

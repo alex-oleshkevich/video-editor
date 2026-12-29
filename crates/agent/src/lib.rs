@@ -166,6 +166,22 @@ pub enum AgentFailure {
     Crashed,
 }
 
+/// What the person can change in the export dialog; what is left out stays as the platforms need.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExportOptions {
+    pub height: Option<u32>,
+    pub frame_rate: Option<u32>,
+    pub quality_percent: Option<u32>,
+    pub subtitles: Option<SubtitleKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleKind {
+    Srt,
+    Vtt,
+}
+
 pub struct ToolCall {
     pub action: ToolAction,
     pub reply: Sender<ToolReply>,
@@ -235,7 +251,9 @@ pub enum ToolAction {
         platforms: Vec<Platform>,
         /// The file of a wide video: it has no platform limits.
         is_youtube: bool,
+        options: ExportOptions,
     },
+    CancelExport,
     Suggest {
         suggestions: Vec<Suggestion>,
     },
@@ -264,6 +282,7 @@ impl ToolAction {
             | Self::MakeCaptions { .. }
             | Self::EvenLoudness { .. }
             | Self::Export { .. }
+            | Self::CancelExport
             | Self::MatchColor(_)
             | Self::Undo => true,
             Self::Create { is_estimate, .. } => !is_estimate,

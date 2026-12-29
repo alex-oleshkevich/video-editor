@@ -2301,6 +2301,24 @@ impl Session {
         }
     }
 
+    /// Stops what is queued or running for this video, and says how many stopped.
+    pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
+        let before = self.exports.len();
+        // From the end, so that what is removed moves nothing still to be looked at.
+        for index in (0..before).rev() {
+            let export = &self.exports[index];
+            let is_over = matches!(
+                export.state,
+                ExportState::Done(_) | ExportState::Failed { .. } | ExportState::CopyFailed { .. }
+            );
+            if export.video_id == video_id && !is_over {
+                self.cancel_export(index, cx);
+            }
+        }
+
+        before - self.exports.len()
+    }
+
     pub fn cancel_export(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.exports.len() {
             if let ExportState::Running(job) | ExportState::Copying { job, .. } =
