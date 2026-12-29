@@ -493,6 +493,7 @@ pub fn find(folder: &Path, project: &Project, query: &str) -> (String, Vec<Media
     let media: Vec<Searchable> = project
         .media
         .iter()
+        .filter(|media| !media.is_sticker_canvas())
         .map(|media| {
             let notes = load_notes(folder, media.media_id);
             if notes.is_none() && media.kind != MediaKind::Audio {

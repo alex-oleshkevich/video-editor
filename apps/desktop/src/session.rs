@@ -874,6 +874,9 @@ impl Session {
             return;
         }
 
+        // What was refused before this edit is old news.
+        self.message = None;
+
         let had_selection = self.has_selection();
         if !self.also.is_empty() {
             let mut also = std::mem::take(&mut self.also);
