@@ -15,12 +15,12 @@ use crate::operation::{
     MAX_SPEED_PERCENT, MAX_VOLUME_PERCENT, MAX_WORDS_PER_LINE, MIN_SPEED_PERCENT,
 };
 use crate::operation::{
-    bad_camera, bad_keyframes, bad_volume_points, checked_color, checked_filter,
+    bad_camera, bad_keyframes, bad_volume_points, checked_color, checked_effect, checked_filter,
 };
 use crate::placement::{CENTER_LIMIT, Target};
 use crate::project::MAX_GENERATED_VARIANTS;
 use crate::project::{
-    CaptionWord, MAX_TRACKS, MediaKind, Project, SCHEMA_VERSION, Track, TrackKind, Video,
+    CaptionWord, Clip, MAX_TRACKS, MediaKind, Project, SCHEMA_VERSION, Track, TrackKind, Video,
 };
 use crate::sticker::Sticker;
 use crate::time::TimeBase;
@@ -433,6 +433,7 @@ pub(crate) fn validate(project: &Project) -> Result<(), StorageError> {
                     || !(1..=MAX_FRAMES).contains(&clip.duration)
                     || !(MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT).contains(&clip.speed_percent)
                     || clip.volume_percent > MAX_VOLUME_PERCENT
+                    || bad_look(clip)
                     || bad_keyframes(&clip.keyframes, Target::ClipId(clip.clip_id)).is_some()
                     || clip.camera.as_ref().is_some_and(bad_camera)
             })
@@ -628,6 +629,9 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
         && video.overlays.iter().all(|overlay| {
             bad_keyframes(&overlay.keyframes, Target::OverlayId(overlay.overlay_id)).is_none()
         });
+    if video.clips.iter().any(bad_look) {
+        return Err("a clip color, filter or effect");
+    }
     let cameras_fit = video
         .clips
         .iter()
@@ -680,6 +684,12 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
         return Err("a position on the timeline");
     }
     Ok(())
+}
+
+fn bad_look(clip: &Clip) -> bool {
+    checked_color(clip.color).is_err()
+        || checked_filter(clip.filter).is_err()
+        || checked_effect(clip.effect).is_err()
 }
 
 fn unique<T: Eq + Hash>(mut ids: impl Iterator<Item = T>) -> bool {
