@@ -48,6 +48,12 @@ git push origin v0.1.0
 
 GitHub соберёт программу для Mac и Linux и выложит файлы на [страницу релизов](https://github.com/alex-oleshkevich/video-editor/releases). Тег с дефисом, например `v0.1.0-beta.1`, выходит как пробная версия. Если сборка упала, релиз не появится. Когда у GitHub нет свободного Mac, он отменяет сборку через 15 минут: запустите её ещё раз кнопкой «Re-run failed jobs».
 
+GitHub подписывает каждый файл релиза: подпись говорит, каким workflow и из какого коммита он собран. Проверить скачанный файл (нужен [GitHub CLI](https://cli.github.com)):
+
+```sh
+gh attestation verify <файл> --repo alex-oleshkevich/video-editor
+```
+
 ## Документы
 
 - [Все фичи](docs/features.md)

@@ -3,3 +3,5 @@
 **Linux x86_64, glibc 2.36 или новее:** скачайте `video-editor-linux-x86_64.tar.gz`, распакуйте и запустите `video-editor` из распакованной папки.
 
 Архивы `-sources` нужны только тем, кто хочет сам собрать кодеки.
+
+Проверить, что файл собрал GitHub из этого репозитория и его не изменили: `gh attestation verify <файл> --repo alex-oleshkevich/video-editor` (нужен [GitHub CLI](https://cli.github.com)).
