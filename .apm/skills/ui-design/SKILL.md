@@ -58,6 +58,8 @@ Draw for a window of **1440 × 850**: a 13-inch MacBook with its Dock. Then chec
   per row, the name on the left and the control on the right. The button ends the form.
 - **Choice**: two to four short options in one row are a segmented control; more is a menu; yes or no
   is a switch. Two segmented controls never stand one under the other without names.
+- **Properties**: the title names what is selected. Then groups with a name each, split by a thin
+  line, the most used first. A rare group is folded and shows its value in its row.
 - **Result list**: one row per result with its own small action. The full-width button belongs to the
   form, not to each result. New results go on top and do not move what the person looks at.
 - **Tools of a clip**: the frequent ones have words, the rare ones an icon and a tooltip. Hide what
