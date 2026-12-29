@@ -172,6 +172,10 @@ actions!(
         ToggleFullScreen,
         ShowShortcuts,
         ShowPalette,
+        ToggleRange,
+        RangeStart,
+        RangeEnd,
+        ClearRange,
     ]
 );
 
@@ -659,6 +663,14 @@ impl EditorView {
             return;
         }
 
+        if self
+            .timeline
+            .update(cx, |timeline, cx| timeline.drop_range(cx))
+        {
+            window.focus(&self.focus, cx);
+            return;
+        }
+
         self.session.update(cx, |session, cx| {
             if session.panel.take().is_some() {
                 cx.notify();
@@ -1019,9 +1031,33 @@ impl Render for EditorView {
                 {
                     return;
                 }
+                editor.session.update(cx, |session, cx| {
+                    if session.range().is_some() {
+                        session.delete_range(window, cx);
+                    } else {
+                        session.delete_selected(window, cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &ToggleRange, _, cx| {
                 editor
-                    .session
-                    .update(cx, |session, cx| session.delete_selected(window, cx));
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.toggle_range_tool(cx));
+            }))
+            .on_action(cx.listener(|editor, _: &RangeStart, window, cx| {
+                editor.edit(window, cx, |session, _, cx| {
+                    session.start_range_at_playhead(cx);
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &RangeEnd, window, cx| {
+                editor.edit(window, cx, |session, _, cx| {
+                    session.end_range_at_playhead(cx);
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &ClearRange, window, cx| {
+                editor.edit(window, cx, |session, _, cx| {
+                    session.clear_range(cx);
+                });
             }))
             .on_action(cx.listener(|editor, _: &StepBack, window, cx| editor.step(-1, window, cx)))
             .on_action(

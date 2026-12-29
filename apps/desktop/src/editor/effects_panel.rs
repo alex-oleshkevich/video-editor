@@ -310,12 +310,15 @@ impl EffectsPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let effect_id = layer.map(|layer| layer.effect_id);
+        // A range has no effect of its own yet: no tile is current.
+        let has_range = self.session.read(cx).range().is_some();
         let current = layer
             .map(|layer| Effect {
                 kind: layer.kind,
                 strength_percent: layer.strength_percent,
             })
-            .or(clip.effect);
+            .or(clip.effect)
+            .filter(|_| !has_range);
         let tiles = (0..).zip(EFFECTS).map(|(index, (kind, name))| {
             let is_current = current.is_some_and(|effect| effect.kind == kind);
             let effect = (!is_current).then_some(Effect {
@@ -329,6 +332,10 @@ impl EffectsPanel {
             let tile = self.tile(index, name, is_current).on_click(cx.listener(
                 move |panel, _, window, cx| {
                     panel.session.update(cx, |session, cx| {
+                        if let Some(range) = session.range() {
+                            add_layer_over(session, kind, range, window, cx);
+                            return;
+                        }
                         let video_id = session.video_id();
                         let operation = match session
                             .selected_effect()
@@ -406,35 +413,12 @@ impl EffectsPanel {
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {
                     let video = session.video();
-                    let effect_id = EffectId::new();
                     let start = session.playback.read(cx).frame();
-                    let duration = (video.duration() - start)
-                        .min(video.frame_rate.nearest_frame(LAYER_MICROS));
-                    if duration <= 0 {
-                        return;
-                    }
-                    session.apply(
-                        Operation::AddEffectLayer {
-                            video_id: video.video_id,
-                            layer: EffectLayer {
-                                effect_id,
-                                start,
-                                duration,
-                                kind,
-                                strength_percent: DEFAULT_STRENGTH,
-                                keyframes: Vec::new(),
-                            },
-                        },
-                        window,
-                        cx,
-                    );
-                    if session
-                        .video()
-                        .effects
-                        .iter()
-                        .any(|layer| layer.effect_id == effect_id)
-                    {
-                        session.select_effect(effect_id, cx);
+                    let end = video
+                        .duration()
+                        .min(start + video.frame_rate.nearest_frame(LAYER_MICROS));
+                    if end > start {
+                        add_layer_over(session, kind, (start, end), window, cx);
                     }
                 });
             }))
@@ -560,12 +544,17 @@ impl Render for EffectsPanel {
         let clip = session.current_clip(cx).map(|placed| placed.clip.clone());
         let layer = session.selected_effect().cloned();
         let targets: Rc<[ClipId]> = session.look_targets(cx).into();
-        let target = match &layer {
-            Some(layer) => {
-                let time = span_text(session.video().frame_rate, layer.start, layer.end());
-                target_line("effects", tr("Effect layer", "Слой эффекта"), Some(time))
+        let range = session.range();
+        let time = |from, to| Some(span_text(session.video().frame_rate, from, to));
+        let target = match (&layer, range) {
+            (Some(layer), _) => {
+                let text = tr("Effect layer", "Слой эффекта");
+                target_line("effects", text, time(layer.start, layer.end()))
             }
-            None => clips_target_line(session),
+            (None, Some((from, to))) => {
+                target_line("range", tr("To the range", "На отрезок"), time(from, to))
+            }
+            (None, None) => clips_target_line(session),
         };
         // Under the tiles, not inside them: it stays in sight while they scroll. A mirror is
         // either there or not.
@@ -573,7 +562,7 @@ impl Render for EffectsPanel {
             .as_ref()
             .map(|layer| self.layer_strength(layer, cx).into_any_element())
             .or_else(|| {
-                clip.as_ref().and_then(|clip| {
+                clip.as_ref().filter(|_| range.is_none()).and_then(|clip| {
                     let effect = clip
                         .effect
                         .filter(|effect| effect.kind != EffectKind::Mirror)?;
@@ -591,7 +580,7 @@ impl Render for EffectsPanel {
                     .flex_col()
                     .gap_2()
                     .child(target)
-                    .when(layer.is_none(), |panel| {
+                    .when(layer.is_none() && range.is_none(), |panel| {
                         panel.child(self.add_layer(kind, cx))
                     })
                     .child(self.effects(&clip, layer.as_ref(), targets, cx))
@@ -607,6 +596,37 @@ impl Render for EffectsPanel {
             div().flex().flex_col().gap_3().child(tabs).child(content),
         )
         .children(strength.map(|strength| div().px(px(20.0)).py(px(12.0)).child(strength)))
+    }
+}
+
+/// A refused layer leaves the selection and the range as they were.
+fn add_layer_over(
+    session: &mut Session,
+    kind: EffectKind,
+    (start, end): (i64, i64),
+    window: &mut Window,
+    cx: &mut Context<Session>,
+) {
+    let effect_id = EffectId::new();
+    let operation = Operation::AddEffectLayer {
+        video_id: session.video_id(),
+        layer: EffectLayer {
+            effect_id,
+            start,
+            duration: end - start,
+            kind,
+            strength_percent: DEFAULT_STRENGTH,
+            keyframes: Vec::new(),
+        },
+    };
+    session.apply(operation, window, cx);
+    let is_added = session
+        .video()
+        .effects
+        .iter()
+        .any(|layer| layer.effect_id == effect_id);
+    if is_added {
+        session.select_effect(effect_id, cx);
     }
 }
 

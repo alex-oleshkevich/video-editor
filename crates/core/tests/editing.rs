@@ -420,6 +420,42 @@ fn a_cut_shortens_titles_and_silent_overlays() {
     assert_eq!(editor.project(), &before);
 }
 
+// Splitting at the edges of a range leaves pieces that cover exactly the range.
+// GIVEN two clips of 30 frames each
+// WHEN the video is split at the edges of the range from frame 20 to frame 45
+// THEN the clips are 20, 10, 15 and 15 frames long
+// AND one undo returns the project
+#[test]
+fn splitting_at_the_edges_of_a_range_over_a_cut_covers_exactly_the_range() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    let before = editor.project().clone();
+
+    let operation = before.videos[0].split_at_edges(20, 45).unwrap();
+    editor.apply(operation).unwrap();
+
+    assert_eq!(durations(&editor), [20, 10, 15, 15]);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
+}
+
+// Both edges of a range can cut the same clip.
+// GIVEN one clip of 90 frames
+// WHEN the video is split at the edges of the range from frame 30 to frame 50
+// THEN the clips are 30, 20 and 40 frames long
+// AND one undo returns the project
+#[test]
+fn splitting_at_two_edges_inside_one_clip_gives_three_pieces() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let before = editor.project().clone();
+
+    let operation = before.videos[0].split_at_edges(30, 50).unwrap();
+    editor.apply(operation).unwrap();
+
+    assert_eq!(durations(&editor), [30, 20, 40]);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
+}
+
 fn project_with_clips(durations: &[i64]) -> (Editor, VideoId) {
     let mut project = Project::new("Кофе");
     let media_id = MediaId::new();

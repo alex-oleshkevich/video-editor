@@ -33,9 +33,11 @@ use crate::language::{Language, tr};
 use crate::playback::Playback;
 use crate::settings::Settings;
 
+mod range;
 mod selection;
 mod sticker;
 
+pub use range::range_within;
 pub use selection::DropPlace;
 
 // A shot dropped over a jump lasts this long around it.
@@ -227,6 +229,8 @@ pub struct Session {
     copied: Copied,
     selected_music: Option<MusicId>,
     selected_effect: Option<EffectId>,
+    /// Frames of the video, the end left out. Never there together with a selected item.
+    range: Option<(i64, i64)>,
     /// The project before an AI change, while the preview shows it beside the current one.
     pub compare: Option<Arc<Project>>,
     pub panel: Option<Panel>,
@@ -313,6 +317,7 @@ impl Session {
                 copied: Copied::default(),
                 selected_music: None,
                 selected_effect: None,
+                range: None,
                 compare: None,
                 panel: None,
                 hatched: None,
@@ -385,6 +390,9 @@ impl Session {
     }
 
     pub fn select(&mut self, clip_id: Option<ClipId>, cx: &mut Context<Self>) {
+        if self.range.take().is_some() {
+            cx.notify();
+        }
         if !self.also.is_empty() {
             self.also.clear();
             cx.notify();
@@ -462,6 +470,7 @@ impl Session {
 
     pub fn select_overlay(&mut self, overlay_id: OverlayId, cx: &mut Context<Self>) {
         self.also.clear();
+        self.range = None;
         self.selected_overlay = Some(overlay_id);
         self.selected_clip = None;
         self.selected_title = None;
@@ -482,6 +491,7 @@ impl Session {
 
     pub fn select_title(&mut self, title_id: TitleId, cx: &mut Context<Self>) {
         self.also.clear();
+        self.range = None;
         self.selected_title = Some(title_id);
         self.selected_clip = None;
         self.selected_overlay = None;
@@ -808,6 +818,7 @@ impl Session {
         self.selected_music = None;
         self.selected_overlay = None;
         self.selected_effect = None;
+        self.range = None;
         self.tab = RightTab::Agent;
 
         let project = self.project().clone();
@@ -819,6 +830,10 @@ impl Session {
     }
 
     pub fn split_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.range.is_some() {
+            self.split_range(window, cx);
+            return;
+        }
         let frame = self.playback.read(cx).frame();
         if let Some(layer) = self.selected_effect() {
             if layer.start < frame && frame < layer.end() {
@@ -1001,6 +1016,11 @@ impl Session {
         if had_selection && !self.has_selection() {
             self.tab = RightTab::Agent;
         }
+        let duration = self.video().duration();
+        self.range = self.range.and_then(|(from, to)| {
+            let to = to.min(duration);
+            (from < to).then_some((from, to))
+        });
         let project = self.project().clone();
         let video_id = self.video_id;
         self.playback.update(cx, |playback, cx| {

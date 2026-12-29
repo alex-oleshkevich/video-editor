@@ -52,6 +52,7 @@ icons!(
     "plus",
     "previous-cut",
     "rainbow",
+    "range",
     "redo",
     "rotate",
     "search",

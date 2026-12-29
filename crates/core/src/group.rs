@@ -414,6 +414,24 @@ impl Video {
         })
     }
 
+    /// The step that cuts the clips at both ends of a range. `None` when both are on cuts.
+    pub fn split_at_edges(&self, from: i64, to: i64) -> Option<Operation> {
+        // The later edge first: the first piece of a split keeps the id and the start of the clip.
+        let operations: Vec<Operation> = [to, from]
+            .into_iter()
+            .filter_map(|frame| {
+                let placed = self.clip_at(frame)?;
+                (frame > placed.start).then(|| Operation::SplitClip {
+                    video_id: self.video_id,
+                    clip_id: placed.clip.clip_id,
+                    at: frame - placed.start,
+                })
+            })
+            .collect();
+
+        (!operations.is_empty()).then_some(Operation::Batch { operations })
+    }
+
     /// The cut before or after `frame`, the ends of the video included.
     pub fn next_cut(&self, frame: i64, is_forward: bool) -> i64 {
         let cuts = self
