@@ -397,6 +397,13 @@ pub struct AskedBy {
     pub message_id: MessageId,
     /// The person's last yes to what this job does, for advice only.
     pub yes: Option<Yes>,
+    pub skips_questions: bool,
+}
+
+impl Job {
+    pub fn is_asked_by_agent(&self) -> bool {
+        self.asked_by.is_some()
+    }
 }
 
 pub struct Job {
@@ -1202,8 +1209,12 @@ impl Jobs {
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let needs_approval = previous
-            .is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate, variants));
+        let is_unasked =
+            asked_by.is_some_and(|asked| settings::spends_unasked(asked.skips_questions));
+        let needs_approval = !is_unasked
+            && previous.is_some_and(|previous| {
+                !previous.covers(&quote.model_id, quote.estimate, variants)
+            });
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
             job.variants = variants;
@@ -1242,6 +1253,20 @@ impl Jobs {
         });
 
         self.next_job_id
+    }
+
+    /// Why a job that asks the person nothing cannot go on without them.
+    pub fn stopped_unasked(&self, job_id: u64) -> Option<&'static str> {
+        let job = self.list.iter().find(|job| job.job_id == job_id)?;
+        let asked = job.asked_by?;
+        if !settings::spends_unasked(asked.skips_questions) {
+            return None;
+        }
+        match job.state {
+            State::OverLimit { .. } => Some("the budget limit is reached"),
+            State::CostIncreased { .. } => Some("the provider charged more than estimated"),
+            _ => None,
+        }
     }
 
     fn job_mut(&mut self, job_id: u64) -> Option<&mut Job> {
@@ -1835,6 +1860,7 @@ impl Jobs {
                         job.asked_by = record.asked_by.map(|message_id| AskedBy {
                             message_id,
                             yes: None,
+                            skips_questions: false,
                         });
                         set_called(&job.call_id, &record.call_id);
                         job.submission.start();
@@ -1974,8 +2000,9 @@ impl Call {
         let catalog = catalog.ok_or(Stop::Failed(Problem::NoPrice, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
         let held = self.held.take();
+        let mut unasked = self.unasked();
         let (task_id, project_id) = (&self.task_id, &self.project_id);
-        let confirmation = self.confirmation.as_mut();
+        let confirmation = unasked.as_mut().or(self.confirmation.as_mut());
         let prompt = &self.order.prompt;
         let call_id;
         let download;
@@ -2051,10 +2078,11 @@ impl Call {
             .order
             .quote(model)
             .ok_or(Stop::Failed(Problem::NoPrice, 0))?;
-        if !self
-            .quote
-            .as_ref()
-            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
+        if self.unasked().is_none()
+            && !self
+                .quote
+                .as_ref()
+                .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
         {
             return Err(Stop::QuoteChanged(current));
         }
@@ -2070,12 +2098,20 @@ impl Call {
         Ok(model)
     }
 
+    // Read right before the money is held: the switch works at once.
+    fn unasked(&self) -> Option<Confirmation> {
+        self.asked_by
+            .is_some_and(|asked| settings::spends_unasked(asked.skips_questions))
+            .then(|| Confirmation::questions_turned_off(&self.task_id))
+    }
+
     // It reads the disk and the network, so it is not for the UI thread.
     fn hold(mut self, count: u32) -> Result<Vec<Hold>, Stop> {
         let prepared = prepare().map_err(|problem| Stop::Failed(problem, 0))?;
         let catalog =
             account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
+        let mut unasked = self.unasked();
         let request = self.order.video_request(model);
 
         Ok(prepared.ledger.hold(
@@ -2084,7 +2120,7 @@ impl Call {
             model,
             &request,
             count,
-            self.confirmation.as_mut(),
+            unasked.as_mut().or(self.confirmation.as_mut()),
         )?)
     }
 

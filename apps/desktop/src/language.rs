@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use editor_agent::dollars;
 use serde::{Deserialize, Serialize};
 
+const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 static IS_RUSSIAN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,4 +57,12 @@ pub fn tr(english: &'static str, russian: &'static str) -> &'static str {
         Language::English => english,
         Language::Russian => russian,
     }
+}
+
+/// Money that was spent: below a cent it does not read as nothing.
+pub fn spent_dollars(micro_dollars: i64) -> String {
+    if (1..MICRO_DOLLARS_PER_CENT).contains(&micro_dollars) {
+        return tr("<$0.01", "<$0,01").to_owned();
+    }
+    dollars(micro_dollars)
 }

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -224,6 +225,7 @@ impl Settings {
         };
         cap_last_videos(&mut settings.last_videos);
         set_advice(settings.advises_only);
+        QUESTIONS_OFF.store(settings.skips_questions, Ordering::Relaxed);
 
         settings
     }
@@ -286,6 +288,7 @@ impl Settings {
         let before = serde_json::to_value(&*settings);
         let advised = settings.advises_only;
         change(settings);
+        QUESTIONS_OFF.store(settings.skips_questions, Ordering::Relaxed);
         if settings.advises_only != advised {
             settings.was_unreadable = false;
             set_advice(settings.advises_only);
@@ -294,6 +297,14 @@ impl Settings {
             let _ = writer().send(Write::Change { before, after });
         }
     }
+}
+
+static QUESTIONS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether money is spent without a question for a message sent with this value of the switch.
+/// Turning the switch on, or "advice only", works at once. Also off the UI thread.
+pub fn spends_unasked(message_skips_questions: bool) -> bool {
+    message_skips_questions && QUESTIONS_OFF.load(Ordering::Relaxed) && !advice().refuses(None)
 }
 
 fn set_advice(is_on: bool) {

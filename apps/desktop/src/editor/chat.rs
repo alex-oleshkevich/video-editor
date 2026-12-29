@@ -21,16 +21,14 @@ use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Sizable, Size};
 
 use super::created::{
-    act_button, aside_note, cost_increased, earlier_charge, question, show_clip, show_version,
-    use_variant, variant_picture,
+    act_button, add_label, aside_note, cost_increased, earlier_charge, may_stop_asking, question,
+    show_clip, show_version, stop_asking_label, use_variant, variant_picture,
 };
 use super::history_text::EditKind;
 use crate::app::Workspace;
-use crate::assistant::{
-    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
-};
+use crate::assistant::{Assistant, Exchange, Problem, StepKind, THOROUGHNESS, TurnState, Watching};
 use crate::creation::{self, Change as ClipChange, Jobs, State};
-use crate::language::{Language, tr};
+use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
     Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
@@ -52,6 +50,7 @@ enum Answer {
     Finish,
     Allow,
     Refuse,
+    StopAsking,
     Settings,
     Models,
     Continue,
@@ -212,7 +211,7 @@ impl ChatView {
             .list
             .iter()
             .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| question(job, &self.jobs))
+            .filter_map(|job| question(job, &self.jobs, cx))
             .map(|card| card.mt(px(20.0)))
             .collect()
     }
@@ -565,7 +564,15 @@ impl ChatView {
                                     });
                                 }))
                                 .child(decline),
-                        ),
+                        )
+                        .children(may_stop_asking(cx).then(|| {
+                            choice(("watch-stop-asking", index), stop_asking_label())
+                                .on_click(cx.listener(|chat, _, _, cx| {
+                                    chat.assistant
+                                        .update(cx, |assistant, cx| assistant.stop_asking(cx));
+                                }))
+                                .child(stop_asking_label())
+                        })),
                 )
             }
             // During the reply it is one of the steps.
@@ -578,11 +585,7 @@ impl ChatView {
                 let add = if matches!(problem, Problem::CostIncreased { .. }) {
                     tr("Continue", "Продолжить").to_owned()
                 } else {
-                    format!(
-                        "{} {}",
-                        tr("Add", "Добавить"),
-                        dollars(RAISE_MICRO_DOLLARS).trim_end_matches(".00")
-                    )
+                    add_label()
                 };
                 let finish = tr("Finish without this", "Закончить без этого");
                 let cheaper = offer.cheaper_micro_dollars().map(|price| {
@@ -811,11 +814,7 @@ impl ChatView {
                 cheaper_micro_dollars,
                 ..
             } => {
-                let add = format!(
-                    "{} {}",
-                    tr("Add", "Добавить"),
-                    dollars(RAISE_MICRO_DOLLARS).trim_end_matches(".00")
-                );
+                let add = add_label();
                 let cheaper = cheaper_micro_dollars.map(|price| {
                     let label = tr("Cheaper model", "Модель дешевле");
                     (Answer::Cheaper, format!("{label}, {}", price_up(price)))
@@ -837,10 +836,18 @@ impl ChatView {
                     tr("Finish without this", "Закончить без этого").to_owned(),
                 ),
             ],
-            Problem::Ask { .. } => vec![
-                (Answer::Allow, tr("Allow", "Разрешить").to_owned()),
-                (Answer::Refuse, tr("Do not", "Не разрешать").to_owned()),
-            ],
+            Problem::Ask { .. } => {
+                let stop_asking = may_stop_asking(cx)
+                    .then(|| (Answer::StopAsking, stop_asking_label().to_owned()));
+                [
+                    Some((Answer::Allow, tr("Allow", "Разрешить").to_owned())),
+                    Some((Answer::Refuse, tr("Do not", "Не разрешать").to_owned())),
+                    stop_asking,
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            }
             Problem::NoKey | Problem::NoKeychain | Problem::KeyRefused => {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
@@ -887,6 +894,7 @@ impl ChatView {
             Answer::Cheaper => assistant.use_cheaper_model(window, cx),
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
+            Answer::StopAsking => assistant.stop_asking(cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
             Answer::Settings => window.defer(cx, move |window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| {
@@ -1426,7 +1434,7 @@ impl Render for ChatView {
             let spent = format!(
                 "{} {}",
                 tr("Spent", "Потрачено"),
-                dollars(exchange.spent_micro_dollars)
+                spent_dollars(exchange.spent_micro_dollars)
             );
             match assistant.task_limit {
                 Some(limit) => {
@@ -1436,9 +1444,13 @@ impl Render for ChatView {
                 }
                 None => spent,
             }
-        } else if cents > 0 {
+        } else if assistant.spent_micro_dollars() > 0 {
             let spent = tr("Spent", "Потрачено");
-            format!("{spent} ${}.{:02}", cents / 100, cents % 100)
+            if cents > 0 {
+                format!("{spent} ${}.{:02}", cents / 100, cents % 100)
+            } else {
+                format!("{spent} {}", spent_dollars(assistant.spent_micro_dollars()))
+            }
         } else if assistant.is_on_subscription() {
             tr("On your subscription", "По подписке").into()
         } else {

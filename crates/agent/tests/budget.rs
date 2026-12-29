@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
-    Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Model, Price, Scope, Submission,
-    VideoRequest, Work,
+    Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Model, Price, Reservation, Scope,
+    Submission, VideoRequest, Work,
 };
 use support::{Answer, DOLLAR, Folder, Server, charge, limits, set_limits};
 
@@ -18,6 +18,7 @@ const SHORT_WAIT: Duration = Duration::from_secs(1);
 const PICO_PER_SECOND: u64 = 60_000_000_000;
 const CLIP_SECONDS: u32 = 5;
 const CLIP_PRICE: i64 = 300_000;
+const ESTIMATE: i64 = 100_000;
 
 // Two calls cannot both take the last money.
 // GIVEN a task limit of $1.00 and two connections to one budget file
@@ -132,6 +133,94 @@ fn a_price_above_the_estimate_is_questioned_only_when_it_reads_higher() {
     assert_eq!(ledger.spent_this_month().unwrap(), 350_000);
     reserve().unwrap().settle(350_001, Some(1)).unwrap();
     assert!(matches!(reserve(), Err(LedgerError::CostIncreased { .. })));
+}
+
+// Questions off lifts the price threshold and no limit.
+// GIVEN a task limit of $1.00 and a question above $0.50
+// WHEN the person turned questions off and a call of $0.70 is reserved
+// THEN it passes without a yes
+// AND a call of $0.300001, over what is left, is refused
+#[test]
+fn without_questions_the_limit_still_holds() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let mut with_threshold = limits(DOLLAR);
+    with_threshold.confirm_above = Some(500_000);
+    set_limits(&ledger, with_threshold).unwrap();
+    let mut off = Confirmation::questions_turned_off("task");
+
+    drop(
+        ledger
+            .reserve(charge("a/model", 700_000), Some(&mut off))
+            .unwrap(),
+    );
+
+    assert!(matches!(
+        ledger.reserve(charge("a/model", 300_001), Some(&mut off)),
+        Err(LedgerError::OverLimit { .. })
+    ));
+}
+
+// Small overruns stop only their own task, once they add up to $0.10.
+// GIVEN questions turned off
+// WHEN the overruns of one task are $0.09 and then $0.099999
+// THEN its next call passes
+// AND at $0.10 it is refused, while another task goes on
+// AND after the person accepts, the count starts again
+#[test]
+fn overruns_without_questions_stop_one_task_at_ten_cents() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(10 * DOLLAR)).unwrap();
+
+    overrun(&ledger, 90_000);
+    overrun(&ledger, 9_999);
+    overrun(&ledger, 1);
+
+    let Err(LedgerError::CostIncreased { call_id, cost, .. }) = reserve_unasked(&ledger, "task")
+    else {
+        panic!("ten cents of overruns did not stop the task");
+    };
+    reserve_unasked(&ledger, "other").unwrap().release();
+    ledger
+        .accept_cost_chosen_by_the_person(&call_id, cost)
+        .unwrap();
+    overrun(&ledger, 99_999);
+    reserve_unasked(&ledger, "task").unwrap().release();
+}
+
+// What was spent over the estimate without questions stops nothing once they are on again.
+// GIVEN an overrun of $0.09 while questions were off
+// WHEN the person turns them on and a call is reserved
+// THEN it passes
+// AND one overrun of that call stops the next one, as always
+#[test]
+fn old_overruns_do_not_stop_when_questions_are_on_again() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(10 * DOLLAR)).unwrap();
+    overrun(&ledger, 90_000);
+    let asked = || ledger.reserve(charge("a/model", ESTIMATE), None);
+
+    asked().unwrap().settle(ESTIMATE + 10_000, Some(1)).unwrap();
+
+    assert!(matches!(asked(), Err(LedgerError::CostIncreased { .. })));
+}
+
+fn reserve_unasked(ledger: &Ledger, task_id: &str) -> Result<Reservation, LedgerError> {
+    let mut charge = charge("a/model", ESTIMATE);
+    charge.task_id = task_id.to_owned();
+    ledger.reserve(
+        charge,
+        Some(&mut Confirmation::questions_turned_off(task_id)),
+    )
+}
+
+fn overrun(ledger: &Ledger, micro_dollars: i64) {
+    reserve_unasked(ledger, "task")
+        .unwrap()
+        .settle(ESTIMATE + micro_dollars, Some(1))
+        .unwrap();
 }
 
 // One yes does not pay for more than it named.

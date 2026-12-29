@@ -55,7 +55,9 @@ No task relaxes these without the user's approval.
   operation.
 - **The app enforces budgets, not the model.** Each paid call goes through the ledger, which reserves
   the estimated price before the call and records the real price after it. No call without a
-  reservation. An agent cannot raise a limit.
+  reservation. An agent cannot raise a limit. With "Ask for permission" off, the price threshold, a
+  dearer quote and a small overrun do not ask; reservations, limits, an unconfirmed payment, face
+  consent and "Advice only" still hold, and only the person changes the switch or a limit.
 - **Media leaves the computer only when the task needs it.** Send the selected range or sampled
   frames, never the whole source, and only to the provider the user chose.
 - **An agent gets editor tools, not the shell.** The app grants its own MCP tools; it shows every

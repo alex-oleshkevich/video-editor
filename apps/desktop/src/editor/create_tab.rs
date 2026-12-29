@@ -909,7 +909,7 @@ impl CreateTab {
     }
 
     fn waiting(&self, job: &Job, cx: &Context<Self>) -> AnyElement {
-        if let Some(question) = question(job, &self.jobs) {
+        if let Some(question) = question(job, &self.jobs, cx) {
             return question.into_any_element();
         }
         let job_id = job.job_id;

@@ -11,6 +11,7 @@ use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, quiet_button};
 use crate::session::Session;
+use crate::settings::Settings;
 use crate::theme;
 
 /// The button that agrees to a price, which is that of all the variants together.
@@ -24,8 +25,28 @@ pub(super) fn create_label(variants: u32, total_micro_dollars: i64) -> String {
     }
 }
 
+pub(super) fn add_label() -> String {
+    let amount = dollars(RAISE_MICRO_DOLLARS);
+    let amount = amount.trim_end_matches(".00");
+    format!(
+        "{} {amount} {}",
+        tr("Add", "Добавить"),
+        tr("and continue", "и продолжить")
+    )
+}
+
+/// Whether a price card can offer to turn the questions off.
+pub(super) fn may_stop_asking(cx: &App) -> bool {
+    let settings = cx.global::<Settings>();
+    !settings.skips_questions && !settings.advises_only
+}
+
+pub(super) fn stop_asking_label() -> &'static str {
+    tr("Do not ask again", "Больше не спрашивать")
+}
+
 /// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
-pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
+pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     let job_id = job.job_id;
     let act = |id: &'static str, label: String, action: fn(&mut Jobs, u64, &mut Context<Jobs>)| {
         let jobs = jobs.clone();
@@ -47,13 +68,19 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                     tr("Another model now:", "Теперь другая модель:")
                 );
             }
-            (
-                text,
-                vec![
-                    act("job-allow", create, Jobs::allow),
-                    act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
-                ],
-            )
+            let mut actions = vec![
+                act("job-allow", create, Jobs::allow),
+                act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
+            ];
+            // The switch is for the agent's requests, not for the Create tab.
+            if job.is_asked_by_agent() && may_stop_asking(cx) {
+                let stop = act_button(("job-stop-asking", job_id as usize), stop_asking_label())
+                    .on_click(|_, _, cx| {
+                        Settings::change(|settings| settings.skips_questions = true, cx);
+                    });
+                actions.push(stop);
+            }
+            (text, actions)
         }
         State::OverLimit {
             scope,
@@ -73,11 +100,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                 tr("has", "осталось"),
                 dollars(*left_micro_dollars),
             );
-            let add = format!(
-                "{} {}",
-                tr("Add", "Добавить"),
-                dollars(RAISE_MICRO_DOLLARS).trim_end_matches(".00")
-            );
+            let add = add_label();
             let mut actions = vec![
                 act("job-raise", add, Jobs::raise_limit),
                 act(

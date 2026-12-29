@@ -55,6 +55,10 @@ const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change.
                            with suggest, with its time and the reason.";
 const ACTS_AT_ONCE_NOTE: &str = "\nPlans are off: apply the edits, and call propose_plan only if \
                                  the person asks for a plan.";
+const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
+                                   creation only when they asked in this request to create \
+                                   something. Put your own idea in suggest, with its price in \
+                                   the text.";
 const OTHER_VIDEO: &str = "The person opened another video: nothing was changed. Stop now.";
 const PLAN_WAITS: &str = "The plan waits for the person: nothing was changed. Stop now.";
 const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. Call undo, then \
@@ -402,6 +406,7 @@ pub struct Assistant {
     saving_stop: bool,
     stop_reported: bool,
     _exports: Subscription,
+    _settings: Subscription,
 }
 
 impl Assistant {
@@ -419,6 +424,8 @@ impl Assistant {
                 }
             },
         );
+        // The built-in agent hears of the switch at once, also in the middle of a reply.
+        let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
         Self {
             session,
             exchanges: Vec::new(),
@@ -432,6 +439,20 @@ impl Assistant {
             saving_stop: false,
             stop_reported: false,
             _exports: exports,
+            _settings: settings,
+        }
+    }
+
+    fn tell_about_prices(&self) {
+        if let Some(Running {
+            backend: Backend::BuiltIn { agent, .. },
+            ..
+        }) = &self.running
+        {
+            let exchange = self.exchanges.last();
+            agent.set_questions_off(
+                exchange.is_some_and(|exchange| settings::spends_unasked(exchange.skips_questions)),
+            );
         }
     }
 
@@ -775,6 +796,10 @@ impl Assistant {
         let needs_start = self.running.is_none();
         let advises_only = self.is_advice_only();
         let plans_first = cx.global::<Settings>().plans_first;
+        let spends_unasked = self
+            .exchanges
+            .last()
+            .is_some_and(|exchange| settings::spends_unasked(exchange.skips_questions));
         let platforms = cx.global::<Settings>().platforms.clone();
         self.preparing = Some(cx.spawn_in(window, async move |assistant, cx| {
             let prepared = cx.background_spawn(async move {
@@ -809,6 +834,9 @@ impl Assistant {
                 } else if !plans_first {
                     view.push_str(ACTS_AT_ONCE_NOTE);
                 }
+                if spends_unasked {
+                    view.push_str(SPENDS_UNASKED_NOTE);
+                }
                 let task_limit = matches!(config, Config::BuiltIn { .. })
                     .then(|| account::ledger().ok()?.task_limit(&task_id).ok()?)
                     .flatten();
@@ -837,6 +865,7 @@ impl Assistant {
                         agent.choose_model(models.and_then(|models| models.chosen.clone()));
                         agent.work_on(assistant.session.read(cx).folder().to_owned());
                     }
+                    assistant.tell_about_prices();
                     running.backend.send(message);
                 }
             });
@@ -1059,6 +1088,7 @@ impl Assistant {
         cx: &mut Context<Self>,
         resume: impl FnOnce(&BuiltinAgent),
     ) {
+        self.tell_about_prices();
         if let Some(Running {
             backend: Backend::BuiltIn { agent, .. },
             ..
@@ -1652,6 +1682,7 @@ impl Assistant {
                             let asked_by = assistant.exchanges.last().map(|exchange| AskedBy {
                                 message_id,
                                 yes: exchange.yes,
+                                skips_questions: exchange.skips_questions,
                             });
                             let (job_id, submission) = creation::jobs(cx).update(cx, |jobs, cx| {
                                 let job_id = jobs.start_for_task(
@@ -2405,6 +2436,7 @@ impl Assistant {
         let folder = self.session.read(cx).folder().to_owned();
         let exchange = &mut self.exchanges[exchange_index];
         let task_id = exchange.task_id();
+        let skips_questions = exchange.skips_questions;
         let submission = Submission::default();
         exchange.watching = Some(Watching::Looking(submission.clone()));
         cx.notify();
@@ -2417,6 +2449,7 @@ impl Assistant {
                 task_id,
                 submission,
                 is_confirmed,
+                skips_questions,
             )
             .await;
             let _ = assistant.update(cx, |assistant, cx| {
@@ -2540,6 +2573,14 @@ impl Assistant {
                     let outcome = jobs.read(cx).outcome(job_id);
                     if !assistant.is_running(message_id) {
                         let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                        return true;
+                    }
+                    if let Some(why) = jobs.read(cx).stopped_unasked(job_id) {
+                        let text = format!(
+                            "Not made: {why}. Go on without it and do not start it again. The \
+                             person sees the card."
+                        );
+                        let _ = reply.send(ToolReply::Refused(text));
                         return true;
                     }
                     let text = match outcome {

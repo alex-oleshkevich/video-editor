@@ -803,6 +803,7 @@ pub async fn watch(
     task_id: String,
     submission: Submission,
     is_confirmed: bool,
+    message_skips_questions: bool,
 ) -> (i64, Option<i64>, Result<(), Problem>) {
     let paid = Arc::new(AtomicI64::new(0));
     let total = paid.clone();
@@ -818,7 +819,7 @@ pub async fn watch(
             Ok::<_, Problem>((client, ledger))
         })?;
         // The ledger asks about one call, and the person is asked about the whole watch.
-        if !is_confirmed {
+        if !is_confirmed && !settings::spends_unasked(message_skips_questions) {
             let total = off_runtime(|| {
                 offer
                     .media
@@ -853,9 +854,13 @@ pub async fn watch(
                     threshold_micro_dollars: 0,
                 });
             }
-            let mut yes = price
-                .filter(|_| is_confirmed)
-                .map(|price| Confirmation::given_by_the_person(&task_id, price));
+            let mut yes = if settings::spends_unasked(message_skips_questions) {
+                Some(Confirmation::questions_turned_off(&task_id))
+            } else {
+                price
+                    .filter(|_| is_confirmed)
+                    .map(|price| Confirmation::given_by_the_person(&task_id, price))
+            };
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
                 .map_err(|error| problem(Halt::Budget(error, None)))?;
