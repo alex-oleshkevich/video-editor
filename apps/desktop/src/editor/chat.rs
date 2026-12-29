@@ -32,7 +32,7 @@ use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner, switch,
 };
-use crate::session::Session;
+use crate::session::{Panel, Session};
 use crate::settings::{AgentKind, Page, Settings, model_picker};
 use crate::theme;
 
@@ -198,6 +198,45 @@ impl ChatView {
             })
             .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
             .collect()
+    }
+
+    /// The new videos made in variants. None is on the timeline: a click opens Media, where the
+    /// person takes one from.
+    fn new_variants(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let session = self.session.read(cx);
+        let tiles: Vec<_> = self
+            .jobs
+            .read(cx)
+            .new_variants(session.folder(), &exchange.task_id())
+            .into_iter()
+            .enumerate()
+            .filter_map(|(at, media_id)| {
+                let tile =
+                    variant_picture(session, media_id, ("new-variant", at), VARIANT_SIZE, false)?;
+
+                Some(tile.on_click(cx.listener(|chat, _, _, cx| {
+                    chat.session.update(cx, |session, cx| {
+                        session.panel = Some(Panel::Media);
+                        cx.notify();
+                    });
+                })))
+            })
+            .collect();
+
+        (!tiles.is_empty()).then(|| {
+            div()
+                .id(("new-variants", index))
+                .mt(px(16.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .children(tiles)
+        })
     }
 
     /// The questions about a price that the jobs of this message wait on.
@@ -389,6 +428,7 @@ impl ChatView {
                     .map(|cost| div().child(cost_increased(cost))),
             )
             .children(self.variants(index, cx))
+            .children(self.new_variants(index, exchange, cx))
             .children(steps)
             .children(questions)
             .children(self.aside_notes(exchange, cx))

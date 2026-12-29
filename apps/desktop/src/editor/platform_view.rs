@@ -190,8 +190,6 @@ impl FormatBar {
                 height,
                 platform,
             };
-            // The warning about a bad own size is old news now.
-            session.message = None;
             session.apply(operation, window, cx);
         });
     }
