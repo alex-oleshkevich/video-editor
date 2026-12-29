@@ -7,6 +7,7 @@ use crate::project::{Media, MediaId, MediaKind};
 use crate::time::TimeBase;
 
 pub const MAX_STICKER_THICKNESS: u32 = 20;
+const USUAL_STICKER_THICKNESS: u32 = 6;
 pub(crate) const MAX_APPEAR_FRAMES: i64 = 1200;
 /// The file behind a sticker's media: a sticker is drawn from its fields, so it stays empty.
 pub const STICKER_CANVAS_FILE: &str = "sources/stickers.svg";
@@ -79,6 +80,17 @@ fn is_at_once(appearance: &StickerAppearance) -> bool {
 }
 
 impl Sticker {
+    pub fn new(kind: StickerKind, appear_frames: i64) -> Self {
+        Self {
+            kind,
+            color: kind.color(),
+            thickness: USUAL_STICKER_THICKNESS,
+            has_shadow: true,
+            appearance: StickerAppearance::Drawn,
+            appear_frames,
+        }
+    }
+
     pub(crate) fn is_valid(self) -> bool {
         self.color <= 0xff_ffff
             && (1..=MAX_STICKER_THICKNESS).contains(&self.thickness)

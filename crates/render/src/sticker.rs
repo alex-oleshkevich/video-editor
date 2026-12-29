@@ -60,6 +60,11 @@ pub fn sticker_frame(
     })
 }
 
+/// The finished drawing as SVG, for a picture of it in the interface.
+pub fn sticker_sample(sticker: Sticker) -> String {
+    svg(sticker, 1.0)
+}
+
 /// The lines of a kind with their lengths, in the order a hand would draw them.
 fn strokes(kind: StickerKind) -> &'static [(&'static str, f32)] {
     match kind {

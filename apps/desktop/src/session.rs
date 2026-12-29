@@ -34,6 +34,7 @@ use crate::playback::Playback;
 use crate::settings::Settings;
 
 mod selection;
+mod sticker;
 
 pub use selection::DropPlace;
 
@@ -1363,6 +1364,9 @@ impl Session {
     }
 
     fn analyse(&mut self, media: &Media, cx: &mut Context<Self>) {
+        if media.is_sticker_canvas() {
+            return;
+        }
         let Some(path) = media_path(&self.folder, &media.file) else {
             return;
         };
