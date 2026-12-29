@@ -42,7 +42,7 @@ open "target/macos/app/Video Editor.app"
 Поставьте версию в `Cargo.toml`, закоммитьте и отправьте тег с той же версией:
 
 ```sh
-git tag v0.1.0
+git tag -m v0.1.0 v0.1.0
 git push origin v0.1.0
 ```
 
