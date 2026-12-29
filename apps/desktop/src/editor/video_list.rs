@@ -24,7 +24,16 @@ const LIST_CONTEXT: &str = "VideoList";
 /// The list, unless a name is being typed in it.
 pub const KEYS: &str = "VideoList && !Input";
 
-actions!(video_list, [RenameListed, DuplicateListed, DeleteListed]);
+actions!(
+    video_list,
+    [
+        RenameListed,
+        DuplicateListed,
+        DeleteListed,
+        ListedNext,
+        ListedPrevious
+    ]
+);
 
 pub struct Renaming {
     video_id: VideoId,
@@ -110,6 +119,17 @@ impl EditorView {
         row
     }
 
+    /// Moves the keys to the row at `index`, if the list has one.
+    fn go_to_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let video = self.session.read(cx).project().videos.get(index);
+        let Some(video_id) = video.map(|video| video.video_id) else {
+            return;
+        };
+        let row = self.row_focus(video_id, cx);
+        window.focus(&row, cx);
+        self.videos_scroll.scroll_to_item(index);
+    }
+
     fn duplicate_listed(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             session.duplicate_video(video_id, window, cx);
@@ -188,9 +208,22 @@ impl EditorView {
         )
         .on_click(cx.listener(|editor, _, window, cx| editor.show_files(window, cx)));
 
+        let open_id = self.session.read(cx).video_id();
+        let open = project
+            .videos
+            .iter()
+            .position(|video| video.video_id == open_id)
+            .unwrap_or(0);
         let popover = popover_surface()
             .track_focus(focus)
             .key_context(LIST_CONTEXT)
+            // From outside the rows of the videos, the keys go to the open one first.
+            .on_action(cx.listener(move |editor, _: &ListedNext, window, cx| {
+                editor.go_to_row(open, window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &ListedPrevious, window, cx| {
+                editor.go_to_row(open, window, cx);
+            }))
             .absolute()
             .top(TITLE_HEIGHT)
             .left(px(8.0))
@@ -202,6 +235,7 @@ impl EditorView {
                     .id("videos")
                     .max_h(px(MAX_VIDEOS_HEIGHT))
                     .overflow_y_scroll()
+                    .track_scroll(&self.videos_scroll)
                     .children(videos),
             )
             .child(div().m(px(8.0)).h(px(1.0)).bg(theme::line()))
@@ -277,6 +311,12 @@ impl EditorView {
                     editor.open_video(video_id, window, cx);
                 }))
             })
+            .on_action(cx.listener(move |editor, _: &ListedNext, window, cx| {
+                editor.go_to_row(index + 1, window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &ListedPrevious, window, cx| {
+                editor.go_to_row(index.saturating_sub(1), window, cx);
+            }))
             .on_action(cx.listener(move |editor, _: &RenameListed, window, cx| {
                 editor.rename_video(video_id, window, cx);
             }))

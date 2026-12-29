@@ -204,7 +204,6 @@ impl TimelineView {
                     return;
                 }
                 session.message = None;
-                session.done_message = None;
                 if let Ok(Some(operation)) = cut {
                     let moved = match &operation {
                         Operation::CutRanges { ranges, .. } => Some(ranges.len()),

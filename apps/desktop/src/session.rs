@@ -929,6 +929,7 @@ impl Session {
             return;
         }
 
+        self.done_message = None;
         let had_selection = self.has_selection();
         if !self.also.is_empty() {
             let mut also = std::mem::take(&mut self.also);
@@ -1331,13 +1332,19 @@ impl Session {
     /// A recorded voice goes on a sound track of its own, from where it was started.
     pub fn add_recording(
         &mut self,
+        video_id: VideoId,
         media: Media,
         at_frame: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let video = self.video();
-        let video_id = self.video_id;
+        let Some(video) = self.project().video(video_id) else {
+            // The video was deleted meanwhile, and its take goes with it.
+            let file = self.folder.join(&media.file);
+            cx.background_spawn(async move { std::fs::remove_file(file) })
+                .detach();
+            return;
+        };
         let (_, length) = Self::source_range(&media, video.frame_rate, None);
         let start = at_frame.clamp(0, (video.duration() - 1).max(0));
         let track = (0..MAX_TRACKS)

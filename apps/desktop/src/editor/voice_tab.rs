@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use editor_core::{ClipId, Operation, SoundItem, Video};
+use editor_core::{ClipId, Operation, SoundItem, Video, VideoId};
 use editor_engine::{RecordFailure, Recording};
 use editor_media::even_loudness;
 use gpui::accesskit::Role;
@@ -27,12 +27,13 @@ const MAX_NAMED_CLIPS: usize = 4;
 
 enum Take {
     Idle,
-    CountingIn(u64),
+    CountingIn(u64, VideoId),
     Recording {
         recording: Recording,
         path: PathBuf,
         /// The playhead when it began, where the voice goes.
         at_frame: i64,
+        video_id: VideoId,
     },
     Saving,
 }
@@ -53,7 +54,16 @@ pub struct VoiceTab {
 impl VoiceTab {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         Self {
-            _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            _session_changed: cx.observe(&session, |tab, session, cx| {
+                // A countdown belongs to the video it was started in.
+                if let Take::CountingIn(_, video_id) = tab.take
+                    && session.read(cx).video_id() != video_id
+                {
+                    tab.clock = None;
+                    tab.take = Take::Idle;
+                }
+                cx.notify();
+            }),
             session,
             take: Take::Idle,
             failure: None,
@@ -65,13 +75,14 @@ impl VoiceTab {
 
     fn count_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.failure = None;
-        self.take = Take::CountingIn(COUNT_FROM);
+        let video_id = self.session.read(cx).video_id();
+        self.take = Take::CountingIn(COUNT_FROM, video_id);
         self.clock = Some(cx.spawn_in(window, async move |tab, cx| {
             for left in (0..COUNT_FROM).rev() {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = tab.update_in(cx, |tab, window, cx| {
                     if left > 0 {
-                        tab.take = Take::CountingIn(left);
+                        tab.take = Take::CountingIn(left, video_id);
                         cx.notify();
                     } else {
                         tab.record(window, cx);
@@ -85,6 +96,7 @@ impl VoiceTab {
     fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let at_frame = session.playback.read(cx).frame();
+        let video_id = session.video_id();
         let started = new_recording(session.folder()).and_then(|path| {
             let recording = Recording::start(path.clone())?;
             Ok((recording, path))
@@ -106,13 +118,19 @@ impl VoiceTab {
             recording,
             path,
             at_frame,
+            video_id,
         };
         // A new task replaces the count-in, which has done its work.
         self.clock = Some(cx.spawn_in(window, async move |tab, cx| {
             loop {
                 cx.background_executor().timer(LOOK_AGAIN).await;
                 let is_going = tab.update_in(cx, |tab, window, cx| {
-                    let Take::Recording { recording, .. } = &tab.take else {
+                    let Take::Recording {
+                        recording,
+                        video_id,
+                        ..
+                    } = &tab.take
+                    else {
                         return false;
                     };
                     let playback = tab.session.read(cx).playback.clone();
@@ -121,7 +139,9 @@ impl VoiceTab {
                         .dubbing
                         .as_ref()
                         .is_some_and(|dubbing| dubbing.is_stop_asked);
-                    let is_over = is_stop_asked || recording.is_over();
+                    // Another video was opened: the take belongs to the one left.
+                    let is_left = tab.session.read(cx).video_id() != *video_id;
+                    let is_over = is_stop_asked || is_left || recording.is_over();
                     // The counter goes on also when the picture has reached its end.
                     playback.update(cx, |_, cx| cx.notify());
                     if is_over {
@@ -143,7 +163,7 @@ impl VoiceTab {
             recording,
             path,
             at_frame,
-            ..
+            video_id,
         } = std::mem::replace(&mut self.take, Take::Saving)
         else {
             return;
@@ -170,7 +190,7 @@ impl VoiceTab {
                     if let Some(media) = media
                         && is_wanted
                     {
-                        session.add_recording(media, at_frame, window, cx);
+                        session.add_recording(video_id, media, at_frame, window, cx);
                     }
                     cx.notify();
                 });
@@ -342,7 +362,7 @@ impl VoiceTab {
                     .child(start)
                     .children(hint.map(|hint| div().text_color(theme::muted()).child(hint)))
             }
-            Take::CountingIn(left) => {
+            Take::CountingIn(left, _) => {
                 let cancel = wide_button("record-cancel", tr("Cancel", "Отмена"))
                     .on_click(cx.listener(|tab, _, _, cx| {
                         tab.clock = None;

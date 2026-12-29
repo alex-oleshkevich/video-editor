@@ -55,7 +55,9 @@ use gpui::{
     InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString,
     StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
 };
-use gpui::{ClickEvent, CursorStyle, DragMoveEvent, Empty, StatefulInteractiveElement, Task};
+use gpui::{
+    ClickEvent, CursorStyle, DragMoveEvent, Empty, ScrollHandle, StatefulInteractiveElement, Task,
+};
 
 use crate::app::Workspace;
 use crate::language::tr;
@@ -226,6 +228,8 @@ pub fn bind_keys(cx: &mut App) {
             Some(speech_tab::KEY_CONTEXT),
         ),
         // On a row of the video list these win over the keys of the timeline.
+        KeyBinding::new("down", video_list::ListedNext, Some(video_list::KEYS)),
+        KeyBinding::new("up", video_list::ListedPrevious, Some(video_list::KEYS)),
         KeyBinding::new("f2", video_list::RenameListed, Some(video_list::KEYS)),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
@@ -270,6 +274,7 @@ pub struct EditorView {
     renaming_video: Option<video_list::Renaming>,
     /// The row the keys come back to after a rename or a question.
     listed_row: Option<(VideoId, FocusHandle)>,
+    videos_scroll: ScrollHandle,
     /// Run from the palette in this session, the last one first.
     recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
@@ -384,6 +389,7 @@ impl EditorView {
             overlay: None,
             renaming_video: None,
             listed_row: None,
+            videos_scroll: ScrollHandle::new(),
             recent_commands: Vec::new(),
             files: None,
             full_screen: None,
