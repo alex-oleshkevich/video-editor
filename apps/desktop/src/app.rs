@@ -372,7 +372,7 @@ impl Workspace {
             .gap(px(12.0))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
@@ -637,8 +637,8 @@ impl Render for Workspace {
             .bg(theme::background())
             .text_color(theme::text())
             .font_family(theme::FONT)
-            .text_size(px(13.0))
-            .line_height(px(20.0));
+            .text_size(px(12.0))
+            .line_height(px(17.0));
 
         let content = match &self.screen {
             Screen::Starting => content

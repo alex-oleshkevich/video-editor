@@ -62,7 +62,7 @@ pub fn list(focus: &FocusHandle, cx: &mut Context<EditorView>) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .child(
             div()
                 .text_size(px(18.0))

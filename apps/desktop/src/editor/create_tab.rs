@@ -492,13 +492,13 @@ impl CreateTab {
 
         plain_button(id, label)
             .flex_1()
-            .h(px(40.0))
+            .h(px(28.0))
             .justify_center()
             .px(px(6.0))
             .gap(px(4.0))
             .bg(theme::raised())
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .on_click(cx.listener(move |tab, _, _, cx| tab.toggle_frame(slot, cx)))
             .child(lead)
             .child(name)
@@ -533,8 +533,8 @@ impl CreateTab {
                 Textarea::new(&self.prompt)
                     .aria_label(tr("Description", "Описание"))
                     .appearance(false)
-                    .text_size(px(15.0))
-                    .line_height(px(22.0)),
+                    .text_size(px(12.0))
+                    .line_height(px(18.0)),
             )
             .relative()
             .child(field_ring(&self.prompt, 12.0));
@@ -654,7 +654,7 @@ impl CreateTab {
             ));
             form = form.child(
                 div()
-                    .h(px(32.0))
+                    .h(px(28.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -676,7 +676,7 @@ impl CreateTab {
         ));
 
         div()
-            .h(px(32.0))
+            .h(px(28.0))
             .flex()
             .items_center()
             .justify_between()
@@ -712,8 +712,8 @@ impl CreateTab {
 
         primary_button("create", label)
             .w_full()
-            .h(px(40.0))
-            .text_size(px(15.0))
+            .h(px(28.0))
+            .text_size(px(12.0))
             .when(order.prompt.is_empty(), |button| button.opacity(0.4))
             .on_click(cx.listener(move |tab, event: &ClickEvent, window, cx| {
                 if event.click_count() <= 1 {
@@ -1126,7 +1126,7 @@ impl CreateTab {
         };
 
         wide_button(("insert-variant", index), label)
-            .h(px(32.0))
+            .h(px(28.0))
             .on_click(cx.listener(move |tab, _, window, cx| {
                 // The tile under the button only selects.
                 cx.stop_propagation();
@@ -1177,7 +1177,7 @@ impl CreateTab {
                     .px(px(4.0))
                     .rounded(px(4.0))
                     .bg(theme::shade())
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .child(length)
             }))
             .children(insert)
@@ -1384,7 +1384,7 @@ impl Render for CreateTab {
             .on_scroll(cx.listener(|tab, _, _, _| tab.touched_at = Some(Instant::now())))
             .child(
                 div()
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .pb(px(20.0))
                     .flex()
                     .flex_col()

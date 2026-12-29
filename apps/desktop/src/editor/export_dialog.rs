@@ -1588,7 +1588,7 @@ impl ExportDialog {
         let box_of = || {
             div()
                 .w(px(FIELD_WIDTH))
-                .h(px(32.0))
+                .h(px(28.0))
                 .rounded(px(8.0))
                 .bg(theme::raised())
         };
@@ -1609,7 +1609,7 @@ impl ExportDialog {
                 Input::new(&self.name)
                     .appearance(false)
                     .px_0()
-                    .text_size(px(13.0))
+                    .text_size(px(12.0))
                     .aria_label(tr("File name", "Имя файла")),
             );
         let folder = plain_button(
@@ -1617,7 +1617,7 @@ impl ExportDialog {
             format!("{}: {folder_name}", tr("Folder", "Папка")),
         )
         .w(px(FIELD_WIDTH))
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(12.0))
         .gap(px(8.0))
         .bg(theme::raised())
@@ -1632,7 +1632,7 @@ impl ExportDialog {
                 .items_center()
                 .justify_end()
                 .gap(px(6.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .child(icon("warning", px(14.0), theme::text()))
                 .child(text)
                 .into_any_element()
@@ -2282,7 +2282,7 @@ impl ExportQueue {
                 div()
                     .min_w_0()
                     .when(!is_failed, |name| name.truncate())
-                    .text_size(px(15.0))
+                    .text_size(px(12.0))
                     .child(name),
             );
         let status = |text: SharedString| div().ml_auto().text_color(theme::muted()).child(text);

@@ -87,7 +87,7 @@ impl TitleBarView {
             format!("{}: {text}", tr("Export", "Экспорт")),
         )
         .mr(px(8.0))
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(8.0))
         .gap(px(8.0))
         .on_click(cx.listener(|bar, _, window, cx| {
@@ -153,7 +153,7 @@ impl Render for TitleBarView {
                 div()
                     .max_w(px(name_width))
                     .truncate()
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .child(name),
             )

@@ -347,7 +347,7 @@ impl ColorPanel {
                 .w_full()
                 .h(px(BUTTON_HEIGHT))
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .text_color(theme::muted())
                 .child(text)
                 .track_focus(&self.waiting_focus)
@@ -528,7 +528,7 @@ impl ColorPanel {
         let header = plain_button("color-fine", name)
             .aria_expanded(is_open)
             .justify_between()
-            .h(px(32.0))
+            .h(px(28.0))
             .on_click(cx.listener(move |_, _, _, cx| {
                 IS_FINE_TUNING_OPEN.store(!is_open, Ordering::Relaxed);
                 cx.notify();
@@ -643,7 +643,7 @@ impl ColorPanel {
             .child(self.automatic(&targets, cx))
             .children(self.note.map(|note| {
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(theme::muted())
                     .child(note.text())
             }))

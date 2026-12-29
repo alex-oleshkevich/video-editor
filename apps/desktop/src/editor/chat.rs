@@ -361,7 +361,7 @@ impl ChatView {
                             .children(apply.map(|apply| {
                                 div()
                                     .mt(px(4.0))
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(apply)
                             }))
@@ -493,7 +493,7 @@ impl ChatView {
         let thoroughness = div()
             .mt(px(8.0))
             .child(choose)
-            .child(div().mt(px(12.0)).text_size(px(15.0)).child(price));
+            .child(div().mt(px(12.0)).text_size(px(12.0)).child(price));
         let build = tr("Build", "Собрать");
         let change = tr("Change", "Изменить");
 
@@ -653,7 +653,7 @@ impl ChatView {
             let label = tr("Undo", "Отменить");
             plain_button(("undo-change", index), label)
                 .ml_auto()
-                .h(px(32.0))
+                .h(px(28.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
@@ -667,11 +667,11 @@ impl ChatView {
         Some(
             div()
                 .mt(px(8.0))
-                .h(px(32.0))
+                .h(px(28.0))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .text_color(theme::muted())
                 .child(icon(mark, px(16.0), theme::muted()))
                 .child(text)
@@ -705,8 +705,8 @@ impl ChatView {
             plain_button("send-again", label)
                 .self_start()
                 .when(exchange.problem.is_none(), |button| button.ml(px(28.0)))
-                .h(px(32.0))
-                .text_size(px(13.0))
+                .h(px(28.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
@@ -845,14 +845,14 @@ impl ChatView {
         } else {
             (
                 tr("Send", "Отправить"),
-                icon("send", px(20.0), theme::black()).into_any_element(),
+                icon("send", px(16.0), theme::black()).into_any_element(),
             )
         };
         let action = plain_button("send-or-stop", label)
             .mb(px(8.0))
-            .size(px(32.0))
+            .size(px(28.0))
             .justify_center()
-            .rounded(px(16.0))
+            .rounded(px(14.0))
             .bg(theme::white())
             .hover(|style| style.bg(theme::white().opacity(0.9)))
             .on_click(cx.listener(move |chat, _, window, cx| {
@@ -880,8 +880,8 @@ impl ChatView {
                 div().flex_1().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
                         .appearance(false)
-                        .text_size(px(15.0))
-                        .line_height(px(22.0))
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
                         .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
                 ),
             )
@@ -907,7 +907,7 @@ fn advice_switch(cx: &Context<ChatView>) -> Div {
         .flex()
         .items_center()
         .justify_between()
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .child(label)
         .child(
             switch("advises-only", label, is_on).on_click(cx.listener(move |_, _, _, cx| {
@@ -919,7 +919,7 @@ fn advice_switch(cx: &Context<ChatView>) -> Div {
     div().flex_none().child(row).children(unread.map(|unread| {
         div()
             .mt(px(4.0))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .text_color(theme::muted())
             .child(unread)
     }))
@@ -927,11 +927,11 @@ fn advice_switch(cx: &Context<ChatView>) -> Div {
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_button(id, label)
-        .h(px(40.0))
+        .h(px(28.0))
         .px(px(12.0))
         .bg(theme::raised())
         .hover(|style| style.bg(theme::track()))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
 }
 
@@ -1289,11 +1289,10 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .justify_end()
-            .pl(px(23.0))
-            .pr(px(24.0))
-            .pb(px(26.0))
-            .text_size(px(15.0))
-            .line_height(px(22.0))
+            .px(px(16.0))
+            .pb(px(12.0))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
             .on_action(cx.listener(|chat, _: &Escape, _, cx| {
                 if chat.assistant.read(cx).is_busy() {
                     chat.assistant
@@ -1306,7 +1305,7 @@ impl Render for ChatView {
                 div()
                     .id("chat")
                     .min_h_0()
-                    .pt(px(28.0))
+                    .pt(px(8.0))
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
@@ -1324,7 +1323,7 @@ impl Render for ChatView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(theme::muted())
                     .child(below)

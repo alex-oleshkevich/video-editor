@@ -284,7 +284,7 @@ impl ModelsPage {
                 .justify_end()
                 .items_center()
                 .gap(px(8.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .text_color(theme::muted())
                 .child(icon("warning", px(16.0), theme::text()))
                 .child(tr(
@@ -300,7 +300,7 @@ impl ModelsPage {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(15.0)).child(label.text()))
+                    .child(div().text_size(px(12.0)).child(label.text()))
                     .child(div().relative().child(trigger).children(popup)),
             )
             .children(gone)
@@ -352,7 +352,7 @@ impl ModelsPage {
             }))
             .child(
                 div()
-                    .h(px(36.0))
+                    .h(px(28.0))
                     .mb(px(8.0))
                     .px(px(12.0))
                     .flex()
@@ -377,7 +377,7 @@ impl ModelsPage {
                     .px(px(12.0))
                     .pt(px(12.0))
                     .pb(px(4.0))
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(theme::muted())
                     .child(price_meaning(work)),
@@ -414,7 +414,7 @@ impl ModelsPage {
             .on_click(cx.listener(move |page, _, window, cx| {
                 page.choose(option.clone(), window, cx);
             }))
-            .child(div().min_w_0().truncate().text_size(px(15.0)).child(name))
+            .child(div().min_w_0().truncate().text_size(px(12.0)).child(name))
             .children(is_chosen.then(|| icon("check", px(16.0), theme::text())))
             .children(price.map(|price| {
                 div()
@@ -454,7 +454,7 @@ impl ModelsPage {
         Some(
             div()
                 .mb(px(16.0))
-                .min_h(px(32.0))
+                .min_h(px(28.0))
                 .flex()
                 .items_center()
                 .gap(px(8.0))

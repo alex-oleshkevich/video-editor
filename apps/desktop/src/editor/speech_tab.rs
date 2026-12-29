@@ -363,7 +363,7 @@ impl SpeechTab {
         });
 
         div()
-            .px(px(20.0))
+            .px(px(16.0))
             .pb(px(8.0))
             .border_b_1()
             .border_color(theme::track())
@@ -440,7 +440,7 @@ impl SpeechTab {
                         .px(px(6.0))
                         .rounded(px(6.0))
                         .bg(theme::raised())
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(theme::muted())
                         .child(self.seconds(&[pause], cx))
                         .into_any_element(),
@@ -453,7 +453,7 @@ impl SpeechTab {
             .items_start()
             .w_full()
             .gap(px(12.0))
-            .px(px(20.0))
+            .px(px(16.0))
             .py(px(6.0))
             .child(
                 plain_button(
@@ -461,7 +461,7 @@ impl SpeechTab {
                     tr("Select the phrase", "Выбрать фразу"),
                 )
                 .w(px(28.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .line_height(px(20.0))
                 .text_color(theme::muted())
                 .on_click(cx.listener(move |tab, _, window, cx| {
@@ -478,8 +478,8 @@ impl SpeechTab {
                     .flex_wrap()
                     .gap_x(px(2.0))
                     .gap_y(px(4.0))
-                    .text_size(px(15.0))
-                    .line_height(px(20.0))
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
                     .children(chips),
             )
             .into_any_element()
@@ -560,7 +560,7 @@ impl SpeechTab {
         );
 
         div()
-            .px(px(24.0))
+            .px(px(16.0))
             .pt(px(8.0))
             .flex()
             .flex_col()
@@ -571,7 +571,7 @@ impl SpeechTab {
             .child(keep)
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(theme::muted())
                     .child(tr(
                         "Words are never clipped. One undo brings everything back",
@@ -605,7 +605,7 @@ impl Render for SpeechTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note = |text: &'static str| {
             div()
-                .px(px(20.0))
+                .px(px(16.0))
                 .py(px(12.0))
                 .text_color(theme::muted())
                 .child(text)
@@ -695,7 +695,7 @@ impl Render for SpeechTab {
                     ),
             )
             .child(
-                div().px(px(20.0)).py(px(12.0)).child(
+                div().px(px(16.0)).py(px(12.0)).child(
                     wide_button("remove-all", all_label.clone())
                         .when(all.is_empty() || is_locked, |button| button.opacity(0.4))
                         .on_click(cx.listener(|tab, _, window, cx| {

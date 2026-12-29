@@ -237,7 +237,7 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
         .when(block.is_selected, |element| {
             element.border(px(2.0)).border_color(theme::accent())
         })
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .line_height(px(16.0))
         .text_color(color)
         .on_action({

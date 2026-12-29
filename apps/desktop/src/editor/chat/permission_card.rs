@@ -58,14 +58,14 @@ impl ChatView {
                         cx,
                     )
                     .mb(px(8.0))
-                    .text_size(px(15.0))
+                    .text_size(px(12.0))
                 });
                 let reach = (!request.reach.is_empty()).then(|| {
                     div()
                         .flex()
                         .flex_col()
                         .mb(px(12.0))
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .children(request.reach.iter().map(|line| div().child(line.clone())))
                 });
@@ -204,7 +204,7 @@ impl ChatView {
         div()
             .flex()
             .flex_col()
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .children(lines)
             .children(fold)
     }
@@ -238,7 +238,7 @@ fn fold_button(block: (usize, usize), name: String, label: String, cx: &Context<
     div().flex().child(
         plain_button(("unfold", id), name)
             .h(px(28.0))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|style| style.opacity(0.8))
             .on_click(cx.listener(move |chat, _, _, cx| {

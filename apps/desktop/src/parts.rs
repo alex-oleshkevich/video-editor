@@ -22,9 +22,9 @@ use crate::editor::TITLE_HEIGHT;
 use crate::language::tr;
 use crate::theme;
 
-pub const BUTTON_SIZE: Pixels = px(32.0);
+pub const BUTTON_SIZE: Pixels = px(28.0);
 const QUIET_PADDING: f32 = 6.0;
-const ICON_SIZE: Pixels = px(20.0);
+const ICON_SIZE: Pixels = px(16.0);
 const CLOSE_WIDTH: Pixels = px(40.0);
 const KNOB_SIZE: f32 = 12.0;
 const SLIDER_HEIGHT: Pixels = px(28.0);
@@ -185,7 +185,7 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) 
         .bg(theme::white())
         .hover(|style| style.bg(theme::white().opacity(0.9)))
         .text_color(theme::black())
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
@@ -198,7 +198,7 @@ pub fn quiet_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .px(px(QUIET_PADDING))
         .mx(px(-QUIET_PADDING))
         .hover(|style| style.opacity(0.8))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
@@ -213,7 +213,7 @@ pub fn raised_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -
         .justify_center()
         .bg(theme::raised())
         .hover(|style| style.bg(theme::track()))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
@@ -292,7 +292,7 @@ impl RenderOnce for Segmented {
                 .flex_1()
                 .h_full()
                 .justify_center()
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_selected {
                     theme::text()
@@ -586,12 +586,12 @@ pub fn dialog_shade(
 pub fn wide_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_button(id, label)
         .w_full()
-        .h(px(40.0))
+        .h(BUTTON_SIZE)
         .justify_center()
         .gap(px(8.0))
         .bg(theme::raised())
         .hover(|style| style.bg(theme::track()))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
 }
 
@@ -614,7 +614,7 @@ pub fn media_tile_content(media: &Media, picture: Option<Arc<RenderImage>>) -> V
             .justify_center()
             .gap(px(8.0))
             .px(px(8.0))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .line_height(px(16.0))
             .child(icon("sound", px(20.0), theme::text()))
             .child(
@@ -642,7 +642,7 @@ pub fn length_badge(micros: i64) -> Div {
         .px(px(4.0))
         .rounded(px(4.0))
         .bg(theme::shade())
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .line_height(px(16.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::white())

@@ -102,7 +102,7 @@ impl RightPanel {
             .h_full()
             .justify_center()
             .gap(px(6.0))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(color)
             .when(is_current, |tab| {

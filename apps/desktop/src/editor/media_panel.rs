@@ -228,7 +228,7 @@ impl MediaPanel {
             .flex()
             .flex_col()
             .size_full()
-            .px(px(20.0))
+            .px(px(16.0))
             .children(status)
             .when(!self.has_notes, |panel| {
                 panel.child(tr(
@@ -555,7 +555,7 @@ impl MediaPanel {
             .gap(px(8.0))
             .bg(theme::raised())
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .line_height(px(16.0))
             .on_click(cx.listener(|panel, _, window, cx| {
                 let _ = panel
@@ -572,7 +572,7 @@ impl MediaPanel {
             .track_scroll(&self.scroll)
             .child(
                 div()
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .pb(px(20.0))
                     .flex()
                     .flex_wrap()
@@ -615,13 +615,13 @@ impl Render for MediaPanel {
                 div()
                     .mt(px(16.0))
                     .mb(px(12.0))
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .flex_none()
                     .child(tabs),
             )
             .when(self.shown == PROJECT_TAB, |panel| panel.child(
-                div().px(px(20.0)).mb(px(8.0)).flex().flex_col().flex_none().gap_1()
-                    .text_size(px(12.0)).text_color(theme::muted())
+                div().px(px(16.0)).mb(px(8.0)).flex().flex_col().flex_none().gap_1()
+                    .text_size(px(11.0)).text_color(theme::muted())
                     .child(search_field(&self.search, SEARCH_WIDTH).text_color(theme::text()))
                     .children(self.session.read(cx).analysis_progress.map(|(through, total)| {
                         if through == 0 {

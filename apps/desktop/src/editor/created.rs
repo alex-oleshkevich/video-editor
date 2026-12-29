@@ -204,7 +204,7 @@ pub fn act_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> S
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .line_height(px(16.0))
         .text_color(theme::muted())
         .child(text.into())

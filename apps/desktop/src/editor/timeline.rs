@@ -56,7 +56,7 @@ const TOOLS_LEFT: f32 = 14.0;
 /// A tool button without its label (paddings, icon, the gap to the next one) and the room one
 /// letter of a label takes. The letter is the Russian one, the wider of the two.
 const TOOL_CHROME: f32 = 48.0;
-const TOOL_LETTER: f32 = 8.2;
+const TOOL_LETTER: f32 = 7.6;
 const TOOL_ICON_ONLY: f32 = 40.0;
 // A button of a lower rank loses its words first when the bar is narrow.
 const RARE: u8 = 0;
@@ -1185,7 +1185,7 @@ impl TimelineView {
                 .ghost()
                 .accessibility_label(label)
                 .disabled(!enabled)
-                .h(px(32.0))
+                .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(8.0))
                 .child(icon(
@@ -1794,7 +1794,7 @@ impl ClipPicture {
                 .gap_1()
                 .overflow_hidden()
                 .rounded(px(4.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .line_height(px(LABEL_HEIGHT))
         };
 
@@ -1926,7 +1926,7 @@ fn unreadable_mark(name: &str, (left, top): (f32, f32), width: f32) -> Div {
         .items_center()
         .gap_2()
         .overflow_hidden()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .child(icon("warning", px(16.0), theme::text()))
         .child(div().min_w_0().truncate().child(label))
 }
@@ -2479,7 +2479,7 @@ impl Render for PlayheadView {
                     .absolute()
                     .left(px(*label_x))
                     .top(px(RULER_TOP))
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .whitespace_nowrap()
                     .text_color(theme::muted())
@@ -2574,7 +2574,7 @@ impl Render for PlayControls {
             button("stop-dubbing", label)
                 .absolute()
                 .left(px(8.0))
-                .h(px(32.0))
+                .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(6.0))
                 .bg(theme::track())
@@ -2614,7 +2614,7 @@ impl Render for PlayControls {
             .justify_center()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .child(div().w(px(56.0)).text_right().child(now))
             .children(recording)
             .child(action(

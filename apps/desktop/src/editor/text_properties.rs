@@ -768,7 +768,7 @@ impl Render for TextProperties {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .px(px(24.0))
+            .px(px(16.0))
             .pt(px(4.0))
             .pb(px(24.0));
         let Some(target) = self.target(cx) else {
@@ -832,7 +832,7 @@ impl Render for TextProperties {
                 .bg(theme::raised())
                 .px(px(2.0))
                 .py(px(4.0))
-                .text_size(px(14.0));
+                .text_size(px(12.0));
 
             div()
                 // Leaving keeps the words; the editor takes the lost focus back.
@@ -852,7 +852,7 @@ impl Render for TextProperties {
             Target::Phrase(caption) => Some(self.key_words(Some(caption), cx)),
             Target::Track => Some(self.key_words(None, cx)),
         };
-        let content = content.text_size(px(13.0));
+        let content = content.text_size(px(12.0));
         let content = match &target {
             Target::Title(title) => {
                 let tabs = self.title_tabs(cx);

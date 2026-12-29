@@ -69,7 +69,7 @@ impl Render for RailView {
                 .flex_col()
                 .justify_center()
                 .gap(px(4.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .line_height(px(16.0))
                 .text_color(color)
                 .when(is_open, |item| item.bg(theme::raised()))

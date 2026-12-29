@@ -34,17 +34,17 @@ pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
     });
 
     div()
-        .mt(px(28.0))
-        .pl(px(20.0))
+        .mt(px(4.0))
+        .pl(px(16.0))
         .pr(px(8.0))
-        .h(px(32.0))
+        .h(px(36.0))
         .flex_none()
         .flex()
         .items_center()
         .justify_between()
         .child(
             div()
-                .text_size(px(15.0))
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -66,7 +66,7 @@ pub fn panel_shell(
         .child(div().flex_1().min_h_0().child(scrolled(
             title,
             scroll,
-            div().px(px(20.0)).pt(px(16.0)).pb(px(20.0)).child(content),
+            div().px(px(16.0)).pt(px(8.0)).pb(px(16.0)).child(content),
         )))
 }
 
@@ -162,7 +162,7 @@ pub fn sample_tile(
         .flex_col()
         .items_start()
         .gap(px(4.0))
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .hover(|style| style.opacity(0.9))
         .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
         .child(picture)
@@ -188,7 +188,7 @@ pub fn labelled_slider(label: &'static str, value: String, slider: Slider) -> Di
                 .child(label)
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(theme::muted())
                         .child(value),
                 ),

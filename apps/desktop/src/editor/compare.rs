@@ -130,7 +130,7 @@ impl Compare {
                 .py(px(2.0))
                 .rounded(px(8.0))
                 .bg(theme::shade())
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .child(text)
                 .into_any_element()
         };

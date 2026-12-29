@@ -409,7 +409,7 @@ impl ClipProperties {
         };
 
         div()
-            .h(px(32.0))
+            .h(px(28.0))
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -986,7 +986,7 @@ impl ClipProperties {
         let header = plain_button("more", name)
             .aria_expanded(is_open)
             .justify_between()
-            .h(px(32.0))
+            .h(px(28.0))
             .on_click(cx.listener(move |_, _, _, cx| {
                 IS_MORE_OPEN.store(!is_open, Ordering::Relaxed);
                 cx.notify();
@@ -1818,10 +1818,10 @@ impl Render for ClipProperties {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scrolled = |content| super::panel::scrolled("clip-properties", &self.scroll, content);
         let content = div()
-            .px(px(24.0))
+            .px(px(16.0))
             .pt(px(4.0))
             .pb(px(24.0))
-            .text_size(px(13.0));
+            .text_size(px(12.0));
         let Some(subject) = self.subject(cx) else {
             return scrolled(content);
         };

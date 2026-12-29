@@ -486,7 +486,7 @@ impl SettingsView {
         button(id, name)
             .aria_selected(is_current)
             .w(px(200.0))
-            .h(px(32.0))
+            .h(px(28.0))
             .px(px(12.0))
             .when(is_current, |row| row.bg(theme::raised()))
             .when(!is_current, |row| row.text_color(theme::muted()))
@@ -514,7 +514,7 @@ impl SettingsView {
             )
             .h(px(44.0))
             .items_center()
-            .text_size(px(15.0))
+            .text_size(px(12.0))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.choose_language(language, window, cx);
             }))
@@ -537,7 +537,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .justify_between()
-            .text_size(px(15.0))
+            .text_size(px(12.0))
             .child(label)
             .child(switch("shows-plans", label, is_on).on_click(cx.listener(
                 move |_, _, _, cx| {
@@ -562,11 +562,11 @@ impl SettingsView {
 
 fn page_title(title: &'static str) -> Div {
     div()
-        .h(px(32.0))
+        .h(px(28.0))
         .mb(px(8.0))
         .flex()
         .items_center()
-        .text_size(px(15.0))
+        .text_size(px(14.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
@@ -635,7 +635,7 @@ impl Render for SettingsView {
                         .flex()
                         .items_center()
                         .gap(px(1.0))
-                        .text_size(px(15.0))
+                        .text_size(px(14.0))
                         .font_weight(FontWeight::MEDIUM)
                         .child(window_bar_group().child(back))
                         .child(title),

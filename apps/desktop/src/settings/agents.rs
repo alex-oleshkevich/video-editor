@@ -269,7 +269,7 @@ pub fn inset() -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(12.0))
         .flex()
         .items_center()
@@ -281,7 +281,7 @@ pub fn gray_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
     let label = label.into();
 
     plain_button(id, label.clone())
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(12.0))
         .justify_center()
         .bg(theme::track())
@@ -385,7 +385,7 @@ impl SettingsView {
             .child(
                 div()
                     .min_w_0()
-                    .child(div().text_size(px(15.0)).line_height(px(20.0)).child(name))
+                    .child(div().text_size(px(12.0)).line_height(px(20.0)).child(name))
                     .child(
                         div()
                             .mt(px(2.0))
@@ -489,7 +489,7 @@ impl SettingsView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(12.0))
                             .when(!is_open, |name| name.text_color(theme::muted()))
                             .child(kind.name()),
                     )
@@ -615,7 +615,7 @@ impl SettingsView {
             .overflow_x_scroll()
             .whitespace_nowrap()
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .child(command);
 
         Some(

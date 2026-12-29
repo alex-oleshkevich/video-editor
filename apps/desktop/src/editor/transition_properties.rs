@@ -176,10 +176,10 @@ impl Render for TransitionProperties {
             .id("transition-properties")
             .size_full()
             .overflow_y_scroll()
-            .px(px(24.0))
+            .px(px(16.0))
             .pt(px(4.0))
             .pb(px(24.0))
-            .text_size(px(13.0));
+            .text_size(px(12.0));
         let Some((clip_id, transition)) = self.cut else {
             return content;
         };
@@ -223,7 +223,7 @@ impl Render for TransitionProperties {
         let remove = button("transition-remove", label)
             .mt(px(8.0))
             .w_full()
-            .h(px(40.0))
+            .h(px(28.0))
             .justify_center()
             .gap(px(8.0))
             .text_color(theme::muted())

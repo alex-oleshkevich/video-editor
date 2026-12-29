@@ -594,7 +594,7 @@ impl CropPanel {
                 theme::raised()
             })
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .text_color(if is_chosen {
                 theme::text()
             } else {
@@ -632,12 +632,12 @@ impl CropPanel {
         plain_button(id, label)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .flex_1()
-            .h(px(36.0))
+            .h(px(28.0))
             .justify_center()
             .gap(px(8.0))
             .bg(theme::raised())
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .children(icon_name.map(|name| icon(name, px(16.0), theme::text())))
             .child(label)
     }
@@ -692,11 +692,11 @@ impl Render for CropPanel {
             .size_full()
             .flex()
             .flex_col()
-            .px(px(24.0))
+            .px(px(16.0))
             .gap(px(12.0))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Crop the picture", "Обрезать кадр")),
             )
@@ -712,7 +712,7 @@ impl Render for CropPanel {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .text_size(px(13.0))
+                    .text_size(px(12.0))
                     .child(tr("Straighten", "Выровнять"))
                     .child(div().text_color(theme::muted()).child(format!("{tilt}°")))
                     .child(div().flex_1().child(straighten)),
@@ -745,7 +745,7 @@ impl Render for CropPanel {
                                 window.prevent_default();
                             })
                             .flex_1()
-                            .h(px(36.0))
+                            .h(px(28.0))
                             .on_click(act(finish)),
                     ),
             )

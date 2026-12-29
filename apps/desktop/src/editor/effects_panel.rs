@@ -595,7 +595,7 @@ impl Render for EffectsPanel {
             &self.scroll,
             div().flex().flex_col().gap_3().child(tabs).child(content),
         )
-        .children(strength.map(|strength| div().px(px(20.0)).py(px(12.0)).child(strength)))
+        .children(strength.map(|strength| div().px(px(16.0)).py(px(12.0)).child(strength)))
     }
 }
 
