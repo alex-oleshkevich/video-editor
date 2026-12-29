@@ -16,14 +16,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -131,7 +130,7 @@ private fun PhoneEditor(parts: EditorParts) {
     val player = parts.player
     // A panel is drawn down to the edge of the screen, so each bottom part keeps off that edge itself.
     val edges = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
-    Column(Modifier.fillMaxSize().windowInsetsPadding(edges)) {
+    Column(Modifier.fillMaxSize().insetsPadding(edges)) {
         if (parts.panel == null) TopBar(parts) else Spacer(Modifier.height(8.dp))
         Preview(player, Modifier.weight(1f).fillMaxWidth().padding(horizontal = GUTTER))
         if (parts.panel == null) Transport(player, parts.order) else Spacer(Modifier.height(8.dp))
@@ -145,12 +144,12 @@ private fun PhoneEditor(parts: EditorParts) {
 private fun PhoneOnSideEditor(parts: EditorParts) {
     val player = parts.player
     val edges = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
-    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(edges)) {
+    BoxWithConstraints(Modifier.fillMaxSize().insetsPadding(edges)) {
         val ratio = player.info?.let { it.width.toFloat() / it.height } ?: 1f
         val videoWidth = minOf(maxHeight * ratio, maxWidth * WIDEST_VIDEO)
         Row(Modifier.fillMaxSize().padding(start = 8.dp, end = GUTTER)) {
             IconButton(Icons.back, stringResource(R.string.back_to_projects), parts.onBack, Modifier.padding(top = 8.dp))
-            Preview(player, Modifier.width(videoWidth).fillMaxHeight().navigationBarsPadding().padding(vertical = GUTTER))
+            Preview(player, Modifier.width(videoWidth).fillMaxHeight().insetsPadding(WindowInsets.navigationBars).padding(vertical = GUTTER))
             Column(Modifier.weight(1f).padding(start = GUTTER)) {
                 if (parts.panel == null) {
                     Transport(player, parts.order) {
@@ -206,7 +205,7 @@ fun UndoRedo(player: Player, modifier: Modifier = Modifier) {
 
 @Composable
 private fun OrderDone(onDone: () -> Unit) {
-    Column(Modifier.navigationBarsPadding().padding(GUTTER), Arrangement.spacedBy(GUTTER)) {
+    Column(Modifier.insetsPadding(WindowInsets.navigationBars).padding(GUTTER), Arrangement.spacedBy(GUTTER)) {
         Text(
             stringResource(R.string.order_hint),
             Modifier.fillMaxWidth(),
@@ -221,7 +220,7 @@ private fun OrderDone(onDone: () -> Unit) {
 private fun Tools(parts: EditorParts) {
     val player = parts.player
     val clip = player.selected
-    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 12.dp)) {
+    Row(Modifier.fillMaxWidth().insetsPadding(WindowInsets.navigationBars).padding(horizontal = 8.dp, vertical = 12.dp)) {
         val slot = Modifier.weight(1f)
         if (clip == null) {
             MediaButton(parts, slot)

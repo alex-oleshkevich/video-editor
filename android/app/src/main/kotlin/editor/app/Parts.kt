@@ -10,10 +10,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -139,7 +143,7 @@ fun Sheet(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
         contentColor = Palette.text,
         dragHandle = { Grip(Modifier.padding(top = 8.dp)) },
     ) {
-        SheetContent(title, onClose, content)
+        SheetContent(title, onClose, Modifier.navigationBarsPadding(), content)
     }
 }
 
@@ -163,7 +167,7 @@ fun Panel(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
         Grip(Modifier.padding(top = 8.dp).align(Alignment.CenterHorizontally))
         // On a low screen the settings are longer than the place under the timeline.
         val scroll = rememberScrollState()
-        SheetContent(title, onClose) {
+        SheetContent(title, onClose, Modifier.insetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))) {
             Column(Modifier.verticalScroll(scroll, enabled = scroll.maxValue > 0)) { content() }
         }
     }
@@ -173,8 +177,8 @@ fun Panel(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
 private fun Grip(modifier: Modifier) = Box(modifier.size(32.dp, 4.dp).background(Palette.handle, CircleShape))
 
 @Composable
-private fun SheetContent(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
-    Column(Modifier.padding(horizontal = GUTTER).padding(bottom = 24.dp).navigationBarsPadding()) {
+private fun SheetContent(title: String, onClose: () -> Unit, modifier: Modifier, content: @Composable () -> Unit) {
+    Column(modifier.padding(horizontal = GUTTER).padding(bottom = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(title, Modifier.weight(1f).semantics { heading() }, style = Type.heading)
             // The cross itself, not its touch area, ends at the edge of the text.

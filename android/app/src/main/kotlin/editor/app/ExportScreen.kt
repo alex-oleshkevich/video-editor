@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,7 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -239,7 +240,7 @@ private fun Page(
             }
         } else {
             val isOnSide = layout == EditorLayout.PhoneOnSide
-            Column(Modifier.fillMaxSize().background(Palette.background).clickable(null, null) {}.safeDrawingPadding()) {
+            Column(Modifier.fillMaxSize().background(Palette.background).clickable(null, null) {}.insetsPadding(WindowInsets.safeDrawing)) {
                 Row(Modifier.padding(horizontal = if (hasBack) 4.dp else GUTTER, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (hasBack) IconButton(Icons.back, stringResource(R.string.back), onBack)
                     Text(title, Modifier.padding(vertical = 8.dp).semantics { heading() }, style = Type.title)
