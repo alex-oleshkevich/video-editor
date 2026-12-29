@@ -840,7 +840,7 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(div().mb(px(8.0)).child(problem_text(problem)))
+                .child(div().mb(px(8.0)).child(shown_problem_text(problem, cx)))
                 .children(
                     answers
                         .into_iter()
@@ -975,6 +975,27 @@ fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Sta
 /// Rounded up, so the person never sees less than what is held.
 pub(super) fn price_up(micro_dollars: i64) -> String {
     dollars(micro_dollars.saturating_add(MICRO_DOLLARS_PER_CENT - 1))
+}
+
+// While spending is paused "Send again" is hidden, so the sentence that asks for it goes too.
+fn shown_problem_text(problem: &Problem, cx: &App) -> String {
+    let mut text = problem_text(problem);
+    let asks_to_send = matches!(
+        problem,
+        Problem::Model
+            | Problem::Network
+            | Problem::Timeout
+            | Problem::RateLimit
+            | Problem::NoModels
+    );
+    if asks_to_send
+        && crate::creation::jobs(cx).read(cx).unanswered.is_some()
+        && let Some(end) = text.find(". ")
+    {
+        text.truncate(end);
+    }
+
+    text
 }
 
 fn problem_text(problem: &Problem) -> String {

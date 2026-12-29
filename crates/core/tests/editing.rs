@@ -1860,3 +1860,25 @@ fn a_muted_range_goes_to_a_model_without_its_sound() {
     project.videos[0].tracks.main.is_muted = true;
     assert!(!is_heard(&project));
 }
+
+// A part of muted footage stays muted, however the range is asked for.
+// GIVEN two clips of one media, the second one muted and later in the source
+// WHEN a part of it, or a range over both, goes to a model
+// THEN it is not heard
+// AND a range that only the first clip shows is heard
+#[test]
+fn a_range_over_muted_footage_is_not_heard() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let media_id = project.videos[0].clips[0].media_id;
+    project.videos[0].clips[1].source_start = 5_000_000;
+    project.videos[0].clips[1].is_muted = true;
+    let is_heard = |start, frames| {
+        let range = Clip::new(media_id, start, frames);
+        sent_range(&project, video_id, &range).unwrap().is_heard
+    };
+
+    assert!(!is_heard(5_200_000, 10));
+    assert!(!is_heard(1_000_000, 150));
+    assert!(is_heard(1_000_000, 30));
+}

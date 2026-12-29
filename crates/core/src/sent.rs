@@ -8,12 +8,31 @@ pub struct SentRange {
 }
 
 pub fn sent_range(project: &Project, video_id: VideoId, clip: &Clip) -> Option<SentRange> {
+    let time_base = project.media(clip.media_id)?.time_base;
     let mut project = project.clone();
     let video = project
         .videos
         .iter_mut()
         .find(|video| video.video_id == video_id)?;
-    let is_heard = video.is_clip_audible(clip);
+    let rate = video.frame_rate;
+    // In ticks of the source.
+    let shown = |clip: &Clip| {
+        let frames = clip.duration * i64::from(clip.speed_percent) / 100;
+        let length = time_base.micros_to_ticks(rate.frames_to_micros(frames));
+        clip.source_start..clip.source_start + length
+    };
+    let range = shown(clip);
+    // The range can be a part of a clip, or shown twice: one muted clip is enough. A freeze frame
+    // has no sound to mute.
+    let is_heard = video.is_clip_audible(clip)
+        && video.clips.iter().all(|other| {
+            let other_range = shown(other);
+            other.media_id != clip.media_id
+                || other.is_frozen
+                || other_range.start >= range.end
+                || range.start >= other_range.end
+                || video.is_clip_audible(other)
+        });
     video.captions.clear();
     video.titles.clear();
     video.overlays.clear();

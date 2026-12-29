@@ -47,6 +47,7 @@ const MAX_CHAT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
+const MAX_CODE_BYTES: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -416,6 +417,7 @@ impl Client {
     #[instrument(
         skip_all,
         fields(call_id = reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
         err(Debug, level = Level::WARN)
     )]
     pub(crate) async fn chat_paid(
@@ -449,6 +451,7 @@ impl Client {
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
         err(Debug, level = Level::WARN)
     )]
     pub async fn music(
@@ -497,6 +500,7 @@ impl Client {
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
         err(Debug, level = Level::WARN)
     )]
     pub async fn sound(
@@ -534,6 +538,7 @@ impl Client {
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
         err(Debug, level = Level::WARN)
     )]
     pub async fn image(
@@ -582,6 +587,7 @@ impl Client {
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
         err(Debug, level = Level::WARN)
     )]
     pub async fn video(
@@ -615,6 +621,7 @@ impl Client {
     #[instrument(
         skip_all,
         fields(call_id = video.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
         err(Debug, level = Level::WARN)
     )]
     pub async fn resume_video(
@@ -777,6 +784,11 @@ fn is_call(tool_use: &ToolUse) -> bool {
     !tool_use.name.is_empty()
 }
 
+fn is_code_word(text: &str) -> bool {
+    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    !text.is_empty() && text.len() <= MAX_CODE_BYTES && text.bytes().all(is_part)
+}
+
 #[derive(Deserialize)]
 struct Chunk {
     id: Option<String>,
@@ -854,9 +866,13 @@ impl Streamed {
             }
         }
         if let Some(error) = chunk.error {
+            let named = error.get("code").and_then(Value::as_str);
             let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
-            // The number only: the provider's words can quote the prompt.
-            Span::current().record("stream_code", code);
+            // A number or a short code word only: the provider's words can quote the prompt.
+            match named.filter(|named| is_code_word(named)) {
+                Some(named) => Span::current().record("stream_code", named),
+                None => Span::current().record("stream_code", code),
+            };
             return Err(status_error(code.try_into().unwrap_or(0), false));
         }
         for Choice { delta } in chunk.choices {

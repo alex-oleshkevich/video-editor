@@ -1534,10 +1534,9 @@ impl Assistant {
                                 exchange
                                     .creation_quotes
                                     .retain(|(key, _)| key != &quote_key);
-                                let estimate = quote.estimate * i64::from(variants);
                                 exchange
                                     .creation_quotes
-                                    .push((quote_key, Quote { estimate, ..quote }));
+                                    .push((quote_key, Quote { variants, ..quote }));
                             }
                             assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
                         }
