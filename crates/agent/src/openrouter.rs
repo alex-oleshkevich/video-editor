@@ -21,7 +21,7 @@ use tracing::{Level, Span, instrument};
 use ulid::Ulid;
 
 use crate::key::ApiKey;
-use crate::ledger::{Reservation, UnfinishedVideo};
+use crate::ledger::{LedgerError, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
@@ -56,6 +56,8 @@ pub enum ApiError {
     PriceExpired,
     #[error("the provider receipt could not be saved")]
     Receipt,
+    #[error(transparent)]
+    Overrun(LedgerError),
     #[error("the person stopped the request before it was sent")]
     Stopped,
     #[error("OpenRouter refused the key")]
@@ -335,9 +337,15 @@ impl Client {
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.clone())
                 .timeout(timeout);
-            if reservation.check_cost_hold().is_err() || reservation.prepare_receipt().is_err() {
+            let checked = reservation
+                .check_cost_hold()
+                .and_then(|()| reservation.prepare_receipt());
+            if let Err(error) = checked {
                 reservation.release();
-                return Err(ApiError::Receipt);
+                return Err(match error {
+                    LedgerError::CostIncreased { .. } => ApiError::Overrun(error),
+                    _ => ApiError::Receipt,
+                });
             }
             if reservation
                 .submission

@@ -555,6 +555,50 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
     }
 }
 
+// An overrun found right before sending is told as an overrun.
+// GIVEN two reserved chats
+// WHEN the first is charged $0.50 and then the second is sent
+// THEN the second fails with that overrun, its cost and its estimate
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn an_overrun_before_sending_keeps_the_next_request_home() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let request = || ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let first = ledger
+        .reserve_for("first", "project", &chat_model(), request(), None)
+        .unwrap();
+    let second = ledger
+        .reserve_for("second", "project", &chat_model(), request(), None)
+        .unwrap();
+    let first_id = first.call_id().to_owned();
+    let first_estimate = first.estimate_micro_dollars();
+    let second_id = second.call_id().to_owned();
+    let server = Server::start(|_, _| Answer::Events(vec![json!({"usage": {"cost": 0.5}})]));
+    let client = server.client();
+    client.chat(checked(first), |_| {}).await.unwrap();
+
+    let result = client.chat(checked(second), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Overrun(LedgerError::CostIncreased { call_id, cost: 500_000, estimate, .. }))
+                if *call_id == first_id && *estimate == first_estimate
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(ledger.spent_on_task("second").unwrap(), 0);
+    assert!(ledger.was_free(&second_id).unwrap());
+}
+
 // Stop during the wait for the budget file buys nothing.
 // GIVEN a video whose reservation waits for another writer
 // WHEN the person presses Stop before the writer lets go

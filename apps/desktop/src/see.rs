@@ -891,7 +891,7 @@ pub async fn watch(
                     |_| {},
                 )
                 .await
-                .map_err(|error| problem(Halt::Api(error)))?;
+                .map_err(|error| problem(error.into()))?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
 

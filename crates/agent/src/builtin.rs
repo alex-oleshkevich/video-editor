@@ -41,6 +41,15 @@ pub enum Halt {
     TooManySteps,
 }
 
+impl From<ApiError> for Halt {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Overrun(error) => Self::Budget(error, None),
+            error => Self::Api(error),
+        }
+    }
+}
+
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
@@ -410,7 +419,7 @@ impl Session {
             })
             .await
             .unwrap_or(Err(ApiError::Network));
-        let reply = reply.map_err(Halt::Api)?;
+        let reply = reply.map_err(Halt::from)?;
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
         self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);

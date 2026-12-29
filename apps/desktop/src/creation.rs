@@ -1524,6 +1524,10 @@ impl Jobs {
         if matches!(stop, Stop::Gone) {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
+            // Nothing was sent: a job that remembers its call is never bought again.
+            if matches!(stop, Stop::CostIncreased { .. }) {
+                job.call_id = Arc::default();
+            }
             job.state = match stop {
                 Stop::CostIncreased {
                     call_id,
@@ -2292,6 +2296,11 @@ fn finished(
         off_runtime(|| remove_record(&call_id))
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(Stop::Gone);
+    }
+    if let Err(ApiError::Overrun(error)) = sent {
+        off_runtime(|| remove_record(&call_id))
+            .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
+        return Err(error.into());
     }
     let cost_micro_dollars = ledger.cost_of(&call_id).unwrap_or_default();
     // A job that ended leaves no prompt behind.
