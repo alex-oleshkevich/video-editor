@@ -997,8 +997,8 @@ fn problem_text(problem: &Problem) -> String {
             "Не удалось проверить или сохранить бюджет. Если запрос уже ушёл, посмотрите OpenRouter Activity",
         ),
         Problem::StopNotSaved => tr(
-            "The app could not save the stop for this creation.",
-            "Не удалось сохранить остановку этого создания.",
+            "The app could not save the stop for this creation. Check OpenRouter Activity before you create it again",
+            "Не удалось сохранить остановку этого создания. Посмотрите OpenRouter Activity, прежде чем создавать ещё раз",
         ),
         Problem::UnconfirmedPayment => tr(
             "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",
