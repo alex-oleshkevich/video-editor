@@ -2379,6 +2379,7 @@ fn the_last_video_is_opened_and_the_first_when_it_is_gone() {
     editor
         .apply(Operation::AddVideo {
             video: Box::new(video),
+            after: None,
         })
         .unwrap();
     let opened = editor.project().video_or_first(Some(second_id));
