@@ -538,23 +538,17 @@ impl TimelineView {
             return;
         };
         match item {
-            Item::Clip(clip_id) => self.press_clip(clip_id, x, window, cx),
+            Item::Clip(clip_id) => self.press_clip(clip_id, x, cx),
             Item::Overlay(_) => {
-                self.grab_overlay(x, window, cx);
+                self.grab_overlay(x, cx);
             }
             Item::Title(_) | Item::Music(_) | Item::Caption(_) | Item::Effect(_) => {
-                self.press_item(item, (x, y), window, cx);
+                self.press_item(item, (x, y), cx);
             }
         }
     }
 
-    fn press_item(
-        &mut self,
-        item: Item,
-        (x, y): (f32, f32),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn press_item(&mut self, item: Item, (x, y): (f32, f32), cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
@@ -582,12 +576,9 @@ impl TimelineView {
         });
         self.session
             .update(cx, |session, cx| session.select_item(item, cx));
-        if edge.is_none() {
-            self.seek_to(x, window, cx);
-        }
     }
 
-    fn press_clip(&mut self, clip_id: ClipId, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+    fn press_clip(&mut self, clip_id: ClipId, x: f32, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
@@ -620,11 +611,10 @@ impl TimelineView {
         });
         self.session
             .update(cx, |session, cx| session.select(Some(clip_id), cx));
-        self.seek_to(x, window, cx);
     }
 
     /// The later overlay is on top, so it is grabbed first. The selected one has handles.
-    fn grab_overlay(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn grab_overlay(&mut self, x: f32, cx: &mut Context<Self>) -> bool {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
@@ -661,9 +651,6 @@ impl TimelineView {
         });
         self.session
             .update(cx, |session, cx| session.select_overlay(overlay_id, cx));
-        if edge.is_none() {
-            self.seek_to(x, window, cx);
-        }
         true
     }
 
@@ -792,7 +779,9 @@ impl TimelineView {
                 let by = if moved.abs() < DRAG_START {
                     by
                 } else {
-                    self.snapped_trim(cut, edge, by, &scale, cx)
+                    let start = session.video().placed_clip(clip_id);
+                    let start = start.map_or(cut, |placed| placed.start);
+                    self.snapped_trim(start, cut, edge, by, &scale, cx)
                 };
                 let operation = Operation::TrimClip {
                     video_id: session.video_id(),
@@ -838,7 +827,29 @@ impl TimelineView {
             return;
         }
         let x = self.place(window.mouse_position()).0;
+        let is_of_several = self.pressed.is_some();
         self.end_press(x, cx);
+
+        // A click moves the playhead on release: during a drag it stays, so edges snap to it.
+        let clicked_from = match &drag {
+            Drag::Clip { from_x, .. }
+            | Drag::Overlay {
+                edge: None,
+                from_x,
+                has_started: false,
+                ..
+            } => Some(*from_x),
+            Drag::Item {
+                edge: None,
+                from,
+                has_started: false,
+                ..
+            } => Some(from.0),
+            _ => None,
+        };
+        if !is_of_several && clicked_from.is_some_and(|from_x| (x - from_x).abs() < DRAG_START) {
+            self.seek_to(x, window, cx);
+        }
 
         let Drag::Clip { clip_id, from_x, x } = drag else {
             return;
