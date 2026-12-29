@@ -1,8 +1,11 @@
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::operation::MAX_VOLUME_PERCENT;
 use crate::platform::{Platform, PlatformRules, PlatformTable};
-use crate::project::{CaptionId, MusicId, TitleId, TrackKind, Video};
+use crate::project::{
+    CaptionId, Clip, ClipId, MusicClip, MusicId, Project, TitleId, TrackKind, Video,
+};
 
 const SLOW_START_MICROS: i64 = 1_500_000;
 const STILL_START_MICROS: i64 = 5_000_000;
@@ -15,6 +18,7 @@ const LOUD_LUFS: f64 = -9.0;
 const UNHEARD_MUSIC_DB: f64 = 22.0;
 const QUIET_END_LU: f64 = 15.0;
 const END_MICROS: i64 = 2_000_000;
+const SCRAP_MICROS: i64 = 1_000_000;
 const MAX_FAST_CAPTIONS: usize = 10;
 
 /// What only the app can measure: it takes the fonts, the sound and the stored speech.
@@ -31,6 +35,8 @@ pub struct Measured {
     pub music_under_voice_db: Option<f64>,
     /// How far the last two seconds are under the whole, in LU.
     pub end_under_lu: Option<f64>,
+    /// What `speech_scraps` found: the first frame of each clip and the clip.
+    pub scraps: Vec<(i64, ClipId)>,
 }
 
 /// The box of a text in pixels of the video.
@@ -100,6 +106,10 @@ pub enum Problem {
     },
     /// The last two seconds are almost silent.
     QuietEnd,
+    /// A short clip with speech that neither neighbour goes on from or into.
+    SpeechScrap {
+        clip_id: ClipId,
+    },
     TooLong {
         platforms: Vec<(Platform, PlatformRules)>,
     },
@@ -107,6 +117,49 @@ pub enum Problem {
     MusicPastEnd {
         music_id: MusicId,
     },
+}
+
+impl Video {
+    /// Music that would be heard if the video did not end before it starts.
+    pub fn is_past_end(&self, music: &MusicClip) -> bool {
+        let track = self.tracks.get(TrackKind::Music, music.track);
+        let end = self.duration();
+
+        !track.is_muted && end > 0 && music.start >= end
+    }
+}
+
+/// The audible clips under a second that hold speech and continue neither neighbour's source.
+/// `words` are in frames of the video.
+pub fn speech_scraps(project: &Project, video: &Video, words: &[Range<i64>]) -> Vec<(i64, ClipId)> {
+    let rate = video.frame_rate;
+    // `next` goes on in the source where `clip` stops.
+    let is_continued = |clip: &Clip, next: &Clip| {
+        let media = project.media(clip.media_id);
+        media.is_some_and(|media| {
+            let stop = clip.source_ticks_at(clip.duration, rate, media.time_base);
+            let frame = media.time_base.ticks_of_frames(1, rate, clip.speed_percent);
+            clip.media_id == next.media_id && (stop - next.source_start).abs() <= frame
+        })
+    };
+
+    video
+        .placed_clips()
+        .filter(|placed| {
+            let (clip, end) = (placed.clip, placed.start + placed.clip.duration);
+            let before = placed.index.checked_sub(1).map(|index| &video.clips[index]);
+            let after = video.clips.get(placed.index + 1);
+
+            rate.frames_to_micros(clip.duration) < SCRAP_MICROS
+                && video.is_clip_audible(clip)
+                && words
+                    .iter()
+                    .any(|word| word.start < end && placed.start < word.end)
+                && !before.is_some_and(|before| is_continued(before, clip))
+                && !after.is_some_and(|after| is_continued(clip, after))
+        })
+        .map(|placed| (placed.start, placed.clip.clip_id))
+        .collect()
 }
 
 /// The platforms a video is checked for: its own one, else every one; none for a wide frame.
@@ -274,6 +327,11 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
         });
     }
 
+    findings.extend(measured.scraps.iter().map(|&(at, clip_id)| Finding {
+        at,
+        problem: Problem::SpeechScrap { clip_id },
+    }));
+
     let longest = |rules: &PlatformRules| {
         rate.micros_to_frames(i64::from(rules.max_seconds) * MICROS_PER_SECOND)
     };
@@ -292,10 +350,7 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
     }
 
     let end = video.duration();
-    let unheard = video.music.iter().filter(|music| {
-        let track = video.tracks.get(TrackKind::Music, music.track);
-        !track.is_muted && end > 0 && music.start >= end
-    });
+    let unheard = video.music.iter().filter(|music| video.is_past_end(music));
     findings.extend(unheard.map(|music| Finding {
         at: end,
         problem: Problem::MusicPastEnd {

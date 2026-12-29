@@ -38,6 +38,7 @@ pub struct Block {
     is_selected: bool,
     /// Its track is out of the picture or the sound.
     pub is_off: bool,
+    is_past_end: bool,
 }
 
 /// The blocks that can be seen: rows out of sight and items out of the window are left out.
@@ -53,7 +54,7 @@ pub fn blocks(
     let mut blocks = Vec::new();
     let mut seen = 0;
 
-    let mut add = |item: Item, start, duration, name: &str, picture| {
+    let mut add = |item: Item, start, duration, name: &str, picture, is_past_end| {
         let key = seen;
         seen += 1;
         let Some(row) = rows.of_item(video, item) else {
@@ -81,6 +82,7 @@ pub fn blocks(
             picture,
             is_selected: picked.contains(&item),
             is_off: switches.is_silent(),
+            is_past_end,
         });
     };
 
@@ -94,15 +96,23 @@ pub fn blocks(
             placed.clip.duration,
             name.unwrap_or_default(),
             None,
+            false,
         );
     }
     for title in &video.titles {
         let item = Item::Title(title.title_id);
-        add(item, title.start, title.duration, &title.text, None);
+        add(item, title.start, title.duration, &title.text, None, false);
     }
     for caption in &video.captions {
         let item = Item::Caption(caption.caption_id);
-        add(item, caption.start, caption.duration, &caption.text, None);
+        add(
+            item,
+            caption.start,
+            caption.duration,
+            &caption.text,
+            None,
+            false,
+        );
     }
     for overlay in &video.overlays {
         let item = Item::Overlay(overlay.overlay_id);
@@ -122,6 +132,7 @@ pub fn blocks(
             overlay.duration,
             name.unwrap_or_default(),
             picture,
+            false,
         );
     }
     for layer in &video.effects {
@@ -131,19 +142,26 @@ pub fn blocks(
             layer.duration,
             effect_name(layer.kind),
             None,
+            false,
         );
     }
     for music in &video.music {
         let item = Item::Music(music.music_id);
-        let name = project
-            .media(music.media_id)
-            .map(|media| media.name.as_str());
+        let is_past_end = video.is_past_end(music);
+        let name = if is_past_end {
+            Some(tr("Music past the end", "Музыка за концом"))
+        } else {
+            project
+                .media(music.media_id)
+                .map(|media| media.name.as_str())
+        };
         add(
             item,
             music.start,
             music.duration,
             name.unwrap_or_default(),
             None,
+            is_past_end,
         );
     }
 
@@ -214,9 +232,14 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
     let is_title = matches!(item, Item::Title(_));
     let has_edges = block.is_selected;
     let has_icon_room = block.width > NARROWEST_TEXT;
+    let mark = if block.is_past_end {
+        Some(("warning", theme::text()))
+    } else {
+        is_title.then(|| ("text", theme::muted()))
+    };
     let has_name_room = block.width
         > NARROWEST_TEXT
-            + if is_title {
+            + if mark.is_some() {
                 TITLE_ICON_WIDTH + CHIP_GAP
             } else {
                 0.0
@@ -250,11 +273,14 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
                 session.update(cx, |session, cx| session.select_item(item, cx));
             }
         })
-        .when(is_title && has_icon_room && !has_name_room, |element| {
-            element
-                .pl(px(chip_padding))
-                .child(icon("text", px(TITLE_ICON_WIDTH), theme::muted()))
-        })
+        .when_some(
+            mark.filter(|_| has_icon_room && !has_name_room),
+            |element, (name, color)| {
+                element
+                    .pl(px(chip_padding))
+                    .child(icon(name, px(TITLE_ICON_WIDTH), color))
+            },
+        )
         .when(has_name_room, |element| {
             element.child(
                 div()
@@ -272,8 +298,8 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
                             .h(px(20.0))
                             .object_fit(ObjectFit::Cover)
                     }))
-                    .when(is_title, |chip| {
-                        chip.child(icon("text", px(TITLE_ICON_WIDTH), theme::muted()))
+                    .when_some(mark, |chip, (name, color)| {
+                        chip.child(icon(name, px(TITLE_ICON_WIDTH), color))
                     })
                     .child(div().min_w_0().truncate().child(block.name)),
             )
