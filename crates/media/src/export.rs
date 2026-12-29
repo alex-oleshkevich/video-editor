@@ -497,8 +497,10 @@ impl VideoEncoder {
         video.set_bit_rate(bit_rate);
         if !is_software {
             // A peak above the average asks the driver for a variable bit rate, which spends
-            // less on a still picture. A chosen rate is held to.
+            // less on a still picture. A chosen rate is held to. VideoToolbox takes the peak as a
+            // hard limit for each second and falls far below the average, so it gets none.
             let peak = match settings.video_bit_rate {
+                Some(_) if name.ends_with("_videotoolbox") => 0,
                 Some(_) => bit_rate,
                 None => bit_rate + bit_rate / 2,
             };
