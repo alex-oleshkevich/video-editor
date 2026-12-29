@@ -29,6 +29,11 @@
     <string name="timeline">Таймлайн</string>
     <string name="select_clip">Выбрать клип под бегунком</string>
     <string name="deselect">Снять выделение</string>
+    <string name="clip">Клип</string>
+    <string name="clip_hint">Коснитесь клипа на ленте, чтобы изменить его</string>
+    <string name="clip_sound">Звук</string>
+    <string name="video_track">Видео</string>
+    <string name="back">Назад</string>
     <string name="split">Разрезать</string>
     <string name="delete">Удалить</string>
     <string name="order">Порядок</string>

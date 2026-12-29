@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -53,11 +55,13 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val COVER_RATIO = 9f / 16
+private val WIDEST_BUTTON = 400.dp
 private const val COPIED_ALPHA = 0.45f
 
 @Composable
@@ -73,18 +77,22 @@ fun ProjectsScreen(
 ) {
     var isMenuOpen by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Row(Modifier.padding(start = GUTTER, end = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.projects), Modifier.weight(1f).semantics { heading() }, style = Type.title)
-            IconButton(Icons.more, stringResource(R.string.more), { isMenuOpen = true })
-        }
-        if (projects.isEmpty() && importing == null) {
-            NoProjects(onCreate)
-        } else {
-            Box(Modifier.fillMaxSize()) {
-                Covers(projects, importing, onOpen, onCancelImport)
-                if (importing == null) NewProjectButton(onCreate, Modifier.align(Alignment.BottomEnd).padding(GUTTER))
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val isWide = maxWidth >= SMALLEST_WIDE
+        val isEmpty = projects.isEmpty() && importing == null
+        val margin = if (isWide) 24.dp else GUTTER
+        Column {
+            Row(Modifier.padding(start = margin, end = margin - 12.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.projects), Modifier.weight(1f).semantics { heading() }, style = Type.title)
+                IconButton(Icons.more, stringResource(R.string.more), { isMenuOpen = true })
+                if (isWide && !isEmpty && importing == null) {
+                    PrimaryButton(stringResource(R.string.new_project), onCreate, Modifier.padding(horizontal = 12.dp).width(152.dp))
+                }
             }
+            if (isEmpty) NoProjects(onCreate) else Covers(projects, importing, isWide, margin, onOpen, onCancelImport)
+        }
+        if (!isWide && !isEmpty && importing == null) {
+            NewProjectButton(onCreate, Modifier.align(Alignment.BottomEnd).padding(GUTTER))
         }
     }
 
@@ -93,12 +101,13 @@ fun ProjectsScreen(
             MenuRow(
                 Icons.folder,
                 stringResource(R.string.open_project),
+                onClick = {
+                    isMenuOpen = false
+                    onImport()
+                },
                 stringResource(R.string.open_project_hint),
                 isEnabled = importing == null,
-            ) {
-                isMenuOpen = false
-                onImport()
-            }
+            )
         }
     }
     if (problem == R.string.not_saved && !isMenuOpen) {
@@ -128,7 +137,7 @@ private fun NoProjects(onCreate: () -> Unit) {
             Text(stringResource(R.string.no_projects), style = Type.title, textAlign = TextAlign.Center)
             Text(stringResource(R.string.no_projects_hint), style = Type.note, textAlign = TextAlign.Center)
         }
-        PrimaryButton(stringResource(R.string.choose_video), onCreate, Modifier.padding(bottom = 24.dp))
+        PrimaryButton(stringResource(R.string.choose_video), onCreate, Modifier.padding(bottom = 24.dp).widthIn(max = WIDEST_BUTTON))
     }
 }
 
@@ -147,6 +156,8 @@ private fun NewProjectButton(onCreate: () -> Unit, modifier: Modifier) {
 private fun Covers(
     projects: List<ProjectCard>,
     importing: ImportedProject?,
+    isWide: Boolean,
+    margin: Dp,
     onOpen: (String) -> Unit,
     onCancelImport: () -> Unit,
 ) {
@@ -154,11 +165,11 @@ private fun Covers(
     LaunchedEffect(importing != null) { grid.scrollToItem(0) }
 
     LazyVerticalGrid(
-        GridCells.Adaptive(minSize = 160.dp),
+        GridCells.Adaptive(minSize = if (isWide) 180.dp else 160.dp),
         state = grid,
-        // The last names stay readable above the round button.
-        contentPadding = PaddingValues(GUTTER, GUTTER, GUTTER, 96.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        // The last names stay readable above the round button of a phone.
+        contentPadding = PaddingValues(margin, GUTTER, margin, if (isWide) GUTTER else 96.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (isWide) 16.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         if (importing != null) item { ImportTile(importing, onCancelImport) }
@@ -209,20 +220,3 @@ private fun Caption(name: String, note: String) {
 
 private fun day(time: Long): String =
     DateUtils.getRelativeTimeSpanString(time, System.currentTimeMillis(), DateUtils.DAY_IN_MILLIS).toString()
-
-@Composable
-private fun MenuRow(icon: ImageVector, text: String, hint: String, isEnabled: Boolean, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp).alpha(if (isEnabled) 1f else DISABLED_ALPHA)
-            .clickable(isEnabled, role = Role.Button, onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null)
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(text, style = Type.body)
-            Text(hint, style = Type.small)
-        }
-        Icon(Icons.chevron, null, tint = Palette.muted)
-    }
-}

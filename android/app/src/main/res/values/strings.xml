@@ -29,6 +29,11 @@
     <string name="timeline">Timeline</string>
     <string name="select_clip">Select the clip at the playhead</string>
     <string name="deselect">Clear the selection</string>
+    <string name="clip">Clip</string>
+    <string name="clip_hint">Tap a clip on the timeline to change it</string>
+    <string name="clip_sound">Sound</string>
+    <string name="video_track">Video</string>
+    <string name="back">Back</string>
     <string name="split">Split</string>
     <string name="delete">Delete</string>
     <string name="order">Order</string>

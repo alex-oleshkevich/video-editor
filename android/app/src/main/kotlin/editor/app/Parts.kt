@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,10 +18,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -68,6 +72,23 @@ fun IconButton(
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, label, tint = Palette.text)
+    }
+}
+
+@Composable
+fun MenuRow(icon: ImageVector, text: String, onClick: () -> Unit, hint: String? = null, isEnabled: Boolean = true) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).alpha(if (isEnabled) 1f else DISABLED_ALPHA)
+            .clickable(isEnabled, role = Role.Button, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = Palette.text)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(text, style = Type.body)
+            if (hint != null) Text(hint, style = Type.small)
+        }
+        Icon(Icons.chevron, null, tint = Palette.muted)
     }
 }
 
@@ -128,7 +149,11 @@ fun Panel(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
         ),
     ) {
         Grip(Modifier.padding(top = 8.dp).align(Alignment.CenterHorizontally))
-        SheetContent(title, onClose, content)
+        // On a low screen the settings are longer than the place under the timeline.
+        val scroll = rememberScrollState()
+        SheetContent(title, onClose) {
+            Column(Modifier.verticalScroll(scroll, enabled = scroll.maxValue > 0)) { content() }
+        }
     }
 }
 

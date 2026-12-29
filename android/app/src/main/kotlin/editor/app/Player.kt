@@ -215,6 +215,10 @@ class Player(context: Context, folder: File, private val cover: File) {
         return inserting.await()
     }
 
+    val canReorder get() = info.let { it != null && it.clips.size > 1 }
+
+    fun canSplit(clip: Clip) = frame > clip.start && frame < clip.end
+
     fun undo() = edit { undo() }
 
     fun redo() = edit { redo() }

@@ -18,6 +18,7 @@ object Palette {
     val background = Color(0xFF161617)
     val sheet = Color(0xFF1E1E20)
     val raised = Color(0xFF262628)
+    val rule = Color.White.copy(alpha = 0.07f)
     val track = Color(0xFF3A3A3C)
     val handle = Color(0xFF6E6E73)
     val text = Color(0xFFF4F4F5)
