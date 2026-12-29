@@ -675,7 +675,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
 async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
     let server = Server::start(|request, _| {
         if request.line.contains("/chat/completions") {
-            return Answer::Events(Vec::new());
+            return Answer::Events(vec![json!({ "choices": [], "usage": { "cost": 0.0 } })]);
         }
         let entry = |id: &str, pricing| {
             json!({ "id": id, "name": id,
