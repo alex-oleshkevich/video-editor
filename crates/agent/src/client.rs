@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -499,6 +500,7 @@ async fn session(
                     }
                 }
 
+                server.is_open.store(true, Ordering::Release);
                 let prompt = prompt(session_id.clone(), message, takes_images);
                 let turn = connection.send_request(prompt).block_task();
                 tokio::pin!(turn);

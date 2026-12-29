@@ -566,11 +566,12 @@ fn a_question_that_says_nothing_or_too_much_is_refused() {
     }
 }
 
-// An agent with no asking mode gets no message without the person's yes.
-// GIVEN an agent that offers no modes
+// An agent with no asking mode gets no message and no editor tool without the person's yes.
+// GIVEN an agent that offers no modes and calls get_project as its session starts
 // WHEN a message is sent, refused, sent again and allowed
-// THEN the refused one ends as cancelled and never reaches the agent
-// AND the allowed one does
+// THEN that call is refused and no tool call reaches the app
+// AND the refused message ends as cancelled and never reaches the agent
+// AND the allowed one does, and the same call now reaches the app
 fn an_agent_that_never_asks_waits_for_the_persons_yes() {
     let (agent, events) = start(
         std::env::current_exe().unwrap(),
@@ -591,7 +592,24 @@ fn an_agent_that_never_asks_waits_for_the_persons_yes() {
         AgentEvent::TurnEnded(TurnEnd::Cancelled)
     ));
     answer(true);
-    assert_eq!(next_text(&events), "Done.");
+    let AgentEvent::Tool(call) = next(&events) else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(call.action, ToolAction::GetProject);
+    let done = ToolReply::Done {
+        text: "the project".to_owned(),
+        frames_png: Vec::new(),
+    };
+    assert!(call.reply.send(done).is_ok());
+
+    let answers: Value = serde_json::from_str(&next_text(&events)).unwrap();
+    assert_eq!(
+        answers,
+        json!([
+            "the person has not allowed this agent to work yet",
+            "the project"
+        ])
+    );
 }
 
 // GIVEN an agent that switches itself to a mode that does not ask
@@ -754,6 +772,8 @@ fn fake_agent(mode: Option<&str>) {
     let mut client = Value::Null;
     let mut session = Value::Null;
     let mut asking_mode = Value::Null;
+    let mut early_call = None;
+    let get_project = json!({ "name": "get_project", "arguments": {} });
 
     loop {
         let request = read(&mut input);
@@ -793,6 +813,12 @@ fn fake_agent(mode: Option<&str>) {
                 if mode == Some("config-mode") {
                     result["configOptions"] = mode_option("auto");
                 }
+                if mode == Some("never-asks") {
+                    let mut tools = bridge(&params["mcpServers"][0], None);
+                    tools.initialize();
+                    let answer = tools.request("tools/call", get_project.clone());
+                    early_call = Some((tools, answer));
+                }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
             Some("session/set_config_option") => {
@@ -816,7 +842,10 @@ fn fake_agent(mode: Option<&str>) {
                     continue;
                 }
                 if mode == Some("never-asks") {
-                    say("Done.");
+                    let (tools, early) = early_call.as_mut().unwrap();
+                    let late = tools.request("tools/call", get_project.clone());
+                    let texts = [&early["content"][0]["text"], &late["content"][0]["text"]];
+                    say(&json!(texts).to_string());
                     write(
                         &mut output,
                         json!({"id": id, "result": {"stopReason": "end_turn"}}),

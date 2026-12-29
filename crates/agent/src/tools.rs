@@ -1,5 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -943,6 +945,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
 #[derive(Clone)]
 struct EditorTools {
     events: Sender<AgentEvent>,
+    is_open: Arc<AtomicBool>,
 }
 
 impl EditorTools {
@@ -993,6 +996,10 @@ impl ServerHandler for EditorTools {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if !self.is_open.load(Ordering::Acquire) {
+            return Ok(refused("the person has not allowed this agent to work yet").into());
+        }
+
         let arguments = request.arguments.unwrap_or_default();
         let result = match action(&request.name, arguments) {
             Ok(Some(action)) => self.ask_app(action).await,
@@ -1008,6 +1015,8 @@ impl ServerHandler for EditorTools {
 pub(crate) struct ToolServer {
     pub address: String,
     pub token: String,
+    /// Tool calls are refused until the session sets this, before the agent's first prompt.
+    pub is_open: Arc<AtomicBool>,
 }
 
 impl ToolServer {
@@ -1017,7 +1026,11 @@ impl ToolServer {
         // `Ulid::generate` draws from `rand::rng`, a CSPRNG: two give 160 random bits.
         let token = format!("{}{}", Ulid::generate(), Ulid::generate());
 
-        let tools = EditorTools { events };
+        let is_open = Arc::new(AtomicBool::new(false));
+        let tools = EditorTools {
+            events,
+            is_open: Arc::clone(&is_open),
+        };
         let expected = format!("{token}\n");
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -1025,7 +1038,11 @@ impl ToolServer {
             }
         });
 
-        Ok(Self { address, token })
+        Ok(Self {
+            address,
+            token,
+            is_open,
+        })
     }
 }
 
