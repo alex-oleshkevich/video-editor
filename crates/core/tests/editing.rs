@@ -1319,6 +1319,63 @@ fn music_that_ended_with_the_video_still_does() {
     assert_eq!(editor.project().videos[0].music[0].duration, 180);
 }
 
+// Music heard before the video got shorter is still heard.
+// GIVEN clips of 400, 50 and 70 frames and music from frame 460
+// WHEN the first clip is deleted, or set to 1.6x
+// THEN the music moves back by what the video lost, and one undo returns it
+// AND deleting the last clip leaves the music where it is
+#[test]
+fn music_left_past_the_end_moves_back() {
+    let (mut editor, video_id) = project_with_clips(&[400, 50, 70]);
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: editor.project().media[0].media_id,
+        start: 460,
+        duration: 40,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    let before = editor.project().clone();
+    let clip_id = before.videos[0].clips[0].clip_id;
+
+    let shorter = [
+        (Operation::DeleteClip { video_id, clip_id }, 60),
+        (
+            Operation::SetClipSpeed {
+                video_id,
+                clip_id,
+                speed_percent: 160,
+            },
+            310,
+        ),
+    ];
+    for (operation, start) in shorter {
+        editor.apply(operation).unwrap();
+        assert_eq!(editor.project().videos[0].music[0].start, start);
+        editor.undo(video_id);
+        assert_eq!(editor.project(), &before);
+    }
+
+    for clip in before.videos[0].clips.iter().rev() {
+        let clip_id = clip.clip_id;
+        editor
+            .apply(Operation::DeleteClip { video_id, clip_id })
+            .unwrap();
+    }
+    assert_eq!(editor.project().videos[0].music[0].start, 390);
+}
+
 // A locked track refuses the agent and the person alike.
 // GIVEN a video of one clip with a caption on a locked captions track
 // WHEN the agent cuts frames 0 to 30, or the person deletes the caption
@@ -1477,6 +1534,34 @@ fn only_an_agent_step_is_the_agents_to_undo() {
 
     editor.undo(video_id);
     assert!(editor.last_step_is_agents(video_id));
+}
+
+// Undoing a reply takes all of it, and says what else goes.
+// GIVEN a reply of the agent with a step of the person in the middle of it
+// WHEN the history is asked before and after a return to the position before the reply
+// THEN both steps of the reply and the one of the person are counted, applied and then undone
+#[test]
+fn a_reply_is_counted_whole_around_a_step_of_the_person() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let split = |at| Operation::SplitClip {
+        video_id,
+        clip_id,
+        at,
+    };
+    let message_id = MessageId::new();
+    let reply = Author::Agent(message_id);
+    editor.apply_as(reply, split(60)).unwrap();
+    editor.apply(split(40)).unwrap();
+    editor.apply_as(reply, split(20)).unwrap();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (2, 0, 1));
+
+    editor.go_to(video_id, steps.before);
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (0, 2, 1));
+    assert_eq!(editor.project().videos[0].clips.len(), 1);
 }
 
 // A result that arrives late does not undo what the person did meanwhile.
@@ -1935,4 +2020,26 @@ fn a_muted_range_goes_to_a_model_without_its_sound() {
     project.videos[0].clips[1].is_muted = false;
     project.videos[0].tracks.main.is_muted = true;
     assert!(!is_heard(&project));
+}
+
+// A part of muted footage stays muted, however the range is asked for.
+// GIVEN two clips of one media, the second one muted and later in the source
+// WHEN a part of it, or a range over both, goes to a model
+// THEN it is not heard
+// AND a range that only the first clip shows is heard
+#[test]
+fn a_range_over_muted_footage_is_not_heard() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let media_id = project.videos[0].clips[0].media_id;
+    project.videos[0].clips[1].source_start = 5_000_000;
+    project.videos[0].clips[1].is_muted = true;
+    let is_heard = |start, frames| {
+        let range = Clip::new(media_id, start, frames);
+        sent_range(&project, video_id, &range).unwrap().is_heard
+    };
+
+    assert!(!is_heard(5_200_000, 10));
+    assert!(!is_heard(1_000_000, 150));
+    assert!(is_heard(1_000_000, 30));
 }

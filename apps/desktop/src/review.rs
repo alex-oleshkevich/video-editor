@@ -209,6 +209,10 @@ pub fn label(problem: &Problem) -> &'static str {
             "Video exceeds the platform limit",
             "Ролик длиннее лимита площадки",
         ),
+        Problem::MusicPastEnd { .. } => tr(
+            "Music is past the end of the video",
+            "Музыка за концом ролика",
+        ),
     }
 }
 
