@@ -13,8 +13,8 @@ use super::track_heads::{add_track, set_track, track_name};
 use super::{
     CopyItems, CopySettings, CutItems, DeleteClip, DuplicateItems, EDITING_KEYS, EditTextByEnter,
     EditorView, FitTimeline, FreezeFrame, GoToEnd, GoToStart, ImportFiles, KEY_CONTEXT, LeapBack,
-    LeapForward, MuteItems, NextCut, OpenExport, PasteItems, Pause, Play, PlayBack, PreviousCut,
-    Redo, ReplaceSource, STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext,
+    LeapForward, MuteItems, NextCut, OpenExport, PasteItems, Pause, PlaceOverVideo, Play, PlayBack,
+    PreviousCut, Redo, ReplaceSource, STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext,
     SelectPrevious, ShowPalette, ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack,
     StepForward, ToggleFullScreen, ToggleMarker, TogglePlayback, ToggleSnapping, TrimEnd,
     TrimStart, Undo, ZoomIn, ZoomOut, crop, toggle_playback,
@@ -40,7 +40,7 @@ pub enum Run {
 }
 
 /// What must be there for a command to do something.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Need {
     Nothing,
     Selection,
@@ -63,6 +63,8 @@ pub enum Need {
     Sounding,
     /// Only the control that has the focus does it.
     Focused,
+    /// The same, and there must be a video to lie over.
+    FocusedOverVideo,
 }
 
 pub struct Command {
@@ -152,6 +154,7 @@ pub fn table() -> Vec<Command> {
         keyed(DuplicateItems, ("Duplicate", "Дублировать"), "copy", &["secondary-d"], edit, Selection),
         keyed(CopySettings, ("Copy settings to selected clips", "Настройки на выбранные клипы"), "copy", &["secondary-shift-c"], edit, Clip),
         keyed(ReplaceSource, ("Replace source with the chosen file", "Заменить исходник выбранным файлом"), "media", &["secondary-shift-r"], edit, Need::Focused),
+        keyed(PlaceOverVideo, ("Put the chosen file over the video", "Поставить выбранный файл поверх видео"), "media", &[], edit, Need::FocusedOverVideo),
         keyed(MuteItems, ("Sound of the selected clips on or off", "Звук выбранных клипов вкл/выкл"), "volume", &[], anywhere, Selection),
         keyed(SplitStacked, ("Two clips on one screen: above and below", "Два клипа в кадре: сверху и снизу"), "split", &[], anywhere, Need::Pair),
         keyed(SplitSideBySide, ("Two clips on one screen: side by side", "Два клипа в кадре: рядом"), "split", &[], anywhere, Need::Pair),
@@ -353,8 +356,12 @@ impl Command {
             Need::PointPlace => point_at_playhead(session, cx).is_some(),
             Need::KeyframePlace => keyframe_at_playhead(session, cx).is_some(),
             Need::Sounding => toggled_fade(session, Edge::Start).is_some(),
-            Need::Focused => match &self.run {
-                Run::Action(action) => window.is_action_available(action.as_ref(), cx),
+            Need::Focused | Need::FocusedOverVideo => match &self.run {
+                Run::Action(action) => {
+                    let has_video =
+                        self.need != Need::FocusedOverVideo || !session.video().clips.is_empty();
+                    has_video && window.is_action_available(action.as_ref(), cx)
+                }
                 _ => false,
             },
         };
@@ -388,7 +395,10 @@ impl Command {
                 "Select one item with sound",
                 "Выделите один элемент со звуком",
             ),
-            Need::Focused => tr(
+            Need::FocusedOverVideo if session.video().clips.is_empty() => {
+                tr("The video is empty", "Ролик пуст")
+            }
+            Need::Focused | Need::FocusedOverVideo => tr(
                 "Choose a file in Media first",
                 "Сначала выберите файл в «Медиа»",
             ),
