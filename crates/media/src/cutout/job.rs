@@ -108,11 +108,12 @@ fn take_turn(
             if has_modelled {
                 measured.get_or_insert_with(|| (Instant::now(), share));
             }
-            let left = measured
-                .filter(|&(_, from)| share > from)
-                .map(|(since, from): (Instant, f32)| {
-                    since.elapsed().mul_f32((1.0 - share) / (share - from))
-                });
+            let left =
+                measured
+                    .filter(|&(_, from)| share > from)
+                    .map(|(since, from): (Instant, f32)| {
+                        since.elapsed().mul_f32((1.0 - share) / (share - from))
+                    });
             progress(CutOutProgress { share, left });
         };
         let (sender, stretches) = mpsc::sync_channel(FILL_QUEUE);
