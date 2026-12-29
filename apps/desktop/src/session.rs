@@ -253,10 +253,10 @@ impl Session {
         cx: &mut App,
     ) -> Entity<Self> {
         let OpenedProject {
-            project,
             editor,
             hold,
             is_saved,
+            ..
         } = opened;
         let playback = cx.new(|_| playback);
 

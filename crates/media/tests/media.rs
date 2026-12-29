@@ -343,8 +343,9 @@ fn a_slowed_clip_keeps_its_tone_to_the_end_of_the_source() {
                 .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
         })
         .fold(f32::MAX, f32::min);
-    assert!(quietest > 0.45, "{quietest}");
-    // A 440 Hz tone of this loudness moves by 0.029 between two samples.
+    // One channel spreads over two, so the tone of 0.5 plays at 0.35 in each.
+    assert!(quietest > 0.33, "{quietest}");
+    // A 440 Hz tone of this loudness moves by 0.020 between two samples.
     assert!(left.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 0.04));
 }
 
