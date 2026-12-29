@@ -22,7 +22,6 @@ Rules:
 - Move complete semantic units: complete sentences, ideas, answers, or steps.
 - Do not split one sentence so the first half appears in one place and the second half elsewhere.
 - After moving content, check whether connectors still work, such as "so," "but," "next," or "this."
-- If the user asks for major restructuring without specifying the target structure, confirm before editing.
 
 #### Hook / short version
 
@@ -31,7 +30,6 @@ Hook / short version work aims to make the opening more compelling or compress l
 Rules:
 
 - Prefer pulling the hook from the original footage: a strong claim, result, conflict, question, counterintuitive statement, or emotionally strong moment.
-- If a new hook or new narration is needed, confirm the direction with the user first; any new narration is recorded by the user.
 - For short versions, do not cut only by duration. First identify the main line to preserve: problem, core point, key reasons, and conclusion.
 - Short versions can remove examples, repetition, and setup, but must keep the logic needed for the point to hold.
 - If the user gives a target duration, try to match it. If duration and semantic completeness conflict, explain the tradeoff.

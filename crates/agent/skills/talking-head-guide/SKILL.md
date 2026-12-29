@@ -68,7 +68,6 @@ These principles apply to all A-roll tasks, not only cleanup.
 - **Preserve connective tissue.** List labels, contrast words, subjects, verbs, and adjacent source words are not filler when removing them makes a kept idea ungrammatical, abrupt, or misleading. Trim the smallest span that keeps the line speakable.
 - **Keep listening flow natural.** The result should still have natural phrasing and breathing room. Do not make sentences feel glued together just to make them "clean."
 - **Be conservative when boundaries are uncertain.** If unsure whether a cut harms meaning, logic, or listening flow, keep it or make a smaller cut.
-- **Confirm complex changes first.** For complex restructuring, aggressive shortening, structural changes, or new hooks, confirm target length, structure direction, and what to preserve with the user before editing.
 - **Explain content, never indices.**  Use the actual spoken content, a short quote, or a plain-language description of the edit.
 
 ### Cleanup goals and decisions

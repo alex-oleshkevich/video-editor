@@ -69,7 +69,6 @@ impl Skill {
                 "humanizer-ru",
                 "references" / "argument",
                 "references" / "audit",
-                "references" / "catalog",
                 "references" / "chat-wrapper"
             ),
         }
