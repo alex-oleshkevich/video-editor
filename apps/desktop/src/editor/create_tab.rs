@@ -32,7 +32,7 @@ use crate::creation::{
 };
 use crate::language::tr;
 use crate::parts::{
-    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, switch,
+    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, spinner, switch,
     wide_button,
 };
 use crate::playback::Listening;
@@ -91,6 +91,8 @@ pub struct CreateTab {
     has_voice: bool,
     first_frame: Option<Frame>,
     last_frame: Option<Frame>,
+    // Indexed by `FrameSlot`: that frame is being drawn.
+    is_taking: [bool; 2],
     selected: Option<MediaId>,
     /// The job whose cancel waits for the person's yes.
     cancelling: Option<u64>,
@@ -165,6 +167,7 @@ impl CreateTab {
             has_voice: false,
             first_frame: None,
             last_frame: None,
+            is_taking: [false; 2],
             selected: None,
             cancelling: None,
             listening: Listening::default(),
@@ -391,6 +394,10 @@ impl CreateTab {
 
     /// Takes the frame under the playhead, as the person sees it, or gives the taken one up.
     fn toggle_frame(&mut self, slot: FrameSlot, cx: &mut Context<Self>) {
+        if self.is_taking[slot as usize] {
+            return;
+        }
+
         let frame = match slot {
             FrameSlot::First => &mut self.first_frame,
             FrameSlot::Last => &mut self.last_frame,
@@ -413,6 +420,8 @@ impl CreateTab {
             session.project().clone(),
             session.video_id(),
         );
+        self.is_taking[slot as usize] = true;
+        cx.notify();
 
         cx.spawn(async move |tab, cx| {
             let png = cx
@@ -439,6 +448,7 @@ impl CreateTab {
                     FrameSlot::First => tab.first_frame = frame,
                     FrameSlot::Last => tab.last_frame = frame,
                 }
+                tab.is_taking[slot as usize] = false;
                 cx.notify();
             });
         })
@@ -458,8 +468,10 @@ impl CreateTab {
                 &self.last_frame,
             ),
         };
+        let is_taking = self.is_taking[slot as usize];
         // A second click gives the taken frame up.
         let label = match frame {
+            None if is_taking => format!("{name}. {}", tr("Taking the frame", "Снимаю кадр")),
             Some(frame) => format!(
                 "{name} {}. {}",
                 clock_text(frame.seconds),
@@ -468,6 +480,7 @@ impl CreateTab {
             None => format!("{name}. {}", tr("Take the one on screen", "Взять с экрана")),
         };
         let lead = match frame {
+            None if is_taking => spinner(id).into_any_element(),
             Some(frame) => img(frame.picture.clone())
                 .w(px(THUMB_WIDTH))
                 .h(px(THUMB_HEIGHT))
