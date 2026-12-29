@@ -71,6 +71,14 @@ pub fn describe_review(video: &Video, findings: &[Finding]) -> String {
                 "The sound is loud, {lufs:.0} LUFS; platforms play about -14. Fix: set_audio \
                  with a lower volume_percent on the clips and the music."
             ),
+            Problem::UnheardMusic { db } => format!(
+                "The music is {db:.0} dB under the speech, too quiet to hear; ducking already \
+                 makes it quieter there. Fix: set_audio a higher volume_percent on the music, \
+                 60 is usual."
+            ),
+            Problem::QuietEnd => "The last 2 s are almost silent. Fix: set_audio the music \
+                 louder, or trim_clip or delete_clips the silent end."
+                .to_owned(),
             Problem::MusicPastEnd { music_id } => format!(
                 "Music {music_id} starts after the end of the video and is not heard. Fix: \
                  delete_sound, and add it again earlier if it is wanted."

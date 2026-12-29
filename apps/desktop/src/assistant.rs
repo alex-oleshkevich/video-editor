@@ -177,6 +177,7 @@ pub enum Problem {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     OverLimit {
         scope: Scope,
@@ -929,9 +930,10 @@ impl Assistant {
         let ledger = ledger.clone();
         let accept = match self.take_question() {
             Some(Problem::OverLimit { offer, .. }) => Ok(offer),
-            Some(Problem::CostIncreased { call_id, cost }) => Err((call_id, cost)),
+            Some(Problem::CostIncreased { call_id, cost, .. }) => Err((call_id, cost)),
             _ => return,
         };
+        let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
         let task_id = self
             .exchanges
             .last()
@@ -954,6 +956,9 @@ impl Assistant {
             let _ = assistant.update_in(cx, |assistant, window, cx| match raised {
                 Ok(task_limit) => {
                     assistant.task_limit = task_limit;
+                    if let Some(call_id) = accepted_call {
+                        creation::jobs(cx).update(cx, |jobs, cx| jobs.cost_accepted(&call_id, cx));
+                    }
                     assistant.resume(window, cx, |agent| agent.resume(None));
                 }
                 Err(error) => {
@@ -2272,9 +2277,10 @@ impl Assistant {
         };
         let accept = match problem {
             Problem::OverLimit { offer, .. } => Ok(offer.clone()),
-            Problem::CostIncreased { call_id, cost } => Err((call_id.clone(), *cost)),
+            Problem::CostIncreased { call_id, cost, .. } => Err((call_id.clone(), *cost)),
             _ => return,
         };
+        let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
         let task_id = self.exchanges[exchange_index].task_id();
 
         cx.spawn(async move |assistant, cx| {
@@ -2293,6 +2299,9 @@ impl Assistant {
             let _ = assistant.update(cx, |assistant, cx| match raised {
                 Ok(task_limit) => {
                     assistant.task_limit = task_limit;
+                    if let Some(call_id) = accepted_call {
+                        creation::jobs(cx).update(cx, |jobs, cx| jobs.cost_accepted(&call_id, cx));
+                    }
                     assistant.allow_watching(exchange_index, cx);
                 }
                 Err(error) => {
@@ -2579,9 +2588,18 @@ pub(crate) fn png(width: u32, height: u32, mut bgra: Vec<u8>) -> Result<Vec<u8>>
 
 pub(crate) fn problem(halt: Halt) -> Problem {
     match halt {
-        Halt::Budget(LedgerError::CostIncreased { call_id, cost }, _) => {
-            Problem::CostIncreased { call_id, cost }
-        }
+        Halt::Budget(
+            LedgerError::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            },
+            _,
+        ) => Problem::CostIncreased {
+            call_id,
+            cost,
+            estimate,
+        },
         Halt::Budget(
             LedgerError::OverLimit {
                 scope,

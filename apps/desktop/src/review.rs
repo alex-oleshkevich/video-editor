@@ -8,7 +8,7 @@ use editor_core::{
     ShownText, TrackKind, Video, VideoId, review, slow_fast_captions,
 };
 use editor_engine::{Bounds, TitleRuler, caption_layer, opening_speech};
-use editor_media::{AudioMixer, SAMPLE_RATE, loudness};
+use editor_media::{AudioMixer, SAMPLE_RATE, balance, loudness};
 
 use crate::language::tr;
 
@@ -30,11 +30,15 @@ pub fn check(
     let pairs = micros.saturating_mul(i64::from(SAMPLE_RATE)) / MICROS_PER_SECOND;
     let mut mixer = AudioMixer::new(folder, project.clone(), video_id)?;
     let (first_word, unknown_speech_at) = opening_speech(folder, project, video);
+    let loudness = loudness(&mut mixer, pairs, &AtomicBool::new(false))?;
+    let balance = balance(folder, project, video_id, loudness)?;
     let measured = Measured {
         first_word,
         unknown_speech_at,
         texts: shown_texts(video),
-        loudness: loudness(&mut mixer, pairs, &AtomicBool::new(false))?,
+        loudness,
+        music_under_voice_db: balance.music_under_voice_db,
+        end_under_lu: balance.end_under_lu,
     };
 
     let mut findings = review(video, &measured, platforms);
@@ -205,6 +209,11 @@ pub fn label(problem: &Problem) -> &'static str {
         }
         Problem::Quiet { .. } => tr("Sound is too quiet", "Слишком тихий звук"),
         Problem::Loud { .. } => tr("Sound is too loud", "Слишком громкий звук"),
+        Problem::UnheardMusic { .. } => tr(
+            "Music is too quiet to hear under speech",
+            "Музыку не слышно под речью",
+        ),
+        Problem::QuietEnd => tr("The end is almost silent", "Конец ролика почти без звука"),
         Problem::TooLong { .. } => tr(
             "Video exceeds the platform limit",
             "Ролик длиннее лимита площадки",

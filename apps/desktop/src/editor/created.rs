@@ -8,12 +8,10 @@ use gpui::{
 use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
 use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{button, icon, quiet_button};
 use crate::session::Session;
 use crate::theme;
-
-const MICRO_DOLLARS_PER_DOLLAR: i64 = 1_000_000;
 
 /// The button that agrees to a price, which is that of all the variants together.
 pub(super) fn create_label(variants: u32, total_micro_dollars: i64) -> String {
@@ -94,17 +92,36 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             }
             (text, actions)
         }
-        State::CostIncreased { cost, .. } => (
-            cost_increased(*cost),
-            vec![
-                act(
-                    "accept-cost",
-                    tr("Continue", "Продолжить").into(),
-                    Jobs::raise_limit,
+        State::CostIncreased { cost, estimate, .. } => {
+            // With no price to show, the run that follows asks for one and buys nothing.
+            let (go_on, explained) = match job.agreed_price() {
+                Some(price) => (
+                    create_label(job.variants, price),
+                    tr(
+                        "The Create button accepts that charge and buys this. Remove drops this \
+                         request, and the next paid request asks again",
+                        "Кнопка «Создать» принимает то списание и покупает это. «Убрать» снимает \
+                         этот запрос, а следующий платный спросит снова",
+                    ),
                 ),
-                act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
-            ],
-        ),
+                None => (
+                    tr("Continue", "Продолжить").to_owned(),
+                    tr(
+                        "Continue accepts that charge and asks for the price of this. Remove \
+                         drops this request, and the next paid request asks again",
+                        "«Продолжить» принимает то списание и спрашивает цену этого. «Убрать» \
+                         снимает этот запрос, а следующий платный спросит снова",
+                    ),
+                ),
+            };
+            (
+                format!("{} {explained}", earlier_charge(*cost, *estimate)),
+                vec![
+                    act("accept-cost", go_on, Jobs::raise_limit),
+                    act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
+                ],
+            )
+        }
         _ => return None,
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
@@ -115,6 +132,19 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
         format!("{}. {waits}", text.trim_end_matches('.')),
         actions,
     ))
+}
+
+/// What keeps spending stopped: a charge of before, not the request that shows it.
+pub fn earlier_charge(cost: i64, estimate: i64) -> String {
+    let (cost, estimate) = (price_up(cost), price_up(estimate));
+    match Language::current() {
+        Language::English => {
+            format!("An earlier paid request cost {cost}, more than the estimate of {estimate}.")
+        }
+        Language::Russian => {
+            format!("Прошлый платный запрос стоил {cost}, это больше оценки {estimate}.")
+        }
+    }
 }
 
 pub fn cost_increased(cost: i64) -> String {
@@ -173,12 +203,11 @@ pub fn unanswered_payment(cx: &App) -> Option<Div> {
             "Расходы приостановлены. Учтите полную оценку в бюджете, чтобы продолжить.",
         )
     };
-    let amount = format!(
-        "${}.{:06}",
-        estimate / MICRO_DOLLARS_PER_DOLLAR,
-        estimate % MICRO_DOLLARS_PER_DOLLAR,
+    let label = format!(
+        "{} {}",
+        crate::language::tr("Count", "Учесть"),
+        price_up(estimate)
     );
-    let label = format!("{} {amount}", crate::language::tr("Count", "Учесть"));
     Some(card(
         "warning",
         title.into(),
