@@ -430,7 +430,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<AddEffectLayer>(
             "add_effect_layer",
-            "Adds an effect over the composed video in a time range.",
+            "Adds an effect, a filter or color values over the composed video in a time range. \
+             This is how to give a part of the video a filter or a color without cutting clips.",
         ),
         tool::<SetEffectLayer>(
             "set_effect_layer",

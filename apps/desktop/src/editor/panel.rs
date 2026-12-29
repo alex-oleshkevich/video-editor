@@ -10,7 +10,7 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::language::tr;
-use crate::parts::{SlidePhase, Slider, icon, icon_button, plain_button};
+use crate::parts::{SlidePhase, Slider, icon, icon_button, plain_button, span_text};
 use crate::projects::plural;
 use crate::session::Session;
 use crate::theme;
@@ -101,7 +101,18 @@ pub fn target_line(icon_name: &str, text: impl IntoElement, time: Option<String>
         .children(time.map(|time| div().text_color(theme::muted()).child(time)))
 }
 
-pub fn clips_target_line(session: &Session) -> Div {
+/// Where a color, a filter or an effect goes: the selected effect layer, the range or the clips.
+pub fn look_target_line(session: &Session) -> Div {
+    let frame_rate = session.video().frame_rate;
+    let time = |from, to| Some(span_text(frame_rate, from, to));
+    if let Some(layer) = session.selected_effect() {
+        let text = tr("Effect layer", "Слой эффекта");
+        return target_line("effects", text, time(layer.start, layer.end()));
+    }
+    if let Some((from, to)) = session.range() {
+        return target_line("range", tr("To the range", "На отрезок"), time(from, to));
+    }
+
     let text = match session.picked_clips().len() {
         0 => tr("To the clip under the playhead", "На клип под бегунком").to_owned(),
         1 => tr("To the selected clip", "На выбранный клип").to_owned(),

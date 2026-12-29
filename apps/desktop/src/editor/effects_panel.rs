@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use editor_core::{
-    Clip, ClipId, Effect, EffectId, EffectKind, EffectLayer, Keyframe, Operation, Project,
-    Property, VideoId, VideoStyle, media_path,
+    Clip, ClipId, ColorAdjustment, Effect, EffectId, EffectKind, EffectLayer, Keyframe, Operation,
+    Project, Property, VideoId, VideoStyle, media_path,
 };
 use editor_engine::{ClipPicture, FrameMaker, PreviewFrame, look_samples};
 use gpui::{
@@ -13,12 +13,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
-use super::panel::{
-    clips_target_line, labelled_slider, panel_shell, sample_tile, slide, target_line,
-};
+use super::panel::{labelled_slider, look_target_line, panel_shell, sample_tile, slide};
 use crate::files::render_image;
 use crate::language::{Label, tr};
-use crate::parts::{Segmented, Slider, revealed, span_text, wide_button};
+use crate::parts::{Segmented, SlidePhase, Slider, revealed, wide_button};
 use crate::session::{Panel, Session};
 use crate::theme;
 
@@ -309,16 +307,18 @@ impl EffectsPanel {
         targets: Rc<[ClipId]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let effect_id = layer.map(|layer| layer.effect_id);
         // A range has no effect of its own yet: no tile is current.
         let has_range = self.session.read(cx).range().is_some();
-        let current = layer
-            .map(|layer| Effect {
-                kind: layer.kind,
+        let current = match layer {
+            Some(layer) => layer.kind.map(|kind| Effect {
+                kind,
                 strength_percent: layer.strength_percent,
-            })
-            .or(clip.effect)
-            .filter(|_| !has_range);
+            }),
+            None => clip.effect.filter(|_| !has_range),
+        };
+        let has_grade = layer.is_some_and(|layer| {
+            layer.filter.is_some() || layer.color != ColorAdjustment::default()
+        });
         let tiles = (0..).zip(EFFECTS).map(|(index, (kind, name))| {
             let is_current = current.is_some_and(|effect| effect.kind == kind);
             let effect = (!is_current).then_some(Effect {
@@ -326,39 +326,27 @@ impl EffectsPanel {
                 strength_percent: current
                     .map_or(DEFAULT_STRENGTH, |effect| effect.strength_percent),
             });
+            // A layer with a color or a filter stays without the effect.
+            let layer_kind = (!(is_current && has_grade)).then_some(kind);
 
             let targets = targets.clone();
 
             let tile = self.tile(index, name, is_current).on_click(cx.listener(
                 move |panel, _, window, cx| {
                     panel.session.update(cx, |session, cx| {
-                        if let Some(range) = session.range() {
-                            add_layer_over(session, kind, range, window, cx);
-                            return;
-                        }
                         let video_id = session.video_id();
-                        let operation = match session
-                            .selected_effect()
-                            .filter(|layer| Some(layer.effect_id) == effect_id)
-                        {
-                            Some(layer) => Some(Operation::SetEffectLayer {
-                                video_id,
-                                layer: EffectLayer {
-                                    kind,
-                                    ..layer.clone()
-                                },
-                            }),
-                            None if effect_id.is_some() => None,
-                            None => session.for_clips(&targets, |clip| {
-                                Some(Operation::SetClipEffect {
-                                    video_id,
-                                    clip_id: clip.clip_id,
-                                    effect,
+                        let operation = layer_step(session, |layer| layer.kind = layer_kind)
+                            .or_else(|| {
+                                session.for_clips(&targets, |clip| {
+                                    Some(Operation::SetClipEffect {
+                                        video_id,
+                                        clip_id: clip.clip_id,
+                                        effect,
+                                    })
                                 })
-                            }),
-                        };
+                            });
                         if let Some(operation) = operation {
-                            session.apply(operation, window, cx);
+                            apply_choice(session, operation, SlidePhase::Start, window, cx);
                         }
                     });
                 },
@@ -418,7 +406,11 @@ impl EffectsPanel {
                         .duration()
                         .min(start + video.frame_rate.nearest_frame(LAYER_MICROS));
                     if end > start {
-                        add_layer_over(session, kind, (start, end), window, cx);
+                        let operation = Operation::AddEffectLayer {
+                            video_id: session.video_id(),
+                            layer: new_layer((start, end), Some(kind)),
+                        };
+                        apply_choice(session, operation, SlidePhase::Start, window, cx);
                     }
                 });
             }))
@@ -432,7 +424,7 @@ impl EffectsPanel {
         let session = self.session.clone();
         let frame = session.read(cx).playback.read(cx).frame();
         let at = frame - layer.start;
-        let strength = layer.effect_at(frame).strength_percent;
+        let strength = layer.strength_at(frame);
         let key = layer.keyframes.iter().position(|key| key.at == at);
         let is_inside = (0..layer.duration).contains(&at);
         let label = tr("Strength", "Сила");
@@ -545,33 +537,23 @@ impl Render for EffectsPanel {
         let layer = session.selected_effect().cloned();
         let targets: Rc<[ClipId]> = session.look_targets(cx).into();
         let range = session.range();
-        let time = |from, to| Some(span_text(session.video().frame_rate, from, to));
-        let target = match (&layer, range) {
-            (Some(layer), _) => {
-                let text = tr("Effect layer", "Слой эффекта");
-                target_line("effects", text, time(layer.start, layer.end()))
-            }
-            (None, Some((from, to))) => {
-                target_line("range", tr("To the range", "На отрезок"), time(from, to))
-            }
-            (None, None) => clips_target_line(session),
-        };
+        let target = look_target_line(session);
         // Under the tiles, not inside them: it stays in sight while they scroll. A mirror is
         // either there or not.
-        let strength = layer
-            .as_ref()
-            .map(|layer| self.layer_strength(layer, cx).into_any_element())
-            .or_else(|| {
-                clip.as_ref().filter(|_| range.is_none()).and_then(|clip| {
-                    let effect = clip
-                        .effect
-                        .filter(|effect| effect.kind != EffectKind::Mirror)?;
-                    Some(
-                        self.strength_slider(targets.clone(), effect.strength_percent)
-                            .into_any_element(),
-                    )
-                })
-            });
+        let strength = match &layer {
+            Some(layer) => layer
+                .kind
+                .map(|_| self.layer_strength(layer, cx).into_any_element()),
+            None => clip.as_ref().filter(|_| range.is_none()).and_then(|clip| {
+                let effect = clip
+                    .effect
+                    .filter(|effect| effect.kind != EffectKind::Mirror)?;
+                Some(
+                    self.strength_slider(targets.clone(), effect.strength_percent)
+                        .into_any_element(),
+                )
+            }),
+        };
         let content = match clip {
             Some(clip) => {
                 let kind = clip.effect.map_or(EffectKind::Film, |effect| effect.kind);
@@ -599,33 +581,57 @@ impl Render for EffectsPanel {
     }
 }
 
-/// A refused layer leaves the selection and the range as they were.
-fn add_layer_over(
+fn new_layer((start, end): (i64, i64), kind: Option<EffectKind>) -> EffectLayer {
+    EffectLayer {
+        effect_id: EffectId::new(),
+        start,
+        duration: end - start,
+        kind,
+        strength_percent: DEFAULT_STRENGTH,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    }
+}
+
+/// `change` made to the selected effect layer, or to a new one over the range. `None` when there
+/// is neither, and the choice goes to the clips.
+pub(super) fn layer_step(
+    session: &Session,
+    change: impl FnOnce(&mut EffectLayer),
+) -> Option<Operation> {
+    let video_id = session.video_id();
+    if let Some(layer) = session.selected_effect() {
+        let mut layer = layer.clone();
+        change(&mut layer);
+        return Some(Operation::SetEffectLayer { video_id, layer });
+    }
+
+    let mut layer = new_layer(session.range()?, None);
+    change(&mut layer);
+
+    Some(Operation::AddEffectLayer { video_id, layer })
+}
+
+/// A click, or a step of a slider drag. A layer that it adds gets selected; a refused one leaves
+/// the selection and the range as they were.
+pub(super) fn apply_choice(
     session: &mut Session,
-    kind: EffectKind,
-    (start, end): (i64, i64),
+    operation: Operation,
+    phase: SlidePhase,
     window: &mut Window,
     cx: &mut Context<Session>,
 ) {
-    let effect_id = EffectId::new();
-    let operation = Operation::AddEffectLayer {
-        video_id: session.video_id(),
-        layer: EffectLayer {
-            effect_id,
-            start,
-            duration: end - start,
-            kind,
-            strength_percent: DEFAULT_STRENGTH,
-            keyframes: Vec::new(),
-        },
+    let added = match &operation {
+        Operation::AddEffectLayer { layer, .. } => Some(layer.effect_id),
+        _ => None,
     };
-    session.apply(operation, window, cx);
-    let is_added = session
-        .video()
-        .effects
-        .iter()
-        .any(|layer| layer.effect_id == effect_id);
-    if is_added {
+    slide(session, operation, phase, window, cx);
+
+    let layers = &session.video().effects;
+    if let Some(effect_id) = added
+        && layers.iter().any(|layer| layer.effect_id == effect_id)
+    {
         session.select_effect(effect_id, cx);
     }
 }

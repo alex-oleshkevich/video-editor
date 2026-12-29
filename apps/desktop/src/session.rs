@@ -449,7 +449,10 @@ impl Session {
     pub fn select_effect(&mut self, effect_id: EffectId, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_effect = Some(effect_id);
-        self.panel = Some(Panel::Effects);
+        // The color panel edits a layer too.
+        if self.panel != Some(Panel::Color) {
+            self.panel = Some(Panel::Effects);
+        }
         cx.notify();
     }
 

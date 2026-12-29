@@ -996,11 +996,15 @@ impl Operation {
             }
             Self::SetLook { video_id, style } => style.apply(video_mut(project, *video_id)?),
             Self::AddEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let index = effects.partition_point(|other| other.start <= layer.start);
                 effects.insert(index, layer.clone());
             }
             Self::SetEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let existing = effects
                     .iter_mut()
@@ -2088,7 +2092,7 @@ fn checked_volume(volume_percent: u32) -> Result<u32, OperationError> {
     Ok(volume_percent)
 }
 
-fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
+pub(crate) fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
     let values = [
         color.brightness,
         color.contrast,
@@ -2103,13 +2107,17 @@ fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationErr
         color.vibrance,
         color.fade,
     ];
-    if values.iter().any(|value| value.abs() > COLOR_LIMIT) {
+    // Not `abs`: a project file can hold `i32::MIN`.
+    if values
+        .iter()
+        .any(|value| value.unsigned_abs() > COLOR_LIMIT.unsigned_abs())
+    {
         return Err(OperationError::OutOfRange("color"));
     }
     Ok(color)
 }
 
-fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
+pub(crate) fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
     if filter.is_some_and(|filter| filter.strength_percent > MAX_STRENGTH_PERCENT) {
         return Err(OperationError::OutOfRange("filter strength"));
     }

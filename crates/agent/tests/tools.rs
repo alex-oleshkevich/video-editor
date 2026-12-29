@@ -1162,3 +1162,23 @@ fn a_cut_leaves_no_piece_that_would_jump() {
     };
     assert_eq!(ranges, vec![(75, 147)]);
 }
+
+// An effect layer needs something to show.
+// GIVEN a six-second video
+// WHEN a layer is added over 1 to 2 s with only the warm filter, and then with nothing
+// THEN the first is a layer with the filter and no effect
+// AND the second is refused
+#[test]
+fn an_effect_layer_takes_a_filter_alone_and_is_refused_when_empty() {
+    let sample = sample();
+    let add = |arguments| {
+        let request = serde_json::from_value(arguments).unwrap();
+        edited(&sample, EditRequest::AddEffectLayer(request))
+    };
+
+    let video = add(json!({"filter": {"kind": "warm"}, "from_ms": 1000, "to_ms": 2000})).unwrap();
+
+    let layer = &video.effects[0];
+    assert_eq!((layer.kind, layer.filter.is_some()), (None, true));
+    assert!(add(json!({"from_ms": 1000, "to_ms": 2000})).is_err());
+}

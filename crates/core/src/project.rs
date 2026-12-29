@@ -498,8 +498,14 @@ pub struct EffectLayer {
     pub effect_id: EffectId,
     pub start: i64,
     pub duration: i64,
-    pub kind: EffectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EffectKind>,
+    /// Of the effect only.
     pub strength_percent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub color: ColorAdjustment,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
 }
@@ -509,17 +515,21 @@ impl EffectLayer {
         self.start + self.duration
     }
 
-    pub fn effect_at(&self, frame: i64) -> Effect {
-        Effect {
-            kind: self.kind,
-            strength_percent: value_at(
-                &self.keyframes,
-                Property::EffectStrengthPercent,
-                frame - self.start,
-                self.strength_percent as f32,
-            )
-            .round() as u32,
-        }
+    pub fn effect_at(&self, frame: i64) -> Option<Effect> {
+        self.kind.map(|kind| Effect {
+            kind,
+            strength_percent: self.strength_at(frame),
+        })
+    }
+
+    pub fn strength_at(&self, frame: i64) -> u32 {
+        value_at(
+            &self.keyframes,
+            Property::EffectStrengthPercent,
+            frame - self.start,
+            self.strength_percent as f32,
+        )
+        .round() as u32
     }
 
     pub fn with_span(&self, start: i64, duration: i64, head: i64) -> Self {

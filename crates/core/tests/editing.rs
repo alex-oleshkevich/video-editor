@@ -82,18 +82,15 @@ fn effect_strength_changes_across_a_cut_and_the_effect_track_can_be_locked() {
                 effect_id,
                 start: 20,
                 duration: 20,
-                kind: EffectKind::Grain,
+                kind: Some(EffectKind::Grain),
                 strength_percent: 100,
+                filter: None,
+                color: ColorAdjustment::default(),
                 keyframes: vec![key(0, 0), key(20, 100)],
             },
         })
         .unwrap();
-    assert_eq!(
-        editor.project().videos[0].effects[0]
-            .effect_at(30)
-            .strength_percent,
-        50
-    );
+    assert_eq!(editor.project().videos[0].effects[0].strength_at(30), 50);
 
     editor
         .apply(Operation::SetTrack {
@@ -134,8 +131,10 @@ fn a_cut_keeps_effects_on_their_pictures() {
         effect_id: EffectId::new(),
         start,
         duration,
-        kind: EffectKind::Grain,
+        kind: Some(EffectKind::Grain),
         strength_percent: 100,
+        filter: None,
+        color: ColorAdjustment::default(),
         keyframes,
     };
     for layer in [
@@ -206,8 +205,10 @@ fn clip_edits_keep_effects_on_their_pictures() {
             effect_id: EffectId::new(),
             start,
             duration,
-            kind: EffectKind::Grain,
+            kind: Some(EffectKind::Grain),
             strength_percent: 100,
+            filter: None,
+            color: ColorAdjustment::default(),
             keyframes,
         };
         editor
@@ -304,8 +305,10 @@ fn effect_keys_at_a_border_and_short_effects_survive() {
             effect_id: EffectId::new(),
             start: 0,
             duration,
-            kind: EffectKind::Grain,
+            kind: Some(EffectKind::Grain),
             strength_percent: 100,
+            filter: None,
+            color: ColorAdjustment::default(),
             keyframes,
         };
         editor
