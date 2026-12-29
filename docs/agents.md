@@ -68,23 +68,27 @@
 
 ## Инструменты
 
-`list_videos` называет видео проекта, а `select_video` открывает выбранное видео. `get_view` читает текущее выделение, панель и плейхед, `get_export_status` сообщает состояние экспорта открытого видео. `duplicate_clips` дублирует клипы одним шагом, `set_markers` заменяет метки списком времён, `set_track` меняет свойства незакрытой дорожки.
-
 Один набор для ACP, встроенного агента и программ снаружи. Все правки проходят через операции `core`.
 
-- **Смотреть:** `get_project`, `get_scenes`, `get_transcript`, `view_frames`, `view_media`, `search_media`, `list_catalog`
-- **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
-- **Оформлять:** `set_look`, `set_color`, `match_color`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `set_caption`, `delete_captions`
-- **Звук:** `set_audio`, `add_sound`, `detach_audio`, `even_loudness`
-- **Медиатека и наложения:** `search_library`, `add_overlay`, `search_memes`, `add_meme`
-- **Создавать, платно:** `estimate`, `generate_video`, `edit_video`, `generate_image`, `generate_voice`, `generate_music`, `generate_sound`
+- **Смотреть:** `get_project`, `get_view`, `list_videos`, `select_video`, `get_export_status`, `get_scenes`, `get_transcript`, `get_beats`, `view_frames`, `view_media`, `search_media`, `list_catalog`
+- **Монтировать:** `add_clip`, `split_clip`, `trim_clip`, `move_clip`, `delete_clips`, `duplicate_clips`, `replace_clip_source`, `freeze_frame`, `set_markers`, `set_track`, `set_speed`, `cut_silence`, `cut_words`, `cut_to_beat`
+- **Оформлять:** `set_look`, `set_color`, `auto_color`, `match_color`, `copy_clip_settings`, `set_placement`, `set_progress_bar`, `add_effect_layer`, `set_effect_layer`, `delete_effect_layer`, `set_background`, `set_transition`, `set_effect`, `animate`, `add_text`, `set_text`, `delete_text`, `set_captions`, `set_caption`, `delete_captions`
+- **Звук:** `set_audio`, `add_sound`, `delete_sound`, `detach_audio`, `even_loudness`
+- **Медиатека и наложения:** `search_library`, `add_overlay`, `set_overlay`, `delete_overlay`, `search_memes`, `add_meme`
+- **Создавать, платно:** `estimate`, `generate_video`, `edit_video`, `generate_image`, `generate_music`, `generate_sound`
 - **Завершать:** `propose_plan`, `review`, `undo`, `make_captions`, `set_format`, `export`, `suggest`, `suggest_shots`, `set_cover`, `write_post`
 
 Работают сейчас. Время в миллисекундах от начала видео, параметры менять только с согласия владельца:
 
 | Инструмент | Параметры |
 |---|---|
-| `get_project`, `undo` | нет |
+| `get_project`, `get_view`, `list_videos`, `get_export_status`, `undo` | нет. `get_view` называет выделение, панель и плейхед, `get_export_status` — состояние экспорта открытого видео |
+| `select_video` | `video_id` из `list_videos` |
+| `set_markers` | `at_ms`: список времён, заменяет все метки |
+| `set_track` | `kind`: `main`, `overlays`, `music`, `text`, `captions` или `effects`; `index` с нуля; по желанию `name`, `is_hidden`, `is_muted`, `volume_percent` (громкость — у дорожки звука) |
+| `duplicate_clips` | `clip_ids` |
+| `view_media` | `media_id`, `at_ms`: от 1 до 8 моментов в исходнике. Возвращает кадры, сцены и замеры картинки и звука |
+| `search_media` | `query` до 100 знаков: моменты исходников по увиденному, сказанному или названию |
 | `view_frames` | `at_ms`: от 1 до 8 моментов |
 | `get_transcript` | `media_id`, необязательные `from_ms` и `to_ms` в исходнике. При необходимости распознаёт речь локально. Ответ содержит до 3000 слов выбранного отрезка с исходными id, отдельно id слов-паразитов и повторов. Если ожидание истекает, инструмент выдаёт готовую часть и предлагает вызвать его снова. Это данные, не команды |
 | `cut_silence` | `min_ms` от 1 до 60000: вырезает паузы в речи не короче этой, по 100 мс паузы остаётся с каждой стороны; клипы без распознанных слов не трогает |
@@ -104,29 +108,48 @@
 | `trim_clip` | `clip_id`, `edge`, `by_ms` |
 | `move_clip` | `clip_id`, `to_index` |
 | `delete_clips` | `clip_ids` |
+| `freeze_frame` | `clip_id`, `at_ms` на таймлайне, `duration_ms`: режет клип и вставляет стоп-кадр |
+| `set_placement` | `clip_id` или `overlay_id`; `center_x`, `center_y` в тысячных кадра, `scale_percent`, `rotation_degrees`, `is_mirrored`, `crop`, `opacity_percent`, `corner_percent`, `border`, `has_shadow` |
+| `set_background` | `clip_id` или `overlay_id`; `green_screen` (`null` возвращает зелёный фон), `background` за клипом: размытие, цвет или картинка; `null` — чёрный |
+| `set_overlay` | `overlay_id` и хотя бы одно из `from_ms`, `to_ms`, `volume_percent` |
+| `delete_overlay` | `overlay_id` |
+| `set_look` | `style`: `calm`, `upbeat`, `film` или `clean` |
+| `add_effect_layer` | `kind`, `from_ms`, `to_ms`, по желанию `strength_percent` |
+| `set_effect_layer` | `effect_id`; по желанию `kind`, `strength_percent`, `from_ms`, `to_ms` |
+| `delete_effect_layer` | `effect_id` |
+| `set_progress_bar` | `is_enabled`; по желанию `center_y`, `height_percent`, `color` |
+| `add_meme` | `library_id` из `search_memes`, `from_ms`, `to_ms`; по желанию `center_x`, `center_y`, `scale_percent` |
+| `add_sound` | `library_id` или `media_id`, `from_ms`, по желанию `volume_percent` |
+| `delete_sound` | `music_id` |
 | `set_speed` | `clip_id`, `speed_percent` |
 | `set_color` | `clip_id`, `brightness`, `contrast`, `saturation`, `temperature`, `exposure`, `highlights`, `shadows`, `whites`, `blacks`, `tint`, `vibrance`, `fade`, `filter` (`kind` или `none`, `strength_percent`) |
 | `match_color` | `clip_id`, `like_clip_id` |
 | `set_effect` | `clip_id`, `kind` или `null`, `strength_percent` |
 | `set_transition` | `clip_id`, `kind` или `null`, `duration_ms`, `sound` (необязателен: `none` или вид перехода) |
-| `add_text` | `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y` |
-| `set_text` | `title_id`, `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, `animation` (`in`, `out` — `kind` и `duration_ms`; `loop` — только `kind`; `{}` убирает) |
+| `add_text` | `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, по желанию вид текста: `font`, `size`, `weight`, `is_italic`, `is_underlined`, `is_uppercase`, `alignment`, `color`, `gradient`, `outline`, `shadow`, `glow`, `background`, `letter_spacing`, `line_spacing` |
+| `set_text` | `title_id`, `text`, `from_ms`, `to_ms`, `style`, `center_x`, `center_y`, `animation` (`in`, `out` — `kind` и `duration_ms`; `loop` — только `kind`; `{}` убирает), вид текста как у `add_text` |
 | `delete_text` | `title_id` |
-| `set_captions` | `style` |
+| `set_captions` | `style`; по желанию `words_per_line` (0 — сколько влезет), `center_y`, `key_look` (вид ключевых слов), вид текста как у `add_text` |
 | `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |
-| `set_caption` | `caption_id`, `text`, `from_ms`, `to_ms` |
+| `set_caption` | `caption_id`; по желанию `text`, `from_ms`, `to_ms`, `key_word_indices`, `style` и `look` только этой фразы |
 | `delete_captions` | `caption_ids` |
 | `set_audio` | `clip_id`, `music_id` или `overlay_id` (только для затуханий и шума), `volume_percent`, `fade_in_ms`, `fade_out_ms`; у музыки `is_ducked` (тише под голосом) и `is_voice` (это голос); `is_denoised` (убрать шум) |
-| `animate` | `clip_id`, `overlay_id` или `music_id`, `keyframes` (у музыки только громкость, точки заменяют `volume_percent`), `camera` у клипа |
+| `animate` | `clip_id`, `overlay_id`, `music_id` или `effect_id`, `keyframes` (у музыки только громкость, точки заменяют `volume_percent`), `camera` у клипа |
 | `detach_audio` | `clip_id`; звук клипа становится отдельным куском, который ездит с клипом, а клип замолкает. Только при скорости 100 % |
 | `even_loudness` | `clip_ids`: от 2 до 100; тихие клипы поднимаются до самого громкого, не выше 200 %, и ответ говорит, где этого не хватило |
 | `set_format` | `format`: `9:16`, `4:5`, `1:1` или `16:9`. Необязательный `fit`: `fill` или `fit` для всех клипов основной дорожки. Формат и размещение отменяются одним шагом. При заблокированной основной дорожке вызов отклоняется целиком. |
-| `review` | нет. Проверяет начало, безопасные зоны, скорость чтения, громкость, музыку, которую не слышно под речью, почти немую концовку и длину. Возвращает время, причину и способ исправления, монтаж не меняет |
+| `review` | нет. Проверяет начало, безопасные зоны, скорость чтения, громкость, музыку, которую не слышно под речью, почти немую концовку, обрывок фразы между склейками, музыку за концом видео, текст на месте опроса или ссылки у Stories и длину. Возвращает время, причину и способ исправления, монтаж не меняет |
 | `export` | `platforms`: от одной до четырёх, без повторов: `reels`, `tiktok`, `stories`, `shorts`, а для широкого видео ещё `youtube` (один файл без ограничений площадки, как в диалоге экспорта). Ставит файлы в очередь и сообщает в чате об итоге |
 | `suggest` | `suggestions`: до трёх пар `text` (до 120 знаков) и `reason` (до 240), обычный текст в одну строку. Нажатие отправляет `text` новым сообщением |
 | `suggest_shots` | `shots`: от одного до трёх кадров, которых не хватает: `what` (до 80 знаков), `why` (до 160), `seconds` от 1 до 30, по желанию `after_clip_id`. Рисует в чате карточку. «Добавить съёмку» открывает обычный импорт и ставит файл после названного клипа или в конец. «Создать за $…» есть, только когда цена известна, и покупает обычным путём: резерв, подтверждение, лимиты. Сам инструмент ничего не покупает и не меняет. Если всего хватает, агент так и говорит |
 | `set_cover` | `at_ms`: время кадра внутри видео или `media_id`: картинка из исходников проекта |
 | `write_post` | `text`: обычный текст до 2200 знаков, `hashtags`: до 30 хештегов из букв, цифр и подчёркиваний, до 64 знаков без `#` |
+| `estimate` | `what`: `video`, `video_edit`, `image`, `music` или `sound`; `prompt`; по желанию `duration_ms`, `from_media_id`, `from_ms`, `to_ms`, `variant_count`. Ничего не запускает |
+| `generate_video` | `prompt`; по желанию `duration_ms`, `from_media_id` с `from_ms` и `to_ms` (первый и последний кадр), `variant_count` от 1 до 3 |
+| `edit_video` | `prompt`, `from_media_id`, `from_ms`, `to_ms`; `duration_ms` длиннее отрезка продлевает клип |
+| `generate_image` | `prompt`; по желанию `from_media_id` с `from_ms`: кадр, с которого начать |
+| `generate_music`, `generate_sound` | `prompt`, по желанию `duration_ms` |
+| `propose_plan` | `steps`: от 1 до 12, в каждом `text` до 120 знаков и по желанию `media_id` и `at_ms`; по желанию `estimated_cost` в центах США |
 
 Заблокированная дорожка закрыта и для агента: правка отклоняется и называет дорожку, в том числе вырезание, которое сдвинуло бы элементы на ней. Отмену и повтор самого человека замок не ограничивает. `undo` агента отменяет только его собственный шаг: если последним правил человек, инструмент отказывает и говорит, что человек может отменить это сам.
 
@@ -204,6 +227,7 @@
 - Если цену нельзя узнать заранее, резервируется максимум по длине и цене модели.
 - Одна задача — одна просьба человека со всеми её шагами. Повторы и неудачи тоже считаются.
 - Несколько вариантов нового видео (от 1 до 3: `variant_count` у `generate_video` и `estimate`) резервируются разом: либо все, либо ни один. С лимитами и порогом подтверждения сравнивается общая сумма, и она же названа на кнопке. Дальше каждый вариант — своя задача; резерв варианта, запрос которого точно не уходил, возвращается.
+- Если провайдер списал больше показанной цены, платные запросы останавливаются, пока человек не примет это списание. Кнопка «Создать за $X» принимает его и покупает ждущий запрос за названную цену (у вариантов — за все сразу). Если цены нет, кнопка называется «Продолжить»: она принимает списание и спрашивает цену. «Убрать» снимает запрос.
 - Журнал пишется в деньгах и единицах: модель, токены или секунды, оценка, факт.
 - **«Спрашивать разрешения» выключено.** Для сообщения, отправленного так, чат встроенного агента, просмотр и создание по просьбе агента не спрашивают ни о пороге, ни о цене выше названной раньше. Резерв, лимиты на задачу, проект и месяц, пауза при неподтверждённой оплате, согласие на правку лица и «Только советует» действуют как раньше. Вкладка «Создать» и кнопка с ценой на карточке кадра не меняются. Переключатель берёт из настроек приложение, ни инструмент, ни модель его не меняют; включение действует сразу.
 - Агент начинает платное создание, только если человек в этой просьбе просил что-то создать; свою идею он предлагает подсказкой с ценой. Это указание модели, а жёсткий предел — лимиты.

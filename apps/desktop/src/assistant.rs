@@ -30,7 +30,9 @@ use image::{ImageFormat, RgbaImage};
 
 use crate::account;
 use crate::color_match;
-use crate::creation::{self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started};
+use crate::creation::{
+    self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started, total_price,
+};
 use crate::cut;
 use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
 use crate::editor::is_cropping;
@@ -191,6 +193,7 @@ pub enum Problem {
     RateLimit,
     Model,
     NoProvider,
+    ModelGone,
     TooManySteps,
     NoBudget,
     UnconfirmedPayment,
@@ -1656,7 +1659,7 @@ impl Assistant {
                         Ok((_, quote)) if is_estimate => {
                             let text = format!(
                                 "About {} with {}. Nothing was started.",
-                                editor_agent::dollars(quote.estimate * i64::from(variants)),
+                                editor_agent::dollars(total_price(quote.estimate, variants)),
                                 quote.model_name,
                             );
                             if let Some(exchange) = assistant.exchanges.last_mut() {
@@ -1683,7 +1686,7 @@ impl Assistant {
                                 .filter(|exchange| exchange.task_id == task_id)
                                 .flat_map(|exchange| &exchange.creation_quotes)
                                 .find_map(|(key, quote)| (key == &quote_key).then_some(quote));
-                            let estimate = quote.estimate;
+                            let ordered = total_price(quote.estimate, variants);
                             let asked_by = assistant.exchanges.last().map(|exchange| AskedBy {
                                 message_id,
                                 yes: exchange.yes,
@@ -1707,11 +1710,14 @@ impl Assistant {
                             {
                                 exchange.creations.push(submission);
                             }
-                            let mut text = started(job_id, estimate, variants);
-                            if is_effect {
-                                text.push_str(SOUND_PLACED_BY_ITSELF);
-                            }
-                            assistant.report_creation(job_id, message_id, text, reply, cx);
+                            let describe = move |price: Option<i64>| {
+                                let mut text = started(job_id, price.unwrap_or(ordered), variants);
+                                if is_effect {
+                                    text.push_str(SOUND_PLACED_BY_ITSELF);
+                                }
+                                text
+                            };
+                            assistant.report_creation(job_id, message_id, describe, reply, cx);
                         }
                         Err(why) => {
                             let _ = reply.send(ToolReply::Refused(why));
@@ -2595,7 +2601,7 @@ impl Assistant {
         &mut self,
         job_id: u64,
         message_id: MessageId,
-        text: String,
+        describe: impl Fn(Option<i64>) -> String + 'static,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
@@ -2606,6 +2612,7 @@ impl Assistant {
                 let told = assistant.update(cx, |assistant, cx| {
                     let jobs = creation::jobs(cx);
                     let outcome = jobs.read(cx).outcome(job_id);
+                    let text = describe(jobs.read(cx).order_price(job_id));
                     if !assistant.is_running(message_id) {
                         let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         return true;
@@ -2895,6 +2902,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::RateLimit) => Problem::RateLimit,
         Halt::Api(ApiError::NoProvider) => Problem::NoProvider,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
+        Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,
     }

@@ -32,7 +32,7 @@ use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
     Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
-use crate::session::Session;
+use crate::session::{Panel, Session};
 use crate::settings::{AgentKind, Page, Settings, model_picker};
 use crate::theme;
 
@@ -199,6 +199,45 @@ impl ChatView {
             })
             .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
             .collect()
+    }
+
+    /// The new videos made in variants. None is on the timeline: a click opens Media, where the
+    /// person takes one from.
+    fn new_variants(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let session = self.session.read(cx);
+        let tiles: Vec<_> = self
+            .jobs
+            .read(cx)
+            .new_variants(session.folder(), &exchange.task_id())
+            .into_iter()
+            .enumerate()
+            .filter_map(|(at, media_id)| {
+                let tile =
+                    variant_picture(session, media_id, ("new-variant", at), VARIANT_SIZE, false)?;
+
+                Some(tile.on_click(cx.listener(|chat, _, _, cx| {
+                    chat.session.update(cx, |session, cx| {
+                        session.panel = Some(Panel::Media);
+                        cx.notify();
+                    });
+                })))
+            })
+            .collect();
+
+        (!tiles.is_empty()).then(|| {
+            div()
+                .id(("new-variants", index))
+                .mt(px(16.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .children(tiles)
+        })
     }
 
     /// The questions about a price that the jobs of this message wait on.
@@ -390,6 +429,7 @@ impl ChatView {
                     .map(|cost| div().child(cost_increased(cost))),
             )
             .children(self.variants(index, cx))
+            .children(self.new_variants(index, exchange, cx))
             .children(steps)
             .children(questions)
             .children(self.aside_notes(exchange, cx))
@@ -627,15 +667,16 @@ impl ChatView {
                 )
             }
             Watching::Failed(problem) => {
-                let models = matches!(problem, Problem::NoProvider).then(|| {
-                    let label = open_models_label();
-                    choice(("watch-models", index), label)
-                        .mt(px(8.0))
-                        .on_click(cx.listener(|chat, _, window, cx| {
-                            chat.answer(Answer::Models, window, cx);
-                        }))
-                        .child(label)
-                });
+                let models =
+                    matches!(problem, Problem::NoProvider | Problem::ModelGone).then(|| {
+                        let label = open_models_label();
+                        choice(("watch-models", index), label)
+                            .mt(px(8.0))
+                            .on_click(cx.listener(|chat, _, window, cx| {
+                                chat.answer(Answer::Models, window, cx);
+                            }))
+                            .child(label)
+                    });
 
                 Some(card.child(problem_text(problem)).children(models))
             }
@@ -786,7 +827,10 @@ impl ChatView {
         // While spending is paused only the pause card has a way forward.
         let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
         // Sending the same again cannot help when no provider takes the model.
-        let needs_another_model = matches!(exchange.problem, Some(Problem::NoProvider));
+        let needs_another_model = matches!(
+            exchange.problem,
+            Some(Problem::NoProvider | Problem::ModelGone)
+        );
         if !is_last || !has_failed || is_question || is_paused || needs_another_model {
             return None;
         }
@@ -855,7 +899,7 @@ impl ChatView {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
             }
-            Problem::NoProvider => {
+            Problem::NoProvider | Problem::ModelGone => {
                 vec![(Answer::Models, open_models_label().to_owned())]
             }
             Problem::TooManySteps => {
@@ -899,16 +943,17 @@ impl ChatView {
             Answer::Continue => assistant.continue_task(window, cx),
             Answer::StopAsking => assistant.stop_asking(cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
-            Answer::Settings => window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.show_settings_page(Page::Agent, window, cx);
+            Answer::Settings | Answer::Models => {
+                let page = match answer {
+                    Answer::Models => Page::Models,
+                    _ => Page::Agent,
+                };
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.show_settings_page(page, window, cx);
+                    });
                 });
-            }),
-            Answer::Models => window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.show_settings_page(Page::Models, window, cx);
-                });
-            }),
+            }
         });
     }
 
@@ -1177,6 +1222,10 @@ fn problem_text(problem: &Problem) -> String {
         Problem::RateLimit => tr(
             "OpenRouter asks to wait. Send again in a minute",
             "OpenRouter просит подождать. Отправьте ещё раз через минуту",
+        ),
+        Problem::ModelGone => tr(
+            "This model is not available now. Choose another chat model in Settings",
+            "Эта модель сейчас недоступна. Выберите другую модель чата в настройках",
         ),
         Problem::Model => tr(
             "The model did not answer. Send again",

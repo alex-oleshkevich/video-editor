@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 
 use editor_agent::{
-    AddClip, AddMeme, AddSound, AddText, Animate, CUT_MARGIN_MICROS, CatalogKind, CutRequest,
-    CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound, DeleteText,
-    EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote, Screen, Selected,
-    SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetOverlay,
+    AddClip, AddMeme, AddSound, AddText, AlreadyOnBeat, Animate, CUT_MARGIN_MICROS, CatalogKind,
+    CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay, DeleteSound,
+    DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote, Screen,
+    Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect, SetOverlay,
     SetPlacement, SetSpeed, SetText, SetTransition, SplitClip, Spoken, TrimClip, beat_cut,
     correct_note, cut_said, cut_waste, describe_catalog, describe_project, describe_view,
     load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
@@ -993,7 +993,7 @@ fn a_second_cut_to_the_beat_changes_nothing() {
         &HashMap::new(),
     );
 
-    assert!(again.is_err());
+    assert!(again.unwrap_err().is::<AlreadyOnBeat>());
 }
 
 // GIVEN the catalog of transitions, camera moves and title styles

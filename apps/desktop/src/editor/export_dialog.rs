@@ -513,7 +513,7 @@ impl ExportDialog {
             .project()
             .media
             .iter()
-            .filter(|media| media.kind == MediaKind::Image)
+            .filter(|media| media.kind == MediaKind::Image && !media.is_sticker_canvas())
             .map(|media| (media.media_id, media.name.clone()))
             .collect();
         popover_surface()

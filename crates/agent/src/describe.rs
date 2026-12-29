@@ -49,6 +49,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
     let media: Vec<Value> = project
         .media
         .iter()
+        .filter(|media| !media.is_sticker_canvas())
         .map(|media| {
             json!({
                 "media_id": media.media_id,
