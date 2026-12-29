@@ -103,6 +103,7 @@
 | `move_clip` | `clip_id`, `to_index` |
 | `delete_clips` | `clip_ids` |
 | `set_speed` | `clip_id`, `speed_percent` |
+| `set_look` | `style`; `from_ms` и `to_ms` (оба или ни одного) ставят стиль только на этот отрезок и режут клипы по его краям |
 | `set_color` | `clip_id`, `brightness`, `contrast`, `saturation`, `temperature`, `exposure`, `highlights`, `shadows`, `whites`, `blacks`, `tint`, `vibrance`, `fade`, `filter` (`kind` или `none`, `strength_percent`) |
 | `match_color` | `clip_id`, `like_clip_id` |
 | `set_effect` | `clip_id`, `kind` или `null`, `strength_percent` |

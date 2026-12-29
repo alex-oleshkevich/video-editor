@@ -36,6 +36,7 @@ fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
         .apply(Operation::SetLook {
             video_id,
             style: VideoStyle::Calm,
+            range: None,
         })
         .unwrap();
     let second_clip_id = editor.project().videos[0].clips[1].clip_id;
@@ -51,6 +52,7 @@ fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
         .apply(Operation::SetLook {
             video_id,
             style: VideoStyle::Film,
+            range: None,
         })
         .unwrap();
 
@@ -60,6 +62,45 @@ fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
     assert_eq!(film.clips[1].camera, None);
     editor.undo(video_id);
     assert_eq!(editor.project(), &calm);
+}
+
+// A style on a range changes only what is inside it.
+// GIVEN two clips of 30 frames each
+// WHEN Film is applied to the range from frame 20 to frame 45
+// THEN the clips are 20, 10, 15 and 15 frames long
+// AND the two inside have the color of Film and a transition between them
+// AND the clips outside, the cuts at the edges and the style of the video stay as they were
+// AND one undo returns the project
+#[test]
+fn a_style_on_a_range_over_a_cut_changes_only_what_is_inside() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    let before = editor.project().clone();
+
+    editor
+        .apply(Operation::SetLook {
+            video_id,
+            style: VideoStyle::Film,
+            range: Some((20, 45)),
+        })
+        .unwrap();
+
+    assert_eq!(durations(&editor), [20, 10, 15, 15]);
+    let video = &editor.project().videos[0];
+    let graded: Vec<bool> = video
+        .clips
+        .iter()
+        .map(|clip| clip.color != ColorAdjustment::default())
+        .collect();
+    assert_eq!(graded, [false, true, true, false]);
+    let transitions: Vec<bool> = video
+        .clips
+        .iter()
+        .map(|clip| clip.transition.is_some())
+        .collect();
+    assert_eq!(transitions, [false, true, false, false]);
+    assert_eq!(video.style, None);
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &before);
 }
 
 // An effect layer keeps its animation and respects the track lock.

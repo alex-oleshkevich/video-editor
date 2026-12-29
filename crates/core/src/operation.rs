@@ -256,6 +256,9 @@ pub enum Operation {
     SetLook {
         video_id: VideoId,
         style: VideoStyle,
+        /// Frames of the video, the end left out. The clips are cut at its edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<(i64, i64)>,
     },
     AddTitle {
         video_id: VideoId,
@@ -994,7 +997,25 @@ impl Operation {
                 }
                 video_mut(project, *video_id)?.progress_bar = *bar;
             }
-            Self::SetLook { video_id, style } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: None,
+            } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: Some((from, to)),
+            } => {
+                let current = video(project, *video_id)?;
+                if *from < 0 || from >= to || *to > current.duration() {
+                    return Err(OperationError::OutOfRange("range"));
+                }
+                if let Some(cuts) = current.split_at_edges(*from, *to) {
+                    cuts.apply_edit(project)?;
+                }
+                style.apply_to_range(video_mut(project, *video_id)?, *from, *to);
+            }
             Self::AddEffectLayer { video_id, layer } => {
                 checked_color(layer.color)?;
                 checked_filter(layer.filter)?;

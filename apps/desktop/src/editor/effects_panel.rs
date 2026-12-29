@@ -13,7 +13,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
-use super::panel::{labelled_slider, look_target_line, panel_shell, sample_tile, slide};
+use super::panel::{
+    labelled_slider, look_target_line, panel_shell, range_target_line, sample_tile, slide,
+    target_line,
+};
 use crate::files::render_image;
 use crate::language::{Label, tr};
 use crate::parts::{Segmented, SlidePhase, Slider, revealed, wide_button};
@@ -204,9 +207,13 @@ impl EffectsPanel {
                     let mut maker = FrameMaker::new(folder, source.clone(), video_id)?;
                     anyhow::Ok(STYLES.map(|(style, _)| {
                         let mut styled = (*source).clone();
-                        Operation::SetLook { video_id, style }
-                            .apply(&mut styled)
-                            .ok()?;
+                        Operation::SetLook {
+                            video_id,
+                            style,
+                            range: None,
+                        }
+                        .apply(&mut styled)
+                        .ok()?;
                         maker.set_project(Arc::new(styled), video_id);
                         maker
                             .pictures(&[frame], width, height)
@@ -236,12 +243,23 @@ impl EffectsPanel {
     }
 
     fn styles(&self, cx: &mut Context<Self>) -> AnyElement {
-        let video = self.session.read(cx).video();
+        let session = self.session.read(cx);
+        let video = session.video();
         if video.clips.is_empty() {
             return hint(tr("Add a video first", "Сначала добавьте видео"));
         }
         let video_id = video.video_id;
         let applied = video.style;
+        let (target, apply_name) = match session.range() {
+            Some(range) => (
+                range_target_line(video.frame_rate, range),
+                tr("Apply to the range", "Применить к отрезку"),
+            ),
+            None => (
+                target_line("film", tr("To the whole video", "На всё видео"), None),
+                tr("Apply to whole video", "Применить ко всему видео"),
+            ),
+        };
         let aspect = video.width as f32 / video.height as f32;
         let width = TILE_WIDTH.min(STYLE_TILE_HEIGHT * aspect);
         let height = STYLE_TILE_HEIGHT.min(TILE_WIDTH / aspect);
@@ -272,12 +290,12 @@ impl EffectsPanel {
                     .justify_center()
                     .child(revealed(("reveal-style", index), &self.scroll, tile))
             });
-        let apply_name = tr("Apply to whole video", "Применить ко всему видео");
 
         div()
             .flex()
             .flex_col()
             .gap_3()
+            .child(target)
             .child(div().flex().flex_wrap().gap_2().children(tiles))
             .child(revealed(
                 "reveal-apply-style",
@@ -290,6 +308,7 @@ impl EffectsPanel {
                                 Operation::SetLook {
                                     video_id: session.video_id(),
                                     style: choice,
+                                    range: session.range(),
                                 },
                                 window,
                                 cx,

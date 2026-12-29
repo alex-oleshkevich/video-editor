@@ -144,6 +144,8 @@ pub struct SetProgressBar {
 #[serde(deny_unknown_fields)]
 pub struct SetLook {
     pub style: editor_core::VideoStyle,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -904,7 +906,24 @@ impl EditRequest {
                     track,
                 }
             }
-            Self::SetLook(SetLook { style }) => Operation::SetLook { video_id, style },
+            Self::SetLook(SetLook {
+                style,
+                from_ms,
+                to_ms,
+            }) => {
+                ensure!(
+                    from_ms.is_some() == to_ms.is_some(),
+                    "give both from_ms and to_ms, or neither"
+                );
+                let range = from_ms.zip(to_ms);
+                Operation::SetLook {
+                    video_id,
+                    style,
+                    range: range
+                        .map(|(from, to)| anyhow::Ok((frame(from)?, frame(to)?)))
+                        .transpose()?,
+                }
+            }
             Self::AddEffectLayer(AddEffectLayer {
                 kind,
                 strength_percent,
