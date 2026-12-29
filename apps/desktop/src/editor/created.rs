@@ -124,7 +124,7 @@ pub fn cost_increased(cost: i64) -> String {
             "A charge exceeded the estimate and came to",
             "Списание превысило оценку и составило"
         ),
-        dollars(cost)
+        price_up(cost)
     )
 }
 

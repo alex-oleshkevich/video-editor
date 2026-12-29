@@ -370,3 +370,34 @@ fn a_passage_too_fast_as_a_whole_is_left_alone() {
 
     assert!(slow_fast_captions(&project.videos[0], None).is_empty());
 }
+
+// A split cuts a phrase between words, and every word stays where it was heard.
+// GIVEN a phrase of three words at 0, 0.4 and 1 s, the second one a key word
+// WHEN it is split at frame 27, close to the third word
+// THEN the parts are "Привет мой" and "кофе", and the second starts at frame 30
+// AND every word keeps its frame on the timeline and its mark
+// AND a join of the two parts gives the phrase back
+#[test]
+fn a_split_keeps_the_words_and_a_join_undoes_it() {
+    let (project, media_id) = project_with_clips(&[(0, 150, 100)]);
+    let made = captions(
+        &project,
+        media_id,
+        &[(0, 400, "Привет"), (400, 900, "мой"), (1000, 1300, "кофе")],
+    );
+    let phrase = made[0].with_key_words(&[1]);
+
+    let (first, second) = phrase.split(27).unwrap();
+
+    assert_eq!(
+        (first.text.as_str(), second.text.as_str(), second.start),
+        ("Привет мой", "кофе", 30)
+    );
+    assert_eq!(first.start + first.duration, second.start);
+    assert_eq!(
+        timed_words(&[first.clone(), second.clone()]),
+        timed_words(std::slice::from_ref(&phrase))
+    );
+    assert_eq!(first.key_words(), [1]);
+    assert_eq!(first.joined(&second), Some(phrase));
+}

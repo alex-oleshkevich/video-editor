@@ -21,7 +21,7 @@ use editor_agent::{
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
-    Project, VideoId,
+    Project, ReplySteps, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
@@ -255,9 +255,54 @@ impl Exchange {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Applied { can_undo: bool },
-    Undone,
+pub struct Change {
+    /// Some of the edits are in the video, some were taken back; both can be true.
+    pub is_applied: bool,
+    pub is_undone: bool,
+    /// Steps of others that go with the edits of the message, or went with them.
+    pub by_person: usize,
+    pub by_agent: usize,
+}
+
+impl Change {
+    fn of(steps: Option<ReplySteps>) -> Self {
+        // No step is kept: the history is full, or a new edit dropped the undone ones. Which of the
+        // two is not known, so it is not called undone.
+        let Some(steps) = steps else {
+            return Self {
+                is_applied: false,
+                is_undone: false,
+                by_person: 0,
+                by_agent: 0,
+            };
+        };
+
+        Self {
+            is_applied: steps.applied > 0,
+            is_undone: steps.undone > 0,
+            by_person: steps.by_person,
+            by_agent: steps.by_agent,
+        }
+    }
+
+    /// Two videos as one: the button counts only what it would still take away.
+    fn with(self, other: Self) -> Self {
+        let (by_person, by_agent) = match (self.is_applied, other.is_applied) {
+            (true, false) => (self.by_person, self.by_agent),
+            (false, true) => (other.by_person, other.by_agent),
+            _ => (
+                self.by_person + other.by_person,
+                self.by_agent + other.by_agent,
+            ),
+        };
+
+        Self {
+            is_applied: self.is_applied || other.is_applied,
+            is_undone: self.is_undone || other.is_undone,
+            by_person,
+            by_agent,
+        }
+    }
 }
 
 /// What a running agent was started with; another choice starts another agent.
@@ -600,6 +645,8 @@ impl Assistant {
             | AgentKind::OpenCode
             | AgentKind::Goose
             | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok
             | AgentKind::Other => Config::Program(command),
         };
         if self
@@ -1003,37 +1050,40 @@ impl Assistant {
 
     /// What became of the edits of a message, in all the videos it changed.
     pub fn change(&self, exchange: &Exchange, session: &Session) -> Option<Change> {
-        let changes = videos_changed(exchange, session)
-            .map(|video_id| change_of(video_id, exchange.message_id, session));
-
-        changes.reduce(|whole, next| match (whole, next) {
-            (Change::Applied { can_undo: first }, Change::Applied { can_undo: second }) => {
-                Change::Applied {
-                    can_undo: first && second,
-                }
-            }
-            // What is still there decides the words and the button.
-            (applied @ Change::Applied { .. }, Change::Undone)
-            | (Change::Undone, applied @ Change::Applied { .. }) => applied,
-            (Change::Undone, Change::Undone) => Change::Undone,
-        })
+        videos_changed(exchange, session)
+            .map(|video_id| Change::of(session.editor().reply_steps(video_id, exchange.message_id)))
+            .reduce(Change::with)
     }
 
-    pub fn undo(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Takes back all edits of a message and what came after them. `shown` is what the button
+    /// said: when the history has moved since, nothing is undone.
+    pub fn undo(
+        &mut self,
+        index: usize,
+        shown: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(exchange) = self.exchanges.get(index) else {
             return;
         };
-        if self.change(exchange, self.session.read(cx)) != Some(Change::Applied { can_undo: true })
-        {
+        let session = self.session.read(cx);
+        if self.change(exchange, session) != Some(shown) {
+            cx.notify();
             return;
         }
-        let session = self.session.read(cx);
-        let applied: Vec<VideoId> = videos_changed(exchange, session)
-            .filter(|&video_id| change_of(video_id, exchange.message_id, session) != Change::Undone)
+        let returns: Vec<(VideoId, usize)> = videos_changed(exchange, session)
+            .filter_map(|video_id| {
+                let steps = session
+                    .editor()
+                    .reply_steps(video_id, exchange.message_id)?;
+                (steps.applied > 0).then_some((video_id, steps.before))
+            })
             .collect();
-        for video_id in applied {
-            self.session
-                .update(cx, |session, cx| session.undo_video(video_id, window, cx));
+        for (video_id, before) in returns {
+            self.session.update(cx, |session, cx| {
+                session.go_to_video(video_id, before, window, cx)
+            });
         }
         cx.notify();
     }
@@ -1276,6 +1326,8 @@ impl Assistant {
             | AgentKind::OpenCode
             | AgentKind::Goose
             | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok
             | AgentKind::Other => "other-agent",
         };
         cx.background_spawn(async move {
@@ -1506,10 +1558,9 @@ impl Assistant {
                                 exchange
                                     .creation_quotes
                                     .retain(|(key, _)| key != &quote_key);
-                                let estimate = quote.estimate * i64::from(variants);
                                 exchange
                                     .creation_quotes
-                                    .push((quote_key, Quote { estimate, ..quote }));
+                                    .push((quote_key, Quote { variants, ..quote }));
                             }
                             assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
                         }
@@ -1624,12 +1675,13 @@ impl Assistant {
                 estimated_cost_cents,
             } => {
                 // A plan is for the open video: edits of another one do not stand in its way.
-                let change = self
-                    .exchanges
-                    .last()
-                    .filter(|exchange| exchange.edited.contains(&video_id))
-                    .map(|exchange| change_of(video_id, exchange.message_id, session.read(cx)));
-                if change == Some(Change::Applied { can_undo: true }) {
+                let editor = session.read(cx).editor();
+                let top = editor.entries(video_id)[..editor.applied(video_id)].last();
+                let is_on_top = self.exchanges.last().is_some_and(|exchange| {
+                    exchange.edited.contains(&video_id)
+                        && top.is_some_and(|step| step.author == Author::Agent(exchange.message_id))
+                });
+                if is_on_top {
                     let _ = reply.send(ToolReply::Refused(EDITED_BEFORE_PLAN.into()));
                     return;
                 }
@@ -2694,23 +2746,6 @@ fn videos_changed<'a>(
         let entries = session.editor().entries(video_id);
         exchange.edited.contains(&video_id) || entries.iter().any(|entry| entry.author == author)
     })
-}
-
-fn change_of(video_id: VideoId, message_id: MessageId, session: &Session) -> Change {
-    let editor = session.editor();
-    let author = Author::Agent(message_id);
-    let applied = editor.applied(video_id);
-    let step = editor
-        .entries(video_id)
-        .iter()
-        .rposition(|entry| entry.author == author);
-
-    match step {
-        Some(index) if index < applied => Change::Applied {
-            can_undo: index + 1 == applied,
-        },
-        _ => Change::Undone,
-    }
 }
 
 fn is_big_edit(

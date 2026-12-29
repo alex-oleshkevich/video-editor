@@ -125,6 +125,7 @@ actions!(
         Undo,
         Redo,
         SplitClip,
+        JoinPhrases,
         FreezeFrame,
         DeleteClip,
         EditText,
@@ -1015,6 +1016,11 @@ impl Render for EditorView {
                 editor
                     .session
                     .update(cx, |session, cx| session.split_at_playhead(window, cx));
+            }))
+            .on_action(cx.listener(|editor, _: &JoinPhrases, window, cx| {
+                editor
+                    .session
+                    .update(cx, |session, cx| session.join_phrases(window, cx));
             }))
             .on_action(cx.listener(|editor, _: &DeleteClip, window, cx| {
                 if editor

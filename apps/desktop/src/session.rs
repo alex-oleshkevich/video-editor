@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
-    Author, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
+    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
     DEFAULT_PICTURE_MICROS, Dropped, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe,
     Landing, MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject,
     Operation, OperationError, Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold,
@@ -415,6 +415,41 @@ impl Session {
         self.selected_captions
     }
 
+    pub fn selected_phrase(&self) -> Option<&Caption> {
+        let Some(CaptionSelection::Phrase(selected)) = self.selected_captions else {
+            return None;
+        };
+        self.video()
+            .captions
+            .iter()
+            .find(|caption| caption.caption_id == selected)
+    }
+
+    /// The selected phrase with the next one added, and the id of the one that goes away.
+    pub fn joined_phrase(&self) -> Option<(Caption, CaptionId)> {
+        let phrase = self.selected_phrase()?;
+        let mut captions = self.video().captions.iter();
+        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
+        let next = captions.next()?;
+
+        Some((phrase.joined(next)?, next.caption_id))
+    }
+
+    pub fn join_phrases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((caption, caption_id)) = self.joined_phrase() else {
+            return;
+        };
+        let video_id = self.video_id;
+        let operations = vec![
+            Operation::UpdateCaption { video_id, caption },
+            Operation::DeleteCaption {
+                video_id,
+                caption_id,
+            },
+        ];
+        self.apply(Operation::Batch { operations }, window, cx);
+    }
+
     pub fn selected_music(&self) -> Option<&MusicClip> {
         let music_id = self.selected_music?;
         self.video()
@@ -732,7 +767,17 @@ impl Session {
     }
 
     pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.go_to(self.video_id, applied);
+        self.go_to_video(self.video_id, applied, window, cx);
+    }
+
+    pub fn go_to_video(
+        &mut self,
+        video_id: VideoId,
+        applied: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.go_to(video_id, applied);
         self.finish_edit(Ok(()), window, cx);
     }
 
@@ -817,6 +862,24 @@ impl Session {
 
     pub fn split_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let frame = self.playback.read(cx).frame();
+        // A selected phrase never falls back to cutting the video.
+        if let Some(phrase) = self.selected_phrase() {
+            if let Some((first, second)) = phrase.split(frame) {
+                let video_id = self.video_id;
+                let operations = vec![
+                    Operation::UpdateCaption {
+                        video_id,
+                        caption: first,
+                    },
+                    Operation::AddCaption {
+                        video_id,
+                        caption: second,
+                    },
+                ];
+                self.apply(Operation::Batch { operations }, window, cx);
+            }
+            return;
+        }
         if let Some(layer) = self.selected_effect() {
             if layer.start < frame && frame < layer.end() {
                 let video_id = self.video_id;
@@ -1958,9 +2021,10 @@ impl Session {
             move || video_parts(&folder, &project, video_id, max_seconds),
             |session, index, parts| {
                 let held = session.exports.remove(index);
+                let count = parts.frames.len();
                 for (number, frames) in parts.frames.into_iter().enumerate().rev() {
                     let part = Export {
-                        name: format!("{} {}", held.name, number + 1).into(),
+                        name: part_name(&held.name, number + 1, count),
                         frames: Some(frames),
                         target: held.target.clone(),
                         settings: held.settings.clone(),
@@ -2378,6 +2442,11 @@ pub fn source_frames(kind: MediaKind, micros: i64, frame_rate: FrameRate) -> i64
         MediaKind::Video | MediaKind::Audio => micros,
     };
     frame_rate.micros_to_frames(micros).max(1)
+}
+
+/// The place among all, so a part is not taken for a copy of an older file.
+pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
+    format!("{platform} {number} {} {count}", tr("of", "из")).into()
 }
 
 pub fn refused_text(refused: &[String]) -> String {

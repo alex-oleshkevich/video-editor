@@ -14,7 +14,7 @@ use crate::openrouter::{ApiError, Client, block_on};
 const MICRO_DIGITS: u32 = 6;
 const PICO_DIGITS: u32 = 12;
 const PICO_DIGITS_OF_A_CENT: u32 = 10;
-const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
+pub(crate) const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 // $1,000,000: no real call costs more, and sums of such values stay far from overflow.
 pub(crate) const MAX_CALL_MICRO_DOLLARS: i64 = 1_000_000_000_000;
 const PICO_PER_MICRO: u128 = 1_000_000;

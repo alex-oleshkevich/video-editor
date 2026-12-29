@@ -8,7 +8,7 @@ use std::sync::Arc;
 use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::MediaId;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window, div, img,
     prelude::FluentBuilder as _, px,
@@ -25,8 +25,7 @@ use super::created::{
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Change, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState,
-    Watching,
+    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
@@ -645,21 +644,95 @@ impl ChatView {
             .assistant
             .read(cx)
             .change(exchange, self.session.read(cx))?;
-        let (mark, text) = match change {
-            Change::Applied { .. } => ("check", tr("Changes applied", "Изменения применены")),
-            Change::Undone => ("undo", tr("Changes undone", "Изменения отменены")),
+        let more = change.by_person + change.by_agent;
+        let is_only_mine = change.by_agent == 0;
+        let (mark, text): (_, SharedString) = match (change.is_applied, change.is_undone) {
+            (false, false) => (
+                "history",
+                tr(
+                    "These edits are no longer in the history",
+                    "Этих правок уже нет в истории",
+                )
+                .into(),
+            ),
+            (true, true) => (
+                "check",
+                tr(
+                    "Part of the changes is still there",
+                    "Часть изменений ещё в видео",
+                )
+                .into(),
+            ),
+            (true, false) if more == 0 => {
+                ("check", tr("Changes applied", "Изменения применены").into())
+            }
+            (true, false) if is_only_mine => (
+                "check",
+                tr(
+                    "Changes applied, you edited since",
+                    "Изменения применены, после них вы правили",
+                )
+                .into(),
+            ),
+            (true, false) => (
+                "check",
+                tr(
+                    "Changes applied, more came since",
+                    "Изменения применены, после них есть новые",
+                )
+                .into(),
+            ),
+            (false, _) if more == 0 => ("undo", tr("Changes undone", "Изменения отменены").into()),
+            (false, _) if is_only_mine => (
+                "undo",
+                format!(
+                    "{} ({more})",
+                    tr(
+                        "Changes undone, with your edits",
+                        "Отменено вместе с вашими правками"
+                    )
+                )
+                .into(),
+            ),
+            (false, _) => (
+                "undo",
+                match Language::current() {
+                    Language::English => format!("Changes undone, and all since ({more} more)"),
+                    Language::Russian => format!("Отменено всё с этого места (ещё {more})"),
+                }
+                .into(),
+            ),
         };
-        let undo = (change == Change::Applied { can_undo: true }).then(|| {
-            let label = tr("Undo", "Отменить");
-            plain_button(("undo-change", index), label)
+        let undo = change.is_applied.then(|| {
+            let label: SharedString = if more == 0 {
+                tr("Undo", "Отменить").into()
+            } else if is_only_mine {
+                format!(
+                    "{} ({more})",
+                    tr("Undo, my edits too", "Отменить вместе с моими правками")
+                )
+                .into()
+            } else {
+                let (all, unit) = (
+                    tr("Undo all since then", "Отменить всё с этого места"),
+                    tr("more", "ещё"),
+                );
+                match Language::current() {
+                    Language::English => format!("{all} ({more} {unit})"),
+                    Language::Russian => format!("{all} ({unit} {more})"),
+                }
+                .into()
+            };
+            plain_button(("undo-change", index), label.clone())
                 .ml_auto()
                 .h(px(32.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.undo(index, window, cx));
+                    chat.assistant.update(cx, |assistant, cx| {
+                        assistant.undo(index, change, window, cx);
+                    });
                 }))
                 .child(label)
         });
@@ -667,10 +740,11 @@ impl ChatView {
         Some(
             div()
                 .mt(px(8.0))
-                .h(px(32.0))
+                .min_h(px(32.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
                 .text_size(px(13.0))
                 .text_color(theme::muted())
                 .child(icon(mark, px(16.0), theme::muted()))
@@ -696,7 +770,9 @@ impl ChatView {
                     | Problem::TooManySteps
             )
         );
-        if !is_last || !has_failed || is_question || exchange.is_restored {
+        // While spending is paused only the pause card has a way forward.
+        let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
+        if !is_last || !has_failed || is_question || is_paused || exchange.is_restored {
             return None;
         }
 
@@ -773,7 +849,7 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(div().mb(px(8.0)).child(problem_text(problem)))
+                .child(div().mb(px(8.0)).child(shown_problem_text(problem, cx)))
                 .children(
                     answers
                         .into_iter()
@@ -940,6 +1016,27 @@ pub(super) fn price_up(micro_dollars: i64) -> String {
     dollars(micro_dollars.saturating_add(MICRO_DOLLARS_PER_CENT - 1))
 }
 
+// While spending is paused "Send again" is hidden, so the sentence that asks for it goes too.
+fn shown_problem_text(problem: &Problem, cx: &App) -> String {
+    let mut text = problem_text(problem);
+    let asks_to_send = matches!(
+        problem,
+        Problem::Model
+            | Problem::Network
+            | Problem::Timeout
+            | Problem::RateLimit
+            | Problem::NoModels
+    );
+    if asks_to_send
+        && crate::creation::jobs(cx).read(cx).unanswered.is_some()
+        && let Some(end) = text.find(". ")
+    {
+        text.truncate(end);
+    }
+
+    text
+}
+
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
@@ -1027,8 +1124,8 @@ fn problem_text(problem: &Problem) -> String {
             "Не удалось проверить или сохранить бюджет. Если запрос уже ушёл, посмотрите OpenRouter Activity",
         ),
         Problem::StopNotSaved => tr(
-            "The app could not save the stop for this creation.",
-            "Не удалось сохранить остановку этого создания.",
+            "The app could not save the stop for this creation. Check OpenRouter Activity before you create it again",
+            "Не удалось сохранить остановку этого создания. Посмотрите OpenRouter Activity, прежде чем создавать ещё раз",
         ),
         Problem::UnconfirmedPayment => tr(
             "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",

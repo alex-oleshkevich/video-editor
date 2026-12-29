@@ -319,7 +319,7 @@ fn add_renders(finished: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Pr
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let (video, platform) = stem.rsplit_once(", ").unwrap_or((&stem, ""));
         let detail = if project.videos.len() > 1 && !platform.is_empty() {
-            format!("{video}, {platform}")
+            format!("{platform}, {video}")
         } else {
             platform.to_owned()
         };

@@ -10,7 +10,7 @@ use super::clip_properties::MAX_MUSIC_VOLUME;
 use super::create_tab::{CreateTab, Section};
 use super::dragged::{DragGhost, DraggedMedia};
 use super::panel::panel_header;
-use super::property_parts::{row, switch_row};
+use super::property_parts::{points_set_volume, row, switch_row};
 use super::voice_tab::VoiceTab;
 use crate::language::tr;
 use crate::parts::{
@@ -219,11 +219,14 @@ impl SoundPanel {
             )
         });
 
-        div()
-            .mt(px(12.0))
-            .child(row(name).child(format!("{} %", music.volume_percent)))
-            .child(volume)
-            .children(ducked)
+        let mix = div().mt(px(12.0));
+        let mix = match points_set_volume(&music.keyframes) {
+            Some(note) => mix.child(note),
+            None => mix
+                .child(row(name).child(format!("{} %", music.volume_percent)))
+                .child(volume),
+        };
+        mix.children(ducked)
     }
 }
 
