@@ -643,21 +643,87 @@ impl ChatView {
             .assistant
             .read(cx)
             .change(exchange, self.session.read(cx))?;
-        let (mark, text) = match change {
-            Change::Applied { .. } => ("check", tr("Changes applied", "Изменения применены")),
-            Change::Undone => ("undo", tr("Changes undone", "Изменения отменены")),
+        let more = change.by_person + change.by_agent;
+        let is_only_mine = change.by_agent == 0;
+        let (mark, text): (_, SharedString) = match (change.is_applied, change.is_undone) {
+            (true, true) => (
+                "check",
+                tr(
+                    "Part of the changes is still there",
+                    "Часть изменений ещё в видео",
+                )
+                .into(),
+            ),
+            (true, false) if more == 0 => {
+                ("check", tr("Changes applied", "Изменения применены").into())
+            }
+            (true, false) if is_only_mine => (
+                "check",
+                tr(
+                    "Changes applied, you edited since",
+                    "Изменения применены, после них вы правили",
+                )
+                .into(),
+            ),
+            (true, false) => (
+                "check",
+                tr(
+                    "Changes applied, more came since",
+                    "Изменения применены, после них есть новые",
+                )
+                .into(),
+            ),
+            (false, _) if more == 0 => ("undo", tr("Changes undone", "Изменения отменены").into()),
+            (false, _) if is_only_mine => (
+                "undo",
+                format!(
+                    "{} ({more})",
+                    tr(
+                        "Changes undone, with your edits",
+                        "Отменено вместе с вашими правками"
+                    )
+                )
+                .into(),
+            ),
+            (false, _) => (
+                "undo",
+                match Language::current() {
+                    Language::English => format!("Changes undone, and all since ({more} more)"),
+                    Language::Russian => format!("Отменено всё с этого места (ещё {more})"),
+                }
+                .into(),
+            ),
         };
-        let undo = (change == Change::Applied { can_undo: true }).then(|| {
-            let label = tr("Undo", "Отменить");
-            plain_button(("undo-change", index), label)
+        let undo = change.is_applied.then(|| {
+            let label: SharedString = if more == 0 {
+                tr("Undo", "Отменить").into()
+            } else if is_only_mine {
+                format!(
+                    "{} ({more})",
+                    tr("Undo, my edits too", "Отменить вместе с моими правками")
+                )
+                .into()
+            } else {
+                let (all, unit) = (
+                    tr("Undo all since then", "Отменить всё с этого места"),
+                    tr("more", "ещё"),
+                );
+                match Language::current() {
+                    Language::English => format!("{all} ({more} {unit})"),
+                    Language::Russian => format!("{all} ({unit} {more})"),
+                }
+                .into()
+            };
+            plain_button(("undo-change", index), label.clone())
                 .ml_auto()
                 .h(px(32.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.undo(index, window, cx));
+                    chat.assistant.update(cx, |assistant, cx| {
+                        assistant.undo(index, change, window, cx);
+                    });
                 }))
                 .child(label)
         });
@@ -665,10 +731,11 @@ impl ChatView {
         Some(
             div()
                 .mt(px(8.0))
-                .h(px(32.0))
+                .min_h(px(32.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
                 .text_size(px(13.0))
                 .text_color(theme::muted())
                 .child(icon(mark, px(16.0), theme::muted()))

@@ -19,7 +19,9 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 
 use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
-use super::property_parts::{History, color_circle, picker_chip, row, switch_row};
+use super::property_parts::{
+    History, color_circle, picker_chip, points_set_volume, row, switch_row,
+};
 use crate::cut;
 use crate::language::{Label, tr};
 use crate::parts::{
@@ -1329,13 +1331,12 @@ impl ClipProperties {
             cx,
         );
 
-        // Points take the place of the one volume.
-        let volume = match subject {
-            Subject::Music(music) if !music.keyframes.is_empty() => div()
-                .text_color(theme::muted())
-                .child(tr("The points set the volume", "Громкость задают точки")),
-            _ => volume,
+        let keyframes = match subject {
+            Subject::Clip(clip) => &clip.keyframes,
+            Subject::Overlay(overlay) => &overlay.keyframes,
+            Subject::Music(music) => &music.keyframes,
         };
+        let volume = points_set_volume(keyframes).unwrap_or(volume);
         let points = match subject {
             Subject::Music(music) => self.points(music, cx),
             _ => Vec::new(),

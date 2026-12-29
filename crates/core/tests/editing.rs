@@ -1424,6 +1424,34 @@ fn only_an_agent_step_is_the_agents_to_undo() {
     assert!(editor.last_step_is_agents(video_id));
 }
 
+// Undoing a reply takes all of it, and says what else goes.
+// GIVEN a reply of the agent with a step of the person in the middle of it
+// WHEN the history is asked before and after a return to the position before the reply
+// THEN both steps of the reply and the one of the person are counted, applied and then undone
+#[test]
+fn a_reply_is_counted_whole_around_a_step_of_the_person() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let split = |at| Operation::SplitClip {
+        video_id,
+        clip_id,
+        at,
+    };
+    let message_id = MessageId::new();
+    let reply = Author::Agent(message_id);
+    editor.apply_as(reply, split(60)).unwrap();
+    editor.apply(split(40)).unwrap();
+    editor.apply_as(reply, split(20)).unwrap();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (2, 0, 1));
+
+    editor.go_to(video_id, steps.before);
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (0, 2, 1));
+    assert_eq!(editor.project().videos[0].clips.len(), 1);
+}
+
 // A result that arrives late does not undo what the person did meanwhile.
 // GIVEN a clip as it was when its new version was asked for
 // WHEN the person trims it, deletes it or locks its track
