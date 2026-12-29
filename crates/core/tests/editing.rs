@@ -5,8 +5,9 @@ use editor_core::{
     ClipBackground, ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate,
     GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
     Operation, OperationError, Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem,
-    Split, Target, TimeBase, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video,
-    VideoId, VideoStyle, can_replace, split_screen, swap_clip, value_at,
+    Split, Sticker, StickerAppearance, StickerKind, Target, TimeBase, Track, TrackKind, Transition,
+    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, can_replace, sent_range,
+    split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -523,7 +524,7 @@ fn an_agent_undo_and_edit_form_one_step_for_the_reply() {
     let first = Author::Agent(MessageId::new());
     let second = Author::Agent(MessageId::new());
     editor.apply_as(first, rename(video_id, "B")).unwrap();
-    editor.undo_as(second, video_id);
+    editor.undo_as(second, video_id).unwrap();
     editor.apply_as(second, rename(video_id, "C")).unwrap();
 
     let entries = editor.entries(video_id);
@@ -557,6 +558,37 @@ fn undoing_a_render_restore_gives_the_video_that_was_open() {
     assert_eq!(editor.project().videos[0].name, "B");
 }
 
+// An agent undo after the person's undo keeps both undo boundaries.
+// GIVEN a first reply named the video X and the person named it P, then undid P
+// WHEN a second reply undoes X and names the video Y
+// THEN one undo gives X, P is still reachable and the two undo steps have different authors
+#[test]
+fn an_agent_undo_after_a_persons_undo_does_not_restore_the_persons_edit() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let first = Author::Agent(MessageId::new());
+    let second = Author::Agent(MessageId::new());
+    editor.apply_as(first, rename(video_id, "X")).unwrap();
+    editor.apply(rename(video_id, "P")).unwrap();
+    let person_step_id = editor.entries(video_id)[1].step_id;
+
+    editor.undo(video_id);
+    editor.undo_as(second, video_id).unwrap();
+    editor.apply_as(second, rename(video_id, "Y")).unwrap();
+
+    let authors: Vec<_> = editor
+        .entries(video_id)
+        .iter()
+        .map(|step| step.author)
+        .collect();
+    assert_eq!(authors, [first, Author::Person, Author::Person, second]);
+    assert_eq!(
+        editor.video_at_step(video_id, person_step_id).unwrap().name,
+        "P"
+    );
+    editor.undo_as(second, video_id).unwrap();
+    assert_eq!(editor.project().videos[0].name, "X");
+}
+
 // A return follows the selected step when two versions have equal states.
 // GIVEN the person named a video A then B, the agent named it A again, and the person named it C
 // WHEN the person returns to the first A, then to the agent's A after another edit
@@ -566,19 +598,22 @@ fn a_return_follows_the_selected_step_even_when_states_match() {
     let (mut editor, video_id) = project_with_clips(&[90]);
     editor.apply(rename(video_id, "A")).unwrap();
     editor.apply(rename(video_id, "B")).unwrap();
-    let agent = Author::Agent(MessageId::new());
+    let message_id = MessageId::new();
+    let agent = Author::Agent(message_id);
     editor.apply_as(agent, rename(video_id, "A")).unwrap();
     editor.apply(rename(video_id, "C")).unwrap();
 
     editor.return_to(Author::Person, video_id, 1).unwrap();
     assert!(editor.is_in_effect(video_id, 0));
     assert!(!editor.is_in_effect(video_id, 2));
+    assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 0);
     editor.apply(rename(video_id, "D")).unwrap();
     editor.return_to(Author::Person, video_id, 3).unwrap();
     let in_effect: Vec<_> = (0..7)
         .map(|index| editor.is_in_effect(video_id, index))
         .collect();
     assert_eq!(in_effect, [true, true, true, false, false, false, true]);
+    assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 1);
 }
 
 // A return has no earlier steps in effect once its target drops out of history.
@@ -677,6 +712,44 @@ fn an_agent_cannot_return_to_a_different_style_or_format_on_a_locked_track() {
     }
 }
 
+// An agent cannot undo a return that put a locked track back in the video.
+// GIVEN the person set a square format and locked the main track in one step, then undid it
+// WHEN the agent returns to the locked square format and tries to undo that return
+// THEN undo refuses to change the locked main track
+#[test]
+fn an_agent_cannot_undo_a_return_that_restored_a_locked_track() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    editor
+        .apply(Operation::Batch {
+            operations: vec![
+                Operation::SetVideoFormat {
+                    video_id,
+                    width: 1080,
+                    height: 1080,
+                    platform: None,
+                },
+                Operation::SetTrack {
+                    video_id,
+                    kind: TrackKind::Main,
+                    index: 0,
+                    track: Track {
+                        is_locked: true,
+                        ..Track::default()
+                    },
+                },
+            ],
+        })
+        .unwrap();
+    editor.undo(video_id);
+    let agent = Author::Agent(MessageId::new());
+    editor.return_to(agent, video_id, 1).unwrap();
+    let result = editor.undo_as(agent, video_id);
+    assert_eq!(
+        (result, editor.project().videos[0].height),
+        (Err(OperationError::LockedTrack(TrackKind::Main, 0)), 1080)
+    );
+}
+
 // An overlay stays on the picture it was put on.
 // GIVEN clips of 90 and 60 frames, and an overlay of 30 frames at frame 100, on the second clip
 // WHEN the second clip is moved to the front
@@ -705,6 +778,7 @@ fn an_overlay_follows_its_clip() {
         fade_out: 0,
         is_denoised: false,
         is_cut_out: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -761,6 +835,7 @@ fn a_placement_is_set_on_a_clip_and_an_overlay() {
         fade_in: 0,
         fade_out: 0,
         is_denoised: false,
+        sticker: None,
     };
     editor
         .apply(Operation::AddOverlay { video_id, overlay })
@@ -1427,6 +1502,63 @@ fn music_that_ended_with_the_video_still_does() {
     assert_eq!(editor.project().videos[0].music[0].duration, 180);
 }
 
+// Music heard before the video got shorter is still heard.
+// GIVEN clips of 400, 50 and 70 frames and music from frame 460
+// WHEN the first clip is deleted, or set to 1.6x
+// THEN the music moves back by what the video lost, and one undo returns it
+// AND cutting the whole video leaves the music where it is
+#[test]
+fn music_left_past_the_end_moves_back() {
+    let (mut editor, video_id) = project_with_clips(&[400, 50, 70]);
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: editor.project().media[0].media_id,
+        start: 460,
+        duration: 40,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    let before = editor.project().clone();
+    let clip_id = before.videos[0].clips[0].clip_id;
+
+    let shorter = [
+        (Operation::DeleteClip { video_id, clip_id }, 60),
+        (
+            Operation::SetClipSpeed {
+                video_id,
+                clip_id,
+                speed_percent: 160,
+            },
+            310,
+        ),
+    ];
+    for (operation, start) in shorter {
+        editor.apply(operation).unwrap();
+        assert_eq!(editor.project().videos[0].music[0].start, start);
+        editor.undo(video_id);
+        assert_eq!(editor.project(), &before);
+    }
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(0, 520)],
+        })
+        .unwrap();
+    assert_eq!(editor.project().videos[0].music[0].start, 460);
+}
+
 // A locked track refuses the agent and the person alike.
 // GIVEN a video of one clip with a caption on a locked captions track
 // WHEN the agent cuts frames 0 to 30, or the person deletes the caption
@@ -1585,6 +1717,117 @@ fn only_an_agent_step_is_the_agents_to_undo() {
 
     editor.undo(video_id);
     assert!(editor.last_step_is_agents(video_id));
+}
+
+// Undoing a reply takes all of it, and says what else goes.
+// GIVEN a reply of the agent with a step of the person in the middle of it
+// WHEN the history is asked before and after a return to the step before the reply
+// THEN both steps of the reply and the one of the person are counted, applied and then undone
+#[test]
+fn a_reply_is_counted_whole_around_a_step_of_the_person() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let split = |at| Operation::SplitClip {
+        video_id,
+        clip_id,
+        at,
+    };
+    let message_id = MessageId::new();
+    let reply = Author::Agent(message_id);
+    editor.apply_as(reply, split(60)).unwrap();
+    editor.apply(split(40)).unwrap();
+    editor.apply_as(reply, split(20)).unwrap();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (2, 0, 1));
+
+    editor
+        .return_to(Author::Person, video_id, steps.before)
+        .unwrap();
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (0, 2, 1));
+    assert_eq!(editor.project().videos[0].clips.len(), 1);
+}
+
+// Undoing a reply keeps later edits available and is itself undoable.
+// GIVEN a reply named the video A, then the person named it B and C
+// WHEN the person returns to the start using the reply's undo target
+// THEN the reply and both later edits count as undone, B and C stay reachable, and undo gives C
+#[test]
+fn undoing_a_reply_keeps_the_two_later_edits() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let message_id = MessageId::new();
+    editor
+        .apply_as(Author::Agent(message_id), rename(video_id, "A"))
+        .unwrap();
+    editor.apply(rename(video_id, "B")).unwrap();
+    editor.apply(rename(video_id, "C")).unwrap();
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.by_person), (1, 2));
+
+    editor
+        .return_to(Author::Person, video_id, steps.before)
+        .unwrap();
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.applied, steps.undone, steps.by_person), (0, 1, 2));
+    assert_eq!(editor.video_at_step(video_id, 2).unwrap().name, "B");
+    assert_eq!(editor.video_at_step(video_id, 3).unwrap().name, "C");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].name, "C");
+    assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 1);
+}
+
+// A later return does not attach an unrelated edit to an already undone reply.
+// GIVEN a reply was undone by itself and the person then named the video B
+// WHEN the person returns to the start again
+// THEN the reply is undone by itself, with no other edits counted
+#[test]
+fn an_unrelated_return_does_not_count_edits_with_an_earlier_reply() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let message_id = MessageId::new();
+    editor
+        .apply_as(Author::Agent(message_id), rename(video_id, "A"))
+        .unwrap();
+    editor.return_to(Author::Person, video_id, 0).unwrap();
+    editor.apply(rename(video_id, "B")).unwrap();
+    editor.return_to(Author::Person, video_id, 0).unwrap();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!(
+        (steps.applied, steps.undone, steps.by_person, steps.by_agent),
+        (0, 1, 0, 0)
+    );
+}
+
+// A missing step keeps its status only when its number and the return path can identify it.
+// GIVEN the first of 101 steps has fallen off the history
+// WHEN the person asks about that step before and after returning to the start, then cuts a new step
+// THEN the old step is applied until the return, the cut step is undone, and an unknown step has no status
+#[test]
+fn a_missing_step_status_distinguishes_aging_out_returning_and_cutting() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    for name in 1..=101 {
+        editor.apply(rename(video_id, &name.to_string())).unwrap();
+    }
+    assert_eq!(editor.forgotten_step_is_applied(video_id, None), None);
+    assert_eq!(
+        editor.forgotten_step_is_applied(video_id, Some(1)),
+        Some(true)
+    );
+    editor.return_to(Author::Person, video_id, 0).unwrap();
+    assert_eq!(
+        editor.forgotten_step_is_applied(video_id, Some(1)),
+        Some(false)
+    );
+
+    editor.apply(rename(video_id, "Cut")).unwrap();
+    let cut_step_id = editor.entries(video_id).last().unwrap().step_id;
+    editor.undo(video_id);
+    editor.apply(rename(video_id, "Kept")).unwrap();
+    assert_eq!(
+        editor.forgotten_step_is_applied(video_id, Some(cut_step_id)),
+        Some(false)
+    );
 }
 
 // A result that arrives late does not undo what the person did meanwhile.
@@ -1886,4 +2129,134 @@ fn split_does_not_restart_the_camera_move() {
 
         assert_eq!(poses(&editor), whole, "{camera:?}");
     }
+}
+
+// A sticker is drawn from its own fields and only ever sits on the sticker canvas.
+// GIVEN a project with a video and the sticker canvas
+// WHEN a sticker is put on the canvas, on the video, and the canvas is used as a clip
+// THEN only the first is taken
+#[test]
+fn a_sticker_sits_only_on_the_canvas() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let film_id = editor.project().videos[0].clips[0].media_id;
+    let canvas = Media::sticker_canvas();
+    let canvas_id = canvas.media_id;
+    editor.apply(Operation::AddMedia { media: canvas }).unwrap();
+    let sticker = |media_id| Overlay {
+        sticker: Some(Sticker {
+            kind: StickerKind::Check,
+            color: StickerKind::Check.color(),
+            thickness: 6,
+            has_shadow: true,
+            appearance: StickerAppearance::Drawn,
+            appear_frames: 15,
+        }),
+        ..Overlay::new(media_id, 0, 30, false)
+    };
+
+    editor
+        .apply(Operation::AddOverlay {
+            video_id,
+            overlay: sticker(canvas_id),
+        })
+        .unwrap();
+    let on_film = editor.apply(Operation::AddOverlay {
+        video_id,
+        overlay: sticker(film_id),
+    });
+    let as_clip = editor.apply(Operation::InsertClip {
+        video_id,
+        index: 0,
+        clip: Clip::new(canvas_id, 0, 30),
+    });
+
+    assert_eq!(on_film, Err(OperationError::WrongMediaKind));
+    assert_eq!(as_clip, Err(OperationError::WrongMediaKind));
+}
+
+// GIVEN a caption with sound times
+// WHEN a word is typed into it and erased again in one run of typing
+// THEN its words and their times are the ones from before
+#[test]
+fn a_caption_typed_and_erased_again_keeps_its_words() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 5,
+        text: text.into(),
+        is_key: false,
+    };
+    let spoken = vec![word(0, "grind"), word(5, "fresh")];
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 5,
+        duration: 10,
+        text: "grind fresh".into(),
+        look: None,
+        style: None,
+        words: spoken.clone(),
+    };
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    // As the text field does it: the caption of this moment with the new text.
+    let typed = |editor: &Editor, text: &str| Operation::UpdateCaption {
+        video_id,
+        caption: Caption {
+            text: text.into(),
+            ..editor.project().videos[0].captions[0].clone()
+        },
+    };
+
+    editor.apply(typed(&editor, "grind it fresh")).unwrap();
+    editor.replace_last(typed(&editor, "grind fresh")).unwrap();
+
+    assert_eq!(editor.project().videos[0].captions[0].words, spoken);
+}
+
+// Muted speech never leaves the computer with the range.
+// GIVEN a clip
+// WHEN it or the main track is muted
+// THEN the range a model gets is not heard, and the copy of it is not muted
+#[test]
+fn a_muted_range_goes_to_a_model_without_its_sound() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let is_heard = |project: &Project| {
+        let clip = &project.videos[0].clips[1];
+        sent_range(project, video_id, clip).unwrap().is_heard
+    };
+    assert!(is_heard(&project));
+
+    project.videos[0].clips[1].is_muted = true;
+    assert!(!is_heard(&project));
+    let range = sent_range(&project, video_id, &project.videos[0].clips[1]).unwrap();
+    assert_eq!(range.project.videos[0].clips.len(), 1);
+    assert!(!range.project.videos[0].clips[0].is_muted);
+
+    project.videos[0].clips[1].is_muted = false;
+    project.videos[0].tracks.main.is_muted = true;
+    assert!(!is_heard(&project));
+}
+
+// A part of muted footage stays muted, however the range is asked for.
+// GIVEN two clips of one media, the second one muted and later in the source
+// WHEN a part of it, or a range over both, goes to a model
+// THEN it is not heard
+// AND a range that only the first clip shows is heard
+#[test]
+fn a_range_over_muted_footage_is_not_heard() {
+    let (editor, video_id) = project_with_clips(&[30, 30]);
+    let mut project = Project::clone(editor.project());
+    let media_id = project.videos[0].clips[0].media_id;
+    project.videos[0].clips[1].source_start = 5_000_000;
+    project.videos[0].clips[1].is_muted = true;
+    let is_heard = |start, frames| {
+        let range = Clip::new(media_id, start, frames);
+        sent_range(&project, video_id, &range).unwrap().is_heard
+    };
+
+    assert!(!is_heard(5_200_000, 10));
+    assert!(!is_heard(1_000_000, 150));
+    assert!(is_heard(1_000_000, 30));
 }

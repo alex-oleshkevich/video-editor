@@ -634,7 +634,8 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         server.client().chat(checked(reserved), |_| {}).await,
         Err(ApiError::ModelRefused(400))
     ));
-    let reopened = folder.ledger();
+    // This test keeps the lookup lock on purpose, so a refused call does not wait a minute.
+    let reopened = folder.ledger().with_wait(Duration::from_secs(1));
     assert_eq!(
         reopened.unanswered_payment().unwrap(),
         Some((call_id.clone(), estimate))
@@ -883,7 +884,8 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         let job = if request.line.contains("/content") {
             return Answer::Bytes(b"mp4".to_vec());
         } else if request.line.starts_with("POST") {
-            json!({ "status": "pending", "polling_url": format!("{base}videos/job") })
+            json!({ "status": "pending", "polling_url": format!("{base}videos/job"),
+                "generation_id": "gen-video" })
         } else if done.load(Ordering::SeqCst) {
             json!({ "status": "completed", "unsigned_urls": [format!("{base}videos/job/content")],
                 "usage": { "cost": 0.25 } })
@@ -912,6 +914,16 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         () = polling => {}
     }
     writer.execute_batch("COMMIT").unwrap();
+    // A job that never ends can still be looked up by its id.
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    let generation: String = receipts
+        .query_row(
+            "SELECT generation_id FROM generations WHERE call_id = ?1",
+            [&call_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, "gen-video");
 
     is_done.store(true, Ordering::SeqCst);
     let reopened = folder.ledger();
@@ -1362,4 +1374,16 @@ fn a_message_shares_its_budget_with_what_the_request_already_cost() {
         ))
     ));
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_model_that_needs_a_picture_takes_no_order_without_one() {
+    let model = Model {
+        required_inputs: vec!["text".into(), "image".into()],
+        frame_images: vec!["first_frame".into()],
+        ..chat_model()
+    };
+
+    assert!(!model.accepts_frames(false, false));
+    assert!(model.accepts_frames(true, false));
 }

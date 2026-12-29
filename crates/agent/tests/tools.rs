@@ -585,6 +585,7 @@ fn the_picture_tools_change_clips_and_overlays() {
         fade_in: 0,
         fade_out: 0,
         is_denoised: false,
+        sticker: None,
     });
 
     let placement: SetPlacement = arguments(json!({

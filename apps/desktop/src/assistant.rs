@@ -19,7 +19,8 @@ use editor_agent::{
     describe_project, describe_view, read_key,
 };
 use editor_core::{
-    Author, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable, Project, VideoId,
+    Author, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable, Project,
+    ReplySteps, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
@@ -216,6 +217,7 @@ pub struct Exchange {
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
     edited: Vec<VideoId>,
+    edit_steps: BTreeMap<VideoId, u64>,
     pub is_writing: bool,
     /// Nothing has come from the agent for a while.
     pub is_slow: bool,
@@ -251,9 +253,56 @@ impl Exchange {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Applied { can_undo: bool },
-    Undone,
+pub struct Change {
+    /// Some of the edits are in the video, some were taken back; both can be true.
+    pub is_applied: bool,
+    pub is_undone: bool,
+    pub can_undo: bool,
+    /// Steps of others that go with the edits of the message, or went with them.
+    pub by_person: usize,
+    pub by_agent: usize,
+}
+
+impl Change {
+    fn of(steps: Option<ReplySteps>, forgotten: Option<bool>) -> Self {
+        let Some(steps) = steps else {
+            // A missing step number leaves its status unknown.
+            return Self {
+                is_applied: forgotten == Some(true),
+                is_undone: forgotten == Some(false),
+                can_undo: false,
+                by_person: 0,
+                by_agent: 0,
+            };
+        };
+        Self {
+            is_applied: steps.applied > 0,
+            is_undone: steps.undone > 0,
+            can_undo: steps.applied > 0,
+            by_person: steps.by_person,
+            by_agent: steps.by_agent,
+        }
+    }
+
+    /// Two videos as one: the button counts only what it would still take away.
+    fn with(self, other: Self) -> Self {
+        let (by_person, by_agent) = match (self.is_applied, other.is_applied) {
+            (true, false) => (self.by_person, self.by_agent),
+            (false, true) => (other.by_person, other.by_agent),
+            _ => (
+                self.by_person + other.by_person,
+                self.by_agent + other.by_agent,
+            ),
+        };
+
+        Self {
+            is_applied: self.is_applied || other.is_applied,
+            is_undone: self.is_undone || other.is_undone,
+            can_undo: self.can_undo || other.can_undo,
+            by_person,
+            by_agent,
+        }
+    }
 }
 
 /// What a running agent was started with; another choice starts another agent.
@@ -330,6 +379,7 @@ pub struct Assistant {
     saving_stop: bool,
     stop_reported: bool,
     _exports: Subscription,
+    _edit_notices: Subscription,
 }
 
 impl Assistant {
@@ -347,6 +397,19 @@ impl Assistant {
                 }
             },
         );
+        let edit_notices = cx.subscribe(
+            &session,
+            |assistant, _, notice: &crate::session::AgentEditNotice, cx| {
+                if let Some(exchange) = assistant
+                    .exchanges
+                    .iter_mut()
+                    .find(|exchange| exchange.message_id == notice.message_id)
+                {
+                    exchange.edit_steps.insert(notice.video_id, notice.step_id);
+                    cx.notify();
+                }
+            },
+        );
         Self {
             session,
             exchanges: Vec::new(),
@@ -360,6 +423,7 @@ impl Assistant {
             saving_stop: false,
             stop_reported: false,
             _exports: exports,
+            _edit_notices: edit_notices,
         }
     }
 
@@ -652,6 +716,7 @@ impl Assistant {
             // The row of the task holds its whole cost, so what it had counts on.
             cost_before: cost_now - outside_cost,
             edited: Vec::new(),
+            edit_steps: BTreeMap::new(),
             is_writing: false,
             is_slow: false,
             watching: None,
@@ -983,42 +1048,51 @@ impl Assistant {
 
     /// What became of the edits of a message, in all the videos it changed.
     pub fn change(&self, exchange: &Exchange, session: &Session) -> Option<Change> {
-        let changes = exchange
-            .edited
-            .iter()
-            .map(|&video_id| change_of(video_id, exchange.message_id, session));
-
-        changes.reduce(|whole, next| match (whole, next) {
-            (Change::Applied { can_undo: first }, Change::Applied { can_undo: second }) => {
-                Change::Applied {
-                    can_undo: first && second,
-                }
-            }
-            // What is still there decides the words and the button.
-            (applied @ Change::Applied { .. }, Change::Undone)
-            | (Change::Undone, applied @ Change::Applied { .. }) => applied,
-            (Change::Undone, Change::Undone) => Change::Undone,
-        })
+        let editor = session.editor();
+        videos_changed(exchange, session)
+            .map(|video_id| {
+                let steps = editor.reply_steps(video_id, exchange.message_id);
+                let forgotten = if steps.is_none() {
+                    editor.forgotten_step_is_applied(
+                        video_id,
+                        exchange.edit_steps.get(&video_id).copied(),
+                    )
+                } else {
+                    None
+                };
+                Change::of(steps, forgotten)
+            })
+            .reduce(Change::with)
     }
 
-    pub fn undo(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Takes back all edits of a message and what came after them. `shown` is what the button
+    /// said: when the history has moved since, nothing is undone.
+    pub fn undo(
+        &mut self,
+        index: usize,
+        shown: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(exchange) = self.exchanges.get(index) else {
             return;
         };
-        if self.change(exchange, self.session.read(cx)) != Some(Change::Applied { can_undo: true })
-        {
+        let session = self.session.read(cx);
+        if self.change(exchange, session) != Some(shown) {
+            cx.notify();
             return;
         }
-        let session = self.session.read(cx);
-        let applied: Vec<VideoId> = exchange
-            .edited
-            .iter()
-            .copied()
-            .filter(|&video_id| change_of(video_id, exchange.message_id, session) != Change::Undone)
+        let returns: Vec<(VideoId, u64)> = videos_changed(exchange, session)
+            .filter_map(|video_id| {
+                let steps = session
+                    .editor()
+                    .reply_steps(video_id, exchange.message_id)?;
+                (steps.applied > 0).then_some((video_id, steps.before))
+            })
             .collect();
-        for video_id in applied {
+        for (video_id, before) in returns {
             self.session.update(cx, |session, cx| {
-                session.undo_video(Author::Person, video_id, window, cx);
+                let _ = session.return_to(Author::Person, video_id, before, window, cx);
             });
         }
         cx.notify();
@@ -1493,7 +1567,16 @@ impl Assistant {
                     video_id,
                     frame: session.read(cx).playback.read(cx).frame(),
                 };
-                let quote_key = (video_id, what, request.clone());
+                // One estimate counts for any number of variants: its total is what is compared.
+                let quote_key = (
+                    video_id,
+                    what,
+                    CreateRequest {
+                        variant_count: None,
+                        ..request.clone()
+                    },
+                );
+                let variants = request.variant_count.unwrap_or(1);
                 let asked = Asked {
                     folder: folder.clone(),
                     project: project.clone(),
@@ -1513,14 +1596,16 @@ impl Assistant {
                         Ok((_, quote)) if is_estimate => {
                             let text = format!(
                                 "About {} with {}. Nothing was started.",
-                                editor_agent::dollars(quote.estimate),
+                                editor_agent::dollars(quote.estimate * i64::from(variants)),
                                 quote.model_name,
                             );
                             if let Some(exchange) = assistant.exchanges.last_mut() {
                                 exchange
                                     .creation_quotes
                                     .retain(|(key, _)| key != &quote_key);
-                                exchange.creation_quotes.push((quote_key, quote));
+                                exchange
+                                    .creation_quotes
+                                    .push((quote_key, Quote { variants, ..quote }));
                             }
                             assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
                         }
@@ -1550,7 +1635,7 @@ impl Assistant {
                                     folder,
                                     project_id,
                                     task_id,
-                                    1,
+                                    variants,
                                     asked_by,
                                     cx,
                                 );
@@ -1561,7 +1646,7 @@ impl Assistant {
                             {
                                 exchange.creations.push(submission);
                             }
-                            let mut text = started(job_id, estimate);
+                            let mut text = started(job_id, estimate, variants);
                             if is_effect {
                                 text.push_str(SOUND_PLACED_BY_ITSELF);
                             }
@@ -1635,12 +1720,13 @@ impl Assistant {
                 estimated_cost_cents,
             } => {
                 // A plan is for the open video: edits of another one do not stand in its way.
-                let change = self
-                    .exchanges
-                    .last()
-                    .filter(|exchange| exchange.edited.contains(&video_id))
-                    .map(|exchange| change_of(video_id, exchange.message_id, session.read(cx)));
-                if change == Some(Change::Applied { can_undo: true }) {
+                let editor = session.read(cx).editor();
+                let top = editor.entries(video_id)[..editor.applied(video_id)].last();
+                let is_on_top = self.exchanges.last().is_some_and(|exchange| {
+                    exchange.edited.contains(&video_id)
+                        && top.is_some_and(|step| step.author == Author::Agent(exchange.message_id))
+                });
+                if is_on_top {
                     let _ = reply.send(ToolReply::Refused(EDITED_BEFORE_PLAN.into()));
                     return;
                 }
@@ -1886,9 +1972,13 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(PERSONS_STEP.into()));
                     return;
                 }
-                session.update(cx, |session, cx| {
-                    session.undo_video(Author::Agent(message_id), video_id, window, cx);
+                let result = session.update(cx, |session, cx| {
+                    session.undo_agent_step(message_id, video_id, window, cx)
                 });
+                if let Err(error) = result {
+                    let _ = reply.send(ToolReply::Refused(error.to_string()));
+                    return;
+                }
                 let text = format!(
                     "Undone. {}",
                     length_text(session.read(cx).project(), video_id)
@@ -2347,7 +2437,7 @@ impl Assistant {
                         return true;
                     }
                     let text = match outcome {
-                        Some(Ok(())) => text.clone(),
+                        Some(Ok(failed)) => format!("{text}{failed}"),
                         Some(Err(why)) => {
                             let _ = reply.send(ToolReply::Refused(why));
                             return true;
@@ -2727,21 +2817,20 @@ fn plan_confirmation_requires_an_unqualified_yes() {
     }
 }
 
-fn change_of(video_id: VideoId, message_id: MessageId, session: &Session) -> Change {
-    let editor = session.editor();
-    let author = Author::Agent(message_id);
-    let applied = editor.applied(video_id);
-    let step = editor
-        .entries(video_id)
-        .iter()
-        .rposition(|entry| entry.author == author);
+// A paid result can land in a video that the message did not edit itself.
+fn videos_changed<'a>(
+    exchange: &'a Exchange,
+    session: &'a Session,
+) -> impl Iterator<Item = VideoId> + 'a {
+    let author = Author::Agent(exchange.message_id);
+    let videos = session.project().videos.iter();
 
-    match step {
-        Some(index) if editor.is_in_effect(video_id, index) => Change::Applied {
-            can_undo: index + 1 == applied,
-        },
-        _ => Change::Undone,
-    }
+    videos.map(|video| video.video_id).filter(move |&video_id| {
+        let entries = session.editor().entries(video_id);
+        exchange.edited.contains(&video_id)
+            || exchange.edit_steps.contains_key(&video_id)
+            || entries.iter().any(|entry| entry.author == author)
+    })
 }
 
 fn is_big_edit(

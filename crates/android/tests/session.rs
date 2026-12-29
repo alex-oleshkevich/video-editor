@@ -155,36 +155,51 @@ fn a_frame_is_the_one_of_the_desktop() {
     save_project(&dir.0, &project).expect("save");
     let video_id = project.videos[0].video_id;
     let frames: Vec<i64> = (0..3 * CLIP_FRAMES).step_by(5).collect();
-    let desktop = video_pictures(
-        dir.0.clone(),
-        Arc::new(project),
-        video_id,
-        &frames,
-        WIDTH,
-        HEIGHT,
-    )
-    .expect("desktop pictures");
+    let (desktop, phone) = twice_on_a_busy_gpu(|| {
+        let desktop = video_pictures(
+            dir.0.clone(),
+            Arc::new(project.clone()),
+            video_id,
+            &frames,
+            WIDTH,
+            HEIGHT,
+        )?;
 
-    let mut session = Session::open(&dir.0).expect("open");
-    for (frame, expected) in frames.into_iter().zip(desktop) {
-        for wanted in session.wanted(frame).expect("wanted") {
-            let mut decoder = if wanted.moment.keeps_alpha {
-                Decoder::open_with_alpha(&wanted.path)
-            } else {
-                Decoder::open(&wanted.path)
+        let mut session = Session::open(&dir.0)?;
+        let mut phone = Vec::new();
+        for &frame in &frames {
+            for wanted in session.wanted(frame)? {
+                let mut decoder = if wanted.moment.keeps_alpha {
+                    Decoder::open_with_alpha(&wanted.path)
+                } else {
+                    Decoder::open(&wanted.path)
+                }?;
+                let picture = decoder.frame_at(wanted.moment.ticks)?;
+                session.put(wanted.moment, (*picture).clone());
             }
-            .expect("decoder");
-            let picture = decoder.frame_at(wanted.moment.ticks).expect("picture");
-            session.put(wanted.moment, (*picture).clone());
+            assert!(session.wanted(frame)?.is_empty());
+            phone.push(session.draw(frame, WIDTH, HEIGHT, Output::Bgra8)?);
         }
-        assert!(session.wanted(frame).expect("wanted").is_empty());
 
-        let drawn = session.draw(frame, WIDTH, HEIGHT, Output::Bgra8);
-        let RenderedFrame::Bgra { bytes, .. } = drawn.expect("draw") else {
+        Ok((desktop, phone))
+    });
+
+    for ((frame, expected), drawn) in frames.iter().zip(desktop).zip(phone) {
+        let RenderedFrame::Bgra { bytes, .. } = drawn else {
             panic!("expected a BGRA frame");
         };
         assert!(bytes == expected.bgra, "frame {frame} differs");
     }
+}
+
+/// The graphics card is shared with all that runs on the computer, and a busy one can outlast the
+/// wait after which the app calls a frame hung. Such a run shows nothing, so it gets one more.
+fn twice_on_a_busy_gpu<T>(draw: impl Fn() -> anyhow::Result<T>) -> T {
+    match draw() {
+        Err(error) if format!("{error:#}").contains("Wait timed out") => draw(),
+        result => result,
+    }
+    .expect("pictures")
 }
 
 // Rows and color samples of a phone decoder have gaps.

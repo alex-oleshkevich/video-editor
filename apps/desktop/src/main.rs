@@ -73,7 +73,22 @@ fn main() -> Result<()> {
             }
         });
 
+    // libEGL can abort in its own exit handler once the window system is gone, so the handlers of
+    // the libraries are not run. GPUI may stop waiting for the quit handlers: finish their work here.
+    #[cfg(target_os = "linux")]
+    {
+        settings::flush();
+        session::write_waiting();
+        account::flush_ledger();
+        _exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    safe fn _exit(status: i32) -> !;
 }
 
 fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
@@ -89,13 +104,15 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     // Its own handler: the time GPUI gives to quit must not run out on a large project first.
     cx.on_app_quit(|cx| cx.background_spawn(async { settings::flush() }))
         .detach();
+    // Never behind the ledger: a busy budget file holds its flush for longer than that time.
     cx.on_app_quit(|cx| {
         cx.background_spawn(async {
-            account::flush_ledger();
             session::write_waiting();
         })
     })
     .detach();
+    cx.on_app_quit(|cx| cx.background_spawn(async { account::flush_ledger() }))
+        .detach();
 
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let options = WindowOptions {

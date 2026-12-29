@@ -25,7 +25,7 @@ use gpui::{
 };
 
 use crate::creation::{Change, Place, arrival};
-use crate::echo::Echo;
+use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch};
 use crate::editor::track_name;
 use crate::files;
@@ -34,6 +34,7 @@ use crate::playback::Playback;
 use crate::settings::Settings;
 
 mod selection;
+mod sticker;
 
 pub use selection::DropPlace;
 
@@ -145,6 +146,14 @@ pub struct ExportNotice {
 
 impl EventEmitter<ExportNotice> for Session {}
 
+pub struct AgentEditNotice {
+    pub message_id: MessageId,
+    pub video_id: VideoId,
+    pub step_id: u64,
+}
+
+impl EventEmitter<AgentEditNotice> for Session {}
+
 pub enum ExportState {
     /// A video for a platform that takes parts, held until the pauses of these media are known.
     WaitingForSound {
@@ -216,6 +225,8 @@ pub struct Session {
     pub is_typing_requested: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
     pub is_typed: bool,
+    /// The step of a drag changed nothing the timeline shows.
+    pub is_look_only: bool,
     pub echo: Entity<Echo>,
     pub playback: Entity<Playback>,
     filmstrips: HashMap<MediaId, Filmstrip>,
@@ -282,6 +293,7 @@ impl Session {
                 tab: RightTab::Agent,
                 is_typing_requested: false,
                 is_typed: false,
+                is_look_only: false,
                 echo: {
                     let session = cx.entity();
                     cx.new(|cx| Echo::new(&session, &playback, cx))
@@ -614,8 +626,14 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         // A refused step keeps the last good one: the edge simply stops under the mouse.
+        let before = self.project().clone();
         match self.editor.replace_last(operation) {
-            Ok(true) => self.finish_operation(Ok(()), window, cx),
+            Ok(true) => {
+                let video = before.video(self.video_id);
+                self.is_look_only =
+                    video.is_some_and(|before| differ_only_in_looks(before, self.video()));
+                self.finish_operation(Ok(()), window, cx);
+            }
             Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
                 self.finish_operation(Err(error), window, cx);
             }
@@ -630,8 +648,27 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let video_id = operation.video_id()?;
         let result = self.editor.apply_as(Author::Agent(message_id), operation);
-        self.finish_agent_edit(result, window, cx)
+        self.finish_agent_edit(result, window, cx)?;
+        if let Some(video_id) = video_id {
+            self.note_agent_edit(message_id, video_id, cx);
+        }
+        Ok(())
+    }
+
+    fn note_agent_edit(&self, message_id: MessageId, video_id: VideoId, cx: &mut Context<Self>) {
+        let applied = self.editor.applied(video_id);
+        if let Some(step) = self.editor.entries(video_id)[..applied].last()
+            && step.author == Author::Agent(message_id)
+            && step.is_edit()
+        {
+            cx.emit(AgentEditNotice {
+                message_id,
+                video_id,
+                step_id: step.step_id,
+            });
+        }
     }
 
     fn finish_agent_edit(
@@ -661,18 +698,19 @@ impl Session {
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo_video(Author::Person, self.video_id, window, cx);
+        self.editor.undo(self.video_id);
+        self.finish_edit(Ok(()), window, cx);
     }
 
-    pub fn undo_video(
+    pub fn undo_agent_step(
         &mut self,
-        author: Author,
+        message_id: MessageId,
         video_id: VideoId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.editor.undo_as(author, video_id);
-        self.finish_edit(Ok(()), window, cx);
+    ) -> Result<()> {
+        let result = self.editor.undo_as(Author::Agent(message_id), video_id);
+        self.finish_agent_edit(result, window, cx)
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -689,12 +727,14 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let result = self.editor.return_to(author, video_id, step_id);
-        if author == Author::Person {
-            self.finish_operation(result, window, cx);
-            Ok(())
-        } else {
-            self.finish_agent_edit(result, window, cx)
+        match author {
+            Author::Person => self.finish_operation(result, window, cx),
+            Author::Agent(message_id) => {
+                self.finish_agent_edit(result, window, cx)?;
+                self.note_agent_edit(message_id, video_id, cx);
+            }
         }
+        Ok(())
     }
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1113,6 +1153,7 @@ impl Session {
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
         let operation = arrival(self.editor.project(), change, place, media.clone());
+        let video_id = operation.video_id().ok().flatten();
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_as(author, operation) {
             Err(_) => {
@@ -1127,6 +1168,11 @@ impl Session {
             }
             result => result,
         };
+        if result.is_ok()
+            && let (Some(message_id), Some(video_id)) = (asked_by, video_id)
+        {
+            self.note_agent_edit(message_id, video_id, cx);
+        }
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
     }
 
@@ -1380,6 +1426,9 @@ impl Session {
     }
 
     fn analyse(&mut self, media: &Media, cx: &mut Context<Self>) {
+        if media.is_sticker_canvas() {
+            return;
+        }
         let Some(path) = media_path(&self.folder, &media.file) else {
             return;
         };

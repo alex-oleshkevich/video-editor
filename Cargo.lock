@@ -1614,6 +1614,7 @@ dependencies = [
  "editor-core",
  "icu_properties",
  "pollster 1.0.3",
+ "resvg",
  "tracing",
  "unicode-segmentation",
  "wgpu",

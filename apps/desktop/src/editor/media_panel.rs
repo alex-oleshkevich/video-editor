@@ -123,7 +123,15 @@ impl MediaPanel {
         self.query = Some(cx.spawn(async move |panel, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let (hits, has_notes) = cx
-                .background_spawn(async move { media_match::find(&folder, &project.media, &query) })
+                .background_spawn(async move {
+                    let media: Vec<_> = project
+                        .media
+                        .iter()
+                        .filter(|media| !media.is_sticker_canvas())
+                        .cloned()
+                        .collect();
+                    media_match::find(&folder, &media, &query)
+                })
                 .await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.hits = Arc::new(hits);
@@ -490,6 +498,7 @@ impl MediaPanel {
             .media
             .iter()
             .enumerate()
+            .filter(|(_, media)| !media.is_sticker_canvas())
             .map(|(index, media)| self.tile(index, media, cx))
             .collect();
 

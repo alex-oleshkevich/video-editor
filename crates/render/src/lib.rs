@@ -6,6 +6,7 @@ mod picture;
 mod raster;
 mod recent;
 mod scene;
+mod sticker;
 mod text;
 
 use std::ops::Range;
@@ -26,6 +27,7 @@ pub use crate::scene::{
     needs_surround, overlay_ticks, shown_clip, shown_overlays,
 };
 pub use crate::text::FONTS as FONT_FILES;
+pub use sticker::{sticker_frame, sticker_sample};
 
 use crate::gpu::{Gpu, MAX_SIDE, MAX_TEXTS, Placed, TextKey, TextKind};
 use crate::layer::Spot;

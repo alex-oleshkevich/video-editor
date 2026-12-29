@@ -35,6 +35,10 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    pub fn is_edit(&self) -> bool {
+        self.returned_to.is_none() || !matches!(self.operation, Operation::RestoreVideo { .. })
+    }
+
     /// The project with the video as this step left it.
     pub fn project_in(&self, project: &Project) -> Project {
         let mut project = project.clone();
@@ -69,7 +73,7 @@ struct History {
     #[serde(skip)]
     has_open_step: bool,
     #[serde(skip)]
-    undone_by: Option<Author>,
+    undone_by: Option<(Author, usize)>,
 }
 
 impl History {
@@ -98,19 +102,28 @@ impl History {
         self.undone_by = None;
     }
 
-    fn keep_undone(&mut self, current: &Video) {
+    fn keep_undone(&mut self, current: &Video, undo_start: usize) {
         let Some(last) = self.entries.last().cloned() else {
             return;
         };
-        let step_id = self
-            .applied
-            .checked_sub(1)
-            .map_or(0, |index| self.entries[index].step_id);
-        let author = self.undone_by.unwrap_or(Author::Person);
-        let operation = Operation::RestoreVideo {
-            video: Box::new(current.clone()),
+        let step_id = step_before(&self.entries, self.applied);
+        let author = self.undone_by.map_or(Author::Person, |(author, _)| author);
+        let boundary = self.entries.get(undo_start).cloned();
+        let before = if let Some(boundary) = &boundary {
+            let start_id = step_before(&self.entries, undo_start);
+            self.push_restore(Author::Person, &last.after, &boundary.before, start_id);
+            &boundary.before
+        } else {
+            &last.after
         };
-        self.push(author, operation, &last.after, current, Some(step_id));
+        self.push_restore(author, before, current, step_id);
+    }
+
+    fn push_restore(&mut self, author: Author, before: &Video, after: &Video, step_id: u64) {
+        let operation = Operation::RestoreVideo {
+            video: Box::new(after.clone()),
+        };
+        self.push(author, operation, before, after, Some(step_id));
     }
 
     fn has_valid_step_ids(&self) -> bool {
@@ -158,6 +171,19 @@ impl Write for HistoryWriter {
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
+}
+
+/// What the history of a video holds of one reply of the agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplySteps {
+    /// The step number just before its first step in effect, or 0 for the start.
+    pub before: u64,
+    /// Its steps that are in the video, and its steps that were taken back.
+    pub applied: usize,
+    pub undone: usize,
+    /// Steps of others that a return to `before` takes away, or has taken away.
+    pub by_person: usize,
+    pub by_agent: usize,
 }
 
 /// The project, and an undo history for each of its videos. New files and new videos belong to
@@ -301,17 +327,10 @@ impl Editor {
     }
 
     pub fn is_in_effect(&self, video_id: VideoId, index: usize) -> bool {
-        let entries = self.entries(video_id);
-        let mut position = self.applied(video_id);
-        while position != 0 && position - 1 > index {
-            position = match entries[position - 1].returned_to {
-                Some(target) => entries
-                    .binary_search_by_key(&target, |entry| entry.step_id)
-                    .map_or(0, |index| index + 1),
-                None => position - 1,
-            };
-        }
-        position.checked_sub(1) == Some(index)
+        live_steps(self.entries(video_id), self.applied(video_id))
+            .map(|(index, _)| index)
+            .take_while(|&live_index| live_index >= index)
+            .any(|live_index| live_index == index)
     }
 
     pub fn can_undo(&self, video_id: VideoId) -> bool {
@@ -326,6 +345,67 @@ impl Editor {
         let last = self.applied(video_id).checked_sub(1);
         let entry = last.and_then(|index| self.entries(video_id).get(index));
         entry.is_some_and(|entry| entry.author != Author::Person)
+    }
+
+    /// `None` when no step of the reply is kept.
+    pub fn reply_steps(&self, video_id: VideoId, message_id: MessageId) -> Option<ReplySteps> {
+        let entries = self.entries(video_id);
+        let reply = Author::Agent(message_id);
+        let total = entries
+            .iter()
+            .filter(|entry| entry.author == reply && entry.is_edit())
+            .count();
+        if total == 0 {
+            return None;
+        }
+
+        let at = |position| {
+            let mut steps = ReplySteps::default();
+            let (mut by_person, mut by_agent) = (0, 0);
+            for (index, _) in live_steps(entries, position) {
+                let entry = &entries[index];
+                if !entry.is_edit() {
+                    continue;
+                }
+                match entry.author {
+                    author if author == reply => {
+                        steps.applied += 1;
+                        steps.before = step_before(entries, index);
+                        steps.by_person = by_person;
+                        steps.by_agent = by_agent;
+                    }
+                    Author::Person => by_person += 1,
+                    Author::Agent(_) => by_agent += 1,
+                }
+            }
+            steps
+        };
+        let mut steps = at(self.applied(video_id));
+        steps.undone = total - steps.applied;
+        if steps.applied == 0
+            && let Some(previous) = (1..=entries.len())
+                .rev()
+                .map(at)
+                .find(|steps| steps.applied > 0)
+        {
+            steps.by_person = previous.by_person;
+            steps.by_agent = previous.by_agent;
+        }
+        Some(steps)
+    }
+
+    pub fn forgotten_step_is_applied(
+        &self,
+        video_id: VideoId,
+        step_id: Option<u64>,
+    ) -> Option<bool> {
+        let step_id = step_id?;
+        let entries = self.entries(video_id);
+        let fell_off = entries.first().is_some_and(|first| step_id < first.step_id);
+        Some(
+            fell_off
+                && !live_steps(entries, self.applied(video_id)).any(|(_, lost_target)| lost_target),
+        )
     }
 
     pub fn apply(&mut self, operation: Operation) -> Result<(), OperationError> {
@@ -385,18 +465,26 @@ impl Editor {
 
             if is_changed {
                 let undone = &history.entries[history.applied..];
-                let is_own_draft = history.undone_by == Some(author)
-                    && undone.iter().all(|entry| entry.author == author);
+                let undo_start = history
+                    .undone_by
+                    .map_or(history.entries.len(), |(_, start)| start);
+                let is_own_draft = history.undone_by == Some((author, history.entries.len()))
+                    && history.entries[history.applied..undo_start]
+                        .iter()
+                        .all(|entry| entry.author == author);
                 let keep_undone = !undone.is_empty()
                     && (!matches!(kind, EditKind::Regular)
                         || (author != Author::Person && !is_own_draft));
                 history
                     .last_step_id
-                    .checked_add(1 + u64::from(keep_undone))
+                    .checked_add(
+                        1 + u64::from(keep_undone)
+                            + u64::from(keep_undone && undo_start < history.entries.len()),
+                    )
                     .ok_or(OperationError::OutOfRange("history step number"))?;
                 history.has_open_step = author == Author::Person && returned_to.is_none();
                 if keep_undone {
-                    history.keep_undone(before);
+                    history.keep_undone(before, undo_start);
                 } else {
                     history.entries.truncate(history.applied);
                     history.undone_by = None;
@@ -476,18 +564,29 @@ impl Editor {
     }
 
     pub fn undo(&mut self, video_id: VideoId) {
-        self.undo_as(Author::Person, video_id);
+        self.go_to(video_id, self.applied(video_id).saturating_sub(1));
     }
 
-    pub fn undo_as(&mut self, author: Author, video_id: VideoId) {
+    pub fn undo_as(&mut self, author: Author, video_id: VideoId) -> Result<(), OperationError> {
         let applied = self.applied(video_id);
-        self.go_to(video_id, applied.saturating_sub(1));
-        if author != Author::Person
-            && applied > 0
-            && let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id)
-        {
-            history.undone_by = Some(author);
+        if author == Author::Person {
+            self.undo(video_id);
+        } else if let Some(index) = applied.checked_sub(1) {
+            let history = &self.histories[&video_id];
+            let operation = Operation::RestoreVideo {
+                video: Box::new(history.entries[index].before.clone()),
+            };
+            operation.apply_checked(&mut Project::clone(&self.project))?;
+            let start = history
+                .undone_by
+                .filter(|(previous, _)| *previous == author)
+                .map_or(applied, |(_, start)| start);
+            self.go_to(video_id, index);
+            if let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) {
+                history.undone_by = Some((author, start));
+            }
         }
+        Ok(())
     }
 
     pub fn redo(&mut self, video_id: VideoId) {
@@ -525,6 +624,30 @@ impl Editor {
             put(Arc::make_mut(&mut self.project), video);
         }
     }
+}
+
+fn step_before(entries: &[Arc<HistoryEntry>], position: usize) -> u64 {
+    position
+        .checked_sub(1)
+        .map_or(0, |index| entries[index].step_id)
+}
+
+fn live_steps(
+    entries: &[Arc<HistoryEntry>],
+    mut position: usize,
+) -> impl Iterator<Item = (usize, bool)> {
+    std::iter::from_fn(move || {
+        let index = position.checked_sub(1)?;
+        let next = match entries[index].returned_to {
+            Some(target) => entries
+                .binary_search_by_key(&target, |entry| entry.step_id)
+                .ok()
+                .map(|index| index + 1),
+            None => Some(index),
+        };
+        position = next.unwrap_or(0);
+        Some((index, next.is_none()))
+    })
 }
 
 fn read_history(path: &Path) -> Option<HistoryFile<History>> {
