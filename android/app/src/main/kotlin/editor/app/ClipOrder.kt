@@ -166,6 +166,8 @@ private fun Cards(player: Player, order: ClipOrder, thumbnails: Thumbnails, widt
             state = order.list,
             contentPadding = PaddingValues(horizontal = ORDER_MARGIN),
             horizontalArrangement = Arrangement.spacedBy(CARD_STEP - CARD),
+            // The list would take the finger away from the held card.
+            userScrollEnabled = order.held == null,
         ) {
             items(shown) { clip ->
                 Column(Modifier.padding(top = CARD_TOP).width(CARD), horizontalAlignment = Alignment.CenterHorizontally) {

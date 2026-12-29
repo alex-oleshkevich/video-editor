@@ -70,7 +70,7 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.rule))
         TimelineBar(parts)
-        Row(Modifier.heightIn(min = ORDER_HEIGHT).padding(bottom = 8.dp)) {
+        Row(Modifier.padding(bottom = 8.dp).heightIn(min = ORDER_HEIGHT)) {
             Column(Modifier.width(TRACK_NAME_WIDTH).padding(start = GUTTER, top = GUTTER), Arrangement.spacedBy(2.dp)) {
                 Icon(Icons.film, null, Modifier.size(20.dp), tint = Palette.muted)
                 Text(stringResource(R.string.video_track), style = Type.small)
