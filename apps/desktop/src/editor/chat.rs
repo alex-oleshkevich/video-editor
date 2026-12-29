@@ -1308,6 +1308,19 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
             tr("Looking through your memes", "Смотрю мемы"),
             tr("Looked through your memes", "Посмотрел мемы"),
         ),
+        StepKind::AddVideo => (
+            tr("Adding a video", "Добавляю видео"),
+            tr("Added a video", "Добавил видео"),
+        ),
+        StepKind::Show => (
+            tr("Showing the place", "Показываю место"),
+            tr("Showed the place", "Показал место"),
+        ),
+        StepKind::Stop => (tr("Stopping", "Останавливаю"), tr("Stopped", "Остановил")),
+        StepKind::SaveToLibrary => (
+            tr("Saving to the library", "Сохраняю в библиотеку"),
+            tr("Saved to the library", "Сохранил в библиотеку"),
+        ),
         StepKind::Undo => (
             tr("Undoing", "Отменяю"),
             tr("Undid a change", "Отменил изменение"),
