@@ -67,6 +67,13 @@ pub(super) fn effect_name(kind: EffectKind) -> &'static str {
         .map_or_else(|| tr("Effect", "Эффект"), |(_, name)| name.text())
 }
 
+struct StyleSubject {
+    project: Arc<Project>,
+    video_id: VideoId,
+    range: Option<(i64, i64)>,
+    frame: i64,
+}
+
 pub struct EffectsPanel {
     scroll: gpui::ScrollHandle,
     session: Entity<Session>,
@@ -74,7 +81,7 @@ pub struct EffectsPanel {
     subject: Option<ClipPicture>,
     is_style: bool,
     chosen_style: Option<(VideoId, Option<VideoStyle>, VideoStyle)>,
-    style_subject: Option<(Arc<Project>, VideoId, Option<(i64, i64)>, i64)>,
+    style_subject: Option<StyleSubject>,
     style_samples: [Option<Arc<RenderImage>>; STYLES.len()],
     is_sampling_style: bool,
     _changed: [Subscription; 2],
@@ -188,20 +195,24 @@ impl EffectsPanel {
             Some((start, end)) if !(start..end).contains(&playhead) => (start + end) / 2,
             _ => playhead,
         };
-        if self
-            .style_subject
-            .as_ref()
-            .is_some_and(|(previous, id, over, at)| {
-                Arc::ptr_eq(previous, &project) && (*id, *over, *at) == (video_id, range, frame)
-            })
-        {
+        if self.style_subject.as_ref().is_some_and(|subject| {
+            Arc::ptr_eq(&subject.project, &project)
+                && subject.video_id == video_id
+                && subject.range == range
+                && subject.frame == frame
+        }) {
             return;
         }
         let folder = session.folder().to_owned();
         let scale = video.width.max(video.height);
         let width = (video.width * STYLE_SAMPLE_SIDE / scale).max(1);
         let height = (video.height * STYLE_SAMPLE_SIDE / scale).max(1);
-        self.style_subject = Some((project.clone(), video_id, range, frame));
+        self.style_subject = Some(StyleSubject {
+            project: project.clone(),
+            video_id,
+            range,
+            frame,
+        });
         self.style_samples.fill(None);
         self.is_sampling_style = true;
 
