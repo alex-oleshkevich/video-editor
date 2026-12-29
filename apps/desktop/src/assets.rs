@@ -43,6 +43,7 @@ icons!(
     "lock-open",
     "magnet",
     "media",
+    "merge",
     "mic",
     "minus",
     "mirror",

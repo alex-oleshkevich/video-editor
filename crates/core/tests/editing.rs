@@ -1438,6 +1438,69 @@ fn a_paste_near_the_end_keeps_the_group_together() {
     assert_eq!(editor.project().videos[0], before);
 }
 
+// A paste never covers what is already on the track.
+// GIVEN a 300 frame video with 90 frames of music and a title over the same frames
+// WHEN both are copied and pasted at frame 30
+// THEN each copy is on track 1 AND the first ones stay on track 0
+#[test]
+fn a_paste_over_the_same_frames_goes_to_a_free_track() {
+    let (mut editor, video_id) = project_with_clips(&[300]);
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: editor.project().media[0].media_id,
+        start: 0,
+        duration: 90,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 90,
+        text: "Помол".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let items = [Item::Music(music.music_id), Item::Title(title.title_id)];
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    editor
+        .apply(Operation::AddTitle { video_id, title })
+        .unwrap();
+
+    let video = &editor.project().videos[0];
+    let (paste, _) = video.paste(&video.copy(&items), 30);
+    editor.apply(paste).unwrap();
+
+    let video = &editor.project().videos[0];
+    let music: Vec<(i64, u32)> = video
+        .music
+        .iter()
+        .map(|one| (one.start, one.track))
+        .collect();
+    let titles: Vec<(i64, u32)> = video
+        .titles
+        .iter()
+        .map(|one| (one.start, one.track))
+        .collect();
+    assert_eq!(music, [(0, 0), (30, 1)]);
+    assert_eq!(titles, [(0, 0), (30, 1)]);
+}
+
 // Clips moved together keep their order.
 // GIVEN clips of 10, 20, 30 and 40 frames
 // WHEN the first and the third are moved to the end of the others

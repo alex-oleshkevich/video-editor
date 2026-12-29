@@ -8,6 +8,8 @@ xattr -dr com.apple.quarantine "/Applications/Video Editor.app"
 
 **Linux x86_64, glibc 2.36 или новее:** скачайте `video-editor-linux-x86_64.tar.gz`, распакуйте и запустите `video-editor` из распакованной папки.
 
+**Android 10 или новее:** скачайте `video-editor-android.apk`, откройте на телефоне и разрешите установку из этого источника. Приложение пока только открывает проект, сделанный на компьютере, и проигрывает его без звука.
+
 Архивы `-sources` нужны только тем, кто хочет сам собрать кодеки.
 
 Проверить, что файл собрал GitHub из этого репозитория и его не изменили: `gh attestation verify <файл> --repo alex-oleshkevich/video-editor` (нужен [GitHub CLI](https://cli.github.com)).

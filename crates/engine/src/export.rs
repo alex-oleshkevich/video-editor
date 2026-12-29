@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use editor_core::{FrameRate, Project, VideoId, project_json};
 use editor_media::{
     AudioMixer, Content, ExportFailure, ExportSettings, Exporter, Leveler, PartFile, SAMPLE_RATE,
-    SourceReadError, save_still,
+    SourceReadError, give_memory_back, save_still,
 };
 use editor_render::{Output, RenderedFrame};
 
@@ -222,6 +222,7 @@ impl ExportJob {
             let path = path.clone();
             move || {
                 let worked = work(&shared);
+                give_memory_back();
                 let lock = || shared.result.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut result = lock();
                 if shared.is_cancelled.load(Ordering::Relaxed) {

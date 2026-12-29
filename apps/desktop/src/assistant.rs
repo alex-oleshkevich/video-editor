@@ -172,6 +172,7 @@ pub enum Problem {
     Timeout,
     RateLimit,
     Model,
+    ModelGone,
     TooManySteps,
     NoBudget,
     UnconfirmedPayment,
@@ -519,12 +520,13 @@ impl Assistant {
             .iter()
             .rposition(|exchange| exchange.plan.is_some())?;
         let exchange = &self.exchanges[index];
-        plan_is_open_for_video(
+        let is_open = plan_is_open_for_video(
             exchange.plan.as_ref()?.state,
             exchange.video_id,
             self.session.read(cx).video_id(),
-        )
-        .then_some(index)
+        );
+
+        (is_open && !exchange.is_restored).then_some(index)
     }
 
     /// The same request once more, on the budget it already has.
@@ -2837,6 +2839,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::Timeout) => Problem::Timeout,
         Halt::Api(ApiError::RateLimit) => Problem::RateLimit,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
+        Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,
     }

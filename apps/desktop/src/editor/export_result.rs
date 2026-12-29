@@ -19,7 +19,7 @@ use super::{
     DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, export_choice, move_dialog_focus,
 };
 use crate::files::render_image;
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::media_library::size_text;
 use crate::parts::{
     clock_text, icon, icon_button, plain_button, primary_button, quiet_button, raised_button,
@@ -35,6 +35,7 @@ const MILLIS_PER_SECOND: i64 = 1000;
 const DIALOG_WIDTH: f32 = 800.0;
 const COVER_WIDTH: f32 = 216.0;
 const COVER_HEIGHT: f32 = 332.0;
+const SHOWN_TAG_CHARS: usize = 16;
 
 pub struct ExportResult {
     session: Entity<Session>,
@@ -50,7 +51,7 @@ pub struct ExportResult {
     files: Vec<PathBuf>,
     sizes: Vec<Option<u64>>,
     copied: bool,
-    refusal: Option<&'static str>,
+    refusal: Option<String>,
     _changed: [Subscription; 2],
 }
 
@@ -263,19 +264,27 @@ fn hashtags(typed: &str) -> Vec<String> {
 }
 
 /// Which limit of `check_post` a refused post is over.
-fn passed_limit(text: &str, tags: &[String]) -> &'static str {
+fn passed_limit(text: &str, tags: &[String]) -> String {
     if text.chars().count() > MAX_POST_CHARS {
-        tr(
+        return tr(
             "The text is over 2200 characters",
             "Текст длиннее 2200 знаков",
         )
-    } else if tags.len() > MAX_HASHTAGS {
-        tr("There are more than 30 hashtags", "Хештегов больше 30")
-    } else {
-        tr(
-            "A hashtag is over 64 characters",
-            "Хештег длиннее 64 знаков",
-        )
+        .into();
+    }
+    if tags.len() > MAX_HASHTAGS {
+        return tr("There are more than 30 hashtags", "Хештегов больше 30").into();
+    }
+
+    let longest = tags.iter().max_by_key(|tag| tag.chars().count());
+    let start: String = longest
+        .into_iter()
+        .flat_map(|tag| tag.chars())
+        .take(SHOWN_TAG_CHARS)
+        .collect();
+    match Language::current() {
+        Language::English => format!("{start}… is over 64 characters"),
+        Language::Russian => format!("{start}… длиннее 64 знаков"),
     }
 }
 
@@ -479,7 +488,7 @@ impl Render for ExportResult {
                     .aria_label(tr("Post text", "Текст поста")),
             )
             .child(Input::new(&self.tags).aria_label(tr("Hashtags", "Хештеги")))
-            .children(self.refusal)
+            .children(self.refusal.clone())
             .child(
                 raised_button(
                     "copy-post",

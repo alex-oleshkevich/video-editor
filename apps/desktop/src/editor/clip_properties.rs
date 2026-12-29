@@ -16,6 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 
 use super::color_panel::{BASIC, signed};
 use super::look_edits::{BLACK, to_rgb};
@@ -902,6 +903,7 @@ impl ClipProperties {
                 let clip_id = clip.clip_id;
                 let background = clip.background;
                 let blurred = Some(ClipBackground::Blur);
+                let choices = if offers_blur(clip) { 3 } else { 2 };
                 let selected = match (placement.is_fitted, background == blurred) {
                     (true, true) => 2,
                     (true, false) => 1,
@@ -955,7 +957,9 @@ impl ClipProperties {
                         tr("Fill", "Заполнить"),
                         tr("Fit", "Вписать"),
                         tr("Blur", "Размыть фон"),
-                    ],
+                    ]
+                    .into_iter()
+                    .take(choices),
                     selected,
                     choose,
                 ))
@@ -1126,22 +1130,26 @@ impl ClipProperties {
         let session = self.session.read(cx);
         let video_id = session.video_id();
         let clip_id = clip.clip_id;
-        let selected = match clip.background {
-            None => 0,
-            Some(ClipBackground::Blur) => 1,
-            Some(ClipBackground::Color { .. }) => 2,
-            Some(ClipBackground::Image { .. }) => usize::MAX,
-        };
-        let options = [
+        let offers_blur = offers_blur(clip);
+        let mut options = vec![
             tr("Black", "Чёрный"),
             tr("Blur", "Размытие"),
             tr("Color", "Цвет"),
         ];
+        if !offers_blur {
+            options.remove(1);
+        }
+        let selected = match clip.background {
+            None => 0,
+            Some(ClipBackground::Blur) if offers_blur => 1,
+            Some(ClipBackground::Color { .. }) => options.len() - 1,
+            Some(ClipBackground::Blur | ClipBackground::Image { .. }) => usize::MAX,
+        };
         let view = cx.weak_entity();
         let choose = move |index: usize, window: &mut Window, cx: &mut App| {
             let background = match index {
                 0 => None,
-                1 => Some(ClipBackground::Blur),
+                1 if offers_blur => Some(ClipBackground::Blur),
                 _ => Some(ClipBackground::Color { color: BLACK }),
             };
             let operation = Operation::SetClipBackground {
@@ -1377,7 +1385,12 @@ impl ClipProperties {
         let can_detach = clip.speed_percent == 100;
         let clip_id = clip.clip_id;
         let button = raised_button("sound-detach", tr("Detach sound", "Отделить звук"))
-            .when(!can_detach, |button| button.opacity(0.4))
+            .when(!can_detach, |button| {
+                button.opacity(0.4).tooltip(|window, cx| {
+                    Tooltip::new(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"))
+                        .build(window, cx)
+                })
+            })
             .on_click(cx.listener(move |view, _, window, cx| {
                 if can_detach {
                     view.apply(
@@ -1391,14 +1404,7 @@ impl ClipProperties {
                     );
                 }
             }));
-        let hint =
-            (!can_detach).then_some(tr("Set the pace to 1× first", "Сначала поставьте темп 1×"));
-
-        div()
-            .flex()
-            .flex_col()
-            .child(div().flex().child(button))
-            .children(hint.map(|hint| div().text_color(theme::muted()).child(hint)))
+        div().flex().child(button)
     }
 
     /// The volume points of music, for a person at the keyboard.
@@ -1642,12 +1648,28 @@ impl ClipProperties {
             target,
             green_screen,
         };
+        let mut toggled = changed(screen.is_none().then_some(GreenScreen::new(USUAL_STRENGTH)));
+        // A blurred copy of the clip behind it would bring the screen back.
+        if let Subject::Clip(clip) = subject
+            && screen.is_none()
+            && !clip.is_cut_out
+            && clip.background == Some(ClipBackground::Blur)
+        {
+            let black = Operation::SetClipBackground {
+                video_id,
+                clip_id: clip.clip_id,
+                background: None,
+            };
+            toggled = Operation::Batch {
+                operations: vec![toggled, black],
+            };
+        }
         let remove = self.switch(
             "screen",
             tr("Remove the background", "Убрать фон"),
             screen.is_some(),
             None,
-            changed(screen.is_none().then_some(GreenScreen::new(USUAL_STRENGTH))),
+            toggled,
             cx,
         );
         let section = section(tr("Green screen", "Зелёный фон"), &self.scroll).child(remove);
@@ -1919,6 +1941,11 @@ impl Render for ClipProperties {
         }
         scrolled(content.children(ruled(sections)))
     }
+}
+
+/// A blurred copy of a clip with a green screen shows the green again; a cut-out has no screen.
+fn offers_blur(clip: &Clip) -> bool {
+    clip.green_screen.is_none() || clip.is_cut_out
 }
 
 /// The sections with a line between each two.

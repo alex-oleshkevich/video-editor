@@ -2167,7 +2167,7 @@ fn checked_transition(
     Ok(())
 }
 
-fn checked_text(text: &str) -> Result<String, OperationError> {
+pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err(OperationError::OutOfRange("text"));

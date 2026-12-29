@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use editor_core::{OpenedProject, Platform, StorageError, read_chat};
+use editor_core::{MediaKind, OpenedProject, Platform, StorageError, read_chat};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
@@ -513,7 +513,12 @@ impl Workspace {
                     .collect();
                 return Err(refused_text(&names));
             }
-            let name = first
+            // A song names the project only when there is no video or photo.
+            let seen = offered.iter().find(|path| {
+                files::probe_media(path).is_ok_and(|probed| probed.kind != MediaKind::Audio)
+            });
+            let name = seen
+                .or(first)
                 .and_then(|path| path.file_stem())
                 .map_or(tr("New video", "Новое видео").into(), |name| {
                     name.to_string_lossy().into_owned()

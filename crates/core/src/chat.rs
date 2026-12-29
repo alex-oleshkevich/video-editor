@@ -13,8 +13,10 @@ const CHAT_FILE: &str = "chat.json";
 const PENDING_FILE: &str = "chat.json.pending";
 const MAX_CHAT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHAT_MESSAGES: usize = 200;
-const KEY_PREFIX: &str = "sk-";
+const KEY_PREFIXES: [&str; 5] = ["sk-", "AIza", "ghp_", "github_pat_", "r8_"];
 const MIN_KEY_CHARS: usize = 20;
+const MIN_UNMARKED_KEY_CHARS: usize = 32;
+const HOME_FOLDERS: [&str; 4] = ["/home/", "/Users/", r"\Users\", r"\\Users\\"];
 /// What a path or a key may stand between in a sentence.
 const AROUND_A_WORD: [char; 13] = [
     '"', '\'', '`', '(', ')', '[', ']', '<', '>', ',', '.', ';', ':',
@@ -124,26 +126,94 @@ fn without_secrets(message: &ChatMessage) -> ChatMessage {
 }
 
 fn hidden(text: &str) -> String {
+    without_keys(&without_paths(&without_home(text)))
+}
+
+fn without_home(text: &str) -> String {
+    let mut text = text.to_owned();
+    for folder in HOME_FOLDERS {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(folder) {
+            let at = from + found;
+            let start = drive_start(&text[..at]).unwrap_or(at);
+            let after = at + folder.len();
+            let is_windows = folder.starts_with('\\') || start < at;
+            let end = after + home_name(&text[after..], is_windows).len();
+            // After a letter or a digit it is a part of a link, not a folder of a computer.
+            if end == after || text[..start].ends_with(char::is_alphanumeric) {
+                from = after;
+            } else {
+                text.replace_range(start..end, "~");
+                from = start + 1;
+            }
+        }
+    }
+
+    text
+}
+
+fn drive_start(before: &str) -> Option<usize> {
+    let rest = before
+        .strip_suffix(':')?
+        .strip_suffix(|c: char| c.is_ascii_alphabetic())?;
+
+    (!rest.ends_with(char::is_alphanumeric)).then_some(rest.len())
+}
+
+fn home_name(after: &str, is_windows: bool) -> &str {
+    // A Windows user name may hold spaces: only the next separator shows where it ends.
+    if is_windows
+        && let Some(end) = after.find(['/', '\\'])
+        && !after[..end].contains(['\n', '"', '<', '>', ':', '|', '*', '?', ','])
+    {
+        return &after[..end];
+    }
+    let end = after
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '\\') || c != '.' && AROUND_A_WORD.contains(&c)
+        })
+        .unwrap_or(after.len());
+
+    after[..end].trim_end_matches('.')
+}
+
+fn without_paths(text: &str) -> String {
     text.split_inclusive(char::is_whitespace)
         .map(|piece| {
             let word = piece.trim_end().trim_matches(AROUND_A_WORD);
-            let is_key = word.find(KEY_PREFIX).is_some_and(|at| {
-                let rest = &word[at + KEY_PREFIX.len()..];
-                rest.chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                    .count()
-                    >= MIN_KEY_CHARS
-            });
-            if is_key {
-                return piece.replacen(word, "[key]", 1);
-            }
             let path = Path::new(word.strip_prefix("file://").unwrap_or(word));
+            let is_local =
+                path.starts_with("~") || path.is_absolute() && path.components().count() > 2;
             match path.file_name() {
-                Some(name) if path.is_absolute() && path.components().count() > 2 => {
-                    piece.replacen(word, &name.to_string_lossy(), 1)
-                }
+                Some(name) if is_local => piece.replacen(word, &name.to_string_lossy(), 1),
                 _ => piece.to_owned(),
             }
         })
         .collect()
+}
+
+fn without_keys(text: &str) -> String {
+    let ends_a_key = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_');
+    text.split_inclusive(ends_a_key)
+        .map(|piece| {
+            let run = piece.trim_end_matches(ends_a_key);
+            if is_key(run) {
+                piece.replacen(run, "[key]", 1)
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
+}
+
+fn is_key(run: &str) -> bool {
+    let is_marked = KEY_PREFIXES.iter().any(|prefix| {
+        run.find(prefix)
+            .is_some_and(|at| run.len() - at - prefix.len() >= MIN_KEY_CHARS)
+    });
+
+    is_marked
+        || run.len() >= MIN_UNMARKED_KEY_CHARS
+            && run.contains(|c: char| c.is_ascii_alphabetic())
+            && run.contains(|c: char| c.is_ascii_digit())
 }

@@ -19,7 +19,7 @@ use image::{Frame, RgbaImage};
 const SOURCES: &str = "sources";
 const RENDERS: &str = "renders";
 const RENDER_COVER_HEIGHT: u32 = 256;
-const MAX_NAME_CHARS: usize = 60;
+pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;
@@ -320,7 +320,7 @@ fn add_renders(finished: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Pr
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let (video, platform) = stem.rsplit_once(", ").unwrap_or((&stem, ""));
         let detail = if project.videos.len() > 1 && !platform.is_empty() {
-            format!("{video}, {platform}")
+            format!("{platform}, {video}")
         } else {
             platform.to_owned()
         };

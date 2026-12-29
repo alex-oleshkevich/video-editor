@@ -125,6 +125,7 @@ actions!(
         Undo,
         Redo,
         SplitClip,
+        JoinPhrases,
         FreezeFrame,
         DeleteClip,
         EditText,
@@ -560,6 +561,11 @@ impl EditorView {
                 });
             }
         }
+        let is_full_screen = self.full_screen.is_some();
+        self.preview.update(cx, |preview, cx| {
+            preview.is_full_screen = is_full_screen;
+            cx.notify();
+        });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1023,6 +1029,11 @@ impl Render for EditorView {
                 editor
                     .session
                     .update(cx, |session, cx| session.split_at_playhead(window, cx));
+            }))
+            .on_action(cx.listener(|editor, _: &JoinPhrases, window, cx| {
+                editor
+                    .session
+                    .update(cx, |session, cx| session.join_phrases(window, cx));
             }))
             .on_action(cx.listener(|editor, _: &DeleteClip, window, cx| {
                 if editor

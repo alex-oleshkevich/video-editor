@@ -25,7 +25,8 @@ use super::created::{
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, PlanState, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS,
+    TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
@@ -51,6 +52,7 @@ enum Answer {
     Allow,
     Refuse,
     Settings,
+    Models,
     Continue,
 }
 
@@ -492,7 +494,11 @@ impl ChatView {
             .gap(px(8.0))
             .children(steps);
         if self.assistant.read(cx).shown_plan(cx) != Some(index) {
-            return Some(card);
+            let was_not_run = plan.state == PlanState::Declined
+                || (exchange.is_restored && plan.state == PlanState::Shown);
+            let note = tr("This plan was not run", "Этот план не запускали");
+            let note = div().text_color(theme::muted()).child(note);
+            return Some(card.children(was_not_run.then_some(note)));
         }
 
         let chosen = THOROUGHNESS
@@ -883,6 +889,10 @@ impl ChatView {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
             }
+            Problem::ModelGone => {
+                let label = tr("Choose a model", "Выбрать модель").to_owned();
+                vec![(Answer::Models, label)]
+            }
             Problem::TooManySteps => {
                 vec![(Answer::Continue, tr("Continue", "Продолжить").to_owned())]
             }
@@ -953,11 +963,17 @@ impl ChatView {
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
-            Answer::Settings => window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.show_settings_page(Page::Agent, window, cx);
+            Answer::Settings | Answer::Models => {
+                let page = match answer {
+                    Answer::Models => Page::Models,
+                    _ => Page::Agent,
+                };
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.show_settings_page(page, window, cx);
+                    });
                 });
-            }),
+            }
         });
     }
 
@@ -1165,6 +1181,10 @@ fn problem_text(problem: &Problem) -> String {
         Problem::RateLimit => tr(
             "OpenRouter asks to wait. Send again in a minute",
             "OpenRouter просит подождать. Отправьте ещё раз через минуту",
+        ),
+        Problem::ModelGone => tr(
+            "This model is not available now. Choose another chat model in Settings",
+            "Эта модель сейчас недоступна. Выберите другую модель чата в настройках",
         ),
         Problem::Model => tr(
             "The model did not answer. Send again",

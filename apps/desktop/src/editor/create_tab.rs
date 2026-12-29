@@ -999,7 +999,7 @@ impl CreateTab {
                         )
                     },
                 );
-                let kept = if is_kept {
+                let kept = if is_kept && !matches!(problem, Problem::Lost) {
                     tr(
                         ". Retry will only try to recover this result",
                         ". Повтор попробует восстановить этот результат",
@@ -1475,7 +1475,10 @@ fn problem_text(problem: Problem) -> &'static str {
             "OpenRouter refused the key. Check it in Settings",
             "OpenRouter не принял ключ. Проверьте его в настройках",
         ),
-        Problem::Offline => tr("No network", "Нет сети"),
+        Problem::Offline => tr(
+            "No network. Check the connection and retry",
+            "Нет сети. Проверьте подключение и повторите",
+        ),
         Problem::Timeout => tr("The model took too long", "Модель отвечала слишком долго"),
         Problem::RateLimit => tr(
             "Too many requests, try in a minute",
