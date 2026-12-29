@@ -22,10 +22,13 @@ class SoundDecoder private constructor(
     private val track = TrackDecoder(extractor, codec)
     private var held: TrackDecoder.Output? = null
 
+    @get:JvmName("blockMicros")
     var blockMicros = 0L
         private set
+    @get:JvmName("rate")
     var rate = 0
         private set
+    @get:JvmName("channels")
     var channels = 0
         private set
     @get:JvmName("isFloat")

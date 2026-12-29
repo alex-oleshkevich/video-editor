@@ -188,6 +188,7 @@ private fun Transport(player: Player, order: ClipOrder) {
             label = stringResource(if (player.isPlaying) R.string.pause else R.string.play),
             onClick = if (player.isPlaying) player::pause else player::play,
             modifier = Modifier.align(Alignment.Center),
+            isEnabled = player.info.let { it != null && it.frameCount > 0 },
         )
         player.info?.let { info ->
             val time = buildAnnotatedString {

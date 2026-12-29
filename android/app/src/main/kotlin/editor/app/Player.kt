@@ -195,7 +195,11 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     fun delete(clip: Clip) {
         selectedId = null
-        edit { delete(clip) }
+        edit {
+            delete(clip)
+            // What takes its place is shown, not the end of a video that got shorter.
+            playhead = Playhead(clip.start.toFloat())
+        }
     }
 
     /** Returns `false` when the project does not take them. */
