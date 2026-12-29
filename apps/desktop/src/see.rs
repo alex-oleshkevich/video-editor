@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::account;
 use crate::assistant::{Problem, png, problem};
+use crate::settings;
 
 const FRAME_HEIGHT: u32 = 384;
 const MAX_LISTED_SCENES: usize = 50;
@@ -793,14 +794,15 @@ fn request(to_watch: &ToWatch) -> ChatRequest<'_> {
     }
 }
 
-/// Only the click of the person on the offered price gets here. Returns what was paid, also when
-/// the run stopped halfway.
+/// `is_confirmed` only for a click of the person on the offered price. Without it `Problem::Ask`
+/// says to ask them. Returns what was paid, also when the run stopped halfway.
 pub async fn watch(
     offer: Arc<Offer>,
     folder: std::path::PathBuf,
     project_id: String,
     task_id: String,
     submission: Submission,
+    is_confirmed: bool,
 ) -> (i64, Option<i64>, Result<(), Problem>) {
     let paid = Arc::new(AtomicI64::new(0));
     let total = paid.clone();
@@ -822,7 +824,17 @@ pub async fn watch(
             }
             let request = request(to_watch);
             let price = offer.model.estimate(request.usage());
-            let mut yes = price.map(|price| Confirmation::given_by_the_person(&task_id, price));
+            // "Advice only" spends nothing without the person, also when turned on meanwhile.
+            if !is_confirmed && settings::advice().refuses(None) {
+                return Err(Problem::Ask {
+                    task_id: task_id.clone(),
+                    estimate_micro_dollars: offer.estimate_micro_dollars,
+                    threshold_micro_dollars: 0,
+                });
+            }
+            let mut yes = price
+                .filter(|_| is_confirmed)
+                .map(|price| Confirmation::given_by_the_person(&task_id, price));
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
                 .map_err(|error| problem(Halt::Budget(error, None)))?;

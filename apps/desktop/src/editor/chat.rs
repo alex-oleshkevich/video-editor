@@ -535,24 +535,21 @@ impl ChatView {
         match exchange.watching.as_ref()? {
             Watching::Offered(offer) => {
                 let names = offer.names.join(", ");
-                let price = price_up(offer.estimate_micro_dollars);
                 let text = match Language::current() {
-                    Language::English => format!(
-                        "Describe what is in {names}? Small pictures from the scenes go to \
-                         OpenRouter. About {price}"
-                    ),
-                    Language::Russian => format!(
-                        "Описать, что в {names}? Маленькие кадры из сцен уйдут в OpenRouter. \
-                         Около {price}"
-                    ),
+                    Language::English => format!("Describe what is in {names}?"),
+                    Language::Russian => format!("Описать, что в {names}?"),
                 };
-                let allow = tr("Describe", "Описать");
+                let allow = format!(
+                    "{} {}",
+                    tr("Describe for", "Описать за"),
+                    price_up(offer.estimate_micro_dollars)
+                );
                 let decline = tr("Not now", "Не сейчас");
 
                 Some(
                     card.child(div().mb(px(8.0)).child(text))
                         .child(
-                            choice(("watch", index), allow)
+                            choice(("watch", index), allow.clone())
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.assistant.update(cx, |assistant, cx| {
                                         assistant.allow_watching(index, cx);
@@ -571,22 +568,11 @@ impl ChatView {
                         ),
                 )
             }
-            Watching::Looking(_) => Some(card.child(step_row(
-                index,
-                tr("Describing your videos", "Описываю ваши видео").into(),
-                true,
-            ))),
-            Watching::Seen {
-                spent_micro_dollars,
-            } => {
-                let spent = dollars(*spent_micro_dollars);
-                let text = match Language::current() {
-                    Language::English => format!("Your videos are described, {spent}. Ask again"),
-                    Language::Russian => format!("Видео описаны, {spent}. Спросите ещё раз"),
-                };
-
-                Some(card.text_color(theme::muted()).child(text))
+            // During the reply it is one of the steps.
+            Watching::Preparing | Watching::Looking(_) if !exchange.is_busy() => {
+                Some(card.child(step_row(index, watching_text(true).into(), true)))
             }
+            Watching::Preparing | Watching::Looking(_) | Watching::Seen => None,
             Watching::Declined => None,
             Watching::Short { offer, problem } => {
                 let add = if matches!(problem, Problem::CostIncreased { .. }) {
@@ -1216,9 +1202,22 @@ fn steps(exchange: &Exchange) -> Div {
         })
         .collect();
 
-    let has_running = exchange.steps.iter().any(|step| step.running > 0);
+    let watching = match exchange.watching {
+        Some(Watching::Preparing | Watching::Looking(_)) => Some(true),
+        Some(Watching::Seen) => Some(false),
+        _ => None,
+    };
+    if let Some(is_running) = watching {
+        let text = watching_text(is_running).into();
+        rows.push(step_row(rows.len(), text, is_running));
+    }
+
+    let has_running = watching == Some(true) || exchange.steps.iter().any(|step| step.running > 0);
     let is_quiet = !exchange.is_writing || exchange.is_slow;
-    if !has_running && is_quiet && exchange.permissions.is_empty() {
+    // Nothing spins while the app waits for the person.
+    let waits =
+        !exchange.permissions.is_empty() || matches!(exchange.watching, Some(Watching::Offered(_)));
+    if !has_running && is_quiet && !waits {
         let text = if exchange.state == TurnState::Cancelling {
             tr("Stopping", "Останавливаю")
         } else if exchange.is_slow {
@@ -1230,6 +1229,14 @@ fn steps(exchange: &Exchange) -> Div {
     }
 
     div().mt(px(16.0)).flex().flex_col().children(rows)
+}
+
+fn watching_text(is_running: bool) -> &'static str {
+    if is_running {
+        tr("Watching your videos", "Смотрю видео")
+    } else {
+        tr("Watched your videos", "Посмотрел видео")
+    }
 }
 
 fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {

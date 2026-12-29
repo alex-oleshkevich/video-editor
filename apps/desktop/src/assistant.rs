@@ -98,6 +98,19 @@ pub enum StepKind {
     Memes,
 }
 
+/// What a look that lacks descriptions does next.
+enum NextWatch {
+    Stopped,
+    /// What was waited for may have described these files: look once more.
+    LookAgain,
+    Start,
+    Wait,
+    /// It was watched and some files are still not described: one watch does not take them all.
+    Watched,
+    /// Why there are no descriptions.
+    Missing(&'static str),
+}
+
 /// What the agent wants to do before a big edit.
 pub struct Plan {
     pub steps: Vec<PlanStep>,
@@ -130,11 +143,12 @@ pub const THOROUGHNESS: [Thoroughness; 3] = [
 
 /// The paid description of source files that the agent's look asked for.
 pub enum Watching {
+    /// The files are read for their price; nothing is sent.
+    Preparing,
+    /// The limits or "advice only" want the person's yes.
     Offered(Arc<Offer>),
     Looking(Submission),
-    Seen {
-        spent_micro_dollars: i64,
-    },
+    Seen,
     Declined,
     /// Over a limit: the person raises it, takes the cheaper model or leaves it.
     Short {
@@ -689,7 +703,7 @@ impl Assistant {
             exchange.review = None;
             if matches!(
                 exchange.watching,
-                Some(Watching::Offered(_) | Watching::Short { .. })
+                Some(Watching::Preparing | Watching::Offered(_) | Watching::Short { .. })
             ) {
                 exchange.watching = Some(Watching::Declined);
             }
@@ -836,6 +850,11 @@ impl Assistant {
         for exchange in &mut self.exchanges {
             if let Some(Watching::Looking(submission)) = &exchange.watching {
                 submission.stop();
+            }
+            if matches!(
+                exchange.watching,
+                Some(Watching::Preparing | Watching::Offered(_) | Watching::Looking(_))
+            ) {
                 exchange.watching = Some(Watching::Declined);
             }
         }
@@ -2128,70 +2147,167 @@ impl Assistant {
     }
 
     /// Runs a look at the source files in the background. When it finds files that nobody has
-    /// described, the person gets the price of a description, once for each message.
+    /// described, they are watched and the reply waits for that.
     fn look(
         &mut self,
         kind: StepKind,
         project: Arc<Project>,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
-        run: impl FnOnce() -> Result<(String, Vec<Vec<u8>>, Vec<MediaId>)> + Send + 'static,
+        run: impl Fn() -> Result<(String, Vec<Vec<u8>>, Vec<MediaId>)> + Send + Sync + 'static,
     ) {
         let Some((exchange_index, step_index)) = self.step(kind, cx) else {
             return;
         };
         self.exchanges[exchange_index].steps[step_index].running += 1;
-        let may_offer = self.exchanges[exchange_index].watching.is_none();
+        let message_id = self.exchanges[exchange_index].message_id;
         let folder = self.session.read(cx).folder().to_owned();
         let chosen = cx.global::<Settings>().models.clone();
+        let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
+        let run = Arc::new(run);
 
         cx.spawn(async move |assistant, cx| {
-            let found = cx.background_spawn(async move { run() }).await;
-            let undescribed = assistant
-                .update(cx, |assistant, cx| {
-                    assistant.exchanges[exchange_index].steps[step_index].running -= 1;
-                    cx.notify();
-                    let (answer, undescribed) = match found {
-                        Ok((mut text, frames_png, undescribed)) => {
-                            if may_offer && !undescribed.is_empty() {
-                                text.push_str(
-                                    "\nScenes not described yet cost money to describe; the person \
-                                     is asked. Do not wait for it.",
-                                );
-                            }
-                            (ToolReply::Done { text, frames_png }, undescribed)
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = format!("{error:#}"),
-                                "cannot look for the agent"
-                            );
-                            (ToolReply::Refused(format!("{error:#}")), Vec::new())
-                        }
-                    };
-                    let _ = reply.send(answer);
-                    undescribed
-                })
-                .unwrap_or_default();
-            if !may_offer || undescribed.is_empty() {
-                return;
-            }
-
-            // After the reply: making the offer reads every file, and the agent does not wait.
-            let offer = cx
-                .background_spawn(
-                    async move { see::offer(&folder, &project, &undescribed, &chosen) },
-                )
-                .await;
+            let first_run = Arc::clone(&run);
+            let mut found = cx.background_spawn(async move { first_run() }).await;
             let _ = assistant.update(cx, |assistant, cx| {
-                let exchange = &mut assistant.exchanges[exchange_index];
-                if let Some(offer) = offer.filter(|_| exchange.watching.is_none()) {
-                    exchange.watching = Some(Watching::Offered(Arc::new(offer)));
-                    cx.notify();
+                assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                cx.notify();
+            });
+
+            let mut has_watched = false;
+            let mut has_waited = false;
+            let missing = loop {
+                let undescribed = match &found {
+                    Ok((_, _, undescribed)) if !undescribed.is_empty() => undescribed.clone(),
+                    _ => break None,
+                };
+                let next = assistant.update(cx, |assistant, cx| {
+                    assistant.next_watch(exchange_index, message_id, has_watched, has_waited, cx)
+                });
+                match next.unwrap_or(NextWatch::Stopped) {
+                    NextWatch::Stopped => {
+                        let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                        return;
+                    }
+                    NextWatch::Wait if Instant::now() >= deadline => {
+                        break Some("they were not ready in time");
+                    }
+                    NextWatch::Wait => {
+                        has_waited = true;
+                        cx.background_executor().timer(CREATION_POLL).await;
+                    }
+                    NextWatch::LookAgain => {
+                        has_waited = false;
+                        let run = Arc::clone(&run);
+                        found = cx.background_spawn(async move { run() }).await;
+                    }
+                    NextWatch::Start => {
+                        has_watched = true;
+                        let (folder, project) = (folder.clone(), Arc::clone(&project));
+                        let chosen = chosen.clone();
+                        let offer = cx
+                            .background_spawn(async move {
+                                see::offer(&folder, &project, &undescribed, &chosen)
+                            })
+                            .await;
+                        let _ = assistant.update(cx, |assistant, cx| {
+                            assistant.watch_prepared(exchange_index, message_id, offer, cx);
+                        });
+                    }
+                    NextWatch::Watched => break None,
+                    NextWatch::Missing(why) => break Some(why),
+                }
+            };
+
+            let _ = reply.send(match found {
+                Ok((mut text, frames_png, _)) => {
+                    if let Some(why) = missing {
+                        text.push_str(&format!(
+                            "\nScene descriptions are missing because {why}; go on with the frames \
+                             and measurements."
+                        ));
+                    }
+                    ToolReply::Done { text, frames_png }
+                }
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "cannot look for the agent");
+                    ToolReply::Refused(format!("{error:#}"))
                 }
             });
         })
         .detach();
+    }
+
+    /// One watch at a time for a message: a second call that needs one waits for it.
+    fn next_watch(
+        &mut self,
+        exchange_index: usize,
+        message_id: MessageId,
+        has_watched: bool,
+        has_waited: bool,
+        cx: &mut Context<Self>,
+    ) -> NextWatch {
+        if !self.is_running(message_id) {
+            return NextWatch::Stopped;
+        }
+        let watching = &mut self.exchanges[exchange_index].watching;
+        let is_under_way = matches!(
+            watching,
+            Some(Watching::Preparing | Watching::Offered(_) | Watching::Looking(_))
+        );
+        if has_waited && !is_under_way {
+            return NextWatch::LookAgain;
+        }
+        match watching {
+            None | Some(Watching::Seen) if !has_watched => {
+                *watching = Some(Watching::Preparing);
+                cx.notify();
+                NextWatch::Start
+            }
+            Some(Watching::Seen) => NextWatch::Watched,
+            None => NextWatch::Missing("the app cannot make them now"),
+            Some(Watching::Preparing | Watching::Offered(_) | Watching::Looking(_)) => {
+                NextWatch::Wait
+            }
+            Some(Watching::Declined) => NextWatch::Missing("the person said no"),
+            Some(Watching::Short {
+                problem: Problem::CostIncreased { .. },
+                ..
+            }) => NextWatch::Missing("the price went up and the person has not accepted it"),
+            Some(Watching::Short { .. }) => NextWatch::Missing("a spending limit was reached"),
+            Some(Watching::Failed(problem)) => NextWatch::Missing(match problem {
+                Problem::NoKey | Problem::NoKeychain | Problem::KeyRefused => {
+                    "there is no working OpenRouter key"
+                }
+                Problem::NoMoney => "there is no money on the OpenRouter key",
+                Problem::NoBudget | Problem::UnconfirmedPayment => {
+                    "the budget could not be checked or spending is paused"
+                }
+                _ => "the model that watches them did not answer",
+            }),
+        }
+    }
+
+    fn watch_prepared(
+        &mut self,
+        exchange_index: usize,
+        message_id: MessageId,
+        offer: Option<Offer>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_running = self.is_running(message_id);
+        let watching = &mut self.exchanges[exchange_index].watching;
+        // Stop or a new message can come while the files are read.
+        if !matches!(watching, Some(Watching::Preparing)) {
+            return;
+        }
+        match offer.filter(|_| is_running) {
+            Some(offer) => self.start_watching(exchange_index, Arc::new(offer), false, cx),
+            None => {
+                *watching = None;
+                cx.notify();
+            }
+        }
     }
 
     pub fn set_thoroughness(&mut self, index: usize, choice: usize, cx: &mut Context<Self>) {
@@ -2257,24 +2373,43 @@ impl Assistant {
 
     /// Only the click on the card with the price gets here.
     pub fn allow_watching(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
-        let project_id = self.session.read(cx).project().project_id.to_string();
-        let folder = self.session.read(cx).folder().to_owned();
-        let Some(exchange) = self.exchanges.get_mut(exchange_index) else {
-            return;
-        };
-        let Some(Watching::Offered(offer) | Watching::Short { offer, .. }) = &exchange.watching
-        else {
+        let watching = self
+            .exchanges
+            .get(exchange_index)
+            .and_then(|exchange| exchange.watching.as_ref());
+        let Some(Watching::Offered(offer) | Watching::Short { offer, .. }) = watching else {
             return;
         };
         let offer = offer.clone();
+        self.start_watching(exchange_index, offer, true, cx);
+    }
+
+    /// Without the person's yes the limits and "advice only" decide whether it asks first.
+    fn start_watching(
+        &mut self,
+        exchange_index: usize,
+        offer: Arc<Offer>,
+        is_confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = self.session.read(cx).project().project_id.to_string();
+        let folder = self.session.read(cx).folder().to_owned();
+        let exchange = &mut self.exchanges[exchange_index];
         let task_id = exchange.task_id();
         let submission = Submission::default();
         exchange.watching = Some(Watching::Looking(submission.clone()));
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
-            let (spent, increased, looked) =
-                see::watch(offer.clone(), folder, project_id, task_id, submission).await;
+            let (spent, increased, looked) = see::watch(
+                offer.clone(),
+                folder,
+                project_id,
+                task_id,
+                submission,
+                is_confirmed,
+            )
+            .await;
             let _ = assistant.update(cx, |assistant, cx| {
                 assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
@@ -2289,9 +2424,8 @@ impl Assistant {
                         return;
                     }
                     exchange.watching = Some(match looked {
-                        Ok(()) => Watching::Seen {
-                            spent_micro_dollars: spent,
-                        },
+                        Ok(()) => Watching::Seen,
+                        Err(Problem::Ask { .. }) => Watching::Offered(offer),
                         Err(
                             problem @ (Problem::OverLimit { .. } | Problem::CostIncreased { .. }),
                         ) => Watching::Short { offer, problem },

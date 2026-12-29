@@ -10,7 +10,7 @@ use super::crop::{self, CropPanel};
 use super::speech_tab::{SpeechProperties, SpeechTab};
 use super::text_properties::TextProperties;
 use super::transition_properties::TransitionProperties;
-use crate::assistant::{Assistant, Problem};
+use crate::assistant::{Assistant, Problem, Watching};
 use crate::language::tr;
 use crate::parts::{icon, is_news, plain_button};
 use crate::session::{Panel, RightTab, Session};
@@ -133,7 +133,9 @@ fn activity(assistant: &Assistant) -> Option<Activity> {
             exchange.problem,
             Some(Problem::Ask { .. } | Problem::OverLimit { .. } | Problem::CostIncreased { .. })
         );
-        asks_money || !exchange.permissions.is_empty()
+        asks_money
+            || !exchange.permissions.is_empty()
+            || matches!(exchange.watching, Some(Watching::Offered(_)))
     });
 
     if is_waiting {

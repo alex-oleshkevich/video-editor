@@ -72,7 +72,11 @@ pub(crate) fn reply_timeout(action: &ToolAction) -> Duration {
         | ToolAction::MakeCaptions { .. }
         | ToolAction::EvenLoudness { .. }
         | ToolAction::GetTranscript { .. }
-        | ToolAction::Review => CREATION_TIMEOUT,
+        | ToolAction::Review
+        // These wait while files nobody has described are watched.
+        | ToolAction::ViewMedia { .. }
+        | ToolAction::GetScenes { .. }
+        | ToolAction::SearchMedia { .. } => CREATION_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }
