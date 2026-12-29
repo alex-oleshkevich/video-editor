@@ -108,6 +108,8 @@ pub enum AgentKind {
     OpenCode,
     Goose,
     Cursor,
+    Antigravity,
+    Grok,
     Other,
 }
 
@@ -121,6 +123,8 @@ impl AgentKind {
             Self::OpenCode => "OpenCode",
             Self::Goose => "Goose",
             Self::Cursor => "Cursor",
+            Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok",
             Self::Other => tr("Own agent", "Свой агент"),
         }
     }
@@ -150,7 +154,12 @@ impl AgentChoice {
                     arguments: vec!["-y".into(), CLAUDE_PACKAGE.into()],
                 })
             }
-            AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Goose | AgentKind::Cursor => {
+            AgentKind::Gemini
+            | AgentKind::OpenCode
+            | AgentKind::Goose
+            | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok => {
                 let setup = self.kind.setup()?;
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
