@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use editor_core::{
-    Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped, Edge, Item, Landing, Media,
-    MediaKind, MusicClip, MusicId, Operation, Pointed, Split, TextLook, Title, TitleId, TitleStyle,
-    TrackKind, VideoId, split_screen,
+    Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
+    Edge, Item, Landing, Media, MediaKind, MusicClip, MusicId, Operation, Pointed, Split, TextLook,
+    Title, TitleId, TitleStyle, TrackKind, VideoId, split_screen,
 };
 use gpui::{Context, Window};
 
@@ -61,6 +61,42 @@ impl Session {
         self.select_title(title_id, cx);
 
         Some(landing)
+    }
+
+    /// Gives one phrase this style. With no phrase the whole track takes it.
+    pub fn set_caption_style(
+        &mut self,
+        style: CaptionStyle,
+        phrase: Option<CaptionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let video = self.video();
+        let video_id = video.video_id;
+        let phrase = video
+            .captions
+            .iter()
+            .find(|caption| Some(caption.caption_id) == phrase);
+        let (operation, selection) = match phrase {
+            Some(caption) => {
+                let caption = Caption {
+                    style: (style != video.caption_style).then_some(style),
+                    ..caption.clone()
+                };
+                let selection = CaptionSelection::Phrase(caption.caption_id);
+                (Operation::UpdateCaption { video_id, caption }, selection)
+            }
+            None => (
+                Operation::SetCaptionStyle {
+                    video_id,
+                    style,
+                    look: TextLook::default(),
+                },
+                CaptionSelection::Track,
+            ),
+        };
+        self.apply(operation, window, cx);
+        self.select_captions(selection, cx);
     }
 
     /// A title at the playhead that the person types right away.

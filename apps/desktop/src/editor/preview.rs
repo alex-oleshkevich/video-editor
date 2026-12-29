@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, Dropped, Editor, GreenScreen, MediaKind, Operation, Overlay, Pointed,
-    ProgressBar, Target, Title, TitleStyle, TrackKind, VideoId,
+    CameraKind, CaptionId, CaptionStyle, Dropped, Editor, GreenScreen, MediaKind, Operation,
+    Overlay, Pointed, ProgressBar, Target, Title, TitleStyle, TrackKind, VideoId,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
 use gpui::{
@@ -20,7 +20,7 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
-use super::dragged::{DraggedFile, DraggedMedia, DraggedTitle, show_refused};
+use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, show_refused};
 use super::menus;
 use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
@@ -268,6 +268,36 @@ impl PreviewView {
         self.put_back(window, cx);
         self.session.update(cx, |session, cx| {
             session.add_title_to_type(style, (title.center_x, title.center_y), window, cx);
+        });
+    }
+
+    pub(super) fn is_over_picture(&self, position: Point<Pixels>) -> bool {
+        self.place.contains(&position)
+    }
+
+    fn refuse_captions(
+        &mut self,
+        (position, bounds): (Point<Pixels>, Bounds<Pixels>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_locked = self.session.read(cx).video().tracks.captions.is_locked;
+        let is_refused = is_locked && bounds.contains(&position);
+        show_refused(is_refused, self.is_refusing, window, cx);
+        self.is_refusing = is_refused;
+    }
+
+    fn drop_caption_style(
+        &mut self,
+        style: CaptionStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_over_picture(window.mouse_position()) {
+            return;
+        }
+        self.session.update(cx, |session, cx| {
+            session.set_caption_style(style, None, window, cx);
         });
     }
 
@@ -825,6 +855,17 @@ impl Render for PreviewView {
                     preview.hold_title(style, over, window, cx);
                 },
             ))
+            .on_drag_move(cx.listener(
+                |preview, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    preview.refuse_captions(over, window, cx);
+                },
+            ))
+            .on_drop(
+                cx.listener(|preview, style: &DraggedCaptionStyle, window, cx| {
+                    preview.drop_caption_style(style.0, window, cx);
+                }),
+            )
             .on_drop(cx.listener(|preview, title: &DraggedTitle, window, cx| {
                 preview.drop_title(title.0, window, cx);
             }))

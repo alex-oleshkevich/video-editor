@@ -3,14 +3,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    DEFAULT_MUSIC_VOLUME, Dropped, FrameRate, Landing, MediaId, Pointed, Refused, TrackKind,
+    CaptionId, DEFAULT_MUSIC_VOLUME, Dropped, FrameRate, Landing, MediaId, Pointed, Refused,
+    TrackKind, Video,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, Point, SharedString,
     Styled, Window, canvas, div, point, prelude::*, px, size,
 };
 
-use super::super::dragged::{DraggedFile, DraggedMedia, DraggedTitle, show_refused};
+use super::super::captions_panel::{import_subtitle_file, subtitle_file};
+use super::super::dragged::{
+    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, show_refused,
+};
 use super::rows::{Row, Rows};
 use super::{BAR_STEP, GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
@@ -41,6 +45,8 @@ pub(super) enum Held {
     },
     /// Files from outside: their length is known once they are read.
     Files,
+    Subtitles,
+    CaptionStyle,
 }
 
 impl Held {
@@ -143,6 +149,12 @@ impl TimelineView {
                 Some(session.project().landing(video, *dropped, pointed))
             }
             Held::Files => None,
+            Held::Subtitles if video.duration() == 0 => Some(Err(Refused::NoVideo)),
+            Held::Subtitles | Held::CaptionStyle => video
+                .tracks
+                .captions
+                .is_locked
+                .then_some(Err(Refused::Locked(TrackKind::Captions, 0))),
         };
 
         let mut landing = land(pointed);
@@ -156,7 +168,7 @@ impl TimelineView {
                     vec![found.start]
                 }
             }
-            None => vec![pointed.frame],
+            None if matches!(held, Held::Files) => vec![pointed.frame],
             _ => Vec::new(),
         };
         if let Some(&start) = edges.first() {
@@ -205,6 +217,31 @@ impl TimelineView {
         self.scroll = (self.scroll + by).clamp(0.0, max_scroll);
         self.dropping = Some(self.dropping_at(position, held, cx));
         window.request_animation_frame();
+    }
+
+    /// The phrase of the captions row under what is held.
+    fn pointed_phrase(video: &Video, pointed: Pointed) -> Option<CaptionId> {
+        pointed
+            .track
+            .filter(|(kind, _)| *kind == TrackKind::Captions)
+            .and_then(|_| video.caption_at(pointed.frame))
+            .map(|caption| caption.caption_id)
+    }
+
+    pub(super) fn drop_caption_style(
+        &mut self,
+        style: &DraggedCaptionStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = self.take_drop() else {
+            return;
+        };
+        let style = style.0;
+        self.session.update(cx, |session, cx| {
+            let phrase = Self::pointed_phrase(session.video(), place);
+            session.set_caption_style(style, phrase, window, cx);
+        });
     }
 
     /// What a drop takes: nothing where it is refused.
@@ -265,6 +302,11 @@ impl TimelineView {
         let Some(place) = self.take_drop() else {
             return;
         };
+        let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+        if let Some(path) = subtitle_file(&paths) {
+            import_subtitle_file(self.session.clone(), path.clone(), window, cx);
+            return;
+        }
         self.session.update(cx, |session, cx| {
             session.drop_files(files, place, window, cx)
         });
@@ -275,7 +317,7 @@ impl TimelineView {
         let dropping = self.dropping.as_ref()?;
         match dropping.landing {
             Some(Ok(landing)) if landing.kind == TrackKind::Main => Some(scale.x(landing.start)),
-            None => Some(scale.x(dropping.pointed.frame)),
+            None if matches!(dropping.held, Held::Files) => Some(scale.x(dropping.pointed.frame)),
             _ => None,
         }
     }
@@ -315,7 +357,11 @@ impl TimelineView {
 
         let (name, media_id) = match self.dropping.as_ref().map(|dropping| &dropping.held) {
             Some(Held::Source { name, media_id, .. }) => (name.clone(), *media_id),
-            Some(Held::Files) => return drawn,
+            Some(Held::CaptionStyle) => {
+                drawn.extend(self.restyled(session.video(), scale, rows));
+                return drawn;
+            }
+            Some(Held::Files | Held::Subtitles) => return drawn,
             None => (tr("Text", "Текст").into(), None),
         };
         let Some(landing) = self
@@ -369,6 +415,41 @@ impl TimelineView {
         drawn
     }
 
+    /// A frame around each phrase that a held caption style would change.
+    fn restyled(&self, video: &Video, scale: &Scale, rows: &Rows) -> Vec<AnyElement> {
+        let (Some(dropping), Some(row)) = (&self.dropping, rows.get(TrackKind::Captions, 0)) else {
+            return Vec::new();
+        };
+        if dropping.is_refused() {
+            return Vec::new();
+        }
+        let phrase = Self::pointed_phrase(video, dropping.pointed);
+        let top = row.top - self.rows_scroll.offset.get();
+
+        video
+            .captions
+            .iter()
+            .filter(|caption| phrase.is_none_or(|phrase| caption.caption_id == phrase))
+            .filter_map(|caption| {
+                let left = scale.x(caption.start) + 1.0;
+                let right = scale.x(caption.start + caption.duration) - 1.0;
+                (right > HEADS_WIDTH && left < self.width).then(|| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px((right - left).max(2.0)))
+                        .h(px(row.height))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme::accent())
+                        .bg(theme::accent().opacity(BLOCK_FILL))
+                        .into_any_element()
+                })
+            })
+            .collect()
+    }
+
     /// The name of the row of a new track, where the heads of the others are.
     pub(super) fn drop_head(&self, rows: &Rows, session: &Session) -> Option<AnyElement> {
         let row = self.coming_row(rows, session)?;
@@ -411,8 +492,8 @@ impl TimelineView {
             .whitespace_nowrap()
             .text_size(px(12.0));
 
-        let label = match dropping.landing? {
-            Ok(landing) => {
+        let label = match dropping.landing {
+            Some(Ok(landing)) => {
                 let row = rows.of_landing(&landing)?;
                 let rate = video.frame_rate;
                 let text = landing_text(
@@ -427,7 +508,7 @@ impl TimelineView {
                     .text_color(theme::white())
                     .child(text)
             }
-            Err(refused) => label
+            Some(Err(refused)) => label
                 .left(px(x.min(self.width - REASON_ROOM).max(START)))
                 .top(px(above(y)))
                 .bg(theme::raised())
@@ -436,6 +517,24 @@ impl TimelineView {
                 .text_color(theme::text())
                 .child(icon("lock", px(12.0), theme::text()))
                 .child(session.refused_drop(refused)),
+            None => {
+                let text = match dropping.held {
+                    Held::CaptionStyle
+                        if Self::pointed_phrase(video, dropping.pointed).is_some() =>
+                    {
+                        tr("This phrase", "Эта фраза")
+                    }
+                    Held::CaptionStyle => tr("All captions", "Все субтитры"),
+                    Held::Subtitles => tr("Captions from the file", "Субтитры из файла"),
+                    Held::Source { .. } | Held::Files => return None,
+                };
+                label
+                    .left(px(x.min(self.width - LABEL_ROOM).max(START)))
+                    .top(px(above(y)))
+                    .bg(theme::accent())
+                    .text_color(theme::white())
+                    .child(text)
+            }
         };
 
         Some(label.into_any_element())

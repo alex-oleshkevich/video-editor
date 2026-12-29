@@ -28,8 +28,9 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::ContextMenuExt;
 
+use super::captions_panel::subtitle_file;
 use super::crop;
-use super::dragged::{DraggedFile, DraggedMedia, DraggedTitle};
+use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle};
 use super::menus;
 use super::track_heads;
 use super::{DeleteClip, EditText};
@@ -2187,13 +2188,24 @@ impl Render for TimelineView {
                 },
             ))
             .on_drag_move(cx.listener(
+                |timeline, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
+                    let (position, bounds) = (event.event.position, event.bounds);
+                    timeline.point_drop(position, bounds, Held::CaptionStyle, window, cx);
+                },
+            ))
+            .on_drag_move(cx.listener(
                 |timeline, event: &DragMoveEvent<ExternalPaths>, window, cx| {
                     let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::Files, window, cx);
+                    let held = match subtitle_file(event.drag(cx).paths()) {
+                        Some(_) => Held::Subtitles,
+                        None => Held::Files,
+                    };
+                    timeline.point_drop(position, bounds, held, window, cx);
                 },
             ))
             .on_drop(cx.listener(Self::drop_media))
             .on_drop(cx.listener(Self::drop_title))
+            .on_drop(cx.listener(Self::drop_caption_style))
             .on_drop(cx.listener(Self::drop_library_file))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
                 let files = paths

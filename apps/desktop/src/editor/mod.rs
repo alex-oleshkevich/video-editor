@@ -68,7 +68,7 @@ use crate::settings::{Page, Settings};
 use crate::theme;
 use gpui_component::window_paddings;
 
-use captions_panel::CaptionsPanel;
+use captions_panel::{CaptionsPanel, import_subtitle_file, subtitle_file};
 use chat::ChatView;
 use color_panel::ColorPanel;
 use commands::Run;
@@ -1185,6 +1185,15 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::log_frame_times))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, window, cx| {
                 let paths = paths.paths().to_vec();
+                let is_on_video = editor
+                    .preview
+                    .read(cx)
+                    .is_over_picture(window.mouse_position());
+                if let Some(path) = subtitle_file(&paths).filter(|_| is_on_video) {
+                    let session = editor.session.clone();
+                    import_subtitle_file(session, path.clone(), window, cx);
+                    return;
+                }
                 editor.session.update(cx, |session, cx| {
                     session.import(paths, AddTo::Media, window, cx)
                 });
