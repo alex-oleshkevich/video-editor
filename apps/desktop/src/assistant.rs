@@ -2513,7 +2513,14 @@ impl Assistant {
             if let (Ok(true), Some(window)) = (finished, resend_in) {
                 let _ = window.update(cx, |_, window, cx| {
                     assistant.update(cx, |assistant, cx| {
-                        assistant.send_again(exchange_index, window, cx);
+                        // Nobody sent this again, so it asks wherever the first one asks by now.
+                        let sent = assistant.exchanges[exchange_index].skips_questions;
+                        let consent = if settings::is_unasked(sent) {
+                            Consent::Unasked
+                        } else {
+                            Consent::AsksQuestions
+                        };
+                        assistant.send_once_more(exchange_index, consent, window, cx);
                     })
                 });
             }
