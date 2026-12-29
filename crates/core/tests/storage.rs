@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, Clip, ColorAdjustment, Editor, FrameRate, GeneratedVariant, Media, MediaId,
-    MediaKind, Operation, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase, Title,
-    TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
+    Author, Caption, CaptionId, Clip, ColorAdjustment, Editor, FrameRate, GeneratedVariant, Media,
+    MediaId, MediaKind, Operation, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase,
+    Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
     save_project,
 };
 
@@ -59,10 +59,12 @@ fn a_saved_project_loads_back() {
 }
 
 // A moved project keeps its redo steps, even if a save was interrupted.
-// GIVEN two saved edits and a return to the first
+// GIVEN two edits, a return to the first, and the cursor at the first edit
 // WHEN the project folder moves with a pending history file
 // THEN the second edit can still be redone
+// AND replaying the return gives the same step numbers and status as before saving
 // AND a damaged history leaves the saved project readable
+// AND the number of a cancelled step stays retired if the history is saved empty
 #[test]
 fn history_moves_with_the_project_and_keeps_newer_steps() {
     let root = temporary_folder("saved-history");
@@ -79,6 +81,15 @@ fn history_moves_with_the_project_and_keeps_newer_steps() {
             })
             .unwrap();
     }
+    editor.return_to(Author::Person, video_id, 1).unwrap();
+    let numbers: Vec<_> = editor
+        .entries(video_id)
+        .iter()
+        .map(|entry| entry.step_id)
+        .collect();
+    let status: Vec<_> = (0..3)
+        .map(|index| editor.is_in_effect(video_id, index))
+        .collect();
     editor.go_to(video_id, 1);
     let saves = SaveQueue::new();
     saves.put_editor(folder.clone(), editor);
@@ -91,21 +102,45 @@ fn history_moves_with_the_project_and_keeps_newer_steps() {
     fs::rename(&history, &pending).unwrap();
     let mut opened = SaveQueue::new().open(&moved).unwrap();
     assert_eq!(opened.project.videos[0].name, "First");
-    assert_eq!(opened.editor.entries(video_id).len(), 2);
-    let first = opened.project.videos[0].clone();
+    assert!(
+        opened
+            .editor
+            .entries(video_id)
+            .iter()
+            .map(|entry| entry.step_id)
+            .eq(numbers)
+    );
     opened.editor.redo(video_id);
     assert_eq!(opened.editor.project().videos[0].name, "Second");
-    opened.editor.restore_video(first).unwrap();
+    opened.editor.redo(video_id);
     assert_eq!(opened.editor.project().videos[0].name, "First");
-    assert_eq!(opened.editor.entries(video_id).len(), 3);
+    assert!(
+        (0..3)
+            .map(|index| opened.editor.is_in_effect(video_id, index))
+            .eq(status)
+    );
     opened.editor.undo(video_id);
     assert_eq!(opened.editor.project().videos[0].name, "Second");
     drop(opened);
 
     fs::write(pending, b"{").unwrap();
-    let opened = SaveQueue::new().open(&moved).unwrap();
+    let mut opened = SaveQueue::new().open(&moved).unwrap();
     assert_eq!(opened.project.videos[0].name, "First");
     assert!(opened.editor.entries(video_id).is_empty());
+    let rename = |name: &str| Operation::RenameVideo {
+        video_id,
+        name: name.into(),
+    };
+    opened.editor.apply(rename("Draft")).unwrap();
+    let draft_id = opened.editor.entries(video_id)[0].step_id;
+    opened.editor.cancel_open_step(video_id);
+    saves.put_editor(moved.clone(), opened.editor.clone());
+    drop(opened);
+    assert!(saves.write().is_empty());
+
+    let mut opened = SaveQueue::new().open(&moved).unwrap();
+    opened.editor.apply(rename("New")).unwrap();
+    assert!(opened.editor.entries(video_id)[0].step_id > draft_id);
     drop(opened);
     fs::remove_dir_all(root).unwrap();
 }

@@ -619,6 +619,8 @@ impl Operation {
                                 || current.frame_rate != video.frame_rate
                                 || kind == TrackKind::Main
                                     && (current.clips != video.clips
+                                        || current.width != video.width
+                                        || current.height != video.height
                                         || current.style != video.style
                                         || current.style_overrides != video.style_overrides)
                                 || kind == TrackKind::Effects && current.effects != video.effects

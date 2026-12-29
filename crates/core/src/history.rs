@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,6 @@ use crate::storage::{folder_inside, validate};
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_STEPS: usize = 100;
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
-const STEP_ID_INTERVAL: Duration = Duration::from_micros(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
@@ -25,6 +24,9 @@ pub enum Author {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
+    pub step_id: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    returned_to: Option<u64>,
     pub operation: Operation,
     pub author: Author,
     pub at: SystemTime,
@@ -33,11 +35,6 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
-    pub fn step_id(&self) -> String {
-        let since_epoch = self.at.duration_since(SystemTime::UNIX_EPOCH);
-        since_epoch.unwrap_or_default().as_micros().to_string()
-    }
-
     /// The project with the video as this step left it.
     pub fn project_in(&self, project: &Project) -> Project {
         let mut project = project.clone();
@@ -65,25 +62,32 @@ impl HistoryEntry {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct History {
     entries: Vec<Arc<HistoryEntry>>,
+    last_step_id: u64,
     /// Entries before this index are applied, the rest can be redone.
     applied: usize,
     /// The last `apply` made a step, so a drag that started with it can replace that step.
     #[serde(skip)]
     has_open_step: bool,
+    #[serde(skip)]
+    undone_by: Option<Author>,
 }
 
 impl History {
-    fn push(&mut self, author: Author, operation: Operation, before: &Video, after: &Video) {
-        let now = SystemTime::now();
-        let at = self
-            .entries
-            .last()
-            .and_then(|entry| entry.at.checked_add(STEP_ID_INTERVAL))
-            .map_or(now, |next| now.max(next));
+    fn push(
+        &mut self,
+        author: Author,
+        operation: Operation,
+        before: &Video,
+        after: &Video,
+        returned_to: Option<u64>,
+    ) {
+        self.last_step_id += 1;
         self.entries.push(Arc::new(HistoryEntry {
+            step_id: self.last_step_id,
+            returned_to,
             operation,
             author,
-            at,
+            at: SystemTime::now(),
             before: before.clone(),
             after: after.clone(),
         }));
@@ -91,22 +95,42 @@ impl History {
             self.entries.remove(0);
         }
         self.applied = self.entries.len();
+        self.undone_by = None;
     }
 
     fn keep_undone(&mut self, current: &Video) {
-        if self.applied < self.entries.len()
-            && let Some(last) = self.entries.last().cloned()
-        {
-            self.push_restore(&last.after, current);
-        }
+        let Some(last) = self.entries.last().cloned() else {
+            return;
+        };
+        let step_id = self
+            .applied
+            .checked_sub(1)
+            .map_or(0, |index| self.entries[index].step_id);
+        let author = self.undone_by.unwrap_or(Author::Person);
+        let operation = Operation::RestoreVideo {
+            video: Box::new(current.clone()),
+        };
+        self.push(author, operation, &last.after, current, Some(step_id));
     }
 
-    fn push_restore(&mut self, before: &Video, after: &Video) {
-        let operation = Operation::RestoreVideo {
-            video: Box::new(after.clone()),
-        };
-        self.push(Author::Person, operation, before, after);
+    fn has_valid_step_ids(&self) -> bool {
+        let mut previous = 0;
+        self.entries.iter().all(|entry| {
+            let valid = previous < entry.step_id
+                && entry.step_id <= self.last_step_id
+                && entry
+                    .returned_to
+                    .is_none_or(|target| target < entry.step_id);
+            previous = entry.step_id;
+            valid
+        })
     }
+}
+
+enum EditKind {
+    Regular,
+    Render,
+    Return(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,12 +194,14 @@ impl Editor {
                         let is_valid = saved.version == HISTORY_VERSION
                             && saved.project_id == editor.project.project_id
                             && history.entries.len() <= MAX_HISTORY_STEPS
-                            && history.applied <= history.entries.len();
+                            && history.applied <= history.entries.len()
+                            && history.has_valid_step_ids();
                         let current = history.entries.get(history.applied).map_or_else(
                             || history.entries.last().map(|entry| &entry.after),
                             |entry| Some(&entry.before),
                         );
-                        (is_valid && current == Some(video)).then_some(history)
+                        (is_valid && (history.entries.is_empty() || current == Some(video)))
+                            .then_some(history)
                     })
             else {
                 continue;
@@ -214,7 +240,7 @@ impl Editor {
             };
             let pending = path.with_extension("pending");
             let _ = fs::remove_file(&pending);
-            if history.entries.is_empty() {
+            if history.last_step_id == 0 {
                 prepared.push((path, None));
                 continue;
             }
@@ -260,9 +286,9 @@ impl Editor {
             .map_or(0, |history| history.applied)
     }
 
-    pub fn video_at_step(&self, video_id: VideoId, step_id: &str) -> Option<&Video> {
+    pub fn video_at_step(&self, video_id: VideoId, step_id: u64) -> Option<&Video> {
         let entries = self.entries(video_id);
-        if step_id == "start" {
+        if step_id == 0 {
             return entries
                 .first()
                 .map(|entry| &entry.before)
@@ -270,7 +296,7 @@ impl Editor {
         }
         entries
             .iter()
-            .find(|entry| entry.step_id() == step_id)
+            .find(|entry| entry.step_id == step_id)
             .map(|entry| &entry.after)
     }
 
@@ -278,14 +304,12 @@ impl Editor {
         let entries = self.entries(video_id);
         let mut position = self.applied(video_id);
         while position != 0 && position - 1 > index {
-            let find_state = |video| {
-                entries[..position]
-                    .iter()
-                    .position(|entry| &entry.before == video)
+            position = match entries[position - 1].returned_to {
+                Some(target) => entries
+                    .binary_search_by_key(&target, |entry| entry.step_id)
+                    .map_or(0, |index| index + 1),
+                None => position - 1,
             };
-            position = restored_video(&entries[position - 1].operation)
-                .and_then(find_state)
-                .unwrap_or(position - 1);
         }
         position.checked_sub(1) == Some(index)
     }
@@ -309,25 +333,36 @@ impl Editor {
     }
 
     pub fn restore_video(&mut self, video: Video) -> Result<(), OperationError> {
-        let video_id = video.video_id;
         let operation = Operation::RestoreVideo {
             video: Box::new(video),
         };
-        if self.can_redo(video_id) {
-            operation.apply_checked(&mut Project::clone(&self.project))?;
-        }
-        let mut candidate = self.clone();
-        candidate.go_to(video_id, candidate.entries(video_id).len());
-        candidate.apply(operation)?;
-        *self = candidate;
-        Ok(())
+        self.apply_edit(Author::Person, operation, EditKind::Render)
     }
 
     /// Everything the agent does for one message is one step, unless the person edits in between.
     /// A locked track refuses the edit, whoever makes it.
     pub fn apply_as(&mut self, author: Author, operation: Operation) -> Result<(), OperationError> {
+        self.apply_edit(author, operation, EditKind::Regular)
+    }
+
+    fn apply_edit(
+        &mut self,
+        author: Author,
+        operation: Operation,
+        kind: EditKind,
+    ) -> Result<(), OperationError> {
         let mut project = Project::clone(&self.project);
-        let result = operation.apply_checked(&mut project);
+        let returned_to = match kind {
+            EditKind::Return(step_id) => Some(step_id),
+            _ => None,
+        };
+        let result = match (&operation, author, returned_to) {
+            (Operation::RestoreVideo { video }, Author::Person, Some(_)) => {
+                put(&mut project, video);
+                Ok(())
+            }
+            _ => operation.apply_checked(&mut project),
+        };
         if let Err(error) = result {
             // A drag whose first step is refused must not replace the step before it.
             let history = operation
@@ -346,17 +381,25 @@ impl Editor {
                 .entry(video_id)
                 .or_default();
             let is_changed = before != after;
-            history.has_open_step = is_changed && author == Author::Person;
+            history.has_open_step = false;
 
             if is_changed {
-                if author != Author::Person
-                    && history.entries[history.applied..]
-                        .iter()
-                        .any(|entry| entry.author != author)
-                {
+                let undone = &history.entries[history.applied..];
+                let is_own_draft = history.undone_by == Some(author)
+                    && undone.iter().all(|entry| entry.author == author);
+                let keep_undone = !undone.is_empty()
+                    && (!matches!(kind, EditKind::Regular)
+                        || (author != Author::Person && !is_own_draft));
+                history
+                    .last_step_id
+                    .checked_add(1 + u64::from(keep_undone))
+                    .ok_or(OperationError::OutOfRange("history step number"))?;
+                history.has_open_step = author == Author::Person && returned_to.is_none();
+                if keep_undone {
                     history.keep_undone(before);
                 } else {
                     history.entries.truncate(history.applied);
+                    history.undone_by = None;
                 }
                 let last = history.entries.last_mut();
                 if let Some(entry) =
@@ -364,13 +407,16 @@ impl Editor {
                 {
                     let entry = Arc::make_mut(entry);
                     entry.add(operation);
-                    entry.at = entry.at.max(SystemTime::now());
+                    entry.at = SystemTime::now();
+                    if returned_to.is_some() {
+                        entry.returned_to = returned_to;
+                    }
                     entry.after = after.clone();
                     self.project = Arc::new(project);
                     return Ok(());
                 }
 
-                history.push(author, operation, before, after);
+                history.push(author, operation, before, after, returned_to);
             }
         }
         self.project = Arc::new(project);
@@ -430,28 +476,37 @@ impl Editor {
     }
 
     pub fn undo(&mut self, video_id: VideoId) {
-        self.go_to(video_id, self.applied(video_id).saturating_sub(1));
+        self.undo_as(Author::Person, video_id);
+    }
+
+    pub fn undo_as(&mut self, author: Author, video_id: VideoId) {
+        let applied = self.applied(video_id);
+        self.go_to(video_id, applied.saturating_sub(1));
+        if author != Author::Person
+            && applied > 0
+            && let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id)
+        {
+            history.undone_by = Some(author);
+        }
     }
 
     pub fn redo(&mut self, video_id: VideoId) {
         self.go_to(video_id, self.applied(video_id) + 1);
     }
 
-    pub fn return_to(&mut self, video_id: VideoId, index: usize) {
-        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
-            return;
+    pub fn return_to(
+        &mut self,
+        author: Author,
+        video_id: VideoId,
+        step_id: u64,
+    ) -> Result<(), OperationError> {
+        let video = self
+            .video_at_step(video_id, step_id)
+            .ok_or(OperationError::NotFound("history step"))?;
+        let operation = Operation::RestoreVideo {
+            video: Box::new(video.clone()),
         };
-        let Some(target) = history.entries.get(index).cloned() else {
-            return;
-        };
-        history.has_open_step = false;
-        if let Some(current) = self.project.video(video_id)
-            && *current != target.after
-        {
-            history.keep_undone(current);
-            history.push_restore(current, &target.after);
-            put(Arc::make_mut(&mut self.project), &target.after);
-        }
+        self.apply_edit(author, operation, EditKind::Return(step_id))
     }
 
     pub fn go_to(&mut self, video_id: VideoId, applied: usize) {
@@ -460,6 +515,7 @@ impl Editor {
         };
         history.applied = applied.min(history.entries.len());
         history.has_open_step = false;
+        history.undone_by = None;
 
         let video = match history.entries.get(history.applied) {
             Some(next) => Some(&next.before),
@@ -468,14 +524,6 @@ impl Editor {
         if let Some(video) = video {
             put(Arc::make_mut(&mut self.project), video);
         }
-    }
-}
-
-fn restored_video(operation: &Operation) -> Option<&Video> {
-    match operation {
-        Operation::RestoreVideo { video } => Some(video),
-        Operation::Batch { operations } => operations.iter().rev().find_map(restored_video),
-        _ => None,
     }
 }
 

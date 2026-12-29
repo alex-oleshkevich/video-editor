@@ -630,14 +630,22 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.editor
-            .apply_as(Author::Agent(message_id), operation)
-            .map_err(|error| match error {
-                OperationError::LockedTrack(kind, index) => {
-                    anyhow::Error::msg(self.locked_message(kind, index))
-                }
-                error => error.into(),
-            })?;
+        let result = self.editor.apply_as(Author::Agent(message_id), operation);
+        self.finish_agent_edit(result, window, cx)
+    }
+
+    fn finish_agent_edit(
+        &mut self,
+        result: Result<(), OperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        result.map_err(|error| match error {
+            OperationError::LockedTrack(kind, index) => {
+                anyhow::Error::msg(self.locked_message(kind, index))
+            }
+            error => error.into(),
+        })?;
         self.finish_edit(Ok(()), window, cx);
 
         Ok(())
@@ -653,11 +661,17 @@ impl Session {
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo_video(self.video_id, window, cx);
+        self.undo_video(Author::Person, self.video_id, window, cx);
     }
 
-    pub fn undo_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.undo(video_id);
+    pub fn undo_video(
+        &mut self,
+        author: Author,
+        video_id: VideoId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.undo_as(author, video_id);
         self.finish_edit(Ok(()), window, cx);
     }
 
@@ -666,9 +680,21 @@ impl Session {
         self.finish_edit(Ok(()), window, cx);
     }
 
-    pub fn return_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.return_to(self.video_id, index);
-        self.finish_edit(Ok(()), window, cx);
+    pub fn return_to(
+        &mut self,
+        author: Author,
+        video_id: VideoId,
+        step_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let result = self.editor.return_to(author, video_id, step_id);
+        if author == Author::Person {
+            self.finish_operation(result, window, cx);
+            Ok(())
+        } else {
+            self.finish_agent_edit(result, window, cx)
+        }
     }
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {

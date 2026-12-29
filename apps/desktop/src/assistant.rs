@@ -1017,8 +1017,9 @@ impl Assistant {
             .filter(|&video_id| change_of(video_id, exchange.message_id, session) != Change::Undone)
             .collect();
         for video_id in applied {
-            self.session
-                .update(cx, |session, cx| session.undo_video(video_id, window, cx));
+            self.session.update(cx, |session, cx| {
+                session.undo_video(Author::Person, video_id, window, cx);
+            });
         }
         cx.notify();
     }
@@ -1454,7 +1455,7 @@ impl Assistant {
                             .chars()
                             .take(MAX_EDIT_LABEL_CHARS)
                             .collect();
-                        let step_id = entry.step_id();
+                        let step_id = entry.step_id;
                         let age = age_text(entry.at);
                         text.push_str(&format!(
                             "\n{step_id} | {author}, {age}, {status}: {what:?}"
@@ -1885,7 +1886,9 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(PERSONS_STEP.into()));
                     return;
                 }
-                session.update(cx, |session, cx| session.undo_video(video_id, window, cx));
+                session.update(cx, |session, cx| {
+                    session.undo_video(Author::Agent(message_id), video_id, window, cx);
+                });
                 let text = format!(
                     "Undone. {}",
                     length_text(session.read(cx).project(), video_id)
@@ -1894,7 +1897,13 @@ impl Assistant {
             }
             ToolAction::ReturnToStep(request) => {
                 let editor = session.read(cx).editor();
-                let Some(video) = editor.video_at_step(video_id, &request.step_id) else {
+                let step_id = match request.step_id.as_str() {
+                    "start" => Some(0),
+                    digits => digits.parse::<u64>().ok().filter(|&id| id > 0),
+                };
+                let Some((step_id, video)) = step_id
+                    .and_then(|id| editor.video_at_step(video_id, id).map(|video| (id, video)))
+                else {
                     let _ = reply.send(ToolReply::Refused(
                         "Unknown history step. Call get_history for valid IDs.".into(),
                     ));
@@ -1910,7 +1919,7 @@ impl Assistant {
                     video: Box::new(video.clone()),
                 };
                 let applied = session.update(cx, |session, cx| {
-                    session.apply_agent_edit(message_id, operation.clone(), window, cx)
+                    session.return_to(Author::Agent(message_id), video_id, step_id, window, cx)
                 });
                 if let Err(error) = applied {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));

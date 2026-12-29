@@ -80,6 +80,7 @@ impl HistoryTab {
         let video_id = session.video_id();
         let applied = session.editor().applied(video_id);
         let entry = &session.editor().entries(video_id)[index];
+        let step_id = entry.step_id;
         let is_current = index + 1 == applied;
         let is_undone = index >= applied;
         let text = sentence(&entry.operation);
@@ -160,8 +161,15 @@ impl HistoryTab {
                         .on_click(cx.listener(move |tab, _, window, cx| {
                             cx.stop_propagation();
                             window.focus(&tab.focus, cx);
-                            tab.session
-                                .update(cx, |session, cx| session.return_to(index, window, cx));
+                            tab.session.update(cx, |session, cx| {
+                                let _ = session.return_to(
+                                    Author::Person,
+                                    video_id,
+                                    step_id,
+                                    window,
+                                    cx,
+                                );
+                            });
                         })),
                 )
             })
