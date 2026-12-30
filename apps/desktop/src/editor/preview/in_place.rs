@@ -29,8 +29,8 @@ pub(in crate::editor) enum Target {
 pub(super) struct InPlace {
     target: Target,
     input: Entity<TextareaState>,
-    /// The length of the history before the first letter, so that Esc takes back only its own step.
-    steps_before: usize,
+    /// The first letter made the history step that the next ones replace.
+    has_step: bool,
     anchor: usize,
     pub(super) is_selecting: bool,
     focus_before: Option<FocusHandle>,
@@ -132,7 +132,7 @@ impl PreviewView {
         self.editing = Some(InPlace {
             target,
             input: input.clone(),
-            steps_before: self.session.read(cx).applied_steps(),
+            has_step: false,
             anchor: 0,
             is_selecting: false,
             focus_before,
@@ -162,19 +162,6 @@ impl PreviewView {
         cx.notify();
     }
 
-    fn cancel_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editing) = &self.editing else {
-            return;
-        };
-        let steps_before = editing.steps_before;
-        self.session.update(cx, |session, cx| {
-            if session.applied_steps() > steps_before {
-                session.cancel_open_step(window, cx);
-            }
-        });
-        self.finish_editing(true, window, cx);
-    }
-
     fn stored(&self, target: Target, cx: &Context<Self>) -> Option<(String, Range<i64>)> {
         let video = self.session.read(cx).video();
         match target {
@@ -198,16 +185,16 @@ impl PreviewView {
     }
 
     fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editing) = &self.editing else {
+        let Some(editing) = &mut self.editing else {
             return;
         };
-        let (target, steps_before) = (editing.target, editing.steps_before);
+        let (target, has_step) = (editing.target, editing.has_step);
         let text = editing.input.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
 
-        self.session.update(cx, |session, cx| {
+        editing.has_step = self.session.update(cx, |session, cx| {
             let video_id = session.video_id();
             let video = session.video();
             let operation = match target {
@@ -233,13 +220,14 @@ impl PreviewView {
                     }),
             };
             let Some(operation) = operation else {
-                return;
+                return has_step;
             };
-            if session.applied_steps() > steps_before {
+            if has_step {
                 session.apply_drag(operation, window, cx);
             } else {
                 session.apply(operation, window, cx);
             }
+            true
         });
     }
 
@@ -395,7 +383,7 @@ impl PreviewView {
                 .h(px(0.0))
                 .overflow_hidden()
                 .on_action(cx.listener(|preview, _: &Escape, window, cx| {
-                    preview.cancel_editing(window, cx);
+                    preview.finish_editing(true, window, cx);
                 }))
                 .child(Textarea::new(input))
                 .into_any_element(),

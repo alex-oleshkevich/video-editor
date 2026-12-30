@@ -38,6 +38,8 @@ struct Picture {
 @group(0) @binding(1) var chroma_texture: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var<uniform> picture: Picture;
+// Past the bindings of `layer.wgsl`, which is built together with this file.
+@group(0) @binding(6) var working_texture: texture_2d<f32>;
 
 // The mean of `taps` x `taps` bilinear samples spread over one output pixel: a box filter.
 fn average(plane: texture_2d<f32>, pixel: vec2f, taps: u32, scale: vec2f, shift: f32) -> vec4f {
@@ -217,4 +219,12 @@ fn to_working(signal: vec3f) -> vec3f {
 @fragment
 fn fs_picture(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(to_working(to_rgb(sample_yuv(position.xy))), 1.0);
+}
+
+// The color and filter of an effect layer, over the working picture.
+@fragment
+fn fs_grade(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let color = textureLoad(working_texture, vec2u(position.xy), 0).rgb;
+
+    return vec4f(adjusted(color), 1.0);
 }

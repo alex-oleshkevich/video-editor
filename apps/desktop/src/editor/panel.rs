@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use editor_core::Operation;
+use editor_core::{FrameRate, Operation};
 use gpui::{
     Context, Div, Entity, FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage,
     ScrollHandle, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
@@ -10,9 +10,12 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::language::tr;
-use crate::parts::{SlidePhase, Slider, icon_button, plain_button};
+use crate::parts::{SlidePhase, Slider, icon, icon_button, plain_button, span_text};
+use crate::projects::plural;
 use crate::session::Session;
 use crate::theme;
+
+const TARGET_ICON: f32 = 16.0;
 
 /// The title and the close button of a left panel.
 pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
@@ -85,6 +88,51 @@ pub fn scrolled(id: &'static str, scroll: &ScrollHandle, content: impl IntoEleme
                 .inset_0()
                 .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always)),
         )
+}
+
+/// The line over the choices that says where one goes.
+pub fn target_line(icon_name: &str, text: impl IntoElement, time: Option<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(icon(icon_name, px(TARGET_ICON), theme::text()))
+        .child(div().flex_1().min_w_0().truncate().child(text))
+        .children(time.map(|time| div().text_color(theme::muted()).child(time)))
+}
+
+pub fn range_target_line(frame_rate: FrameRate, (from, to): (i64, i64)) -> Div {
+    let time = span_text(frame_rate, from, to);
+
+    target_line("range", tr("To the range", "На отрезок"), Some(time))
+}
+
+/// Where a color, a filter or an effect goes: the selected effect layer, the range or the clips.
+pub fn look_target_line(session: &Session) -> Div {
+    let frame_rate = session.video().frame_rate;
+    if let Some(layer) = session.selected_effect() {
+        let text = tr("Effect layer", "Слой эффекта");
+        let time = span_text(frame_rate, layer.start, layer.end());
+        return target_line("effects", text, Some(time));
+    }
+    if let Some(range) = session.range() {
+        return range_target_line(frame_rate, range);
+    }
+
+    let text = match session.picked_clips().len() {
+        0 => tr("To the clip under the playhead", "На клип под бегунком").to_owned(),
+        1 => tr("To the selected clip", "На выбранный клип").to_owned(),
+        count => {
+            let forms = [
+                tr("clips", "клип"),
+                tr("clips", "клипа"),
+                tr("clips", "клипов"),
+            ];
+            format!("{} {count} {}", tr("To", "На"), plural(count as u64, forms))
+        }
+    };
+
+    target_line("film", text, None)
 }
 
 /// A choice shown as a picture with its name under it.

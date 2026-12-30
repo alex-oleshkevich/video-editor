@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::look::Rgb;
-use crate::project::{Media, MediaId, MediaKind};
+use crate::operation::Operation;
+use crate::platform::PlatformTable;
+use crate::project::{Media, MediaId, MediaKind, Overlay, Project, VideoId};
 use crate::time::TimeBase;
 
 pub const MAX_STICKER_THICKNESS: u32 = 20;
@@ -14,12 +16,14 @@ pub const STICKER_CANVAS_FILE: &str = "sources/stickers.svg";
 pub const STICKER_CANVAS_SVG: &str =
     r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"/>"#;
 const CANVAS_SIDE: u32 = 1000;
+const APPEAR_MICROS: i64 = 500_000;
+const STICKER_SCALE_PERCENT: u32 = 40;
 const WHITE: Rgb = 0xff_ffff;
 const YELLOW: Rgb = 0xff_d60a;
 const GREEN: Rgb = 0x30_d158;
 const RED: Rgb = 0xff_453a;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StickerKind {
     ArrowCurved,
@@ -98,6 +102,47 @@ impl Sticker {
     }
 }
 
+impl Project {
+    /// An overlay with this sticker, with its canvas when the project has none yet. A center left
+    /// out is a place that is clear of captions and of what the platform covers.
+    pub fn add_sticker(
+        &self,
+        video_id: VideoId,
+        kind: StickerKind,
+        (start, duration): (i64, i64),
+        (center_x, center_y): (Option<i32>, Option<i32>),
+        platforms: &PlatformTable,
+    ) -> Option<(Operation, Overlay)> {
+        let video = self.video(video_id)?;
+        let canvas = self.media.iter().find(|media| media.is_sticker_canvas());
+        let is_new = canvas.is_none();
+        let canvas = canvas.cloned().unwrap_or_else(Media::sticker_canvas);
+
+        let mut overlay = Overlay::new(canvas.media_id, start, duration, false);
+        let appear_frames = video.frame_rate.micros_to_frames(APPEAR_MICROS);
+        overlay.sticker = Some(Sticker::new(kind, appear_frames));
+        let size = (CANVAS_SIDE, CANVAS_SIDE);
+        let place = platforms.free_place(video, size, STICKER_SCALE_PERCENT);
+        overlay.center_x = center_x.unwrap_or(place.center_x);
+        overlay.center_y = center_y.unwrap_or(place.center_y);
+        overlay.scale_percent = place.scale_percent;
+
+        let added = Operation::AddOverlay {
+            video_id,
+            overlay: overlay.clone(),
+        };
+        let operation = if is_new {
+            Operation::Batch {
+                operations: vec![Operation::AddMedia { media: canvas }, added],
+            }
+        } else {
+            added
+        };
+
+        Some((operation, overlay))
+    }
+}
+
 impl Media {
     /// Imports take no SVG, so such a picture is the canvas of the stickers.
     pub fn is_sticker_canvas(&self) -> bool {
@@ -123,6 +168,7 @@ impl Media {
             has_audio: false,
             is_hdr: false,
             is_generated: false,
+            is_removed: false,
         }
     }
 }

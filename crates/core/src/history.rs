@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -14,6 +15,8 @@ use crate::storage::{folder_inside, validate};
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_STEPS: usize = 100;
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+// Room in the history file for what stands around the entries.
+const HISTORY_WRAPPER_BYTES: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
@@ -157,23 +160,23 @@ struct HistoryFile<T> {
     history: T,
 }
 
-struct HistoryWriter {
-    file: File,
+struct HistoryWriter<W> {
+    inner: W,
     remaining: u64,
 }
 
-impl Write for HistoryWriter {
+impl<W: Write> Write for HistoryWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
             return Err(io::Error::other("history file exceeds its limit"));
         }
-        let written = self.file.write(bytes)?;
+        let written = self.inner.write(bytes)?;
         self.remaining -= written as u64;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.inner.flush()
     }
 }
 
@@ -263,10 +266,26 @@ impl Editor {
         };
         for (video_id, history) in self.histories.iter() {
             let path = directory.join(format!("{video_id}.json"));
+            let steps = fitting_steps(history);
+            let left_out_count = history.entries.len() - steps.len();
+            if left_out_count > 0 {
+                tracing::info!(
+                    video_id = %video_id,
+                    kept_count = steps.len(),
+                    left_out_count,
+                    "history steps left out"
+                );
+            }
+            let history = History {
+                applied: history.applied - steps.start,
+                entries: history.entries[steps].to_vec(),
+                last_step_id: history.last_step_id,
+                ..History::default()
+            };
             let saved = HistoryFile {
                 version: HISTORY_VERSION,
                 project_id: self.project.project_id,
-                history,
+                history: &history,
             };
             let pending = path.with_extension("pending");
             let _ = fs::remove_file(&pending);
@@ -276,12 +295,12 @@ impl Editor {
             }
             if let Ok(file) = File::create_new(&pending) {
                 let mut writer = io::BufWriter::new(HistoryWriter {
-                    file,
+                    inner: file,
                     remaining: MAX_HISTORY_BYTES,
                 });
                 if serde_json::to_writer(&mut writer, &saved).is_ok()
                     && writer.flush().is_ok()
-                    && writer.get_ref().file.sync_all().is_ok()
+                    && writer.get_ref().inner.sync_all().is_ok()
                 {
                     drop(writer);
                     prepared.push((path, Some(pending)));
@@ -302,6 +321,35 @@ impl Editor {
 
     pub(crate) fn project_mut(&mut self) -> &mut Project {
         Arc::make_mut(&mut self.project)
+    }
+
+    pub fn set_project_id(&mut self, project_id: ProjectId) {
+        self.project_mut().project_id = project_id;
+    }
+
+    /// A lone video that carries the project's name takes the new one too.
+    pub fn rename_project(&mut self, name: String) {
+        let project = Arc::make_mut(&mut self.project);
+        let old = std::mem::replace(&mut project.name, name.clone());
+        let [video] = project.videos.as_mut_slice() else {
+            return;
+        };
+        if video.name != old {
+            return;
+        }
+        video.name.clone_from(&name);
+        // A history that does not match its video is dropped, and undo must not restore the name.
+        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video.video_id) else {
+            return;
+        };
+        for entry in &mut history.entries {
+            let entry = Arc::make_mut(entry);
+            for snapshot in [&mut entry.before, &mut entry.after] {
+                if snapshot.name == old {
+                    snapshot.name.clone_from(&name);
+                }
+            }
+        }
     }
 
     pub fn entries(&self, video_id: VideoId) -> &[Arc<HistoryEntry>] {
@@ -402,9 +450,17 @@ impl Editor {
     }
 
     pub fn restore_video(&mut self, video: Video) -> Result<(), OperationError> {
+        let video_id = video.video_id;
         let operation = Operation::RestoreVideo {
             video: Box::new(video),
         };
+        if self.can_redo(video_id)
+            && let Some(last) = self.entries(video_id).last()
+        {
+            let mut latest = Project::clone(&self.project);
+            put(&mut latest, &last.after);
+            operation.apply_checked(&mut latest)?;
+        }
         self.apply_edit(Author::Person, operation, EditKind::Render)
     }
 
@@ -443,6 +499,12 @@ impl Editor {
             return Err(error);
         }
 
+        if let Operation::DeleteVideo { video_id } = &operation
+            && let Some(history) = Arc::make_mut(&mut self.histories).get_mut(video_id)
+        {
+            // Saving an empty history removes its file.
+            *history = History::default();
+        }
         if let Some(video_id) = operation.video_id()? {
             let before = found(&self.project, video_id)?;
             let after = found(&project, video_id)?;
@@ -519,6 +581,16 @@ impl Editor {
             return self.apply(operation).map(|()| true);
         };
         let entry = Arc::make_mut(entry);
+        // A drag that made a layer goes on changing it, and its step stays the one that adds it.
+        let operation = match (&entry.operation, operation) {
+            (
+                Operation::AddEffectLayer { layer: added, .. },
+                Operation::SetEffectLayer { video_id, layer },
+            ) if added.effect_id == layer.effect_id => {
+                Operation::AddEffectLayer { video_id, layer }
+            }
+            (_, operation) => operation,
+        };
         if entry.operation == operation {
             return Ok(false);
         }
@@ -545,17 +617,31 @@ impl Editor {
         Ok(true)
     }
 
-    pub fn cancel_open_step(&mut self, video_id: VideoId) {
-        let is_open = self
-            .histories
-            .get(&video_id)
-            .is_some_and(|history| history.has_open_step);
-        if is_open {
-            self.undo(video_id);
-            if let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) {
-                history.entries.truncate(history.applied);
-            }
+    /// Makes the newest step a part of the one before it, so that one undo takes back both.
+    pub fn join_last_step(&mut self, video_id: VideoId) {
+        let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
+            return;
+        };
+        if history.applied < 2
+            || history.applied < history.entries.len()
+            || history
+                .entries
+                .last()
+                .is_some_and(|entry| entry.returned_to.is_some())
+        {
+            return;
         }
+        let Some(last) = history.entries.pop() else {
+            return;
+        };
+        if let Some(entry) = history.entries.last_mut() {
+            let entry = Arc::make_mut(entry);
+            entry.add(last.operation.clone());
+            entry.after = last.after.clone();
+            entry.at = last.at;
+        }
+        history.applied = history.entries.len();
+        history.has_open_step = false;
     }
 
     pub fn undo(&mut self, video_id: VideoId) {
@@ -639,6 +725,30 @@ fn live_steps(entries: &[Arc<HistoryEntry>], mut position: usize) -> impl Iterat
         };
         Some(index)
     })
+}
+
+/// The steps around the current one that fit in the history file. The oldest steps are left out
+/// first, then the farthest redo steps.
+fn fitting_steps(history: &History) -> Range<usize> {
+    let mut left = MAX_HISTORY_BYTES - HISTORY_WRAPPER_BYTES;
+    let mut fits = |entry: &Arc<HistoryEntry>| {
+        let mut measured = HistoryWriter {
+            inner: io::sink(),
+            // One byte for the comma between entries.
+            remaining: left.saturating_sub(1),
+        };
+        let is_fitting = serde_json::to_writer(&mut measured, entry).is_ok();
+        if is_fitting {
+            left = measured.remaining;
+        }
+        is_fitting
+    };
+
+    let (undo, redo) = history.entries.split_at(history.applied);
+    let end = history.applied + redo.iter().take_while(|entry| fits(entry)).count();
+    let start = history.applied - undo.iter().rev().take_while(|entry| fits(entry)).count();
+
+    start..end
 }
 
 fn read_history(path: &Path) -> Option<HistoryFile<History>> {

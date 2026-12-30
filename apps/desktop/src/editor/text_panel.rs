@@ -363,14 +363,17 @@ impl TextPanel {
     fn add_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             let video = session.video();
-            let start = session.playback.read(cx).frame();
+            let playhead = session.playback.read(cx).frame();
+            let end = video.duration();
             let length = video
                 .frame_rate
                 .micros_to_frames(TITLE_SECONDS * 1_000_000)
-                .min(video.duration() - start);
+                .min(end);
             if length < 1 {
                 return;
             }
+            // Near the end the title starts earlier and keeps its length.
+            let start = playhead.min(end - length);
 
             let text = if style == TitleStyle::Step {
                 tr("Subtitle\nText", "Подзаголовок\nТекст")
@@ -396,6 +399,10 @@ impl TextPanel {
                 title,
             };
             session.apply(operation, window, cx);
+            // The person types on the picture, so the playhead has to rest on the title.
+            session.playback.update(cx, |playback, cx| {
+                playback.seek(playhead.clamp(start, end - 1), window, cx);
+            });
             session.is_typing_requested = true;
             session.select_title(title_id, cx);
         });

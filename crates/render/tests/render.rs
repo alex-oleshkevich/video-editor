@@ -2,15 +2,15 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use editor_core::{
-    Background, CaptionStyle, Clip, ColorAdjustment, ColorInfo, Crop, Effect, EffectKind,
-    FrameRate, Framing, GreenScreen, Matrix, MediaId, Motion, Outline, Overlay, OverlayId,
-    PixelLayout, Placement, ProgressBar, Rotation, Shade, Sticker, StickerAppearance, StickerKind,
-    TextEffect, TextLook, TextPose, Title, TitleId, TitleStyle, Transfer, TransitionKind,
-    VideoFrame, apple_log_to_srgb, framed,
+    Background, CaptionStyle, Clip, ColorAdjustment, ColorInfo, Crop, Effect, EffectKind, Filter,
+    FilterKind, FrameRate, Framing, GreenScreen, Matrix, MediaId, Motion, Outline, Overlay,
+    OverlayId, PixelLayout, Placement, ProgressBar, Rotation, Shade, Sticker, StickerAppearance,
+    StickerKind, TextEffect, TextLook, TextPose, Title, TitleId, TitleStyle, Transfer,
+    TransitionKind, VideoFrame, apple_log_to_srgb, framed,
 };
 use editor_render::{
-    Backdrop, CaptionLayer, ClipLayout, Compositor, FrameScene, Incoming, Output, OverlayPicture,
-    Picture, RenderedFrame, TitleRuler, clip_corners, screen_color, sticker_frame,
+    Backdrop, CaptionLayer, ClipLayout, Compositor, FrameScene, Incoming, LayerLook, Output,
+    OverlayPicture, Picture, RenderedFrame, TitleRuler, clip_corners, screen_color, sticker_frame,
 };
 
 const BARS: [[u8; 3]; 8] = [
@@ -237,13 +237,43 @@ fn a_layer_uses_the_same_effect_and_stacks_with_the_clip_effect() {
     let clipped = bgra(&mut compositor, &scene, 64, 64);
 
     scene.picture.as_mut().expect("picture").effect = None;
-    scene.effect_layers.push(effect);
+    scene.effect_layers.push(LayerLook {
+        effect: Some(effect),
+        ..LayerLook::default()
+    });
     let layered = bgra(&mut compositor, &scene, 64, 64);
     assert_eq!(layered, clipped);
 
     scene.picture.as_mut().expect("picture").effect = Some(effect);
     let stacked = bgra(&mut compositor, &scene, 64, 64);
     assert!(rgb_at(&stacked, 64, 0, 0)[0] < rgb_at(&layered, 64, 0, 0)[0]);
+}
+
+// A layer filters like the clip does.
+// GIVEN color bars in SDR BT.709
+// WHEN the mono filter is on the clip, and then on a layer instead
+// THEN the two pictures are within 2 levels of 255
+#[test]
+fn a_layer_with_a_filter_gives_the_picture_of_the_filtered_clip() {
+    let mut compositor = compositor();
+    let picture = frame(64, 64, |x, _| BARS[(x / 8) as usize]);
+    let filter = Some(Filter {
+        kind: FilterKind::Mono,
+        strength_percent: 100,
+    });
+    let mut scene = scene(&picture);
+    scene.picture.as_mut().expect("picture").filter = filter;
+    let clipped = bgra(&mut compositor, &scene, 64, 64);
+
+    scene.picture.as_mut().expect("picture").filter = None;
+    scene.effect_layers.push(LayerLook {
+        filter,
+        ..LayerLook::default()
+    });
+    let layered = bgra(&mut compositor, &scene, 64, 64);
+
+    let apart = clipped.iter().zip(&layered);
+    assert!(apart.map(|(one, other)| one.abs_diff(*other)).max() <= Some(2));
 }
 
 // SDR pictures pass through unchanged.

@@ -1,12 +1,16 @@
-use editor_core::{Video, VideoId};
+use editor_core::{Operation, Video, VideoId};
 use gpui::{
-    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*,
-    px,
+    AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, actions, div, img,
+    prelude::*, px,
 };
+use gpui_component::WindowExt;
+use gpui_component::input::{Escape, Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
 use super::{EditorView, Overlay, TITLE_HEIGHT};
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{button, clock_text, icon, popover_surface};
 use crate::theme;
 
@@ -15,6 +19,27 @@ const MAX_VIDEOS_HEIGHT: f32 = 420.0;
 const COVER_WIDTH: f32 = 28.0;
 const COVER_HEIGHT: f32 = 50.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
+const MAX_VIDEO_NAME_CHARS: usize = 80;
+const LIST_CONTEXT: &str = "VideoList";
+/// The list, unless a name is being typed in it.
+pub const KEYS: &str = "VideoList && !Input";
+
+actions!(
+    video_list,
+    [
+        RenameListed,
+        DuplicateListed,
+        DeleteListed,
+        ListedNext,
+        ListedPrevious
+    ]
+);
+
+pub struct Renaming {
+    video_id: VideoId,
+    input: Entity<InputState>,
+    _typed: Subscription,
+}
 
 impl EditorView {
     pub fn toggle_videos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -33,6 +58,130 @@ impl EditorView {
         self.close_overlay(window, cx);
         self.session
             .update(cx, |session, cx| session.open_video(video_id, window, cx));
+    }
+
+    fn rename_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        let video = self.session.read(cx).project().video(video_id);
+        let Some(name) = video.map(|video| video.name.clone()) else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let typed = cx.subscribe_in(&input, window, |editor, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                editor.end_video_rename(window, cx);
+            }
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.row_focus(video_id, cx);
+        self.renaming_video = Some(Renaming {
+            video_id,
+            input,
+            _typed: typed,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn end_video_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming_video.take() else {
+            return;
+        };
+        cx.notify();
+        // After a click elsewhere the keys stay where the person put them.
+        if renaming.input.focus_handle(cx).is_focused(window)
+            && let Some((_, row)) = &self.listed_row
+        {
+            window.focus(row, cx);
+        }
+        let written = renaming.input.read(cx).value();
+        let name: String = written.trim().chars().take(MAX_VIDEO_NAME_CHARS).collect();
+        let video_id = renaming.video_id;
+        self.session.update(cx, |session, cx| {
+            let video = session.project().video(video_id);
+            if name.is_empty() || video.is_none_or(|video| video.name == name) {
+                return;
+            }
+            // Opened, so that Ctrl+Z right after takes this name back and nothing else.
+            if session.video_id() != video_id {
+                session.open_video(video_id, window, cx);
+            }
+            session.apply(Operation::RenameVideo { video_id, name }, window, cx);
+        });
+    }
+
+    /// Gives the row of a video a focus of its own, so that the keys can come back to it.
+    fn row_focus(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> FocusHandle {
+        let row = cx.focus_handle().tab_stop(true);
+        self.listed_row = Some((video_id, row.clone()));
+        cx.notify();
+        row
+    }
+
+    /// Moves the keys to the row at `index`, if the list has one.
+    fn go_to_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let video = self.session.read(cx).project().videos.get(index);
+        let Some(video_id) = video.map(|video| video.video_id) else {
+            return;
+        };
+        let row = self.row_focus(video_id, cx);
+        window.focus(&row, cx);
+        self.videos_scroll.scroll_to_item(index);
+    }
+
+    fn duplicate_listed(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            session.duplicate_video(video_id, window, cx);
+        });
+    }
+
+    fn ask_to_delete_video(
+        &mut self,
+        video_id: VideoId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.session.read(cx).project();
+        let video = project.video(video_id).filter(|_| project.videos.len() > 1);
+        let Some(video) = video else {
+            return;
+        };
+        let title: SharedString = match Language::current() {
+            Language::English => format!("Delete the video “{}”?", video.name),
+            Language::Russian => format!("Удалить видео «{}»?", video.name),
+        }
+        .into();
+        let session = self.session.clone();
+        let editor = cx.weak_entity();
+        // The question gives the focus back here.
+        let row = self.row_focus(video_id, cx);
+        window.focus(&row, cx);
+
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (session, editor) = (session.clone(), editor.clone());
+            dialog
+                .confirm()
+                .centered()
+                .title(title.clone())
+                .description(tr(
+                    "It cannot be brought back. Your files and finished videos stay.",
+                    "Вернуть его будет нельзя. Ваши файлы и готовые видео останутся.",
+                ))
+                .ok_text(tr("Delete", "Удалить"))
+                .cancel_text(tr("Cancel", "Отмена"))
+                .on_ok(move |_, window, cx| {
+                    session.update(cx, |session, cx| session.delete_video(video_id, window, cx));
+                    // The row is gone: the focus goes to the row of the video now open.
+                    let open = session.read(cx).video_id();
+                    let _ = editor.update(cx, |editor, _| {
+                        if let Some((listed, _)) = &mut editor.listed_row {
+                            *listed = open;
+                        }
+                    });
+                    true
+                })
+        });
     }
 
     pub(super) fn video_list(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
@@ -59,29 +208,60 @@ impl EditorView {
         )
         .on_click(cx.listener(|editor, _, window, cx| editor.show_files(window, cx)));
 
-        popover_surface()
+        let open_id = self.session.read(cx).video_id();
+        let open = project
+            .videos
+            .iter()
+            .position(|video| video.video_id == open_id)
+            .unwrap_or(0);
+        let popover = popover_surface()
             .track_focus(focus)
+            .key_context(LIST_CONTEXT)
+            // From outside the rows of the videos, the keys go to the open one first.
+            .on_action(cx.listener(move |editor, _: &ListedNext, window, cx| {
+                editor.go_to_row(open, window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &ListedPrevious, window, cx| {
+                editor.go_to_row(open, window, cx);
+            }))
             .absolute()
             .top(TITLE_HEIGHT)
             .left(px(8.0))
             .w(px(LIST_WIDTH))
             .px(px(8.0))
             .py(px(11.0))
-            // Stopped, so a click on the name closes the list instead of opening it again.
-            .on_mouse_down_out(cx.listener(|editor, _, window, cx| {
-                cx.stop_propagation();
-                editor.close_overlay(window, cx);
-            }))
             .child(
                 div()
                     .id("videos")
                     .max_h(px(MAX_VIDEOS_HEIGHT))
                     .overflow_y_scroll()
+                    .track_scroll(&self.videos_scroll)
                     .children(videos),
             )
             .child(div().m(px(8.0)).h(px(1.0)).bg(theme::line()))
             .child(new_video)
-            .child(files)
+            .child(files);
+        // Behind the list and not a "click outside" of it: the menu of a row reaches past its edge.
+        let around = div()
+            .absolute()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(around)
+            .child(popover)
             .into_any_element()
     }
 
@@ -95,16 +275,56 @@ impl EditorView {
             .and_then(|clip| session.filmstrip(clip.media_id)?.at(clip.source_start))
             .cloned();
         let seconds = video.frame_rate.frames_to_micros(video.duration()) / MICROS_PER_SECOND;
+        let renaming = self
+            .renaming_video
+            .as_ref()
+            .filter(|renaming| renaming.video_id == video_id);
+        let name = match renaming {
+            Some(renaming) => div()
+                .on_action(cx.listener(|editor, _: &Escape, window, cx| {
+                    editor.end_video_rename(window, cx);
+                }))
+                .child(Input::new(&renaming.input)),
+            None => div()
+                .truncate()
+                .text_size(px(14.0))
+                .child(video.name.clone()),
+        };
+        let is_only = session.project().videos.len() == 1;
+        let editor = cx.weak_entity();
 
-        button(("video", index), video.name.clone())
+        let row = button(("video", index), video.name.clone())
             .aria_selected(is_open)
             .w_full()
             .h(px(58.0))
             .px(px(8.0))
             .gap(px(12.0))
             .when(is_open, |row| row.bg(theme::raised()))
-            .on_click(cx.listener(move |editor, _, window, cx| {
-                editor.open_video(video_id, window, cx);
+            .when_some(
+                self.listed_row
+                    .as_ref()
+                    .filter(|(listed, _)| *listed == video_id),
+                |row, (_, focus)| row.track_focus(focus),
+            )
+            .when(renaming.is_none(), |row| {
+                row.on_click(cx.listener(move |editor, _, window, cx| {
+                    editor.open_video(video_id, window, cx);
+                }))
+            })
+            .on_action(cx.listener(move |editor, _: &ListedNext, window, cx| {
+                editor.go_to_row(index + 1, window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &ListedPrevious, window, cx| {
+                editor.go_to_row(index.saturating_sub(1), window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &RenameListed, window, cx| {
+                editor.rename_video(video_id, window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &DuplicateListed, window, cx| {
+                editor.duplicate_listed(video_id, window, cx);
+            }))
+            .on_action(cx.listener(move |editor, _: &DeleteListed, window, cx| {
+                editor.ask_to_delete_video(video_id, window, cx);
             }))
             .child(
                 div()
@@ -122,27 +342,42 @@ impl EditorView {
                     })),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(14.0))
-                            .child(video.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .text_color(theme::muted())
-                            .child(clock_text(seconds)),
-                    ),
+                div().flex_1().min_w_0().child(name).child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(theme::muted())
+                        .child(clock_text(seconds)),
+                ),
             )
             .when(is_open, |row| {
                 row.child(icon("check", px(16.0), theme::text()))
-            })
-            .into_any_element()
+            });
+
+        row.context_menu(move |menu, _, _| {
+            let item =
+                |name: &'static str,
+                 act: fn(&mut Self, VideoId, &mut Window, &mut Context<Self>)| {
+                    let editor = editor.clone();
+                    PopupMenuItem::new(name).on_click(move |_, window, cx| {
+                        let _ = editor.update(cx, |editor, cx| act(editor, video_id, window, cx));
+                    })
+                };
+            let delete = if is_only {
+                item(
+                    tr("The only video stays", "Единственное видео не удалить"),
+                    Self::ask_to_delete_video,
+                )
+                .disabled(true)
+            } else {
+                item(tr("Delete", "Удалить"), Self::ask_to_delete_video)
+            };
+
+            menu.item(item(tr("Rename", "Переименовать"), Self::rename_video))
+                .item(item(tr("Duplicate", "Дублировать"), Self::duplicate_listed))
+                .item(delete)
+        })
+        .into_any_element()
     }
 }
 

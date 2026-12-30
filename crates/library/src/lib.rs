@@ -10,7 +10,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use ulid::Ulid;
 
-pub use copy::{CopyError, copy_in, copy_out, remove_leftovers};
+pub use copy::{CopyError, copy_in, copy_out, copy_project, remove_leftovers};
 use terms::{score, strength, words};
 
 const SCHEMA_VERSION: i64 = 1;

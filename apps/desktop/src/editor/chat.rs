@@ -19,20 +19,21 @@ use gpui_component::label::Label;
 use gpui_component::text::{MarkdownExtensions, TextView};
 
 use super::created::{
-    act_button, aside_note, cost_increased, question, show_clip, show_version, use_variant,
-    variant_picture,
+    act_button, aside_note, cost_increased, earlier_charge, question, show_clip, show_version,
+    use_variant, variant_picture,
 };
 use super::history_text::EditKind;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, PlanState, Problem, RAISE_MICRO_DOLLARS, StepKind, THOROUGHNESS,
+    TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner, switch,
 };
-use crate::session::Session;
+use crate::session::{Panel, Session};
 use crate::settings::{AgentKind, Page, Settings, model_picker};
 use crate::theme;
 
@@ -51,6 +52,7 @@ enum Answer {
     Allow,
     Refuse,
     Settings,
+    Models,
     Continue,
 }
 
@@ -81,7 +83,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let assistant = cx.new(|cx| Assistant::new(session.clone(), cx));
+        let saved = session.update(cx, |session, _| std::mem::take(&mut session.restored_chat));
+        let assistant = cx.new(|cx| Assistant::new(session.clone(), saved, cx));
         let idea = session.update(cx, |session, _| std::mem::take(&mut session.starting_idea));
         let message = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
@@ -126,6 +129,7 @@ impl ChatView {
     /// message that asked for the newest.
     fn changes(&self, cx: &Context<Self>) -> (Option<usize>, Vec<(MediaId, ClipChange)>) {
         let folder = self.session.read(cx).folder();
+        let video_id = self.session.read(cx).video_id();
         let tasks: Vec<String> = self
             .assistant
             .read(cx)
@@ -140,7 +144,11 @@ impl ChatView {
             else {
                 continue;
             };
-            if job.folder != folder || change.is_extension || !change.is_placed {
+            if job.folder != folder
+                || change.video_id != video_id
+                || change.is_extension
+                || !change.is_placed
+            {
                 continue;
             }
             let exchange = tasks.iter().position(|task| *task == job.task_id);
@@ -197,6 +205,45 @@ impl ChatView {
             })
             .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
             .collect()
+    }
+
+    /// The new videos made in variants. None is on the timeline: a click opens Media, where the
+    /// person takes one from.
+    fn new_variants(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let session = self.session.read(cx);
+        let tiles: Vec<_> = self
+            .jobs
+            .read(cx)
+            .new_variants(session.folder(), &exchange.task_id())
+            .into_iter()
+            .enumerate()
+            .filter_map(|(at, media_id)| {
+                let tile =
+                    variant_picture(session, media_id, ("new-variant", at), VARIANT_SIZE, false)?;
+
+                Some(tile.on_click(cx.listener(|chat, _, _, cx| {
+                    chat.session.update(cx, |session, cx| {
+                        session.panel = Some(Panel::Media);
+                        cx.notify();
+                    });
+                })))
+            })
+            .collect();
+
+        (!tiles.is_empty()).then(|| {
+            div()
+                .id(("new-variants", index))
+                .mt(px(16.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .children(tiles)
+        })
     }
 
     /// The questions about a price that the jobs of this message wait on.
@@ -388,6 +435,7 @@ impl ChatView {
                     .map(|cost| div().child(cost_increased(cost))),
             )
             .children(self.variants(index, cx))
+            .children(self.new_variants(index, exchange, cx))
             .children(steps)
             .children(questions)
             .children(self.aside_notes(exchange, cx))
@@ -412,6 +460,7 @@ impl ChatView {
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
             .children(problem(exchange))
+            .children(self.settings_link(index, exchange, cx))
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
             .children(self.send_again(index, exchange, cx))
@@ -450,7 +499,11 @@ impl ChatView {
             .gap(px(8.0))
             .children(steps);
         if self.assistant.read(cx).shown_plan(cx) != Some(index) {
-            return Some(card);
+            let was_not_run = plan.state == PlanState::Declined
+                || (exchange.is_restored && plan.state == PlanState::Shown);
+            let note = tr("This plan was not run", "Этот план не запускали");
+            let note = div().text_color(theme::muted()).child(note);
+            return Some(card.children(was_not_run.then_some(note)));
         }
 
         let chosen = THOROUGHNESS
@@ -745,8 +798,15 @@ impl ChatView {
                 .gap_x(px(8.0))
                 .text_size(px(13.0))
                 .text_color(theme::muted())
-                .child(icon(mark, px(16.0), theme::muted()))
-                .child(text)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .max_w_full()
+                        .child(icon(mark, px(16.0), theme::muted()))
+                        .child(div().min_w_0().child(text)),
+                )
                 .children(undo),
         )
     }
@@ -770,7 +830,7 @@ impl ChatView {
         );
         // While spending is paused only the pause card has a way forward.
         let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
-        if !is_last || !has_failed || is_question || is_paused {
+        if !is_last || !has_failed || is_question || exchange.is_restored || is_paused {
             return None;
         }
 
@@ -834,6 +894,10 @@ impl ChatView {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
                 vec![(Answer::Settings, label)]
             }
+            Problem::ModelGone => {
+                let label = tr("Choose a model", "Выбрать модель").to_owned();
+                vec![(Answer::Models, label)]
+            }
             Problem::TooManySteps => {
                 vec![(Answer::Continue, tr("Continue", "Продолжить").to_owned())]
             }
@@ -865,6 +929,36 @@ impl ChatView {
         )
     }
 
+    /// Under an error whose text sends the person to the settings.
+    fn settings_link(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
+        let is_for_settings = matches!(
+            exchange.state,
+            TurnState::Stopped(AgentFailure::NotAsking | AgentFailure::ProgramNotFound)
+        );
+        if !is_last || !is_for_settings || exchange.problem.is_some() {
+            return None;
+        }
+
+        let label = tr("Open settings", "Открыть настройки");
+        Some(
+            choice(("open-settings", index), label)
+                .self_start()
+                .mt(px(12.0))
+                .border_1()
+                .border_color(theme::track())
+                .on_click(cx.listener(|chat, _, window, cx| {
+                    chat.answer(Answer::Settings, window, cx);
+                }))
+                .child(label),
+        )
+    }
+
     fn answer(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
         self.scroll.scroll_to_bottom();
         let workspace = self.workspace.clone();
@@ -874,11 +968,17 @@ impl ChatView {
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
-            Answer::Settings => window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.show_settings_page(Page::Agent, window, cx);
+            Answer::Settings | Answer::Models => {
+                let page = match answer {
+                    Answer::Models => Page::Models,
+                    _ => Page::Agent,
+                };
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.show_settings_page(page, window, cx);
+                    });
                 });
-            }),
+            }
         });
     }
 
@@ -1008,7 +1108,15 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
-        Problem::CostIncreased { cost, .. } => return cost_increased(*cost),
+        Problem::CostIncreased { cost, estimate, .. } => {
+            let buttons = tr(
+                "Continue accepts that charge and goes on. Finish without this buys nothing, \
+                 and the next paid request asks again",
+                "«Продолжить» принимает то списание и идёт дальше. «Закончить без этого» ничего \
+                 не покупает, а следующий платный запрос спросит снова",
+            );
+            return format!("{} {buttons}.", earlier_charge(*cost, *estimate));
+        }
         Problem::OverLimit {
             scope,
             left_micro_dollars,
@@ -1078,6 +1186,10 @@ fn problem_text(problem: &Problem) -> String {
         Problem::RateLimit => tr(
             "OpenRouter asks to wait. Send again in a minute",
             "OpenRouter просит подождать. Отправьте ещё раз через минуту",
+        ),
+        Problem::ModelGone => tr(
+            "This model is not available now. Choose another chat model in Settings",
+            "Эта модель сейчас недоступна. Выберите другую модель чата в настройках",
         ),
         Problem::Model => tr(
             "The model did not answer. Send again",
@@ -1201,6 +1313,19 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
             tr("Looking through your memes", "Смотрю мемы"),
             tr("Looked through your memes", "Посмотрел мемы"),
         ),
+        StepKind::AddVideo => (
+            tr("Adding a video", "Добавляю видео"),
+            tr("Added a video", "Добавил видео"),
+        ),
+        StepKind::Show => (
+            tr("Showing the place", "Показываю место"),
+            tr("Showed the place", "Показал место"),
+        ),
+        StepKind::Stop => (tr("Stopping", "Останавливаю"), tr("Stopped", "Остановил")),
+        StepKind::SaveToLibrary => (
+            tr("Saving to the library", "Сохраняю в библиотеку"),
+            tr("Saved to the library", "Сохранил в библиотеку"),
+        ),
         StepKind::Undo => (
             tr("Undoing", "Отменяю"),
             tr("Undid a change", "Отменил изменение"),
@@ -1252,8 +1377,8 @@ fn problem(exchange: &Exchange) -> Option<Div> {
         TurnState::Running | TurnState::Cancelling | TurnState::Done => return None,
         TurnState::Cancelled => tr("Stopped", "Остановлено"),
         TurnState::Failed => tr(
-            "The assistant could not finish",
-            "Помощник не смог закончить",
+            "The assistant could not finish. Send the request again",
+            "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
         TurnState::Stopped(AgentFailure::Crashed) => {
             tr("The assistant stopped", "Помощник остановился")
@@ -1312,10 +1437,11 @@ impl Render for ChatView {
         let is_busy = assistant.is_busy();
         let cents =
             (assistant.spent_micro_dollars() + MICRO_DOLLARS_PER_CENT / 2) / MICRO_DOLLARS_PER_CENT;
-        let agent_kind = cx.global::<Settings>().agent.kind;
+        let agent_kind = cx.global::<Settings>().agent.kind();
         let task = assistant
             .exchanges
             .last()
+            .filter(|task| !task.is_restored)
             .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
         let below = if let Some(exchange) = task {
             let spent = format!(
