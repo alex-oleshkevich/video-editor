@@ -10,7 +10,9 @@ use gpui::{
 use super::chat::price_up;
 use super::track_heads::track_name;
 use crate::assistant::RAISE_MICRO_DOLLARS;
-use crate::creation::{self, Aside, Change, Job, Jobs, State, version_clip};
+use crate::creation::{
+    self, Access, Aside, Change, Job, Jobs, State, model_for, total_price, version_clip,
+};
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
@@ -90,6 +92,44 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
                     });
                 actions.push(stop);
             }
+            (text, actions)
+        }
+        State::Restored { needs_files } => {
+            let quote = match &jobs.read(cx).access {
+                Access::Ready(catalog) if !needs_files => {
+                    let chosen = &cx.global::<Settings>().models;
+                    model_for(catalog, chosen, &job.order, job.thoroughness)
+                        .and_then(|model| job.order.quote(model))
+                }
+                _ => None,
+            };
+            let mut actions = vec![act(
+                "job-remove",
+                tr("Remove", "Убрать").into(),
+                Jobs::discard,
+            )];
+            if let Some(quote) = quote {
+                let total = total_price(quote.estimate, job.variants);
+                let bought = jobs.clone();
+                let buy = primary_button(
+                    ("job-allow", job_id as usize),
+                    create_label(job.variants, total),
+                )
+                .whitespace_nowrap()
+                .on_click(move |_, _, cx| {
+                    bought.update(cx, |jobs, cx| jobs.buy_restored(job_id, quote.clone(), cx));
+                });
+                actions.insert(0, buy);
+            }
+            let text = if *needs_files {
+                let lost = tr(
+                    "Its frames or clip were not kept. Choose them again and create it anew",
+                    "Кадры или клип не сохранены. Выберите их снова и создайте заново",
+                );
+                format!("{lost}: {}", job.order.prompt)
+            } else {
+                String::new()
+            };
             (text, actions)
         }
         State::OverLimit {

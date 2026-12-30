@@ -32,8 +32,8 @@ use crate::creation::{
 };
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, spinner, switch,
-    wide_button,
+    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, revealed, rows,
+    spinner, switch, wide_button,
 };
 use crate::playback::Listening;
 use crate::session::Session;
@@ -544,7 +544,7 @@ impl CreateTab {
             .relative()
             .child(field_ring(&self.prompt, 12.0));
 
-        let mut form = div()
+        let mut form = rows("create-form", &self.scroll)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -833,12 +833,20 @@ impl CreateTab {
                         );
                     }
                     if let Some(cost) = price_increased {
+                        let job_id = job.job_id;
+                        let close =
+                            act_button(("job-price-seen", job_id as usize), tr("Close", "Закрыть"))
+                                .on_click(cx.listener(move |tab, _, _, cx| {
+                                    tab.jobs
+                                        .update(cx, |jobs, cx| jobs.close_price_note(job_id, cx));
+                                    cx.notify();
+                                }));
                         rows.push(
                             card(
                                 "warning",
                                 job.order.prompt.clone(),
                                 cost_increased(*cost),
-                                Vec::new(),
+                                vec![close],
                             )
                             .into_any_element(),
                         );
@@ -901,9 +909,16 @@ impl CreateTab {
             Section::Sound => div().flex().flex_col().gap(px(8.0)).children(variants),
         };
 
+        let compare = self
+            .compare_row(&changes, cx)
+            .map(|row| revealed("create-compare", &self.scroll, row));
+
         stack()
-            .children(rows)
-            .children(self.compare_row(&changes, cx))
+            .children((!rows.is_empty()).then(|| {
+                let column = crate::parts::rows("create-results", &self.scroll);
+                column.flex().flex_col().gap(px(8.0)).children(rows)
+            }))
+            .children(compare)
             .children(title)
             .child(variants)
             .children(empty)
@@ -1060,6 +1075,7 @@ impl CreateTab {
             State::Ask { .. }
             | State::OverLimit { .. }
             | State::CostIncreased { .. }
+            | State::Restored { .. }
             | State::Done { .. } => {
                 return div().into_any_element();
             }
@@ -1420,7 +1436,10 @@ impl Render for CreateTab {
         if self.key_changes != KEY_CHANGES.load(Ordering::Relaxed) {
             self.shown(cx);
         }
-        let top = self.blocked(cx).unwrap_or_else(|| self.form(cx));
+        let top = self.blocked(cx).map_or_else(
+            || self.form(cx),
+            |block| revealed("create-blocked", &self.scroll, block).into_any_element(),
+        );
         self.follow_focus(window, cx);
         let results = self.results(cx);
         self.reveal = None;
@@ -1439,7 +1458,10 @@ impl Render for CreateTab {
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
-                    .children(super::created::unanswered_payment(cx))
+                    .children(
+                        super::created::unanswered_payment(cx)
+                            .map(|card| revealed("create-unanswered", &self.scroll, card)),
+                    )
                     .child(top)
                     .child(results),
             );

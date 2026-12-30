@@ -200,6 +200,8 @@ pub enum Problem {
     NoProvider,
     ModelGone,
     TooManySteps,
+    /// The charge the task stopped on was accepted elsewhere; going on still takes a press.
+    CostAccepted,
     NoBudget,
     UnconfirmedPayment,
     StopNotSaved,
@@ -421,6 +423,7 @@ pub struct Assistant {
     _exports: Subscription,
     _settings: Subscription,
     _spending: Subscription,
+    _accepted: Subscription,
     _turns: Subscription,
 }
 
@@ -451,6 +454,12 @@ impl Assistant {
                 }
             },
         );
+        let accepted = cx.subscribe(
+            &creation::jobs(cx),
+            |assistant, _, accepted: &creation::CostAccepted, cx| {
+                assistant.stop_asking_about(&accepted.0, cx);
+            },
+        );
         let agent = cx.global::<Settings>().agent.kind();
         let exchanges = saved
             .into_iter()
@@ -473,6 +482,7 @@ impl Assistant {
             _exports: exports,
             _settings: settings,
             _spending: spending,
+            _accepted: accepted,
             _turns: cx.observe_self(Self::save_chat),
         };
         assistant.saved_turns = assistant.turns();
@@ -1039,12 +1049,28 @@ impl Assistant {
                     | Problem::CostIncreased { .. }
                     | Problem::Ask { .. }
                     | Problem::TooManySteps
+                    | Problem::CostAccepted
             )
         })?;
         exchange.state = TurnState::Running;
         exchange.is_writing = false;
 
         Some(problem)
+    }
+
+    fn stop_asking_about(&mut self, accepted: &str, cx: &mut Context<Self>) {
+        let is_accepted = |problem: &Problem| matches!(problem, Problem::CostIncreased { call_id, .. } if call_id == accepted);
+        for exchange in &mut self.exchanges {
+            if exchange.problem.as_ref().is_some_and(is_accepted) {
+                exchange.problem = Some(Problem::CostAccepted);
+            }
+            if let Some(Watching::Short { offer, problem }) = &exchange.watching
+                && is_accepted(problem)
+            {
+                exchange.watching = Some(Watching::Offered(offer.clone()));
+            }
+        }
+        cx.notify();
     }
 
     /// Raises the limit that stopped the task and goes on with it.
