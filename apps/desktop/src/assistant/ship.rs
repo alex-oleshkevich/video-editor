@@ -1,12 +1,12 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
 use editor_agent::{
-    CREATION_TIMEOUT, ExportOptions, SpeechLanguage, SubtitleKind, ToolReply, describe_review,
-    describe_transcript,
+    CREATION_TIMEOUT, ExportOptions, PermissionRequest, SpeechLanguage, SubtitleKind, ToolReply,
+    describe_review, describe_transcript,
 };
 use editor_core::{
     MediaId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech, media_path,
@@ -14,15 +14,16 @@ use editor_core::{
 };
 use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
-use gpui::{AppContext, Context, Window};
+use gpui::{AppContext, AsyncApp, Context, WeakEntity, Window};
 
-use super::{Assistant, STOPPED, StepKind, TurnId, is_plain_yes};
+use super::{Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
 use crate::cut;
 use crate::editor::speech_job::{
     audible, installed_model, recognise, recognise_with, replace_captions,
 };
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
 use crate::files;
+use crate::language::tr;
 use crate::review;
 use crate::settings::Settings;
 
@@ -30,12 +31,10 @@ const SPEECH_POLL: Duration = Duration::from_millis(100);
 const SPEECH_WAIT: Duration = CREATION_TIMEOUT.saturating_sub(Duration::from_secs(60));
 const MAX_SPEECH_PERCENT_RUNNING: u32 = 99;
 const MICROS_PER_SECOND: i64 = 1_000_000;
-const NEGATION_REACH: usize = 2;
-const EXPORT_STEMS: [&str; 6] = ["export", "render", "экспорт", "рендер", "выгруз", "выгруж"];
-const NEGATIONS: [&str; 7] = ["no", "not", "don't", "dont", "without", "не", "без"];
-const NOT_ASKED: &str = "Nothing was queued: the person did not ask for an export in this \
-    message. Do not export. If it helps, end your reply by asking whether to export the video, or \
-    offer it with suggest";
+const NOT_CONFIRMED: &str = "Nothing was queued: the person did not confirm the export on its \
+    card. Do not call export again unless they ask";
+const CHANGED_MEANWHILE: &str = "Nothing was queued: the video changed while the person was \
+    asked. Call export again";
 
 impl Assistant {
     pub(super) fn get_transcript(
@@ -174,10 +173,6 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
-        if !self.exchanges.last().is_some_and(|last| last.may_export) {
-            let _ = reply.send(ToolReply::Refused(NOT_ASKED.into()));
-            return;
-        }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
             let _ = reply.send(ToolReply::Refused("The video is empty".into()));
             return;
@@ -215,7 +210,35 @@ impl Assistant {
                 > i64::from(seconds) * MICROS_PER_SECOND;
         let folder = self.session.read(cx).folder().to_owned();
 
+        // The person confirms what the app reads from the video: no words of a model go on the card.
+        let mut targets: Vec<&str> = platforms.iter().map(|platform| platform.name()).collect();
+        targets.extend(is_youtube.then_some(YOUTUBE));
+        let mut format = format!("{} × {}", settings.width, settings.height);
+        if let Some(rate) = options.frame_rate {
+            format.push_str(&format!(", {rate} fps"));
+        }
+        if let Some(quality) = options.quality_percent {
+            format.push_str(&format!(", {} {quality}%", tr("quality", "качество")));
+        }
+        if let Some((_, extension, _)) = &subtitles {
+            format.push_str(&format!(", .{extension}"));
+        }
+        let lines = vec![video.name.clone(), targets.join(", "), format];
+        let (answer, pressed) = mpsc::channel();
+        let request = PermissionRequest::export(lines, answer);
+        let card = request.request_id;
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        // Put on the card here, so "Ask for permission" off does not answer it.
+        exchange.permissions.push(request);
+        cx.notify();
+
         cx.spawn(async move |assistant, cx| {
+            if !is_export_pressed(&assistant, card, video_id, pressed, cx).await {
+                let _ = reply.send(ToolReply::Refused(NOT_CONFIRMED.into()));
+                return;
+            }
             let checked = folder.clone();
             if let Err(error) = cx
                 .background_spawn(async move { files::renders_folder(&checked) })
@@ -252,8 +275,10 @@ impl Assistant {
                 None => None,
             };
             let _ = assistant.update(cx, |assistant, cx| {
-                // The export is of the video it was asked for, whatever is open by now.
-                if let Some(refusal) = assistant.barred(turn, None, cx) {
+                let current = assistant.session.read(cx).project();
+                let is_changed = current.video(video_id) != project.video(video_id);
+                let refusal = assistant.barred(turn, Some(video_id), cx);
+                if let Some(refusal) = refusal.or(is_changed.then_some(CHANGED_MEANWHILE)) {
                     if let Some(path) = written {
                         cx.background_spawn(async move { std::fs::remove_file(path) })
                             .detach();
@@ -476,31 +501,35 @@ impl Assistant {
     }
 }
 
-/// Whether the person asked for an export, or said yes to the question that ended the last reply.
-/// The app decides it from the person's words, not the model.
-pub(super) fn export_consent(words: &str, last_reply: Option<&str>) -> bool {
-    let question = last_reply
-        .and_then(|reply| reply.trim_end().strip_suffix('?'))
-        .and_then(|reply| reply.rsplit(['.', '!', '?', '\n']).next());
-
-    asks_to_export(words) || question.is_some_and(asks_to_export) && is_plain_yes(words)
-}
-
-fn asks_to_export(words: &str) -> bool {
-    let words = words.to_lowercase().replace('’', "'");
-    // A "no" reaches only inside its own clause: "no music, export it" asks for the export.
-    words.split(['.', ',', ';', '!', '?', '\n']).any(|clause| {
-        let clause: Vec<&str> = clause
-            .split(|letter: char| !letter.is_alphanumeric() && letter != '\'')
-            .filter(|word| !word.is_empty())
-            .collect();
-
-        clause.iter().enumerate().any(|(index, word)| {
-            let before = &clause[index.saturating_sub(NEGATION_REACH)..index];
-            EXPORT_STEMS.iter().any(|stem| word.contains(stem))
-                && !before.iter().any(|word| NEGATIONS.contains(word))
-        })
-    })
+/// Waits for the press on the card of an export. The card goes when the person opens another video,
+/// and before the agent stops waiting for the call.
+async fn is_export_pressed(
+    assistant: &WeakEntity<Assistant>,
+    card: u64,
+    video_id: VideoId,
+    pressed: Receiver<bool>,
+    cx: &mut AsyncApp,
+) -> bool {
+    let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
+    loop {
+        // A card that was dropped, by a stop too, takes its sender with it.
+        match pressed.try_recv() {
+            Ok(is_allowed) => return is_allowed,
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
+        }
+        let _ = assistant.update(cx, |assistant, cx| {
+            let is_gone =
+                assistant.session.read(cx).video_id() != video_id || Instant::now() >= deadline;
+            if let Some(exchange) = assistant.exchanges.last_mut().filter(|_| is_gone) {
+                exchange
+                    .permissions
+                    .retain(|request| request.request_id != card);
+                cx.notify();
+            }
+        });
+        cx.background_executor().timer(CREATION_POLL).await;
+    }
 }
 
 fn speech_time(micros: i64) -> String {
@@ -525,37 +554,6 @@ fn export_refusal(video: &Video, platforms: &[Platform], limits: &PlatformTable)
 mod tests {
     use super::*;
     use editor_core::{Clip, PlatformChanges};
-
-    // The agent may export only when the person asked for it.
-    // GIVEN a message of the person and the reply before it
-    // WHEN the words ask for an export, or say yes to a question about it
-    // THEN the export is allowed
-    // AND it is not for other words, a "don't", or a yes to something else
-    #[test]
-    fn only_the_person_allows_an_export() {
-        let asked = Some("Captions are done. Should I export it for Reels?");
-        for (words, last_reply) in [
-            ("Fix the captions and export for TikTok", None),
-            ("no music, export it", None),
-            ("Выгрузи ролик", None),
-            ("Yes", asked),
-            ("да", Some("Готово. Экспортировать?")),
-        ] {
-            assert!(export_consent(words, last_reply), "{words}");
-        }
-        for (words, last_reply) in [
-            ("Add a voiceover", asked),
-            ("Fix the captions, but don't export yet", None),
-            ("Не экспортируй", None),
-            (
-                "yes",
-                Some("I did not export. Should the captions be bigger?"),
-            ),
-            ("yes", None),
-        ] {
-            assert!(!export_consent(words, last_reply), "{words}");
-        }
-    }
 
     #[test]
     fn a_long_video_is_refused_for_reels_but_may_be_split_as_stories() {

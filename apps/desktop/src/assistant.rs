@@ -29,7 +29,6 @@ use gpui::{App, AppContext, Context, Entity, Global, SharedString, Subscription,
 use gpui_component::WindowExt;
 use image::{ImageFormat, RgbaImage};
 
-use self::ship::export_consent;
 use crate::account;
 use crate::color_match;
 use crate::creation::{
@@ -308,8 +307,6 @@ pub struct Exchange {
     plan_waits: bool,
     /// The person agreed to the plan this message carries out.
     is_agreed: bool,
-    /// The person asked for an export with this message.
-    may_export: bool,
     /// Read back from the project: there is nothing of it to send again.
     pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
@@ -611,7 +608,7 @@ impl Assistant {
     }
 
     pub fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if is_plain_yes(&text)
+        if confirms_plan(&text)
             && let Some(index) = self.shown_plan(cx)
             && is_last_finished_exchange(index, self.exchanges.len(), self.exchanges[index].state)
         {
@@ -877,17 +874,6 @@ impl Assistant {
             }
         }
 
-        // A plan is judged by its steps, anything else by the words the person typed or pressed.
-        let seen = if agreed.is_some() { &text } else { &question };
-        let last_reply = self
-            .exchanges
-            .last()
-            .filter(|last| last.video_id == video_id)
-            .map(|last| last.reply.as_str());
-        let may_export = export_consent(seen, last_reply)
-            || same_request
-                .and_then(|index| self.exchanges.get(index))
-                .is_some_and(|first| first.may_export);
         let message_id = MessageId::new();
         let (task_id, outside_cost) = same_request
             .and_then(|index| self.exchanges.get(index))
@@ -938,7 +924,6 @@ impl Assistant {
             changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: agreed.is_some(),
-            may_export,
             is_restored: false,
             yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
                 .then(|| settings::advice().yes()),
@@ -3653,7 +3638,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
     }
 }
 
-fn is_plain_yes(text: &str) -> bool {
+fn confirms_plan(text: &str) -> bool {
     let text = text.trim();
     let phrase = text
         .strip_suffix(['.', '!'])
@@ -3763,7 +3748,7 @@ fn plan_confirmation_requires_an_unqualified_yes() {
         "Go ahead.",
         "Sounds good!",
     ] {
-        assert!(is_plain_yes(text), "{text}");
+        assert!(confirms_plan(text), "{text}");
     }
     for text in [
         "да, но без музыки",
@@ -3776,7 +3761,7 @@ fn plan_confirmation_requires_an_unqualified_yes() {
         "Do it later",
         "",
     ] {
-        assert!(!is_plain_yes(text), "{text}");
+        assert!(!confirms_plan(text), "{text}");
     }
 }
 

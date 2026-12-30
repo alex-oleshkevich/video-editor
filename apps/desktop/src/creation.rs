@@ -1074,7 +1074,12 @@ fn holds_variant(project: &Project, change: &Change) -> bool {
 fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
     let video = project.video(place.video_id)?;
     let micros = media.time_base.ticks_to_micros(media.duration);
-    let length = video.frame_rate.micros_to_frames(micros).max(1);
+    // Rounded up: a part of a last frame is speech too.
+    let one_frame = video.frame_rate.frames_to_micros(1);
+    let length = video
+        .frame_rate
+        .micros_to_frames(micros + one_frame - 1)
+        .max(1);
     let (start, duration, track) = video.place_for_music(place.frame, length);
     // Speech cut at the end of the video would lose its last words.
     if duration < length {
@@ -3110,18 +3115,14 @@ mod tests {
     }
 
     // A project with a 3 s video, and a generated sound of the given length for its second second.
-    fn a_sound_for_a_short_video(seconds: i64) -> (Project, VideoId, Place, Media) {
-        let mut project = Project::new("Voice");
-        let video: &mut Video = &mut project.videos[0];
-        video.clips.push(Clip::new(MediaId::new(), 0, 90));
-        let (video_id, frame) = (video.video_id, 30);
-        let media = Media {
+    fn a_sound_for_a_short_video(micros: i64) -> (Project, VideoId, Place, Media) {
+        let sound = Media {
             media_id: MediaId::new(),
             kind: MediaKind::Audio,
             name: "voice".into(),
             file: "voice.mp3".into(),
             time_base: TimeBase::MICROS,
-            duration: seconds * 1_000_000,
+            duration: micros,
             width: 0,
             height: 0,
             has_audio: true,
@@ -3129,8 +3130,22 @@ mod tests {
             is_generated: true,
             is_removed: false,
         };
+        let footage = Media {
+            media_id: MediaId::new(),
+            kind: MediaKind::Video,
+            file: "footage.mp4".into(),
+            duration: 3_000_000,
+            width: 1080,
+            height: 1920,
+            ..sound.clone()
+        };
+        let mut project = Project::new("Voice");
+        let video: &mut Video = &mut project.videos[0];
+        video.clips.push(Clip::new(footage.media_id, 0, 90));
+        let (video_id, frame) = (video.video_id, 30);
+        project.media.push(footage);
 
-        (project, video_id, Place { video_id, frame }, media)
+        (project, video_id, Place { video_id, frame }, sound)
     }
 
     // A generated sound that fits lands whole, as voice.
@@ -3139,7 +3154,7 @@ mod tests {
     // THEN it is on the sound track from frame 30 for 60 frames, marked as voice
     #[test]
     fn a_generated_sound_that_fits_lands_as_voice() {
-        let (mut project, video_id, place, media) = a_sound_for_a_short_video(2);
+        let (mut project, video_id, place, media) = a_sound_for_a_short_video(2_000_000);
 
         let (operation, aside) = arrival(&project, None, Some(place), media);
         operation.apply(&mut project).expect("the sound is placed");
@@ -3154,13 +3169,13 @@ mod tests {
     }
 
     // A generated sound that does not fit is not cut.
-    // GIVEN a 3 s video and a 5 s sound ordered at 1 s
+    // GIVEN a 3 s video and a 2.020 s sound ordered at 1 s
     // WHEN the file arrives
     // THEN it only joins the media
     // AND the reason is that there is no room
     #[test]
     fn a_generated_sound_that_does_not_fit_stays_in_the_media() {
-        let (project, _, place, media) = a_sound_for_a_short_video(5);
+        let (project, _, place, media) = a_sound_for_a_short_video(2_020_000);
 
         let (operation, aside) = arrival(&project, None, Some(place), media.clone());
 

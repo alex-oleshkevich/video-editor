@@ -80,6 +80,8 @@ pub(crate) fn reply_timeout(action: &ToolAction) -> Duration {
         | ToolAction::EvenLoudness { .. }
         | ToolAction::GetTranscript { .. }
         | ToolAction::Review
+        // This one waits for the person's press on its card.
+        | ToolAction::Export { .. }
         // These wait while files nobody has described are watched.
         | ToolAction::ViewMedia { .. }
         | ToolAction::GetScenes { .. }

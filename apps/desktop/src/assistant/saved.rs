@@ -73,7 +73,6 @@ impl Exchange {
             changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: false,
-            may_export: false,
             is_restored: true,
             yes: None,
             screen: Screen {
