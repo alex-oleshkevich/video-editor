@@ -157,7 +157,7 @@ impl TimelineView {
             self.session
                 .update(cx, |session, cx| session.read_green_screen(file, cx));
         }
-        self.before_drag
+        self.scroll_after_drag
             .get_or_insert(self.rows_scroll.offset.get());
         // A drag from a panel reports here while still over the panel, so the room is made then.
         let has_video = self.session.read(cx).video().duration() > 0;
@@ -304,7 +304,9 @@ impl TimelineView {
     /// Where the pointer was and the block that was shown: nothing where it is refused.
     fn take_drop(&mut self) -> Option<(Pointed, Option<Landing>)> {
         let dropping = self.dropping.take()?;
-        self.dropped = dropping.landed();
+        if dropping.landed().is_some() {
+            self.scroll_after_drag = Some(self.rows_scroll.offset.get());
+        }
         (!dropping.is_refused()).then(|| (dropping.pointed, dropping.landed()))
     }
 
