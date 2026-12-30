@@ -1541,7 +1541,7 @@ impl Render for PreviewView {
                         if let Some(held) = &held_picture
                             && let Some(thumbnail) = held.thumbnail.clone()
                         {
-                            window.with_content_mask(in_frame.clone(), |window| {
+                            window.with_content_mask(in_frame, |window| {
                                 let at = held.bounds;
                                 let square = Corners::default();
                                 if let Err(error) =

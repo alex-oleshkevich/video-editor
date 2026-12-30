@@ -110,6 +110,9 @@ impl FileDropped {
     }
 }
 
+/// The green screen of a file, when it was read, and the volume of a meme.
+type Measured = (Option<bool>, Option<u32>);
+
 /// What the release showed of a file. Only to compare with: the place is asked again.
 #[derive(Clone, Copy)]
 pub struct Shown {
@@ -713,7 +716,7 @@ impl Session {
     /// The files join the media and go where they were dropped, all in one step of the history.
     fn place_files(
         &mut self,
-        mut files: Vec<(Media, (Option<bool>, Option<u32>), Option<Shown>)>,
+        mut files: Vec<(Media, Measured, Option<Shown>)>,
         unread: Vec<String>,
         (cut, moment): (Aim, Aim),
         place: Pointed,
