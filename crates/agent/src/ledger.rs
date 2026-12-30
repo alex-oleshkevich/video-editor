@@ -177,13 +177,6 @@ enum Allows {
 
 type IsStillOff = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The question that a held call was spared, asked again if the switch is on before it is sent.
-#[derive(Clone)]
-struct Spared {
-    is_still_off: IsStillOff,
-    asked: i64,
-}
-
 impl Confirmation {
     pub fn given_by_the_person(task_id: &str, up_to_micro_dollars: i64) -> Self {
         Self {
@@ -258,7 +251,8 @@ pub struct Reservation {
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
-    spared: Option<Spared>,
+    /// Held with questions off: it asks if the switch is on before it is sent.
+    spared: Option<IsStillOff>,
     /// Pico-dollars per input and output token that the estimate used.
     pub(crate) token_prices: Option<(u64, u64)>,
     pub(crate) submission: Option<Submission>,
@@ -299,7 +293,7 @@ impl Reservation {
             self.estimate_micro_dollars,
         )?;
         match &self.spared {
-            Some(spared) if !(spared.is_still_off)() && limits.is_dear(spared.asked) => {
+            Some(is_still_off) if !is_still_off() => {
                 Err(limits.question(task_id, self.estimate_micro_dollars))
             }
             _ => Ok(()),
@@ -1280,10 +1274,7 @@ impl Ledger {
                         .as_ref()
                         .filter(|_| is_unasked)
                         .and_then(|yes| match &yes.allows {
-                            Allows::WhileOff(is_still_off) => Some(Spared {
-                                is_still_off: is_still_off.clone(),
-                                asked,
-                            }),
+                            Allows::WhileOff(is_still_off) => Some(is_still_off.clone()),
                             Allows::UpTo(_) => None,
                         });
                 // Made with questions off and no longer so: it asks, whatever the price.
@@ -1292,7 +1283,10 @@ impl Ledger {
                         yes.task_id == charge.task_id && matches!(yes.allows, Allows::WhileOff(_))
                     });
                 let mut used = None;
-                if is_withdrawn || limits.is_dear(asked) {
+                let is_dear = limits
+                    .confirm_above
+                    .is_some_and(|threshold| asked > threshold);
+                if is_withdrawn || is_dear {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id
                             && match yes.allows {
@@ -1731,11 +1725,6 @@ fn check_cost_hold(connection: &Connection, task_id: &str) -> Result<(), LedgerE
 }
 
 impl Limits {
-    fn is_dear(&self, asked: i64) -> bool {
-        self.confirm_above
-            .is_some_and(|threshold| asked > threshold)
-    }
-
     fn question(&self, task_id: String, estimate: i64) -> LedgerError {
         LedgerError::NeedsConfirmation {
             task_id,

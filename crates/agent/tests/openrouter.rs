@@ -1563,7 +1563,7 @@ fn a_model_that_needs_a_picture_takes_no_order_without_one() {
 }
 
 // Questions turned on again stop a held call that would have asked.
-// GIVEN a chat listed above the threshold, held with questions off
+// GIVEN a chat listed under the threshold, held with questions off
 // WHEN they are turned on and it is sent
 // THEN it needs a confirmation of its estimate
 // AND it is not sent and its money is given back
@@ -1572,7 +1572,7 @@ async fn a_held_call_asks_when_questions_are_back_on() {
     let folder = Folder::new();
     let ledger = folder.ledger();
     let mut with_threshold = limits(DOLLAR);
-    with_threshold.confirm_above = Some(1_000);
+    with_threshold.confirm_above = Some(500_000);
     set_limits(&ledger, with_threshold).unwrap();
     let is_off = Arc::new(AtomicBool::new(true));
     let still_off = is_off.clone();
@@ -1599,7 +1599,7 @@ async fn a_held_call_asks_when_questions_are_back_on() {
             &result,
             Err(ApiError::Budget(LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
-                threshold_micro_dollars: 1_000,
+                threshold_micro_dollars: 500_000,
                 ..
             })) if *estimate_micro_dollars == estimate
         ),
