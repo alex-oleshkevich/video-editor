@@ -563,6 +563,11 @@ impl Operation {
     }
 
     pub(crate) fn apply_checked(&self, project: &mut Project) -> Result<(), OperationError> {
+        self.apply_unvalidated(project)?;
+        validated(project)
+    }
+
+    fn apply_unvalidated(&self, project: &mut Project) -> Result<(), OperationError> {
         let before = self
             .video_id()?
             .and_then(|video_id| project.video(video_id));
@@ -621,7 +626,8 @@ impl Operation {
                 return Err(OperationError::LockedTrack(kind, index));
             }
         }
-        validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
+
+        Ok(())
     }
 
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
@@ -1291,14 +1297,26 @@ impl Operation {
                 *video_mut(project, *video_id)? = changed;
             }
             Self::Batch { operations } => {
+                // The batch is validated as a whole, once: a check per operation is quadratic.
                 for operation in operations {
-                    operation.apply_checked(project)?;
+                    operation.apply_unvalidated(project)?;
+                    // Later operations divide by the rates these bring in, so a bad one stops here.
+                    if matches!(
+                        operation,
+                        Self::AddMedia { .. } | Self::AddVideo { .. } | Self::RestoreVideo { .. }
+                    ) {
+                        validated(project)?;
+                    }
                 }
             }
         }
 
         Ok(())
     }
+}
+
+fn validated(project: &Project) -> Result<(), OperationError> {
+    validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
 }
 
 fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32)> {
