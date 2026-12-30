@@ -1,27 +1,173 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
 
 use editor_core::{
-    Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip,
-    MusicId, Operation, Split, TrackKind, VideoId, split_screen,
+    Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
+    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Pointed,
+    Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
 };
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Window};
 
-use super::{CaptionSelection, Session, copy_into_project, cut_near, media_frames, refused_text};
+use super::{CaptionSelection, Session, copy_into_project, read_screen, refused_text};
 use crate::language::tr;
 
-/// Where a dragged file is let go on the timeline.
-#[derive(Clone, Copy)]
-pub struct DropPlace {
-    pub frame: i64,
-    pub is_over_the_video: bool,
-    /// The sound track under the pointer.
-    pub track: Option<u32>,
+/// The middle of the frame, where a new title goes unless it is put elsewhere.
+pub const TITLE_CENTER: (i32, i32) = (500, 500);
+
+/// The phrase takes this style and drops its own look, so that it looks as the style does.
+pub fn phrase_in_style(video: &Video, caption: Caption, style: CaptionStyle) -> Operation {
+    Operation::UpdateCaption {
+        video_id: video.video_id,
+        caption: Caption {
+            style: (style != video.caption_style).then_some(style),
+            look: None,
+            ..caption
+        },
+    }
+}
+
+/// A sound on the timeline as a hand puts it there.
+pub fn new_music(
+    media_id: MediaId,
+    source_start: i64,
+    (start, duration, track): (i64, i64, u32),
+) -> MusicClip {
+    MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start,
+        duration,
+        source_start,
+        volume_percent: DEFAULT_MUSIC_VOLUME,
+        fade_in: 0,
+        fade_out: 0,
+        track,
+        is_ducked: true,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    }
+}
+
+/// A title of this style where `landing` says, with its middle at `center`.
+pub fn new_title(style: TitleStyle, landing: Landing, (center_x, center_y): (i32, i32)) -> Title {
+    let text = if style == TitleStyle::Step {
+        tr("Subtitle\nText", "Подзаголовок\nТекст")
+    } else {
+        tr("Text", "Текст")
+    };
+
+    Title {
+        title_id: TitleId::new(),
+        start: landing.start,
+        duration: landing.duration,
+        text: text.into(),
+        style,
+        center_x,
+        center_y,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: landing.track,
+        animation: Default::default(),
+    }
 }
 
 impl Session {
+    /// Adds a title where `landing` says and selects it. `false` when the edit was refused.
+    pub fn add_title(
+        &mut self,
+        style: TitleStyle,
+        landing: Landing,
+        center: (i32, i32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let title = new_title(style, landing, center);
+        let title_id = title.title_id;
+        let video_id = self.video_id;
+        self.apply(Operation::AddTitle { video_id, title }, window, cx);
+        let is_added = self
+            .video()
+            .titles
+            .iter()
+            .any(|title| title.title_id == title_id);
+        if is_added {
+            self.select_title(title_id, cx);
+        }
+
+        is_added
+    }
+
+    /// Gives one phrase this style. With no phrase the whole track takes it.
+    pub fn set_caption_style(
+        &mut self,
+        style: CaptionStyle,
+        phrase: Option<CaptionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let video = self.video();
+        let video_id = video.video_id;
+        let (operation, selection) = match phrase {
+            Some(phrase) => {
+                let mut captions = video.captions.iter();
+                // Gone since the style was picked up, so nothing else may take it.
+                let Some(caption) = captions.find(|caption| caption.caption_id == phrase) else {
+                    return;
+                };
+                let operation = phrase_in_style(video, caption.clone(), style);
+                (operation, CaptionSelection::Phrase(phrase))
+            }
+            None => (
+                Operation::SetCaptionStyle {
+                    video_id,
+                    style,
+                    look: TextLook::default(),
+                },
+                CaptionSelection::Track,
+            ),
+        };
+        self.apply(operation, window, cx);
+        self.select_captions(selection, cx);
+    }
+
+    /// A title that the person types right away: where it was shown over the video, or at the
+    /// playhead.
+    pub fn add_title_to_type(
+        &mut self,
+        style: TitleStyle,
+        shown: Option<Landing>,
+        center: (i32, i32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let playhead = self.playback.read(cx).frame();
+        let pointed = Pointed {
+            frame: playhead,
+            track: None,
+            is_over_the_video: true,
+            is_following: false,
+        };
+        let title = Dropped::Title {
+            is_on_timeline: false,
+        };
+        let at_playhead = || self.project().landing(self.video(), title, pointed).ok();
+        let Some(landing) = shown.or_else(at_playhead) else {
+            return;
+        };
+        if !self.add_title(style, landing, center, window, cx) {
+            return;
+        }
+        // The person types on the picture, so the playhead has to rest on the title.
+        let end = self.video().duration();
+        self.playback.update(cx, |playback, cx| {
+            playback.seek(playhead.clamp(landing.start, end - 1), window, cx);
+        });
+        self.is_typing_requested = true;
+    }
+
     /// Everything selected: the one the properties show, then the others.
     pub fn picked(&self) -> Vec<Item> {
         let primary = self
@@ -273,54 +419,43 @@ impl Session {
         self.apply(operation, window, cx);
     }
 
-    /// Puts a source of the project where it was dropped.
+    /// Puts a source of the project where its block was.
     pub fn drop_media(
         &mut self,
         media: Media,
         range: Option<Range<i64>>,
-        place: DropPlace,
+        landing: Landing,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let video = self.video();
         let video_id = video.video_id;
-        let (source_start, length) = Self::source_range(&media, video.frame_rate, range.as_ref());
+        let (source_start, _) = Self::dropped(&media, video.frame_rate, range.as_ref());
 
-        if media.kind == MediaKind::Audio {
-            let (start, duration, track) = video.place_for_music(place.frame, length);
-            let track = place.track.map_or(track, |wanted| {
-                video.free_track(TrackKind::Music, wanted, (start, duration), &[])
-            });
-            let music = MusicClip {
-                music_id: MusicId::new(),
-                media_id: media.media_id,
-                start,
-                duration,
-                source_start,
-                volume_percent: DEFAULT_MUSIC_VOLUME,
-                fade_in: 0,
-                fade_out: 0,
-                track,
-                is_ducked: true,
-                is_voice: false,
-                is_denoised: false,
-                keyframes: Vec::new(),
-                anchor_clip_id: None,
-            };
-            self.apply(Operation::AddMusic { video_id, music }, window, cx);
-        } else if range.is_none() && place.is_over_the_video && video.duration() > 0 {
-            self.add_overlay_at(media, place.frame, true, window, cx);
-        } else {
-            let index = cut_near(video, place.frame);
-            self.add_source_range(&media, index, range.as_ref(), window, cx);
+        match landing.kind {
+            TrackKind::Music => {
+                let span = (landing.start, landing.duration, landing.track);
+                let music = new_music(media.media_id, source_start, span);
+                self.apply(Operation::AddMusic { video_id, music }, window, cx);
+            }
+            TrackKind::Overlays => self.add_overlay_at(media, landing, true, window, cx),
+            _ => {
+                let before = video.placed_clips();
+                let index = before
+                    .take_while(|placed| placed.start < landing.start)
+                    .count();
+                self.add_source_range(&media, index, range.as_ref(), window, cx);
+            }
         }
     }
 
-    /// Imports files and puts them where they were dropped. A library file keeps its name.
+    /// Imports files, then adds them all as one step. A library file keeps its name and goes where
+    /// its block was (`shown`).
     pub fn drop_files(
         &mut self,
         files_dropped: Vec<(PathBuf, Option<(String, bool)>)>,
-        place: DropPlace,
+        place: Pointed,
+        shown: Option<Landing>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -329,16 +464,14 @@ impl Session {
         let stop = self.start_import(cx);
         // The person may open another video while the files are copied.
         let video_id = self.video_id;
+        // An undo during the copy moves the frames, so the drop on the video track keeps its clip.
+        let video = self.video();
+        let before = video.clips.get(video.cut_near(place.frame));
+        let before = before.map(|clip| clip.clip_id);
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
-            let mut place = place;
-            // The first sound starts where the files were dropped, not after the pictures.
-            let mut sound_place = place;
-            let mut step = None;
-            // Music is cut to the length of the video, so sounds wait for the pictures.
-            let mut sounds = Vec::new();
-            let mut is_left_in_media = false;
+            let mut files = Vec::new();
             for (path, name) in files_dropped {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -348,34 +481,45 @@ impl Session {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let is_from_library = name.is_some();
                 let (name, is_generated) = match name {
                     Some((name, is_generated)) => (Some(name), is_generated),
                     None => (None, false),
                 };
+                let original = path.clone();
                 let imported =
-                    copy_into_project(&session, folder, path, name, stop.clone(), cx).await;
+                    copy_into_project(&session, folder.clone(), path, name, stop.clone(), cx).await;
 
                 match imported {
                     Ok(mut media) => {
                         media.is_generated |= is_generated;
-                        if media.kind == MediaKind::Audio {
-                            sounds.push(media);
-                            continue;
-                        }
+                        // In the sources before the next file is looked up, so two equal files
+                        // are copied once.
                         let _ = session.update_in(cx, |session, window, cx| {
-                            // A library meme lies over the video, as its insert button does.
-                            let landing = DropPlace {
-                                is_over_the_video: place.is_over_the_video || is_from_library,
-                                ..place
-                            };
-                            match session.drop_file(media, video_id, landing, &mut step, window, cx)
-                            {
-                                // The next file follows this one.
-                                Some(length) => place.frame += length,
-                                None => is_left_in_media = true,
-                            }
+                            session.add_source(&media, window, cx)
                         });
+                        // Only what goes over the video is keyed.
+                        let is_keyed = place.is_over_the_video && media.kind != MediaKind::Audio;
+                        let known = session.read_with(cx, |session, _| {
+                            session
+                                .green_screen(&original)
+                                .or_else(|| session.green_screen(&media.file))
+                        });
+                        let has_screen = match known.ok().flatten() {
+                            _ if !is_keyed => None,
+                            Some(known) => Some(known),
+                            None => {
+                                let file = media.file.clone();
+                                let read = cx
+                                    .background_spawn(async move { read_screen(&folder, &file) })
+                                    .await;
+                                read.inspect_err(|error| {
+                                    let error = format!("{error:#}");
+                                    tracing::info!(error, "overlay refused");
+                                })
+                                .ok()
+                            }
+                        };
+                        files.push((media, has_screen));
                     }
                     Err(error) => {
                         tracing::info!(error = format!("{error:#}"), "import refused");
@@ -385,26 +529,10 @@ impl Session {
             }
 
             let _ = session.update_in(cx, |session, window, cx| {
-                for media in sounds {
-                    match session.drop_file(media, video_id, sound_place, &mut step, window, cx) {
-                        Some(length) => sound_place.frame += length,
-                        None => is_left_in_media = true,
-                    }
-                }
-            });
-            let _ = session.update(cx, |session, cx| {
+                session.place_files(files, (video_id, before), place, shown, window, cx);
                 session.end_import(cx);
                 if !refused.is_empty() {
                     session.message = Some(refused_text(&refused));
-                    cx.notify();
-                } else if is_left_in_media {
-                    session.message = Some(
-                        tr(
-                            "Another video was opened, so the files are in Media. Add them from there",
-                            "Открыто другое видео, поэтому файлы лежат в «Медиа». Добавьте их оттуда",
-                        )
-                        .into(),
-                    );
                     cx.notify();
                 }
             });
@@ -412,26 +540,93 @@ impl Session {
         .detach();
     }
 
-    /// The file joins the media and goes where it was dropped. Returns its length in frames, or
-    /// `None` when another video is open now and the file stays in the media only.
-    fn drop_file(
+    /// The files join the media and go where they were dropped, all in one step of the history.
+    fn place_files(
         &mut self,
-        media: Media,
-        video_id: VideoId,
-        place: DropPlace,
-        step: &mut Option<SystemTime>,
+        mut files: Vec<(Media, Option<bool>)>,
+        (video_id, before): (VideoId, Option<ClipId>),
+        place: Pointed,
+        shown: Option<Landing>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<i64> {
-        self.add_source(&media, window, cx);
+    ) {
         if self.video_id != video_id {
-            return None;
+            let message = tr(
+                "Another video was opened, so the files are in Media. Add them from there",
+                "Открыто другое видео, поэтому файлы лежат в «Медиа». Добавьте их оттуда",
+            );
+            self.message = Some(message.into());
+            cx.notify();
+            return;
         }
-        let length = media_frames(&media, self.video().frame_rate);
-        self.join_step(step, video_id, cx, |session, cx| {
-            session.drop_media(media, None, place, window, cx);
-        });
 
-        Some(length)
+        // Music is cut to the length of the video, so sounds go after the pictures.
+        files.sort_by_key(|(media, _)| media.kind == MediaKind::Audio);
+        // Joined one by one: at its limit the history does not grow, so steps cannot be counted.
+        let mut step = None;
+        // Where the last picture and the last sound of the drop end. The first sound starts where
+        // the files were dropped, not after the pictures.
+        let (mut picture_end, mut sound_end) = (None, None);
+        let mut left_out = Vec::new();
+        for (media, has_screen) in files {
+            let rate = self.video().frame_rate;
+            let end = if media.kind == MediaKind::Audio {
+                &mut sound_end
+            } else {
+                &mut picture_end
+            };
+            let at = Pointed {
+                frame: end.unwrap_or(place.frame),
+                is_following: end.is_some(),
+                ..place
+            };
+            let (_, dropped) = Self::dropped(&media, rate, None);
+            let dropped = dropped.with_green_screen(has_screen);
+            let found = || self.project().landing(self.video(), dropped, at);
+            let mut landing = match shown.map_or_else(found, Ok) {
+                Ok(landing) => landing,
+                Err(Refused::NoRoom) => {
+                    left_out.push(media.name);
+                    continue;
+                }
+                Err(refused) => {
+                    self.message = Some(self.refused_drop(refused));
+                    continue;
+                }
+            };
+            if landing.kind == TrackKind::Main {
+                let video = self.video();
+                let start = match before {
+                    Some(clip_id) => video.placed_clip(clip_id).map(|placed| placed.start),
+                    None => Some(video.duration()),
+                };
+                landing.start = start.unwrap_or(landing.start);
+            }
+            let is_placed = if landing.kind != TrackKind::Overlays {
+                self.join_step(&mut step, video_id, cx, |session, cx| {
+                    session.drop_media(media, None, landing, window, cx)
+                })
+            } else if let Some(has_screen) = has_screen {
+                self.join_step(&mut step, video_id, cx, |session, cx| {
+                    session.insert_overlay(&media, landing, (has_screen, None), window, cx)
+                })
+            } else {
+                left_out.push(media.name);
+                false
+            };
+            // The next file of its sort follows this one.
+            if is_placed {
+                *end = Some(landing.start + landing.duration);
+            }
+        }
+
+        if !left_out.is_empty() {
+            let reason = tr(
+                "In Media only, not added to the video",
+                "Только в «Медиа», на видео не добавлено",
+            );
+            self.message = Some(format!("{reason}: {}", left_out.join(", ")));
+            cx.notify();
+        }
     }
 }

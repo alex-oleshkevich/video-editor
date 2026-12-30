@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 84] = [
+const TOOL_NAMES: [&str; 86] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -99,6 +99,8 @@ const TOOL_NAMES: [&str; 84] = [
     "propose_plan",
     "open_skill",
     "undo",
+    "get_history",
+    "return_to_step",
 ];
 
 fn main() {
