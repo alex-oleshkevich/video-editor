@@ -19,7 +19,7 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 
 const SOURCES: &str = "sources";
-const RENDERS: &str = "renders";
+pub(crate) const RENDERS: &str = "renders";
 const RENDER_COVER_HEIGHT: u32 = 256;
 pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
@@ -717,13 +717,13 @@ fn project_source_is_generated(source: &Path) -> bool {
 }
 
 pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf> {
+    // A custom export brings the typed name: it must not leave the folder or hide the file.
+    if Path::new(name).file_name() != Some(name.as_ref()) || name.starts_with('.') {
+        bail!("not a file name");
+    }
     let renders = renders_folder(folder)?;
 
-    Ok(free_path(
-        &renders,
-        &safe_name(name),
-        &format!(".{extension}"),
-    ))
+    Ok(free_path(&renders, name, &format!(".{extension}")))
 }
 
 /// A new text file beside the exports; it never replaces one.
@@ -733,7 +733,7 @@ pub fn write_beside_renders(
     extension: &str,
     text: &str,
 ) -> Result<PathBuf> {
-    let path = render_path(folder, name, extension)?;
+    let path = render_path(folder, &safe_name(name), extension)?;
     File::create_new(&path)?.write_all(text.as_bytes())?;
 
     Ok(path)
