@@ -475,14 +475,14 @@ impl SettingsView {
                     .px_0()
                     .aria_label(label);
 
-                Some(
-                    under_row().py(px(12.0)).flex().child(
-                        inset()
-                            .child(command)
-                            .relative()
-                            .child(field_ring(&self.command, 8.0)),
-                    ),
-                )
+                let field = under_row().py(px(12.0)).flex().child(
+                    inset()
+                        .child(command)
+                        .relative()
+                        .child(field_ring(&self.command, 8.0)),
+                );
+
+                Some(div().child(field).children(self.model_row(kind, cx)))
             }
             AgentKind::ClaudeCode | AgentKind::Codex => self.model_row(kind, cx),
             AgentKind::Gemini

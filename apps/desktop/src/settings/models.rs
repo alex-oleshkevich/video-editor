@@ -478,16 +478,16 @@ impl Render for ModelsPage {
 
 /// What the chat input shows for the model the built-in agent answers with.
 pub fn chat_model_name(catalog: Option<&Catalog>, chosen: &BTreeMap<String, String>) -> String {
-    let listed = chosen.get(Work::Chat.name()).and_then(|model_id| {
-        catalog?
+    let Some(model_id) = chosen.get(Work::Chat.name()) else {
+        return tr("Auto", "Авто").to_owned();
+    };
+    let listed = catalog.and_then(|catalog| {
+        catalog
             .for_work(Work::Chat)
             .find(|model| &model.model_id == model_id)
     });
 
-    match listed {
-        Some(model) => short_name(model).to_owned(),
-        None => tr("Auto", "Авто").to_owned(),
-    }
+    listed.map_or_else(|| model_id.clone(), |model| short_name(model).to_owned())
 }
 
 // OpenRouter names a model "Vendor: Model".

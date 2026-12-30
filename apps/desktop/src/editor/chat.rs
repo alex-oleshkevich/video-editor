@@ -90,7 +90,7 @@ pub struct ChatView {
     unfolded: HashSet<(usize, usize)>,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 /// A message of the person, at the right edge.
@@ -145,6 +145,8 @@ impl ChatView {
                 chat.settle(window, cx);
                 cx.notify();
             }),
+            // A model is picked in Settings, maybe from a list fetched since the last read.
+            cx.observe_global::<Settings>(|_, cx| Self::read_catalog(cx)),
             cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     chat.send(window, cx);
@@ -152,15 +154,7 @@ impl ChatView {
             }),
         ];
 
-        cx.spawn(async move |chat, cx| {
-            let saved = cx.background_spawn(async { account::saved_catalog() });
-            let catalog = saved.await;
-            let _ = chat.update(cx, |chat, cx| {
-                chat.catalog = catalog;
-                cx.notify();
-            });
-        })
-        .detach();
+        Self::read_catalog(cx);
 
         Self {
             session,
@@ -176,6 +170,18 @@ impl ChatView {
             compared: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn read_catalog(cx: &mut Context<Self>) {
+        cx.spawn(async move |chat, cx| {
+            let saved = cx.background_spawn(async { account::saved_catalog() });
+            let catalog = saved.await;
+            let _ = chat.update(cx, |chat, cx| {
+                chat.catalog = catalog;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The changes of a clip that this chat's requests made, the newest first, with the
@@ -1167,7 +1173,20 @@ impl ChatView {
                 chat_model_name(self.catalog.as_ref(), &settings.models),
                 Page::Models,
             ),
-            outside => (outside.name().to_owned(), Page::Agent),
+            outside => {
+                let chosen = settings.agent.models.get(&outside).and_then(|models| {
+                    let chosen = models.chosen.as_ref()?;
+                    models
+                        .offered
+                        .iter()
+                        .find(|model| &model.model_id == chosen)
+                });
+                let name = match chosen {
+                    Some(model) => model.name.clone(),
+                    None => outside.name().to_owned(),
+                };
+                (name, Page::Agent)
+            }
         };
         let workspace = self.workspace.clone();
 

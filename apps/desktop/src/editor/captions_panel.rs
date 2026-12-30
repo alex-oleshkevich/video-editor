@@ -960,7 +960,8 @@ impl CaptionsPanel {
 
     /// The words of the video, under the recognition controls while a source has none.
     fn speech_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let is_missing = self.speech_tab.read(cx).needs_recognition();
+        let speech_tab = self.speech_tab.read(cx);
+        let (is_missing, has_words) = (speech_tab.needs_recognition(), speech_tab.has_words());
         let has_phrases = !self.session.read(cx).video().captions.is_empty();
 
         div()
@@ -976,7 +977,7 @@ impl CaptionsPanel {
                 )
             })
             .child(div().flex_1().min_h_0().child(self.speech_tab.clone()))
-            .when(!is_missing, |body| {
+            .when(!is_missing || has_words, |body| {
                 body.child(self.speech_properties.clone())
             })
             .into_any_element()
