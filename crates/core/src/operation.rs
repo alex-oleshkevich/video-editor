@@ -367,6 +367,8 @@ pub enum OperationError {
     SeveralVideos,
     #[error("the {} track number {} is locked, and only the person can unlock it", .0.name(), .1 + 1)]
     LockedTrack(TrackKind, u32),
+    #[error("too many returns in this reply: stop and tell the person what you tried")]
+    TooManyReturns,
 }
 
 impl Operation {
@@ -685,7 +687,22 @@ impl Operation {
                         if track.is_locked
                             && (track != video.tracks.get(kind, index)
                                 || current.frame_rate != video.frame_rate
-                                || kind == TrackKind::Main && current.clips != video.clips)
+                                || kind == TrackKind::Main
+                                    && (current.clips != video.clips
+                                        || current.width != video.width
+                                        || current.height != video.height
+                                        || current.platform != video.platform
+                                        || current.style != video.style
+                                        || current.style_overrides != video.style_overrides)
+                                || kind == TrackKind::Captions
+                                    && (current.caption_style != video.caption_style
+                                        || current.caption_look != video.caption_look
+                                        || current.words_per_line != video.words_per_line
+                                        || current.caption_center_y != video.caption_center_y
+                                        || current.caption_key_look != video.caption_key_look)
+                                || kind == TrackKind::Text
+                                    && index == 0
+                                    && current.progress_bar != video.progress_bar)
                         {
                             return Err(OperationError::LockedTrack(kind, index));
                         }
