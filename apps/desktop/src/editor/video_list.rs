@@ -1,6 +1,6 @@
 use editor_core::{Operation, Video, VideoId};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, actions,
     div, img, prelude::*, px,
@@ -58,6 +58,23 @@ impl EditorView {
         self.close_overlay(window, cx);
         self.session
             .update(cx, |session, cx| session.open_video(video_id, window, cx));
+    }
+
+    pub fn rename_open_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, Some(Overlay::Videos(_))) {
+            self.toggle_videos(window, cx);
+        }
+        self.go_to_row(self.open_row(cx), window, cx);
+        self.rename_video(self.session.read(cx).video_id(), window, cx);
+    }
+
+    fn open_row(&self, cx: &App) -> usize {
+        let session = self.session.read(cx);
+        let mut videos = session.project().videos.iter();
+
+        videos
+            .position(|video| video.video_id == session.video_id())
+            .unwrap_or(0)
     }
 
     fn rename_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
@@ -210,12 +227,7 @@ impl EditorView {
         )
         .on_click(cx.listener(|editor, _, window, cx| editor.show_files(window, cx)));
 
-        let open_id = self.session.read(cx).video_id();
-        let open = project
-            .videos
-            .iter()
-            .position(|video| video.video_id == open_id)
-            .unwrap_or(0);
+        let open = self.open_row(cx);
         let popover = popover_surface()
             .track_focus(focus)
             .key_context(LIST_CONTEXT)
@@ -250,11 +262,10 @@ impl EditorView {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
+                cx.listener(|editor, event: &MouseDownEvent, window, cx| {
                     // The first click of the two was on the name in the title bar.
                     if event.click_count == 2 {
-                        editor.go_to_row(open, window, cx);
-                        editor.rename_video(open_id, window, cx);
+                        editor.rename_open_video(window, cx);
                     } else {
                         editor.close_overlay(window, cx);
                     }
