@@ -2222,64 +2222,87 @@ fn a_locked_track_holds_a_sound_and_its_clip() {
     assert_eq!(editor.project(), &before);
 }
 
-// A split changes nothing that is heard.
-// GIVEN a clip of 90 frames with a fade in of 30 and its detached sound with the same fade
-// WHEN the clip is split at frame 10
-// THEN the volume of the clip and of the sound goes on across the cut and is full at frame 30
+// Cuts inside fades do not make the volume jump.
+// GIVEN a clip of 90 frames and its detached sound, with a fade in of 30 frames, with both fades
+// over the whole clip, or with a fade in of 40 frames and a volume that rises until frame 80
+// WHEN the clip is split at each of the frames, the last one first
+// THEN at every cut the clip and the sound go on at the volume they stopped at, and are heard
 #[test]
-fn a_split_inside_a_fade_does_not_jump_in_volume() {
-    let (mut editor, video_id) = project_with_clips(&[90]);
-    let clip_id = editor.project().videos[0].clips[0].clip_id;
-    editor
-        .apply(Operation::SetFade {
-            video_id,
-            item: SoundItem::ClipId(clip_id),
-            fade_in: 30,
-            fade_out: 0,
-        })
-        .unwrap();
-    editor
-        .apply(Operation::DetachSound {
-            video_id,
-            clip_id,
-            music_id: MusicId::new(),
-        })
-        .unwrap();
-
-    editor
-        .apply(Operation::SplitClip {
-            video_id,
-            clip_id,
-            at: 10,
-        })
-        .unwrap();
-
-    let video = &editor.project().videos[0];
-    let volume = |keys: &[Keyframe], at| value_at(keys, Property::VolumePercent, at, 100.0);
-    let halves = [
-        [&video.clips[0].keyframes, &video.clips[1].keyframes],
-        [&video.music[0].keyframes, &video.music[1].keyframes],
+fn cuts_inside_fades_do_not_make_the_volume_jump() {
+    let rising = [(0, 0), (80, 100)].map(|(at, value)| Keyframe {
+        at,
+        property: Property::VolumePercent,
+        value,
+    });
+    let cases: [(&[Keyframe], (i64, i64), &[i64]); 3] = [
+        (&[], (30, 0), &[20, 10]),
+        (&[], (90, 90), &[45]),
+        (&rising, (40, 0), &[60, 20]),
     ];
-    for [first, second] in halves {
-        assert_eq!(volume(first, 0), 0.0);
-        assert_eq!(volume(first, 10), volume(second, 0));
-        assert!((1.0..99.0).contains(&volume(second, 0)));
-        assert_eq!(volume(second, 20), 100.0);
+
+    for (keyframes, (fade_in, fade_out), cuts) in cases {
+        let (mut editor, video_id) = project_with_clips(&[90]);
+        let clip_id = editor.project().videos[0].clips[0].clip_id;
+        let steps = [
+            Operation::SetKeyframes {
+                video_id,
+                target: Target::ClipId(clip_id),
+                keyframes: keyframes.to_vec(),
+            },
+            Operation::SetFade {
+                video_id,
+                item: SoundItem::ClipId(clip_id),
+                fade_in,
+                fade_out,
+            },
+            Operation::DetachSound {
+                video_id,
+                clip_id,
+                music_id: MusicId::new(),
+            },
+        ];
+        for step in steps {
+            editor.apply(step).unwrap();
+        }
+
+        for &at in cuts {
+            editor
+                .apply(Operation::SplitClip {
+                    video_id,
+                    clip_id,
+                    at,
+                })
+                .unwrap();
+        }
+
+        let video = &editor.project().videos[0];
+        let clips = video.clips.iter();
+        let clips: Vec<_> = clips.map(|clip| (clip.duration, &clip.keyframes)).collect();
+        let mut sounds: Vec<_> = video.music.iter().collect();
+        sounds.sort_by_key(|sound| sound.start);
+        let sounds = sounds.into_iter();
+        let sounds: Vec<_> = sounds
+            .map(|sound| (sound.duration, &sound.keyframes))
+            .collect();
+        for pieces in [clips, sounds] {
+            assert_eq!(pieces.len(), cuts.len() + 1);
+            for pair in pieces.windows(2) {
+                let volume =
+                    |keys: &[Keyframe], at| value_at(keys, Property::VolumePercent, at, 100.0);
+                let (stopped, went_on) = (volume(pair[0].1, pair[0].0), volume(pair[1].1, 0));
+                assert!((stopped - went_on).abs() < 0.01, "{stopped} then {went_on}");
+                assert!((1.0..99.0).contains(&went_on), "{went_on}");
+            }
+        }
     }
-    let fades = video.clips.iter().map(|clip| clip.fade_in);
-    assert!(
-        fades
-            .chain(video.music.iter().map(|music| music.fade_in))
-            .all(|fade| fade == 0)
-    );
 }
 
-// A split leaves a locked sound whole.
+// A cut through a sound on a locked track is refused.
 // GIVEN detached sound on a track that is then locked
 // WHEN its clip is split
-// THEN there are two clips and the sound stays as it was
+// THEN the split is refused and nothing changes
 #[test]
-fn a_split_leaves_a_sound_on_a_locked_track_whole() {
+fn a_split_through_a_sound_on_a_locked_track_is_refused() {
     let (mut editor, video_id) = project_with_clips(&[90]);
     let clip_id = editor.project().videos[0].clips[0].clip_id;
     editor
@@ -2300,18 +2323,19 @@ fn a_split_leaves_a_sound_on_a_locked_track_whole() {
             },
         })
         .unwrap();
-    let sounds = editor.project().videos[0].music.clone();
+    let before = editor.project().clone();
 
-    editor
-        .apply(Operation::SplitClip {
-            video_id,
-            clip_id,
-            at: 30,
-        })
-        .unwrap();
+    let refused = editor.apply(Operation::SplitClip {
+        video_id,
+        clip_id,
+        at: 30,
+    });
 
-    assert_eq!(durations(&editor), [30, 60]);
-    assert_eq!(editor.project().videos[0].music, sounds);
+    assert_eq!(
+        refused,
+        Err(OperationError::LockedTrack(TrackKind::Music, 0))
+    );
+    assert_eq!(editor.project(), &before);
 }
 
 // GIVEN two clips on the main track

@@ -142,7 +142,7 @@ pub(crate) fn cut_ranges(
     };
 
     cut_own_sounds(project, video, &cuts);
-    let mut style_overrides = video.style_overrides.clone();
+    let mut style_overrides = BTreeMap::new();
     video.clips = kept_clips(project, video, &cuts, &mut style_overrides, move_keyframes);
     video.style_overrides = style_overrides;
     let end = video.duration();
@@ -288,9 +288,9 @@ fn kept_clips(
             let mut piece = clip.clone();
             if index > 0 {
                 piece.clip_id = ClipId::new();
-                if let Some(custom) = style_overrides.get(&clip.clip_id).copied() {
-                    style_overrides.insert(piece.clip_id, custom);
-                }
+            }
+            if let Some(custom) = video.style_overrides.get(&clip.clip_id) {
+                style_overrides.insert(piece.clip_id, *custom);
             }
             if let Some(time_base) = time_base {
                 piece.source_start = clip.source_ticks_at(offset, video.frame_rate, time_base);

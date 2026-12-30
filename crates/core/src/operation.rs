@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1382,8 +1384,10 @@ fn split_clip(
     for music in &mut video.music {
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
-        let is_locked = video.tracks.get(TrackKind::Music, music.track).is_locked;
-        if is_own_sound(&clip, music) && (1..music.duration).contains(&head) && !is_locked {
+        if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+            if video.tracks.get(TrackKind::Music, music.track).is_locked {
+                return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
+            }
             keep_fades(
                 &mut music.keyframes,
                 (&mut music.fade_in, &mut music.fade_out),
@@ -1957,7 +1961,8 @@ pub(crate) fn bad_camera(camera: &Camera) -> bool {
         || camera.shakes.iter().any(|shake| !times.contains(shake))
 }
 
-/// A fade that a cut goes through becomes keyframes, which both sides keep: the volume does not jump.
+/// A cut inside a fade turns the volume into keyframes, which all pieces keep, so it does not jump.
+/// Next to other volume keyframes a fade turns at any cut: a later one would change only its piece.
 fn keep_fades(
     keyframes: &mut Vec<Keyframe>,
     (fade_in, fade_out): (&mut i64, &mut i64),
@@ -1965,41 +1970,48 @@ fn keep_fades(
     duration: i64,
     cut: i64,
 ) {
-    if cut < *fade_in {
-        fade_to_keyframes(keyframes, volume_percent, 0, *fade_in);
-        *fade_in = 0;
+    let is_volume = |keyframe: &Keyframe| keyframe.property == Property::VolumePercent;
+    let is_cut = cut < *fade_in || duration - cut < *fade_out;
+    let has_fade = *fade_in > 0 || *fade_out > 0;
+    if !is_cut && !(has_fade && keyframes.iter().any(is_volume)) {
+        return;
     }
-    if duration - cut < *fade_out {
-        fade_to_keyframes(keyframes, volume_percent, duration, duration - *fade_out);
-        *fade_out = 0;
-    }
-}
 
-fn fade_to_keyframes(keyframes: &mut Vec<Keyframe>, volume_percent: u32, silent: i64, full: i64) {
-    let volume = value_at(
-        keyframes,
-        Property::VolumePercent,
-        full,
-        volume_percent as f32,
+    let full = *fade_in;
+    let falls = duration - *fade_out;
+    let mut times = BTreeSet::from([0, full, falls, duration]);
+    if falls < full {
+        times.insert((falls + full) / 2);
+    }
+    times.extend(
+        keyframes
+            .iter()
+            .filter(|key| is_volume(key))
+            .map(|key| key.at),
     );
-    let inside = silent.min(full)..=silent.max(full);
-    for keyframe in keyframes.iter_mut() {
-        if keyframe.property == Property::VolumePercent && inside.contains(&keyframe.at) {
-            let share = (keyframe.at - silent) as f32 / (full - silent) as f32;
-            keyframe.value = (keyframe.value as f32 * share).round() as i32;
-        }
-    }
 
-    for (at, value) in [(silent, 0), (full, volume.round() as i32)] {
-        let is_there = |key: &Keyframe| key.property == Property::VolumePercent && key.at == at;
-        if !keyframes.iter().any(is_there) {
-            keyframes.push(Keyframe {
-                at,
-                property: Property::VolumePercent,
-                value,
-            });
+    let faded = times.into_iter().map(|at| {
+        let volume = value_at(
+            keyframes,
+            Property::VolumePercent,
+            at,
+            volume_percent as f32,
+        );
+        let share = |past: i64, fade: i64| match fade {
+            0 => 1.0,
+            _ => (past as f32 / fade as f32).clamp(0.0, 1.0),
+        };
+        let faded = volume * share(at, *fade_in) * share(duration - at, *fade_out);
+        Keyframe {
+            at,
+            property: Property::VolumePercent,
+            value: faded.round() as i32,
         }
-    }
+    });
+    let faded: Vec<Keyframe> = faded.collect();
+    keyframes.retain(|keyframe| !is_volume(keyframe));
+    keyframes.extend(faded);
+    (*fade_in, *fade_out) = (0, 0);
 }
 
 /// Times inside an item are stretched with it, and then lose what was cut off its head.
