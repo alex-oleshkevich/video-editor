@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use editor_agent::{Scope, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, Project, swap_clip, version_ceiling};
 use gpui::{
@@ -11,7 +9,7 @@ use super::chat::price_up;
 use super::track_heads::track_name;
 use crate::assistant::RAISE_MICRO_DOLLARS;
 use crate::creation::{
-    self, Access, Aside, Change, Job, Jobs, State, model_for, total_price, version_clip,
+    Access, Aside, Change, Job, Jobs, Order, Problem, State, model_for, total_price, version_clip,
 };
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, primary_button, quiet_button};
@@ -53,7 +51,7 @@ pub(super) fn stop_asking_line(id: impl Into<ElementId>) -> Stateful<Div> {
         .text_color(theme::muted())
 }
 
-/// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
+/// The price a job stopped on, with the answers to it.
 pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     let job_id = job.job_id;
     let act = |id: &'static str, label: String, action: fn(&mut Jobs, u64, &mut Context<Jobs>)| {
@@ -84,7 +82,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
                 allow,
                 act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
             ];
-            // The switch is for the agent's requests, not for the Create tab.
+            // The switch is for the agent's requests, not for the person's orders.
             if job.is_asked_by_agent() && may_stop_asking(cx) {
                 let stop =
                     stop_asking_line(("job-stop-asking", job_id as usize)).on_click(|_, _, cx| {
@@ -198,16 +196,6 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     };
 
     Some(card("warning", job.order.prompt.clone(), body, actions))
-}
-
-/// The cards of one request: what its jobs ask the person.
-pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<(u64, Div)> {
-    let jobs = creation::jobs(cx);
-
-    jobs.read(cx)
-        .of_task(folder, task_id)
-        .filter_map(|job| Some((job.job_id, question(job, &jobs, cx)?)))
-        .collect()
 }
 
 /// What keeps spending stopped: a charge of before, not the request that shows it.
@@ -418,10 +406,13 @@ pub fn show_version(
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;
         };
-        if old.media_id == new.media_id {
+        let (clip_id, media_id) = (old.clip_id, old.media_id);
+        // Also when the clip has this file already: the person asked to see the clip.
+        session.close_source_preview(cx);
+        if media_id == new.media_id {
             return;
         }
-        match swap_clip(session.project(), change.video_id, old.clip_id, new) {
+        match swap_clip(session.project(), change.video_id, clip_id, new) {
             Ok(operations) => session.apply(Operation::Batch { operations }, window, cx),
             Err(error) => session.finish_operation(Err(error), window, cx),
         }
@@ -467,5 +458,108 @@ pub fn show_clip(session: &Entity<Session>, clip_id: ClipId, window: &mut Window
         playback.update(cx, |playback, cx| {
             playback.seek((start + end) / 2, window, cx)
         });
+    }
+}
+
+pub(super) fn problem_text(problem: Problem) -> &'static str {
+    match problem {
+        Problem::NoKey => tr(
+            "No OpenRouter key. Add it in Settings",
+            "Нет ключа OpenRouter. Добавьте его в настройках",
+        ),
+        Problem::NoKeychain => tr(
+            "The system keychain is not available. Unlock it and press “Retry”",
+            "Связка ключей системы недоступна. Разблокируйте её и нажмите «Повторить»",
+        ),
+        Problem::KeyRefused => tr(
+            "OpenRouter refused the key. Check it in Settings",
+            "OpenRouter не принял ключ. Проверьте его в настройках",
+        ),
+        Problem::Offline => tr(
+            "No network. Check the connection and retry",
+            "Нет сети. Проверьте подключение и повторите",
+        ),
+        Problem::Timeout => tr(
+            "The model took too long. Press “Retry”",
+            "Модель отвечала слишком долго. Нажмите «Повторить»",
+        ),
+        Problem::RateLimit => tr(
+            "Too many requests, try in a minute",
+            "Слишком много запросов, повторите через минуту",
+        ),
+        Problem::NoMoney => tr(
+            "The OpenRouter account has no money left. Add money on openrouter.ai",
+            "На счёте OpenRouter закончились деньги. Пополните его на openrouter.ai",
+        ),
+        Problem::Refused => tr(
+            "The model could not make it. Create it again with other words",
+            "Модель не смогла это сделать. Создайте заново другими словами",
+        ),
+        Problem::NoPrice => tr(
+            "No price is known for this. Choose another model in Settings",
+            "Цена неизвестна. Выберите другую модель в настройках",
+        ),
+        Problem::NoBudget => tr(
+            "The budget file cannot be read. Restart the app and try again",
+            "Не читается файл бюджета. Перезапустите приложение и повторите",
+        ),
+        Problem::UnconfirmedPayment => tr(
+            "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",
+            "Предыдущий платёж не подтверждён. Расходы приостановлены. Проверьте историю OpenRouter",
+        ),
+        Problem::BadFile => tr(
+            "The file that came back cannot be used. Press “Retry”",
+            "Полученный файл нельзя использовать. Нажмите «Повторить»",
+        ),
+        Problem::Busy => tr(
+            "Another copy of the app is handling this job. Close it and press “Retry”",
+            "Задание выполняется в другой копии приложения. Закройте её и нажмите «Повторить»",
+        ),
+        Problem::RecoveryUnreadable => tr(
+            "The saved job cannot be read. Check OpenRouter before you create it again",
+            "Не удалось прочитать сохранённое задание. Проверьте расходы в OpenRouter, прежде чем создавать снова",
+        ),
+        Problem::SaveFailed => tr(
+            "Could not save the created file to the project. Retry saves it locally.",
+            "Не удалось сохранить файл в проекте. Повтор сохранит его локально.",
+        ),
+        Problem::RemoveFailed => tr(
+            "The app could not remove this creation. Restart the app and remove it again",
+            "Не удалось удалить это создание. Перезапустите приложение и удалите ещё раз",
+        ),
+        Problem::AdviceOnly => tr(
+            "“Advice only” is on, so nothing was bought. Turn it off in the chat and press “Retry”",
+            "Включено «Только советует», поэтому ничего не куплено. Выключите это в чате и нажмите «Повторить»",
+        ),
+        Problem::NoFrames => tr(
+            "This model cannot start from these frames, so nothing was bought. Choose another video model in Settings",
+            "Эта модель не принимает такие кадры, поэтому ничего не куплено. Выберите другую модель видео в настройках",
+        ),
+        Problem::Lost => tr(
+            "The result cannot be fetched and may have been charged. Check OpenRouter before creating it again",
+            "Результат недоступен. Деньги могли списаться. Проверьте расходы в OpenRouter перед новым запросом",
+        ),
+    }
+}
+
+/// Why a failed job cannot be bought again from the model that would take it now.
+pub(super) fn frames_needed(order: &Order, model_name: &str) -> String {
+    let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+    match (has_no_frame, Language::current()) {
+        (true, Language::English) => format!(
+            "{model_name} needs a first frame, and this request has none. Choose another video \
+             model in Settings"
+        ),
+        (true, Language::Russian) => format!(
+            "Модели {model_name} нужен первый кадр, а в этом запросе его нет. Выберите другую \
+             модель видео в настройках"
+        ),
+        (false, Language::English) => format!(
+            "{model_name} does not take these frames. Choose another video model in Settings"
+        ),
+        (false, Language::Russian) => format!(
+            "Модель {model_name} не принимает такие кадры. Выберите другую модель видео в \
+             настройках"
+        ),
     }
 }

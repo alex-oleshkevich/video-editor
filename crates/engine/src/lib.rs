@@ -18,6 +18,6 @@ pub use frames::{
     look_samples, transition_samples, video_pictures,
 };
 pub use player::{Player, PlayerFailure, warm_up_preview};
-pub use record::{RecordFailure, Recording, speech_seconds};
+pub use record::{HeardSpeech, RecordFailure, Recording};
 pub use sample::{PictureSize, sample_picture_size};
 pub use speech::{PartsCut, Speech, VideoParts, opening_speech, speech, timed_parts, video_parts};

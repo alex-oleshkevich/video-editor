@@ -868,6 +868,18 @@ impl Session {
                 self.message = Some(self.locked_message(kind, index));
                 cx.notify();
             }
+            Err(OperationError::DetachedSound) => {
+                self.message = Some(
+                    tr(
+                        "The sound of this clip is detached and has no speed. Delete that sound \
+                         and turn the clip's sound back on, then change the pace",
+                        "Звук этого клипа отделён и не меняет темп. Удалите этот звук, включите \
+                         звук клипа и затем меняйте темп",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+            }
             Err(OperationError::InvalidProject(reason)) => {
                 tracing::info!(reason, "operation refused");
                 self.message = Some(invalid_edit_text(&reason).to_owned());
@@ -980,7 +992,11 @@ impl Session {
                 self.finish_operation(Ok(()), window, cx);
                 self.tell_person_edit(&before, cx);
             }
-            Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
+            Err(
+                error @ (OperationError::LockedTrack(..)
+                | OperationError::InvalidProject(_)
+                | OperationError::DetachedSound),
+            ) => {
                 self.finish_operation(Err(error), window, cx);
             }
             _ => {}
@@ -1172,6 +1188,10 @@ impl Session {
     }
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        // Before and after belongs to the video it was started on.
+        if self.video_id != video_id {
+            self.compare = None;
+        }
         self.video_id = video_id;
         if self.has_selection() {
             self.left = self.left.deselected();
@@ -2225,6 +2245,15 @@ impl Session {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    /// Before and after is drawn on the video, so a source preview over it closes.
+    pub fn set_compare(&mut self, before: Option<Arc<Project>>, cx: &mut Context<Self>) {
+        if before.is_some() {
+            self.close_source_preview(cx);
+        }
+        self.compare = before;
         cx.notify();
     }
 

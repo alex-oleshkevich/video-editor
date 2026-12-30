@@ -15,12 +15,12 @@ const LOOK_AGAIN: Duration = Duration::from_millis(20);
 /// An hour: a forgotten recording must not fill the disk.
 const MAX_SECONDS: u64 = 60 * 60;
 const BYTES_PER_SAMPLE: u32 = 2;
-const SPEECH_RATE: u32 = 16_000;
-const SPEECH_SECONDS: u64 = 5 * 60;
-const SHORTEST_SPEECH_PARTS_OF_A_SECOND: u32 = 3;
-// 1% of full scale: nothing louder than this is not worth paying for.
-const SILENT_PEAK: u16 = 328;
 const HEADER_BYTES: u32 = 44;
+const SPEECH_RATE: u32 = 16_000;
+const MAX_SPEECH_SECONDS: usize = 5 * 60;
+const MIN_SPEECH_PARTS_OF_A_SECOND: u32 = 3;
+/// Nothing louder than this is not worth paying for.
+const SILENT_PEAK: f32 = 0.01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordFailure {
@@ -33,31 +33,43 @@ pub enum RecordFailure {
     Disk,
 }
 
-/// The microphone being written into a WAV file, until it is stopped or dropped.
-pub struct Recording {
+/// Speech for recognition: a mono WAV of 16 kHz at most. It is never written to the disk.
+pub struct HeardSpeech {
+    pub wav: Vec<u8>,
+    pub seconds: u32,
+}
+
+/// The microphone being recorded, until it is stopped or dropped. `T` is what is left at the end.
+pub struct Recording<T = ()> {
     stop: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
-    worker: Option<JoinHandle<Result<(), RecordFailure>>>,
+    worker: Option<JoinHandle<Result<T, RecordFailure>>>,
 }
 
 impl Recording {
-    /// Opening the microphone takes a moment, so it happens on the thread that records.
-    /// `path` must not exist yet.
+    /// Into a WAV file. `path` must not exist yet.
     pub fn start(path: PathBuf) -> io::Result<Self> {
-        Self::start_as(path, false)
+        Self::spawn(|stop, level| record(path, stop, level))
     }
+}
 
-    /// For speech recognition: mono, 16 kHz at most, five minutes at most.
-    pub fn start_speech(path: PathBuf) -> io::Result<Self> {
-        Self::start_as(path, true)
+impl Recording<Option<HeardSpeech>> {
+    /// Five minutes at most. It ends with `None` when nothing was said.
+    pub fn start_speech() -> io::Result<Self> {
+        Self::spawn(record_speech)
     }
+}
 
-    fn start_as(path: PathBuf, is_speech: bool) -> io::Result<Self> {
+impl<T: Send + 'static> Recording<T> {
+    /// Opening the microphone takes a moment, so it happens on the thread that records.
+    fn spawn(
+        record: impl FnOnce(&AtomicBool, &Arc<AtomicU32>) -> Result<T, RecordFailure> + Send + 'static,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let level = Arc::new(AtomicU32::new(0));
         let worker = std::thread::Builder::new().name("record".into()).spawn({
             let (stop, level) = (stop.clone(), level.clone());
-            move || record(path, &stop, &level, is_speech)
+            move || record(&stop, &level)
         })?;
 
         Ok(Self {
@@ -77,27 +89,32 @@ impl Recording {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Ends the recording and closes its file. It waits for the disk.
-    pub fn finish(mut self) -> Result<(), RecordFailure> {
+    /// Ends the recording. It waits for the thread that records and its disk.
+    pub fn finish(mut self) -> Result<T, RecordFailure> {
         self.stop.store(true, Ordering::Relaxed);
-        self.worker.take().map_or(Ok(()), |worker| {
-            worker.join().unwrap_or(Err(RecordFailure::Refused))
-        })
+        self.worker
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or(Err(RecordFailure::Refused))
     }
 }
 
-impl Drop for Recording {
+impl<T> Drop for Recording<T> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
 
-fn record(
-    path: PathBuf,
-    stop: &AtomicBool,
-    level: &Arc<AtomicU32>,
-    is_speech: bool,
-) -> Result<(), RecordFailure> {
+struct Microphone {
+    rate: u32,
+    channels: u16,
+    pieces: Receiver<Vec<f32>>,
+    is_lost: Arc<AtomicBool>,
+    // It records until it is dropped.
+    _stream: cpal::Stream,
+}
+
+fn open_microphone(level: &Arc<AtomicU32>) -> Result<Microphone, RecordFailure> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or(RecordFailure::NoMicrophone)?;
@@ -105,7 +122,7 @@ fn record(
         .default_input_config()
         .map_err(|error| opening_failed(&error))?
         .config();
-    let (pieces, to_write) = sync_channel::<Vec<f32>>(QUEUED_PIECES);
+    let (to_pieces, pieces) = sync_channel::<Vec<f32>>(QUEUED_PIECES);
     let is_lost = Arc::new(AtomicBool::new(false));
 
     let level = level.clone();
@@ -117,7 +134,7 @@ fn record(
                 let peak = samples.iter().fold(0.0f32, |most, s| most.max(s.abs()));
                 level.store(peak.to_bits(), Ordering::Relaxed);
                 // A full queue drops the piece: the sound thread of the system must not wait.
-                let _ = pieces.try_send(samples.to_vec());
+                let _ = to_pieces.try_send(samples.to_vec());
             },
             move |error| {
                 tracing::warn!(%error, "sound input failed");
@@ -133,23 +150,83 @@ fn record(
         .map_err(|error| opening_failed(&error))?;
     stream.play().map_err(|error| opening_failed(&error))?;
 
-    let is_done = || stop.load(Ordering::Relaxed) || is_lost.load(Ordering::Relaxed);
-    let written = if is_speech {
-        let mut mono = Mono::new(config.channels, config.sample_rate);
-        let format = (mono.to, 1, SPEECH_SECONDS);
-        let convert = |piece: Vec<f32>| mono.take(&piece);
-        write_wav(path, format, &to_write, convert, is_done)
-    } else {
-        let format = (config.sample_rate, config.channels, MAX_SECONDS);
-        write_wav(path, format, &to_write, |piece| piece, is_done)
-    };
-    written.map_err(|_| RecordFailure::Disk)?;
+    Ok(Microphone {
+        rate: config.sample_rate,
+        channels: config.channels,
+        pieces,
+        is_lost,
+        _stream: stream,
+    })
+}
 
-    if is_lost.load(Ordering::Relaxed) {
+fn record(path: PathBuf, stop: &AtomicBool, level: &Arc<AtomicU32>) -> Result<(), RecordFailure> {
+    let microphone = open_microphone(level)?;
+    let is_lost = || microphone.is_lost.load(Ordering::Relaxed);
+    write_wav(
+        path,
+        microphone.rate,
+        microphone.channels,
+        &microphone.pieces,
+        || stop.load(Ordering::Relaxed) || is_lost(),
+    )
+    .map_err(|_| RecordFailure::Disk)?;
+
+    if is_lost() {
         Err(RecordFailure::Lost)
     } else {
         Ok(())
     }
+}
+
+/// What was said before the microphone went away is kept.
+fn record_speech(
+    stop: &AtomicBool,
+    level: &Arc<AtomicU32>,
+) -> Result<Option<HeardSpeech>, RecordFailure> {
+    let microphone = open_microphone(level)?;
+    let most = MAX_SPEECH_SECONDS * microphone.rate as usize;
+    let mut mono = Vec::new();
+    while mono.len() < most
+        && !stop.load(Ordering::Relaxed)
+        && !microphone.is_lost.load(Ordering::Relaxed)
+    {
+        if let Ok(piece) = microphone.pieces.recv_timeout(LOOK_AGAIN) {
+            mono.extend(piece.chunks_exact(microphone.channels.into()).map(mean));
+        }
+    }
+    mono.truncate(most);
+
+    Ok(heard_speech(&mono, microphone.rate))
+}
+
+fn heard_speech(mono: &[f32], rate: u32) -> Option<HeardSpeech> {
+    let is_long = mono.len() >= (rate / MIN_SPEECH_PARTS_OF_A_SECOND) as usize;
+    let is_loud = mono.iter().any(|sample| sample.abs() > SILENT_PEAK);
+    if !is_long || !is_loud {
+        return None;
+    }
+
+    let speech_rate = rate.min(SPEECH_RATE);
+    let (from, to) = (rate as usize, speech_rate as usize);
+    let count = mono.len() * to / from;
+    let mut wav = header(speech_rate, 1, count as u32 * BYTES_PER_SAMPLE).to_vec();
+    for index in 0..count {
+        let replaced = &mono[index * from / to..(index + 1) * from / to];
+        wav.extend(pcm(mean(replaced)));
+    }
+
+    Some(HeardSpeech {
+        wav,
+        seconds: count.div_ceil(to) as u32,
+    })
+}
+
+fn mean(samples: &[f32]) -> f32 {
+    samples.iter().sum::<f32>() / samples.len() as f32
+}
+
+fn pcm(sample: f32) -> [u8; BYTES_PER_SAMPLE as usize] {
+    ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes()
 }
 
 fn opening_failed(error: &cpal::Error) -> RecordFailure {
@@ -163,23 +240,22 @@ fn opening_failed(error: &cpal::Error) -> RecordFailure {
 /// 16-bit PCM. The header is completed also after a failed write, so that what fitted plays.
 fn write_wav(
     path: PathBuf,
-    (rate, channels, max_seconds): (u32, u16, u64),
+    rate: u32,
+    channels: u16,
     pieces: &Receiver<Vec<f32>>,
-    mut convert: impl FnMut(Vec<f32>) -> Vec<f32>,
     is_done: impl Fn() -> bool,
 ) -> io::Result<()> {
     let mut file = BufWriter::new(File::create_new(path)?);
     file.write_all(&header(rate, channels, 0))?;
-    let most = max_seconds * u64::from(rate) * u64::from(channels);
+    let most = MAX_SECONDS * u64::from(rate) * u64::from(channels);
     let mut written = 0;
 
     let mut wrote = Ok(());
     while wrote.is_ok() && !is_done() && written < most {
         match pieces.recv_timeout(LOOK_AGAIN) {
             Ok(piece) => {
-                for sample in convert(piece) {
-                    let sample = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                    wrote = wrote.and_then(|()| file.write_all(&sample.to_le_bytes()));
+                for sample in piece {
+                    wrote = wrote.and_then(|()| file.write_all(&pcm(sample)));
                     written += 1;
                 }
             }
@@ -199,58 +275,6 @@ fn write_wav(
     file.write_all(&header(rate, channels, (length / block * block) as u32))?;
 
     wrote.and(flushed)
-}
-
-/// Each sample out is the mean of the frames that fall into it.
-struct Mono {
-    channels: u16,
-    from: u32,
-    to: u32,
-    phase: u32,
-    sum: f32,
-    count: u16,
-}
-
-impl Mono {
-    fn new(channels: u16, from: u32) -> Self {
-        Self {
-            channels: channels.max(1),
-            from,
-            to: from.min(SPEECH_RATE),
-            phase: 0,
-            sum: 0.0,
-            count: 0,
-        }
-    }
-
-    fn take(&mut self, piece: &[f32]) -> Vec<f32> {
-        let mut out = Vec::new();
-        for frame in piece.chunks_exact(usize::from(self.channels)) {
-            self.sum += frame.iter().sum::<f32>() / f32::from(self.channels);
-            self.count += 1;
-            self.phase += self.to;
-            if self.phase >= self.from {
-                self.phase -= self.from;
-                out.push(self.sum / f32::from(self.count));
-                self.sum = 0.0;
-                self.count = 0;
-            }
-        }
-
-        out
-    }
-}
-
-/// The length in seconds, rounded up, of a speech recording; `None` when it is too short or silent.
-pub fn speech_seconds(wav: &[u8]) -> Option<u32> {
-    let rate = u32::from_le_bytes(wav.get(24..28)?.try_into().ok()?);
-    let mut samples = wav.get(HEADER_BYTES as usize..)?.chunks_exact(2);
-    let count = u32::try_from(samples.len()).ok()?;
-    let is_long = rate > 0 && count >= rate / SHORTEST_SPEECH_PARTS_OF_A_SECOND;
-    let is_heard = samples
-        .any(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > SILENT_PEAK);
-
-    (is_long && is_heard).then(|| count.div_ceil(rate))
 }
 
 fn header(rate: u32, channels: u16, data_bytes: u32) -> [u8; HEADER_BYTES as usize] {
