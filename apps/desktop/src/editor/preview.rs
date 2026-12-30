@@ -1316,7 +1316,8 @@ impl Render for PreviewView {
         let video_size = size(px(video.width as f32), px(video.height as f32));
         let is_empty = video.clips.is_empty();
         let is_cropping = crop::is_cropping(session, cx);
-        let interface = platform_view::shown_rules(video.active_platform(), cx)
+        let is_held_over = is_held || self.held_picture.is_some();
+        let interface = platform_view::shown_rules(video.active_platform(), is_held_over, cx)
             .filter(|_| !is_cropping && video.has_platform_buttons());
 
         let sticker_place = interface
