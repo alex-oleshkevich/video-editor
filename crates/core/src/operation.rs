@@ -1297,15 +1297,21 @@ impl Operation {
                 *video_mut(project, *video_id)? = changed;
             }
             Self::Batch { operations } => {
-                // The batch is validated as a whole, once: a check per operation is quadratic.
-                for operation in operations {
-                    operation.apply_unvalidated(project)?;
-                    // Later operations divide by the rates these bring in, so a bad one stops here.
-                    if matches!(
+                // These check their own input and read nothing another one leaves unchecked, so
+                // their batch is validated once: a check per operation is quadratic.
+                let is_captions_only = operations.iter().all(|operation| {
+                    matches!(
                         operation,
-                        Self::AddMedia { .. } | Self::AddVideo { .. } | Self::RestoreVideo { .. }
-                    ) {
-                        validated(project)?;
+                        Self::AddCaption { .. }
+                            | Self::DeleteCaption { .. }
+                            | Self::SetCaptionSettings { .. }
+                    )
+                });
+                for operation in operations {
+                    if is_captions_only {
+                        operation.apply_unvalidated(project)?;
+                    } else {
+                        operation.apply_checked(project)?;
                     }
                 }
             }
