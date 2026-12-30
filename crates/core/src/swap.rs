@@ -1,7 +1,7 @@
 use crate::cut::{cut_ranges, is_own_sound};
 use crate::{
-    Clip, ClipId, ClipLayers, Edge, GeneratedVariant, MusicClip, Operation, Project, TrackKind,
-    Video, VideoId,
+    Clip, ClipId, ClipLayers, Edge, GeneratedVariant, Item, MusicClip, Operation, Overlay, Project,
+    TrackKind, Video, VideoId,
 };
 
 /// Whether a result made from `sent` may take its place with no newer edit lost: the clip is
@@ -53,11 +53,23 @@ pub fn swap_clip(
     let (start, old) = (placed.start, placed.clip);
     // Heard or muted as before, so a detached voice never plays next to a second copy of itself.
     (new.clip_id, new.is_muted) = (old_id, old.is_muted);
-    // A clip that was cut or trimmed keeps its length, or footage would show twice.
-    if new.duration > old.duration && !shows_whole_file(project, video, old) {
-        new.duration = old.duration;
-        new.fade_in = new.fade_in.min(old.duration);
-        new.fade_out = new.fade_out.min(old.duration);
+    let is_result = video
+        .generated_variants
+        .iter()
+        .any(|variant| !variant.is_extension && variant.media_id == old.media_id);
+    // A result that was cut or trimmed since keeps its length and its end, and the new file starts
+    // as much later as its head was trimmed, or footage would show twice.
+    if is_result && !shows_whole_file(project, video, old) {
+        new.duration = new.duration.min(old.duration);
+        new.transition = old.transition;
+        new.fade_in = new.fade_in.min(new.duration);
+        new.fade_out = old.fade_out.min(new.duration);
+        let shown = &project.media(old.media_id)?.time_base;
+        let trimmed = shown.ticks_to_micros(old.source_start) * i64::from(new.speed_percent) / 100;
+        new.source_start += project
+            .media(new.media_id)?
+            .time_base
+            .micros_to_ticks(trimmed);
     }
     let longer = new.duration - old.duration;
     let replace = |clip: Clip| Operation::ReplaceClip {
@@ -141,30 +153,54 @@ fn kept_music(
         is_before && !is_own
     });
 
-    staying
-        .filter_map(|music| {
-            let kept = left.music.iter().find(|k| k.music_id == music.music_id);
-            // Music the cut did not touch stays as it is if it already ran past the end or is locked.
-            let ran_past = music.start + music.duration > video.duration();
-            let is_locked = video.tracks.get(TrackKind::Music, music.track).is_locked;
-            let duration = music.duration.min(end - music.start);
-            if (kept == Some(music) && (ran_past || is_locked)) || duration < 1 {
-                return None;
-            }
-            let music = MusicClip {
-                duration,
-                fade_in: music.fade_in.min(duration),
-                fade_out: music.fade_out.min(duration),
-                ..music.clone()
+    let mut placed = left.clone();
+    let mut steps = Vec::new();
+    for music in staying {
+        let kept = left.music.iter().find(|k| k.music_id == music.music_id);
+        // Music the cut did not touch stays as it is if it already ran past the end or is locked.
+        let ran_past = music.start + music.duration > video.duration();
+        let is_locked = video.tracks.get(TrackKind::Music, music.track).is_locked;
+        let duration = music.duration.min(end - music.start);
+        if (kept == Some(music) && (ran_past || is_locked)) || duration < 1 {
+            continue;
+        }
+        let mut music = MusicClip {
+            duration,
+            ..music.clone()
+        };
+        if kept != Some(&music) {
+            // What moved up with its clip may lie where this one stays.
+            let id = music.music_id;
+            let span = (music.start, music.duration);
+            let next_on = |track: u32| {
+                placed
+                    .music
+                    .iter()
+                    .filter(|o| o.track == track && o.music_id != id)
+                    .filter(|o| o.start < span.0 + span.1 && span.0 < o.start + o.duration)
+                    .map(|o| o.start)
+                    .min()
             };
-
-            match kept {
-                Some(kept) if *kept == music => None,
-                Some(_) => Some(Operation::UpdateMusic { video_id, music }),
-                None => Some(Operation::AddMusic { video_id, music }),
+            let free = placed.free_track(TrackKind::Music, music.track, span, &[Item::Music(id)]);
+            if next_on(free).is_none() {
+                music.track = free;
+            } else if let Some(next) = next_on(music.track) {
+                music.duration = (next - music.start).max(1);
             }
-        })
-        .collect()
+        }
+        music.fade_in = music.fade_in.min(music.duration);
+        music.fade_out = music.fade_out.min(music.duration);
+        placed.music.retain(|o| o.music_id != music.music_id);
+        placed.music.push(music.clone());
+
+        match kept {
+            Some(kept) if *kept == music => {}
+            Some(_) => steps.push(Operation::UpdateMusic { video_id, music }),
+            None => steps.push(Operation::AddMusic { video_id, music }),
+        }
+    }
+
+    steps
 }
 
 /// What a shorter result cut from the saved layers comes back as far as the new length lets it,
@@ -232,47 +268,14 @@ fn restored_layers(
             });
         }
     }
-    // AddOverlay puts on top, so once one comes back, all that lay above it are added again.
-    let mut is_restacked = false;
     let overlays = [
         &was.overlays,
         &video.overlays,
         &will.overlays,
         &after.overlays,
     ];
-    for (is, overlay) in wanted(&saved.overlays, overlays, |o| o.overlay_id) {
-        let overlay_id = overlay.overlay_id;
-        if is.is_some() && !is_restacked {
-            if is.as_ref() != Some(&overlay) {
-                steps.push(Operation::UpdateOverlay { video_id, overlay });
-            }
-            continue;
-        }
-        if is.is_some() {
-            steps.push(Operation::DeleteOverlay {
-                video_id,
-                overlay_id,
-            });
-        }
-        is_restacked = true;
-        steps.push(Operation::AddOverlay { video_id, overlay });
-    }
-    // What was added since lies above what comes back.
-    if is_restacked {
-        let added = after.overlays.iter().filter(|overlay| {
-            let id = overlay.overlay_id;
-            saved.overlays.iter().all(|item| item.overlay_id != id)
-        });
-        for overlay in added {
-            let overlay_id = overlay.overlay_id;
-            steps.push(Operation::DeleteOverlay {
-                video_id,
-                overlay_id,
-            });
-            let overlay = overlay.clone();
-            steps.push(Operation::AddOverlay { video_id, overlay });
-        }
-    }
+    let back = wanted(&saved.overlays, overlays, |o| o.overlay_id);
+    steps.extend(restored_overlays(video_id, &back, &after.overlays));
     let effects = [&was.effects, &video.effects, &will.effects, &after.effects];
     for (is, layer) in wanted(&saved.effects, effects, |e| e.effect_id) {
         if is.as_ref() != Some(&layer) {
@@ -285,6 +288,54 @@ fn restored_layers(
     }
 
     Some(steps)
+}
+
+/// The overlays that are there keep their order. One that comes back goes right before the next
+/// saved one that is there, else right after the previous one, else on top.
+fn restored_overlays(
+    video_id: VideoId,
+    back: &[(Option<Overlay>, Overlay)],
+    after: &[Overlay],
+) -> Vec<Operation> {
+    let at = |order: &[Overlay], (_, item): &(Option<Overlay>, Overlay)| {
+        order.iter().position(|o| o.overlay_id == item.overlay_id)
+    };
+    let mut order = after.to_vec();
+    for (index, item) in back.iter().enumerate() {
+        if let Some(position) = at(&order, item) {
+            order[position] = item.1.clone();
+            continue;
+        }
+        let next = back[index + 1..].iter().find_map(|item| at(&order, item));
+        let previous = back[..index].iter().rev().find_map(|item| at(&order, item));
+        let position = next.or(previous.map(|position| position + 1));
+        order.insert(position.unwrap_or(order.len()), item.1.clone());
+    }
+
+    // AddOverlay puts on top: from the first one that comes back, all are added again.
+    let find = |overlay: &Overlay| after.iter().find(|o| o.overlay_id == overlay.overlay_id);
+    let first = order.iter().position(|overlay| find(overlay).is_none());
+    let first = first.unwrap_or(order.len());
+    let mut steps = Vec::new();
+    for (index, overlay) in order.into_iter().enumerate() {
+        let is = find(&overlay);
+        if index < first {
+            if is != Some(&overlay) {
+                steps.push(Operation::UpdateOverlay { video_id, overlay });
+            }
+            continue;
+        }
+        if is.is_some() {
+            let overlay_id = overlay.overlay_id;
+            steps.push(Operation::DeleteOverlay {
+                video_id,
+                overlay_id,
+            });
+        }
+        steps.push(Operation::AddOverlay { video_id, overlay });
+    }
+
+    steps
 }
 
 /// For each saved item: how it is after the swap and how it should be. That is as the new length

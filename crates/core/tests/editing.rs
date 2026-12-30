@@ -3186,6 +3186,86 @@ fn going_back_after_a_split_keeps_the_length_of_the_piece() {
     assert_eq!(video.titles, before.titles);
 }
 
+// A head trimmed off a result stays trimmed when the clip takes the original again.
+// GIVEN the shorter result on the first clip, with 15 frames trimmed off its start
+// WHEN the clip takes the original again
+// THEN it shows the original from 15 frames later, and keeps its 60 frames
+#[test]
+fn going_back_after_a_head_trim_starts_as_much_later() {
+    let (mut editor, video_id, original, shorter) = project_with_a_shorter_variant();
+    let operations = swap_clip(editor.project(), video_id, original.clip_id, shorter).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id: original.clip_id,
+            edge: Edge::Start,
+            by: 15,
+        })
+        .unwrap();
+
+    let operations = swap_clip(
+        editor.project(),
+        video_id,
+        original.clip_id,
+        original.clone(),
+    )
+    .unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let clip = &editor.project().videos[0].clips[0];
+    assert_eq!(
+        (clip.source_start, clip.duration),
+        (original.source_start + 500_000, 60)
+    );
+}
+
+// What comes back goes under what lay above it.
+// GIVEN an overlay in the lost part, one above it at the start, and one added after the swap
+// WHEN the clip takes the original again
+// THEN they lie in that order
+#[test]
+fn going_back_puts_an_overlay_back_under_what_lay_above_it() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let media_id = editor.project().media[0].media_id;
+    let original = editor.project().videos[0].clips[0].clone();
+    let [under, above, added] = [(76, 8), (0, 60), (0, 30)]
+        .map(|(start, duration)| Overlay::new(media_id, start, duration, false));
+    for overlay in [under.clone(), above.clone()] {
+        editor
+            .apply(Operation::AddOverlay { video_id, overlay })
+            .unwrap();
+    }
+    let shorter = remember_result(&mut editor, video_id, &original, 75);
+    let operations = swap_clip(editor.project(), video_id, original.clip_id, shorter).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+    editor
+        .apply(Operation::AddOverlay {
+            video_id,
+            overlay: added.clone(),
+        })
+        .unwrap();
+
+    let operations = swap_clip(
+        editor.project(),
+        video_id,
+        original.clip_id,
+        original.clone(),
+    )
+    .unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let order: Vec<_> = editor.project().videos[0]
+        .overlays
+        .iter()
+        .map(|overlay| overlay.overlay_id)
+        .collect();
+    assert_eq!(
+        order,
+        [under.overlay_id, above.overlay_id, added.overlay_id]
+    );
+}
+
 // Another result may be as long as the original, unless the person trimmed the clip.
 // GIVEN a clip of 90 frames that shows the whole of a result of 75
 // WHEN the length another result may take is asked for, before and after a trim of 5 frames
