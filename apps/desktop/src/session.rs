@@ -37,7 +37,7 @@ use crate::settings::Settings;
 mod selection;
 mod sticker;
 
-pub use selection::{TITLE_CENTER, new_title};
+pub use selection::{TITLE_CENTER, new_title, phrase_in_style};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;

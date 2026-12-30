@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
     Edge, Item, Landing, Media, MediaKind, MusicClip, MusicId, Operation, Pointed, Split, TextLook,
-    Title, TitleId, TitleStyle, TrackKind, VideoId, split_screen,
+    Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
 };
 use gpui::{Context, Window};
 
@@ -15,6 +15,18 @@ use crate::language::tr;
 
 /// The middle of the frame, where a new title goes unless it is put elsewhere.
 pub const TITLE_CENTER: (i32, i32) = (500, 500);
+
+/// The phrase takes this style and drops its own look, so that it looks as the style does.
+pub fn phrase_in_style(video: &Video, caption: Caption, style: CaptionStyle) -> Operation {
+    Operation::UpdateCaption {
+        video_id: video.video_id,
+        caption: Caption {
+            style: (style != video.caption_style).then_some(style),
+            look: None,
+            ..caption
+        },
+    }
+}
 
 /// A title of this style where `landing` says, with its middle at `center`.
 pub fn new_title(style: TitleStyle, landing: Landing, (center_x, center_y): (i32, i32)) -> Title {
@@ -73,18 +85,15 @@ impl Session {
     ) {
         let video = self.video();
         let video_id = video.video_id;
-        let phrase = video
-            .captions
-            .iter()
-            .find(|caption| Some(caption.caption_id) == phrase);
         let (operation, selection) = match phrase {
-            Some(caption) => {
-                let caption = Caption {
-                    style: (style != video.caption_style).then_some(style),
-                    ..caption.clone()
+            Some(phrase) => {
+                let mut captions = video.captions.iter();
+                // Gone since the style was picked up, so nothing else may take it.
+                let Some(caption) = captions.find(|caption| caption.caption_id == phrase) else {
+                    return;
                 };
-                let selection = CaptionSelection::Phrase(caption.caption_id);
-                (Operation::UpdateCaption { video_id, caption }, selection)
+                let operation = phrase_in_style(video, caption.clone(), style);
+                (operation, CaptionSelection::Phrase(phrase))
             }
             None => (
                 Operation::SetCaptionStyle {

@@ -30,7 +30,7 @@ use crate::language::{decimal, tr};
 use crate::parts::{
     Rows, Segmented, button, field_ring, icon, is_news, plain_button, quiet_button, revealed, rows,
 };
-use crate::session::{CaptionSelection, Session};
+use crate::session::{CaptionSelection, Session, phrase_in_style};
 use crate::theme;
 
 const TILE_WIDTH: f32 = 66.0;
@@ -471,15 +471,7 @@ impl TextProperties {
         let video_id = session.video_id();
         let operation = match self.target(cx) {
             Some(Target::Phrase(caption)) if !self.is_for_all => {
-                let is_own = style != session.video().caption_style;
-                Operation::UpdateCaption {
-                    video_id,
-                    caption: Caption {
-                        style: is_own.then_some(style),
-                        look: None,
-                        ..caption
-                    },
-                }
+                phrase_in_style(session.video(), caption, style)
             }
             _ => Operation::SetCaptionStyle {
                 video_id,
