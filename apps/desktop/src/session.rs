@@ -71,18 +71,21 @@ pub fn rename_project(folder: &Path, name: String) -> Result<(), StorageError> {
     })
 }
 
+/// Returns false when the project already has the media.
 pub fn add_to_closed(
     folder: &Path,
     project_id: &str,
     media: Media,
     change: Option<&Change>,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
         change.is_placed = false;
     }
+    let mut is_new = false;
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
+            is_new = true;
             let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
             if editor.apply(operation).is_err() {
                 editor
@@ -91,7 +94,8 @@ pub fn add_to_closed(
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(is_new)
 }
 
 pub fn write_waiting() -> Vec<(PathBuf, StorageError)> {

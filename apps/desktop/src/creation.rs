@@ -1718,11 +1718,7 @@ impl Jobs {
         let call_id = called(&job.call_id);
         let media_id = imported.media.media_id;
         let is_missed = open.is_none() && change.as_ref().is_some_and(|change| change.is_placed);
-        let mut aside = if is_held {
-            Some(Aside::AdviceOnly)
-        } else {
-            is_missed.then_some(Aside::NotOpen)
-        };
+        let mut aside = is_held.then_some(Aside::AdviceOnly);
         cx.spawn(async move |jobs, cx| {
             let was_open = open.is_some();
             if let Some((session, window)) = open {
@@ -1743,11 +1739,12 @@ impl Jobs {
             let result = cx
                 .background_spawn(async move {
                     let _ownership = save_ownership;
-                    if was_open {
+                    let is_added_now = if was_open {
                         crate::session::write_waiting();
+                        false
                     } else {
-                        crate::session::add_to_closed(&to, &project_id, media, change.as_ref())?;
-                    }
+                        crate::session::add_to_closed(&to, &project_id, media, change.as_ref())?
+                    };
                     if load_project(&to)?.media(media_id).is_none() {
                         return Err(StorageError::Io(std::io::Error::other(
                             "created media was not saved",
@@ -1767,7 +1764,7 @@ impl Jobs {
                         }
                         remove_record(&call_id)?;
                     }
-                    Ok(())
+                    Ok(is_added_now)
                 })
                 .await;
             if matches!(result, Err(StorageError::AlreadyOpen)) {
@@ -1779,10 +1776,10 @@ impl Jobs {
             }
             let _ = jobs.update(cx, |jobs, cx| {
                 if let Some(job) = jobs.job_mut(job_id) {
-                    job.state = if result.is_ok() {
+                    job.state = if let Ok(is_added_now) = result {
                         State::Done {
                             media_id,
-                            aside,
+                            aside: aside.or((is_missed && is_added_now).then_some(Aside::NotOpen)),
                             library_failed: imported.library_failed,
                             price_increased: imported.price_increased,
                         }
