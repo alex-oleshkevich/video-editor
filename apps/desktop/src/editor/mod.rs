@@ -442,7 +442,10 @@ impl EditorView {
             // A deleted thing takes the focus with it, and the shortcuts would stop.
             _focus_lost: cx.on_focus_lost(window, |editor, window, cx| {
                 if editor.files.is_none() {
-                    window.focus(&editor.focus, cx);
+                    let in_chat = window
+                        .focus_lost_restore_target(cx)
+                        .filter(|target| *target == editor.chat_focus);
+                    window.focus(in_chat.as_ref().unwrap_or(&editor.focus), cx);
                 }
             }),
             _focus_moved: cx.observe_keystrokes(|editor, event, _, _| {
@@ -1132,7 +1135,9 @@ impl Render for EditorView {
             // keyboard is on takes Space itself; a mouse press alone does not give it the key.
             .on_action(cx.listener(|editor, _: &TogglePlayback, window, cx| {
                 let is_on_a_control = window.focused(cx).is_some_and(|focused| {
-                    focused != editor.focus && editor.clicked_focus.as_ref() != Some(&focused)
+                    focused != editor.focus
+                        && focused != editor.chat_focus
+                        && editor.clicked_focus.as_ref() != Some(&focused)
                 });
                 if is_on_a_control {
                     cx.propagate();
