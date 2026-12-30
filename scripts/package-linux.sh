@@ -25,6 +25,8 @@ cp -a "$prefix/share/ffmpeg-licenses" "$stage/$name/licenses"
 cp "$work/sources/"{ffmpeg,openh264,svt,dav1d,vpx,opus,vpl,nv}.tar "$stage/$sources/"
 cp -a "$prefix/include/AMF" "$stage/$sources/AMF"
 cp scripts/ffmpeg-linux.sh "$stage/$sources/build-ffmpeg.sh"
+cp /opt/appimage-licenses/* "$stage/$name/licenses/"
+cp -r /opt/appimage-sources "$stage/$sources/appimage-runtime"
 printf 'Corresponding sources are in %s.tar.gz beside this AppImage.\n' "$sources" \
     > "$stage/$name/licenses/sources.txt"
 

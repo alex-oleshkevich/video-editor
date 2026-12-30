@@ -14,7 +14,7 @@ just run
 
 ## AppImage для Linux
 
-Команда `just package-linux <каталог>` требует Docker и собирает приложение и FFmpeg в Debian 12 с glibc 2.36. В каталоге появятся два файла: `video-editor-linux-x86_64.AppImage` (приложение с динамическими библиотеками и лицензиями) и архив `-sources.tar.gz` с исходниками кодеков.
+Команда `just package-linux <каталог>` требует Docker и собирает приложение и FFmpeg в Debian 12 с glibc 2.36. В каталоге появятся два файла: `video-editor-linux-x86_64.AppImage` (приложение с динамическими библиотеками и лицензиями) и архив `-sources.tar.gz` с исходниками кодеков и загрузчика AppImage.
 
 Скачайте AppImage, разрешите запуск (`chmod +x video-editor-linux-x86_64.AppImage` или в свойствах файла) и откройте. Если нет FUSE, запускайте с ключом `--appimage-extract-and-run`. Ярлык в меню сделают Gear Lever или AppImageLauncher.
 

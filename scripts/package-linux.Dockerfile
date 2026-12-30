@@ -47,3 +47,38 @@ RUN arch=$(uname -m); \
     && curl --fail --location --retry 2 -o /opt/appimage-runtime \
     "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch" \
     && printf '%s  /opt/appimage-runtime\n' "$sha" | sha256sum --check
+
+# What the runtime links statically, for its licenses and for the sources the LGPL asks for.
+RUN fetch() { curl --fail --location --retry 2 -o "$1" "$3" && printf '%s  %s\n' "$2" "$1" | sha256sum --check; } \
+    && mkdir /opt/appimage-sources /opt/appimage-licenses /tmp/notices \
+    && cd /opt/appimage-sources \
+    && fetch type2-runtime-20251108.tar.gz 4c4f6df4647c9f01f871d7edd3716d8aeeffda9d22ffbebe3fccd95a6ab52c95 \
+        https://github.com/AppImage/type2-runtime/archive/refs/tags/20251108.tar.gz \
+    && fetch fuse-3.15.0.tar.xz 70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0 \
+        https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz \
+    && fetch squashfuse-0.5.2.tar.gz db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3 \
+        https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz \
+    && cd /tmp/notices \
+    && fetch zstd-1.5.6.tar.gz 8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1 \
+        https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz \
+    && fetch zlib-1.3.1.tar.gz 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 \
+        https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz \
+    && fetch musl-1.2.5.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 \
+        https://musl.libc.org/releases/musl-1.2.5.tar.gz \
+    && fetch mimalloc-2.1.7.tar.gz 0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d \
+        https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.7.tar.gz \
+    && tar -xOf /opt/appimage-sources/type2-runtime-20251108.tar.gz \
+        type2-runtime-20251108/LICENSE > /opt/appimage-licenses/appimage-runtime.txt \
+    && tar -xOf /opt/appimage-sources/fuse-3.15.0.tar.xz \
+        fuse-3.15.0/LGPL2.txt > /opt/appimage-licenses/libfuse.txt \
+    && tar -xOf /opt/appimage-sources/squashfuse-0.5.2.tar.gz \
+        squashfuse-0.5.2/LICENSE > /opt/appimage-licenses/squashfuse.txt \
+    && tar -xOf zstd-1.5.6.tar.gz \
+        zstd-1.5.6/LICENSE > /opt/appimage-licenses/zstd.txt \
+    && tar -xOf zlib-1.3.1.tar.gz \
+        zlib-1.3.1/LICENSE > /opt/appimage-licenses/zlib.txt \
+    && tar -xOf musl-1.2.5.tar.gz \
+        musl-1.2.5/COPYRIGHT > /opt/appimage-licenses/musl.txt \
+    && tar -xOf mimalloc-2.1.7.tar.gz \
+        mimalloc-2.1.7/LICENSE > /opt/appimage-licenses/mimalloc.txt \
+    && rm -r /tmp/notices
