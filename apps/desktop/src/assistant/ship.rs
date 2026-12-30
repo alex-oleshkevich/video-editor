@@ -1,12 +1,12 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
 use editor_agent::{
-    CREATION_TIMEOUT, ExportOptions, SpeechLanguage, SubtitleKind, ToolReply, describe_review,
-    describe_transcript,
+    CREATION_TIMEOUT, ExportOptions, PermissionRequest, SpeechLanguage, SubtitleKind, ToolReply,
+    describe_review, describe_transcript,
 };
 use editor_core::{
     MediaId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech, media_path,
@@ -14,22 +14,27 @@ use editor_core::{
 };
 use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
-use gpui::{AppContext, Context, Window};
+use gpui::{AppContext, AsyncApp, Context, WeakEntity, Window};
 
-use super::{Assistant, STOPPED, StepKind, TurnId};
+use super::{ADVICE_ONLY, Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
 use crate::cut;
 use crate::editor::speech_job::{
     audible, installed_model, recognise, recognise_with, replace_captions,
 };
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
 use crate::files;
+use crate::language::tr;
 use crate::review;
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 
 const SPEECH_POLL: Duration = Duration::from_millis(100);
 const SPEECH_WAIT: Duration = CREATION_TIMEOUT.saturating_sub(Duration::from_secs(60));
 const MAX_SPEECH_PERCENT_RUNNING: u32 = 99;
 const MICROS_PER_SECOND: i64 = 1_000_000;
+const NOT_CONFIRMED: &str = "Nothing was queued: the person did not confirm the export on its \
+    card. Do not call export again unless they ask";
+const CHANGED_MEANWHILE: &str = "Nothing was queued: the video changed while the person was \
+    asked. Call export again";
 
 impl Assistant {
     pub(super) fn get_transcript(
@@ -168,6 +173,11 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
+        // The switch itself: the yes of a suggestion or of a plan is for edits.
+        if settings::advice().refuses(None) {
+            let _ = reply.send(ToolReply::Refused(ADVICE_ONLY.into()));
+            return;
+        }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
             let _ = reply.send(ToolReply::Refused("The video is empty".into()));
             return;
@@ -205,7 +215,35 @@ impl Assistant {
                 > i64::from(seconds) * MICROS_PER_SECOND;
         let folder = self.session.read(cx).folder().to_owned();
 
+        // The person confirms what the app reads from the video: no words of a model go on the card.
+        let mut targets: Vec<&str> = platforms.iter().map(|platform| platform.name()).collect();
+        targets.extend(is_youtube.then_some(YOUTUBE));
+        let mut format = format!("{} × {}", settings.width, settings.height);
+        if let Some(rate) = options.frame_rate {
+            format.push_str(&format!(", {rate} fps"));
+        }
+        if let Some(quality) = options.quality_percent {
+            format.push_str(&format!(", {} {quality}%", tr("quality", "качество")));
+        }
+        if let Some((_, extension, _)) = &subtitles {
+            format.push_str(&format!(", .{extension}"));
+        }
+        let lines = vec![video.name.clone(), targets.join(", "), format];
+        let (answer, pressed) = mpsc::channel();
+        let request = PermissionRequest::export(lines, answer);
+        let card = request.request_id;
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        // Put on the card here, so "Ask for permission" off does not answer it.
+        exchange.permissions.push(request);
+        cx.notify();
+
         cx.spawn(async move |assistant, cx| {
+            if !is_export_pressed(&assistant, card, pressed, cx).await {
+                let _ = reply.send(ToolReply::Refused(NOT_CONFIRMED.into()));
+                return;
+            }
             let checked = folder.clone();
             if let Err(error) = cx
                 .background_spawn(async move { files::renders_folder(&checked) })
@@ -242,8 +280,13 @@ impl Assistant {
                 None => None,
             };
             let _ = assistant.update(cx, |assistant, cx| {
-                // The export is of the video it was asked for, whatever is open by now.
-                if let Some(refusal) = assistant.barred(turn, None, cx) {
+                let current = assistant.session.read(cx).project();
+                let is_changed = current.video(video_id) != project.video(video_id);
+                let advice_only = settings::advice().refuses(None).then_some(ADVICE_ONLY);
+                let refusal = advice_only
+                    .or_else(|| assistant.barred(turn, Some(video_id), cx))
+                    .or(is_changed.then_some(CHANGED_MEANWHILE));
+                if let Some(refusal) = refusal {
                     if let Some(path) = written {
                         cx.background_spawn(async move { std::fs::remove_file(path) })
                             .detach();
@@ -402,7 +445,6 @@ impl Assistant {
                         turn,
                         video_id,
                         prepared,
-                        false,
                         reply.clone(),
                         window,
                         cx,
@@ -463,6 +505,35 @@ impl Assistant {
             });
         })
         .detach();
+    }
+}
+
+/// Waits for the press on the card of an export. The card goes before the agent stops waiting for
+/// the call.
+async fn is_export_pressed(
+    assistant: &WeakEntity<Assistant>,
+    card: u64,
+    pressed: Receiver<bool>,
+    cx: &mut AsyncApp,
+) -> bool {
+    let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
+    loop {
+        // A card that was dropped, by a stop or another video too, takes its sender with it.
+        match pressed.try_recv() {
+            Ok(is_allowed) => return is_allowed,
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
+        }
+        let _ = assistant.update(cx, |assistant, cx| {
+            let is_late = Instant::now() >= deadline;
+            if let Some(exchange) = assistant.exchanges.last_mut().filter(|_| is_late) {
+                exchange
+                    .permissions
+                    .retain(|request| request.request_id != card);
+                cx.notify();
+            }
+        });
+        cx.background_executor().timer(CREATION_POLL).await;
     }
 }
 

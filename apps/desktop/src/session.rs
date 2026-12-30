@@ -185,6 +185,11 @@ pub struct PersonEdited(pub VideoId);
 
 impl EventEmitter<PersonEdited> for Session {}
 
+/// Another video is open. An event, not a look at the state: a switch there and back counts.
+pub struct VideoSwitched;
+
+impl EventEmitter<VideoSwitched> for Session {}
+
 pub enum ExportState {
     /// A video for a platform that takes parts, held until the pauses of these media are known.
     WaitingForSound {
@@ -868,6 +873,18 @@ impl Session {
                 self.message = Some(self.locked_message(kind, index));
                 cx.notify();
             }
+            Err(OperationError::DetachedSound) => {
+                self.message = Some(
+                    tr(
+                        "The sound of this clip is detached and has no speed. Delete that sound \
+                         and turn the clip's sound back on, then change the pace",
+                        "Звук этого клипа отделён и не меняет темп. Удалите этот звук, включите \
+                         звук клипа и затем меняйте темп",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+            }
             Err(OperationError::InvalidProject(reason)) => {
                 tracing::info!(reason, "operation refused");
                 self.message = Some(invalid_edit_text(&reason).to_owned());
@@ -980,7 +997,11 @@ impl Session {
                 self.finish_operation(Ok(()), window, cx);
                 self.tell_person_edit(&before, cx);
             }
-            Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
+            Err(
+                error @ (OperationError::LockedTrack(..)
+                | OperationError::InvalidProject(_)
+                | OperationError::DetachedSound),
+            ) => {
                 self.finish_operation(Err(error), window, cx);
             }
             _ => {}
@@ -1175,6 +1196,7 @@ impl Session {
         // Before and after belongs to the video it was started on.
         if self.video_id != video_id {
             self.compare = None;
+            cx.emit(VideoSwitched);
         }
         self.video_id = video_id;
         if self.has_selection() {
@@ -2687,6 +2709,13 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// Whether an export that a reply asked for has yet to tell the chat.
+    pub fn is_exporting_for(&self, message_id: MessageId) -> bool {
+        self.exports
+            .iter()
+            .any(|export| export.message_id == Some(message_id))
     }
 
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {

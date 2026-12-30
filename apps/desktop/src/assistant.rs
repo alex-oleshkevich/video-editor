@@ -15,9 +15,9 @@ use editor_agent::{
     Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, AttachedFrame,
     BuiltinAgent, BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation,
     CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message,
-    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Submission,
-    Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work, Yes,
-    describe_catalog, describe_project, describe_view, read_key,
+    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Shortfall,
+    Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work,
+    Yes, describe_catalog, describe_changes, describe_project, describe_view, read_key,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
@@ -41,7 +41,8 @@ use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer, WatchConsent};
 use crate::session::{
-    CaptionSelection, ExportState, LibrarySave, Panel, PersonEdited, Session, write_canvas,
+    CaptionSelection, ExportState, LibrarySave, Panel, PersonEdited, Session, VideoSwitched,
+    write_canvas,
 };
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
@@ -51,8 +52,8 @@ const MAX_SHOWN_REFUSALS: usize = 50;
 const BIG_EDIT: &str = "This is a big edit and nothing was changed. Call propose_plan \
                         with the steps, then stop.";
 const STOPPED: &str = "The person stopped the turn";
-const SOUND_PLACED_BY_ITSELF: &str =
-    " When ready, the sound effect goes to the timeline at the playhead by itself: do not add it.";
+const SOUND_PLACED_BY_ITSELF: &str = " When ready, it goes to the timeline as voice at the playhead by itself: do not add it. If it \
+     is longer than the video has left there, it stays in the media and get_project says so.";
 const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do not try another \
                            way. Name each edit, its time and the reason, and offer it with \
                            suggest.";
@@ -204,7 +205,7 @@ pub enum TurnState {
     Stopped(AgentFailure),
 }
 
-/// Why the built-in agent did not finish, and so what the person can do about it.
+/// Why the agent did not finish, and so what the person can do about it.
 #[derive(Clone)]
 pub enum Problem {
     NoKey,
@@ -219,6 +220,13 @@ pub enum Problem {
     NoProvider,
     ModelGone,
     TooManySteps,
+    /// The turn ended without a whole answer, of the built-in agent or an outside one.
+    Unfinished(Shortfall),
+    BrokenStream,
+    BadRequest,
+    Blocked,
+    TooLarge,
+    ServerError,
     /// The charge the task stopped on was accepted elsewhere; going on still takes a press.
     CostAccepted,
     NoBudget,
@@ -500,6 +508,7 @@ pub struct Assistant {
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
     _edits: Subscription,
+    _switches: Subscription,
     _spending: Subscription,
     _accepted: Subscription,
     _turns: Subscription,
@@ -523,6 +532,15 @@ impl Assistant {
         );
         let edits = cx.subscribe(&session, |assistant, _, edited: &PersonEdited, cx| {
             assistant.person_edited(edited.0, cx);
+        });
+        // A card of an export is for the video that was open when it was asked.
+        let switches = cx.subscribe(&session, |assistant, _, _: &VideoSwitched, cx| {
+            if let Some(exchange) = assistant.exchanges.last_mut() {
+                exchange
+                    .permissions
+                    .retain(|request| request.kind != PermissionKind::Export);
+                cx.notify();
+            }
         });
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
@@ -564,6 +582,7 @@ impl Assistant {
             chat_revision: Arc::default(),
             _exports: exports,
             _edits: edits,
+            _switches: switches,
             _settings: settings,
             _spending: spending,
             _accepted: accepted,
@@ -1544,6 +1563,8 @@ impl Assistant {
             AgentFailure::UnsafeConfiguration
             | AgentFailure::SlowConfiguration
             | AgentFailure::NotAsking
+            | AgentFailure::SlowStart
+            | AgentFailure::Quiet
             | AgentFailure::Crashed => {}
         }
         self.drop_agent();
@@ -1735,10 +1756,19 @@ impl Assistant {
                     );
                 }
             }
-            AgentEvent::TurnEnded(end) => {
+            AgentEvent::TurnEnded(mut end) => {
                 if self.saving_stop {
                     self.stop_reported = true;
                     return;
+                }
+                // A reply without words still answers when the chat shows what it did.
+                if let Some(index) = self.exchanges.len().checked_sub(1)
+                    && let Some(Problem::Unfinished(Shortfall::Silent)) =
+                        self.exchanges[index].problem
+                    && self.shows_result(&self.exchanges[index], cx)
+                {
+                    self.exchanges[index].problem = None;
+                    end = TurnEnd::Done;
                 }
                 if let (TurnEnd::Done, Some(running)) = (end, &self.running) {
                     let is_on_subscription = running.is_on_subscription;
@@ -1759,6 +1789,23 @@ impl Assistant {
                 }
             }
         }
+    }
+
+    /// Whether the chat shows something of a reply besides words and steps.
+    fn shows_result(&self, exchange: &Exchange, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        let has_findings = exchange
+            .review
+            .as_ref()
+            .is_some_and(|(_, findings)| !findings.is_empty());
+
+        exchange.plan.is_some()
+            || !exchange.shots.is_empty()
+            || has_findings
+            || self.change(exchange, session).is_some()
+            || !exchange.creations.is_empty()
+            || !exchange.export_notices.is_empty()
+            || session.is_exporting_for(exchange.message_id)
     }
 
     /// The sum and the limit of a task as the ledger has them now. A newer read replaces one
@@ -1937,7 +1984,11 @@ impl Assistant {
                     session.update(cx, |session, cx| session.add_named_video(name, window, cx));
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
-                self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
+                self.step(StepKind::AddVideo, cx);
+                let _ = reply.send(ToolReply::Changed {
+                    text,
+                    video_id: added,
+                });
             }
             ToolAction::Show(show) => {
                 let open = session.read(cx);
@@ -2234,7 +2285,7 @@ impl Assistant {
                             .video(video_id)
                             .and_then(|video| video.placed_clip(clip_id));
                         if current.is_some_and(|placed| *placed.clip == clip) {
-                            assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                            assistant.insert(turn, video_id, prepared, reply, window, cx);
                         } else {
                             let _ = reply.send(ToolReply::Refused(
                                 "The clip changed during measurement".into(),
@@ -2346,15 +2397,6 @@ impl Assistant {
                     _ => 0,
                 };
                 let moves_clip = matches!(request, EditRequest::MoveClip(_));
-                let shows_frame = !matches!(
-                    request,
-                    EditRequest::SetFormat(_)
-                        | EditRequest::SetCover(_)
-                        | EditRequest::WritePost(_)
-                        | EditRequest::SetMarkers(_)
-                        | EditRequest::AddTrack(_)
-                        | EditRequest::RenameVideo(_)
-                );
                 let note = match &request {
                     EditRequest::AddTrack(add) => project
                         .video(video_id)
@@ -2400,7 +2442,7 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.add_clips(video_id, added_clips);
                 }
-                self.edited(&project, &operation, note, shows_frame, reply, cx);
+                self.edited(&project, &operation, note, reply, cx);
             }
             ToolAction::SearchMemes(search) => {
                 self.look(StepKind::Memes, project, reply, cx, move || {
@@ -2424,7 +2466,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2582,7 +2624,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2598,7 +2640,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2621,8 +2663,7 @@ impl Assistant {
                                     Some(format!("Added sticker, overlay {overlay_id}")),
                                 )
                             });
-                        // No frame: at its first moment a sticker is not drawn yet.
-                        assistant.insert(turn, video_id, prepared, false, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2646,11 +2687,8 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.has_undone = true;
                 }
-                let text = format!(
-                    "Undone. {}",
-                    length_text(session.read(cx).project(), video_id)
-                );
-                self.answer(StepKind::Undo, text, Vec::new(), reply, cx);
+                let text = "Undone.".to_owned();
+                self.report_changes(StepKind::Undo, text, project, video_id, reply, cx);
             }
             ToolAction::ReturnToStep(request) => {
                 let editor = session.read(cx).editor();
@@ -2682,7 +2720,7 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));
                     return;
                 }
-                self.edited(&project, &operation, None, false, reply, cx);
+                self.edited(&project, &operation, None, reply, cx);
             }
         }
     }
@@ -2693,7 +2731,6 @@ impl Assistant {
         turn: TurnId,
         video_id: VideoId,
         prepared: Result<(Operation, Option<String>)>,
-        shows_frame: bool,
         reply: Sender<ToolReply>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2741,7 +2778,7 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.add_clips(video_id, added_clips);
                 }
-                self.edited(&project, &operation, note, shows_frame, reply, cx)
+                self.edited(&project, &operation, note, reply, cx)
             }
             Err(error) => {
                 tracing::info!("the agent could not add from the library");
@@ -2795,15 +2832,14 @@ impl Assistant {
             return;
         }
         let note = (!short.is_empty()).then(|| short.join("; "));
-        self.edited(&project, &operation, note, false, reply, cx);
+        self.edited(&project, &operation, note, reply, cx);
     }
 
     fn edited(
         &mut self,
-        project: &Project,
+        project: &Arc<Project>,
         operation: &Operation,
         note: Option<String>,
-        shows_frame: bool,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
@@ -2819,27 +2855,45 @@ impl Assistant {
             exchange.edited.push(touched);
         }
 
-        let frames = project
-            .video(video_id)
-            .zip(edited.video(video_id))
-            .filter(|(_, after)| shows_frame && after.duration() > 0)
-            .map(|(before, after)| after.first_change_since(before).min(after.duration() - 1));
-        let text = match (shows_frame, note) {
-            (false, Some(note)) => note,
-            (_, note) => {
-                let mut text = format!(
-                    "{}. {}",
-                    sentence(operation),
-                    length_text(&edited, video_id)
-                );
-                if let Some(note) = note {
-                    text = format!("{text}. {note}");
-                }
-                text
-            }
-        };
+        let note = note.map(|note| format!(" {note}.")).unwrap_or_default();
+        let text = format!("{}.{note}", sentence(operation));
         let kind = StepKind::Edit(edit_kind(operation));
-        self.answer(kind, text, frames.into_iter().collect(), reply, cx);
+        self.report_changes(kind, text, project.clone(), touched, reply, cx);
+    }
+
+    /// The reply to an edit says what the agent needs for the next one, so it reads no project again.
+    fn report_changes(
+        &mut self,
+        kind: StepKind,
+        text: String,
+        before: Arc<Project>,
+        video_id: VideoId,
+        reply: Sender<ToolReply>,
+        cx: &mut Context<Self>,
+    ) {
+        self.step(kind, cx);
+        let Some(open_video_id) = self.exchanges.last().map(|exchange| exchange.video_id) else {
+            return;
+        };
+        let after = self.session.read(cx).project().clone();
+        cx.background_spawn(async move {
+            let length = length_text(&after, video_id);
+            let changes = describe_changes(&before, &after, video_id);
+            let text = format!("{text} {length}. Changes: {changes}");
+            let is_changed = before.video(video_id) != after.video(video_id);
+            let _ = reply.send(if is_changed {
+                ToolReply::Changed {
+                    text,
+                    video_id: open_video_id,
+                }
+            } else {
+                ToolReply::Done {
+                    text,
+                    frames_png: Vec::new(),
+                }
+            });
+        })
+        .detach();
     }
 
     fn step(&mut self, kind: StepKind, cx: &mut Context<Self>) -> Option<(usize, usize)> {
@@ -3619,8 +3673,14 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::NoProvider) => Problem::NoProvider,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
         Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
+        Halt::Api(ApiError::ModelRefused(403)) => Problem::Blocked,
+        Halt::Api(ApiError::ModelRefused(413)) => Problem::TooLarge,
+        Halt::Api(ApiError::ModelRefused(400 | 422)) => Problem::BadRequest,
+        Halt::Api(ApiError::Server(500..)) => Problem::ServerError,
+        Halt::Api(ApiError::BrokenStream) => Problem::BrokenStream,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,
+        Halt::Unfinished(shortfall) => Problem::Unfinished(shortfall),
     }
 }
 

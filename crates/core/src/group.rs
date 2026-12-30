@@ -1,3 +1,4 @@
+use crate::caption::clamp_words;
 use crate::operation::{Edge, Operation};
 use crate::project::{
     Caption, CaptionId, Clip, ClipId, EffectId, EffectLayer, MusicClip, MusicId, Overlay,
@@ -311,10 +312,16 @@ impl Video {
         }
         for caption in &copied.captions {
             let (start, duration) = place(caption.start, caption.duration);
+            let mut words = caption.words.clone();
+            // A copy cut short by the end of the video keeps its text, as a trim does.
+            if duration < caption.duration {
+                clamp_words(&mut words, duration);
+            }
             let caption = Caption {
                 caption_id: CaptionId::new(),
                 start,
                 duration,
+                words,
                 ..caption.clone()
             };
             added.push(Item::Caption(caption.caption_id));

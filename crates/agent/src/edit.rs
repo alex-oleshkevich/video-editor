@@ -1482,15 +1482,20 @@ impl EditRequest {
                     .find(|caption| caption.caption_id == request.caption_id)
                     .context("caption is not in the project")?
                     .clone();
-                (caption.start, caption.duration) = retimed(
+                let (start, duration) = retimed(
                     caption.start,
                     caption.duration,
                     request.from_ms,
                     request.to_ms,
                 )?;
+                if request.from_ms.is_some() || request.to_ms.is_some() {
+                    ensure_no_phrase(video, (start, duration), Some(caption.caption_id))?;
+                }
                 if let Some(text) = &request.text {
                     caption = caption.with_text(text);
                 }
+                // After the new words: they are timed for the old span.
+                caption = caption.with_span(start, duration);
                 if let Some(style) = request.style {
                     caption.style = (style != video.caption_style).then_some(style);
                     caption.look = None;
@@ -1512,12 +1517,7 @@ impl EditRequest {
             }
             Self::AddCaption(ref request) => {
                 let (start, duration) = retimed(0, 0, Some(request.from_ms), Some(request.to_ms))?;
-                ensure!(
-                    !video.captions.iter().any(|other| {
-                        other.start < start + duration && start < other.start + other.duration
-                    }),
-                    "a phrase is shown at that time already: change it with set_caption"
-                );
+                ensure_no_phrase(video, (start, duration), None)?;
                 video.add_caption(Caption {
                     caption_id: CaptionId::new(),
                     start,
@@ -1613,7 +1613,10 @@ impl EditRequest {
                 let mut overlay = overlaid(video, overlay_id)?.clone();
                 (overlay.start, overlay.duration) =
                     retimed(overlay.start, overlay.duration, from_ms, to_ms)?;
-                overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
+                if let Some(volume_percent) = volume_percent {
+                    ensure_no_volume_points(&overlay.keyframes)?;
+                    overlay.volume_percent = volume_percent;
+                }
                 Operation::UpdateOverlay { video_id, overlay }
             }
             Self::DeleteSound(DeleteSound { music_id }) => {
@@ -1638,6 +1641,35 @@ impl EditRequest {
 
         Ok(operation)
     }
+}
+
+/// Only the first of two phrases at one time is shown.
+fn ensure_no_phrase(
+    video: &Video,
+    (start, duration): (i64, i64),
+    changed_id: Option<CaptionId>,
+) -> Result<()> {
+    ensure!(
+        !video.captions.iter().any(|other| {
+            Some(other.caption_id) != changed_id
+                && other.start < start + duration
+                && start < other.start + other.duration
+        }),
+        "a phrase is shown at that time already: change it with set_caption"
+    );
+    Ok(())
+}
+
+/// As in the panel, where volume points take the place of the one volume.
+fn ensure_no_volume_points(keyframes: &[Keyframe]) -> Result<()> {
+    ensure!(
+        !keyframes
+            .iter()
+            .any(|keyframe| keyframe.property == Property::VolumePercent),
+        "volume points set the volume here, so volume_percent changes nothing: change or remove the \
+         points with animate"
+    );
+    Ok(())
 }
 
 /// The text track a request names, which has to exist and be open.
@@ -1787,22 +1819,28 @@ fn set_audio(
     retimed: &impl Fn(i64, i64, Option<i64>, Option<i64>) -> Result<(i64, i64)>,
 ) -> Result<Operation> {
     let video_id = video.video_id;
-    let (item, (fade_in, fade_out)) = match (request.clip_id, request.music_id, request.overlay_id)
-    {
+    let targets = (request.clip_id, request.music_id, request.overlay_id);
+    let (item, (mut fade_in, mut fade_out), keyframes) = match targets {
         (Some(clip_id), None, None) => {
             let clip = placed(video, clip_id)?.clip;
-            (SoundItem::ClipId(clip_id), (clip.fade_in, clip.fade_out))
+            (
+                SoundItem::ClipId(clip_id),
+                (clip.fade_in, clip.fade_out),
+                &clip.keyframes[..],
+            )
         }
         (None, Some(music_id), None) => {
             let music = video.music.iter().find(|music| music.music_id == music_id);
             let fades = music.map_or((0, 0), |music| (music.fade_in, music.fade_out));
-            (SoundItem::MusicId(music_id), fades)
+            let keyframes = music.map_or(&[][..], |music| &music.keyframes);
+            (SoundItem::MusicId(music_id), fades, keyframes)
         }
         (None, None, Some(overlay_id)) => {
             let overlay = overlaid(video, overlay_id)?;
             (
                 SoundItem::OverlayId(overlay_id),
                 (overlay.fade_in, overlay.fade_out),
+                &overlay.keyframes[..],
             )
         }
         _ => bail!("give exactly one of clip_id, music_id and overlay_id"),
@@ -1853,6 +1891,8 @@ fn set_audio(
             changed.keyframes = music.keyframes_from(head);
             changed.start = start;
             changed.duration = duration;
+            // A fade left out of the request shortens with the sound.
+            (fade_in, fade_out) = (fade_in.min(duration), fade_out.min(duration));
             changed.track = video.free_track(
                 TrackKind::Music,
                 music.track,
@@ -1883,6 +1923,7 @@ fn set_audio(
         });
     }
     if let Some(volume_percent) = request.volume_percent {
+        ensure_no_volume_points(keyframes)?;
         operations.push(match item {
             SoundItem::ClipId(clip_id) => Operation::SetClipVolume {
                 video_id,
