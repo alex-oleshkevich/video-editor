@@ -74,8 +74,10 @@ impl Envelope {
     fn at(&self, at: i64, length: i64, frame_rate: FrameRate) -> f32 {
         let mut gain = self.gain;
         if !self.keyframes.is_empty() {
-            let samples_per_frame = samples_at(frame_rate, 1).max(1);
-            let frame = at / samples_per_frame;
+            // A frame is not a whole number of samples at 29.97 fps.
+            let frames = at as f64 * f64::from(frame_rate.numerator)
+                / (f64::from(SAMPLE_RATE) * f64::from(frame_rate.denominator));
+            let frame = frames.floor() as i64;
             let value = |frame| {
                 value_at(
                     &self.keyframes,
@@ -84,7 +86,7 @@ impl Envelope {
                     self.gain * 100.0,
                 ) / 100.0
             };
-            let past = (at % samples_per_frame) as f32 / samples_per_frame as f32;
+            let past = frames.fract() as f32;
             gain = value(frame) + (value(frame + 1) - value(frame)) * past;
         }
         if at < self.fade_in {

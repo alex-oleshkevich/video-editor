@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use crate::animation::Property;
 use crate::project::{
     Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Overlay, Project, Video,
 };
+use crate::style::StyleOverride;
 use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
@@ -139,7 +142,9 @@ pub(crate) fn cut_ranges(
     };
 
     cut_own_sounds(project, video, &cuts);
-    video.clips = kept_clips(project, video, &cuts, move_keyframes);
+    let mut style_overrides = BTreeMap::new();
+    video.clips = kept_clips(project, video, &cuts, &mut style_overrides, move_keyframes);
+    video.style_overrides = style_overrides;
     let end = video.duration();
 
     video
@@ -251,6 +256,7 @@ fn kept_clips(
     project: &Project,
     video: &Video,
     cuts: &Cuts,
+    style_overrides: &mut BTreeMap<ClipId, StyleOverride>,
     move_keyframes: impl Fn(&mut Clip, i64),
 ) -> Vec<Clip> {
     let mut clips = Vec::new();
@@ -282,6 +288,9 @@ fn kept_clips(
             let mut piece = clip.clone();
             if index > 0 {
                 piece.clip_id = ClipId::new();
+            }
+            if let Some(custom) = video.style_overrides.get(&clip.clip_id) {
+                style_overrides.insert(piece.clip_id, *custom);
             }
             if let Some(time_base) = time_base {
                 piece.source_start = clip.source_ticks_at(offset, video.frame_rate, time_base);
