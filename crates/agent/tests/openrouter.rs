@@ -2017,7 +2017,7 @@ fn words_of_an_earlier_step_answer_a_turn() {
                 _ => {}
             }
         }
-        assert_eq!(said, expected, "{words} {tool}");
+        assert_eq!(said, expected, "{words}");
     }
 }
 

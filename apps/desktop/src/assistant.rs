@@ -1782,7 +1782,6 @@ impl Assistant {
     /// Whether the chat shows something of a reply besides words and steps.
     fn shows_result(&self, exchange: &Exchange, cx: &App) -> bool {
         let session = self.session.read(cx);
-        let jobs = creation::jobs(cx);
         let has_findings = exchange
             .review
             .as_ref()
@@ -1792,11 +1791,7 @@ impl Assistant {
             || !exchange.shots.is_empty()
             || has_findings
             || self.change(exchange, session).is_some()
-            || jobs
-                .read(cx)
-                .of_task(session.folder(), &exchange.task_id)
-                .next()
-                .is_some()
+            || !exchange.creations.is_empty()
             || !exchange.export_notices.is_empty()
             || session.is_exporting_for(exchange.message_id)
     }
