@@ -921,6 +921,10 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let result = self.editor.return_to(author, video_id, step_id);
+        if result.is_ok() {
+            self.removed_media = None;
+        }
+
         if author != Author::Person {
             return self.finish_agent_edit(result, window, cx);
         }
