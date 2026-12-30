@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use editor_core::{FrameRate, Project, VideoId, folder_inside};
+use editor_core::{Project, VideoId, folder_inside};
 use editor_media::{Content, ExportSettings, Exporter};
 use editor_render::{Output, RenderedFrame};
 
@@ -12,7 +12,7 @@ use crate::frames::FrameMaker;
 
 // A hardware encoder spends a third of its bit rate for the first seconds of a file.
 const HEAD_SECONDS: i64 = 4;
-const WINDOWS: i64 = 3;
+const WINDOWS: i64 = 6;
 const WINDOW_SECONDS: i64 = 2;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -36,7 +36,7 @@ impl PictureSize {
 }
 
 /// Encodes the start of the video and a few pieces of the rest, into the project's cache.
-/// Blocks until done, about as long as exporting ten seconds; `None` if no longer wanted.
+/// Blocks until done, about as long as exporting sixteen seconds; `None` if no longer wanted.
 pub fn sample_picture_size(
     folder: &Path,
     project: Arc<Project>,
@@ -44,12 +44,16 @@ pub fn sample_picture_size(
     settings: &ExportSettings,
     is_wanted: &AtomicBool,
 ) -> Result<Option<PictureSize>> {
+    let project = Arc::new(project.with_frame_rate(video_id, settings.frame_rate));
     let video = project
         .video(video_id)
         .context("the video is not in the project")?;
     let duration = video.duration();
-    let rate = video.frame_rate;
-    let seconds = |seconds: i64| rate.micros_to_frames(seconds * MICROS_PER_SECOND);
+    let seconds = |seconds: i64| {
+        settings
+            .frame_rate
+            .micros_to_frames(seconds * MICROS_PER_SECOND)
+    };
     let head = seconds(HEAD_SECONDS);
     let window = seconds(WINDOW_SECONDS).max(1);
     let ranges: Vec<Range<i64>> = if duration <= head + window * WINDOWS {
@@ -102,26 +106,19 @@ pub fn sample_picture_size(
     }
 
     let total = exporter.video_bytes();
-    let head_frames = first_frames(&settings, rate, head.min(duration));
-    let sampled = first_frames(&settings, rate, frames);
+    let head_frames = head.min(duration);
 
-    Ok(Some(if sampled > head_frames {
+    Ok(Some(if frames > head_frames {
         PictureSize {
             head_bytes,
             head_frames,
-            frame_bytes: total.saturating_sub(head_bytes) as f64 / (sampled - head_frames) as f64,
+            frame_bytes: total.saturating_sub(head_bytes) as f64 / (frames - head_frames) as f64,
         }
     } else {
         PictureSize {
             head_bytes: 0,
             head_frames: 0,
-            frame_bytes: total as f64 / sampled.max(1) as f64,
+            frame_bytes: total as f64 / frames.max(1) as f64,
         }
     }))
-}
-
-fn first_frames(settings: &ExportSettings, rate: FrameRate, frames: i64) -> i64 {
-    settings
-        .frame_rate
-        .micros_to_frames(rate.frames_to_micros(frames))
 }
