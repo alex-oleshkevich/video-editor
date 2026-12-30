@@ -441,15 +441,18 @@ fn still_quieter(numbers: &[usize]) -> String {
             "{} {} {}",
             tr("Clip", "Клип"),
             named[0],
-            tr("is still quieter than the others", "всё ещё тише остальных")
+            tr(
+                "is still quieter than the others. Turn its volume up",
+                "всё ещё тише остальных. Прибавьте ему громкость"
+            )
         ),
         count if count <= MAX_NAMED_CLIPS => format!(
             "{} {} {}",
             tr("Clips", "Клипы"),
             named.join(", "),
             tr(
-                "are still quieter than the others",
-                "всё ещё тише остальных"
+                "are still quieter than the others. Turn their volume up",
+                "всё ещё тише остальных. Прибавьте им громкость"
             )
         ),
         count => format!(
@@ -458,7 +461,10 @@ fn still_quieter(numbers: &[usize]) -> String {
                 "clips are",
                 plural(count as u64, ["клип", "клипа", "клипов"])
             ),
-            tr("still quieter than the others", "всё ещё тише остальных")
+            tr(
+                "still quieter than the others. Turn their volume up",
+                "всё ещё тише остальных. Прибавьте им громкость"
+            )
         ),
     }
 }
@@ -474,8 +480,8 @@ fn failure_text(failure: RecordFailure) -> &'static str {
             "Микрофон не открылся. Разрешите доступ в настройках системы и попробуйте снова",
         ),
         RecordFailure::Lost => tr(
-            "The microphone was disconnected. What was said until then is kept",
-            "Микрофон отключился. Записанное до этого сохранено",
+            "The microphone was disconnected, and what you said until then is kept. Connect it and record again",
+            "Микрофон отключился, сказанное до этого сохранено. Подключите его и запишите снова",
         ),
         RecordFailure::Disk => tr(
             "The recording could not be saved. Free up disk space and try again",

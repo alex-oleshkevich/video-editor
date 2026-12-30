@@ -468,8 +468,8 @@ impl SettingsView {
             | AgentKind::Antigravity
             | AgentKind::Grok => {
                 let limits = tr(
-                    "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings.",
-                    "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек.",
+                    "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings. Use it only if you trust it.",
+                    "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек. Используйте его, только если доверяете ему.",
                 );
                 let note = under_row()
                     .py(px(12.0))

@@ -267,9 +267,10 @@ impl Render for ProjectFiles {
             .on_action(cx.listener(|view, _: &CloseTop, window, cx| view.close(window, cx)))
             .child(self.title_bar(cx))
             .when(self.edit_unavailable, |view| {
-                view.child(centered(
-                    div().child(tr("This edit is unavailable", "Этот монтаж недоступен")),
-                ))
+                view.child(centered(div().child(tr(
+                    "This edit is unavailable. Open another finished video",
+                    "Этот монтаж недоступен. Откройте другое готовое видео",
+                ))))
             })
             .child(div().flex_1().min_h_0().child(content))
     }

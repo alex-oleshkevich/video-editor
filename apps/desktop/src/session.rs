@@ -702,7 +702,13 @@ impl Session {
             edit.project_id == self.project().project_id
                 && self.project().video(video.video_id).is_some()
         }) else {
-            self.message = Some(tr("This edit is unavailable", "Этот монтаж недоступен").into());
+            self.message = Some(
+                tr(
+                    "This edit is unavailable. Open another finished video",
+                    "Этот монтаж недоступен. Откройте другое готовое видео",
+                )
+                .into(),
+            );
             cx.notify();
             return false;
         };
@@ -738,7 +744,10 @@ impl Session {
             Err(OperationError::InvalidProject(reason)) => {
                 self.message = Some(format!(
                     "{} {reason}",
-                    tr("Edit refused.", "Правка отклонена.")
+                    tr(
+                        "The edit was not made. Change it and try again:",
+                        "Правка не сделана. Измените её и повторите:"
+                    )
                 ));
                 cx.notify();
             }
@@ -1990,8 +1999,8 @@ impl Session {
                     session.screen_pick = None;
                     session.message = Some(
                         tr(
-                            "Could not preview this moment",
-                            "Не удалось показать этот момент",
+                            "Could not preview this moment. Try another moment",
+                            "Не удалось показать этот момент. Выберите другой",
                         )
                         .into(),
                     );
@@ -2628,8 +2637,12 @@ pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
 pub fn refused_text(refused: &[String]) -> String {
     match refused {
         [name] => match Language::current() {
-            Language::English => format!("Could not open “{name}”. The file may be damaged"),
-            Language::Russian => format!("Не удалось открыть «{name}». Возможно, файл повреждён"),
+            Language::English => {
+                format!("Could not open “{name}”. The file may be damaged, try another copy")
+            }
+            Language::Russian => format!(
+                "Не удалось открыть «{name}». Возможно, файл повреждён, возьмите другую копию"
+            ),
         },
         [] => String::new(),
         names => {
@@ -2639,12 +2652,14 @@ pub fn refused_text(refused: &[String]) -> String {
                 Language::English => {
                     let named = named.join("”, “");
                     let more = (rest > 0).then(|| format!(" and {rest} more"));
-                    format!("Could not open “{named}”{}", more.unwrap_or_default())
+                    let more = more.unwrap_or_default();
+                    format!("Could not open “{named}”{more}. Try other copies of these files")
                 }
                 Language::Russian => {
                     let named = named.join("», «");
                     let more = (rest > 0).then(|| format!(" и ещё {rest}"));
-                    format!("Не удалось открыть «{named}»{}", more.unwrap_or_default())
+                    let more = more.unwrap_or_default();
+                    format!("Не удалось открыть «{named}»{more}. Возьмите другие копии этих файлов")
                 }
             }
         }
