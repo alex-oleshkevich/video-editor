@@ -39,7 +39,8 @@ pub fn refusal_tag(refused: Refused, reason: String) -> Div {
         .border_color(theme::muted())
         .text_color(theme::text())
         .child(icon(icon_name, px(12.0), theme::text()))
-        .child(reason)
+        // Text takes its whole line as its smallest width, so only this lets a reason wrap.
+        .child(div().min_w_0().child(reason))
 }
 
 /// A source of the project dragged from its tile.

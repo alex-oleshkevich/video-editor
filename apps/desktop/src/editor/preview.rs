@@ -559,19 +559,17 @@ impl PreviewView {
         let reason = self.session.read(cx).refused_drop(refused);
         // `fit` centers the picture, so this is the width of the preview.
         let width = (self.place.center().x - self.origin.x) * 2.0;
-        let room = px(REASON_ROOM);
+        let room = px(REASON_ROOM).min(width);
 
         Some(
             refusal_tag(refused, reason)
-                .left(at.x.min(width - room).max(px(0.0)))
+                .left(at.x.min(width - room))
                 .top((at.y - px(TAG_HEIGHT + 2.0)).max(px(0.0)))
-                // Narrower than a long reason: it breaks into lines.
-                .when(width < room, |tag| {
-                    tag.w(width)
-                        .h_auto()
-                        .min_h(px(TAG_HEIGHT))
-                        .whitespace_normal()
-                })
+                // A long track name breaks into lines.
+                .max_w(room)
+                .h_auto()
+                .min_h(px(TAG_HEIGHT))
+                .whitespace_normal()
                 .into_any_element(),
         )
     }
