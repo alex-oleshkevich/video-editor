@@ -1338,6 +1338,15 @@ fn split_clip(
     }
 
     let time_base = media(project, clip.media_id)?.time_base;
+    // The detached sound can come from another file than the clip shows now.
+    let own_sounds: Vec<_> = video(project, video_id)?
+        .music
+        .iter()
+        .filter_map(|music| {
+            let sound = project.media(music.media_id)?;
+            is_own_sound(&clip, music, sound).then_some((music.music_id, sound.time_base))
+        })
+        .collect();
     let video = video_mut(project, video_id)?;
     // Both halves keep every keyframe and the camera's timing, so moves go on across the cut.
     let mut camera = clip.camera.clone();
@@ -1376,7 +1385,10 @@ fn split_clip(
     for music in &mut video.music {
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
-        if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+        let own_sound = own_sounds.iter().find(|(id, _)| *id == music.music_id);
+        if let Some(&(_, time_base)) = own_sound
+            && (1..music.duration).contains(&head)
+        {
             if video.tracks.get(TrackKind::Music, music.track).is_locked {
                 return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
             }

@@ -1191,6 +1191,84 @@ fn a_swapped_clip_keeps_its_detached_sound_and_stays_muted() {
     assert_eq!(*editor.project(), before);
 }
 
+// The detached sound is cut with its clip also after the clip got another source.
+// GIVEN the second of three clips with its sound detached, and another sound that travels with it
+// WHEN its source is swapped for a file with another time base and it is split at frame 15
+// THEN the detached sound is split at the same moment, each half at its place in its own file
+// AND the other sound stays whole
+#[test]
+fn a_split_after_a_source_swap_cuts_the_detached_sound() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let clip_id = editor.project().videos[0].clips[1].clip_id;
+    let voice_id = MusicId::new();
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: voice_id,
+        })
+        .unwrap();
+    let recorded = editor.project().media[0].clone();
+    let take = Media {
+        media_id: MediaId::new(),
+        time_base: TimeBase {
+            numerator: 1,
+            denominator: 1000,
+        },
+        duration: 10_000,
+        ..recorded.clone()
+    };
+    let effect = Media {
+        media_id: MediaId::new(),
+        kind: MediaKind::Audio,
+        ..recorded
+    };
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: effect.media_id,
+        start: 35,
+        duration: 40,
+        source_start: 0,
+        track: 1,
+        ..editor.project().videos[0].music[0].clone()
+    };
+    for operation in [
+        Operation::AddMedia {
+            media: take.clone(),
+        },
+        Operation::AddMedia { media: effect },
+        Operation::AddMusic {
+            video_id,
+            music: music.clone(),
+        },
+        Operation::ReplaceClipSource {
+            video_id,
+            clip_id,
+            media_id: take.media_id,
+            source_start: 0,
+        },
+        Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 15,
+        },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+
+    let video = &editor.project().videos[0];
+    let spans: Vec<_> = video
+        .music
+        .iter()
+        .map(|music| (music.start, music.duration, music.source_start))
+        .collect();
+    assert_eq!(
+        spans,
+        [(30, 15, 1_000_000), (35, 40, 0), (45, 45, 1_500_000)]
+    );
+    assert_eq!(video.music[2].anchor_clip_id, Some(video.clips[2].clip_id));
+}
+
 // A shorter new version of the last clip takes what lay up to the end of the video.
 // GIVEN a caption, a title and an effect layer that end with the last of three clips
 // WHEN that clip is swapped for one that is 5 frames shorter

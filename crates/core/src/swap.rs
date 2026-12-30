@@ -187,7 +187,10 @@ pub fn swap_clip(
             _ => (music.start, music.track),
         };
         let mut duration = music.duration.min(end - start);
-        if is_own_sound(old, music) {
+        let is_own = project
+            .media(music.media_id)
+            .is_some_and(|sound| is_own_sound(old, music, sound));
+        if is_own {
             duration = duration.min(new_duration);
         }
         if duration < 1 {

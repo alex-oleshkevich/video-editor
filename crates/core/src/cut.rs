@@ -45,10 +45,10 @@ pub(crate) fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     (!merged.is_empty()).then_some(Cuts(merged))
 }
 
-/// A sound that travels with a clip and comes from the same media is that clip's detached sound,
-/// so it is cut where the clip is cut.
-pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip) -> bool {
-    music.anchor_clip_id == Some(clip.clip_id) && music.media_id == clip.media_id
+/// A sound of a video file that travels with a clip is that clip's detached sound, also after the
+/// clip got another source, so it is cut where the clip is cut.
+pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip, sound: &Media) -> bool {
+    music.anchor_clip_id == Some(clip.clip_id) && sound.kind == MediaKind::Video
 }
 
 /// The part of the sound between two frames counted from its start.
@@ -88,7 +88,7 @@ fn cut_own_sounds(project: &Project, video: &mut Video, cuts: &Cuts) {
         let Some(media) = project.media(music.media_id) else {
             continue;
         };
-        if !is_own_sound(placed.clip, music) {
+        if !is_own_sound(placed.clip, music, media) {
             continue;
         }
 
