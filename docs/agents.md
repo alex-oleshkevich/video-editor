@@ -121,7 +121,7 @@
 | `add_meme` | `library_id` из `search_memes`, `from_ms`, `to_ms`; по желанию `center_x`, `center_y`, `scale_percent` |
 | `delete_sound` | `music_id` |
 | `set_speed` | `clip_id`, `speed_percent` |
-| `set_look` | `style`: `calm`, `upbeat`, `film` или `clean`; `from_ms` и `to_ms` (оба или ни одного) ставят стиль только на этот отрезок и режут клипы по его краям |
+| `set_look` | `style`: `calm`, `upbeat`, `film`, `clean` или `none` (снять стиль всего видео; сделанное вручную остаётся); `from_ms` и `to_ms` (оба или ни одного, не с `none`) ставят стиль только на этот отрезок и режут клипы по его краям |
 | `set_color` | `clip_id`, `brightness`, `contrast`, `saturation`, `temperature`, `exposure`, `highlights`, `shadows`, `whites`, `blacks`, `tint`, `vibrance`, `fade`, `filter` (`kind` или `none`, `strength_percent`) |
 | `match_color` | `clip_id`, `like_clip_id` |
 | `set_effect` | `clip_id`, `kind` или `null`, `strength_percent` |

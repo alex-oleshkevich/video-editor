@@ -42,6 +42,22 @@ impl VideoStyle {
         }
     }
 
+    /// The grade the style gave in the first round of styles; saved projects still carry it.
+    fn first_round_grade(self) -> ColorAdjustment {
+        let (contrast, saturation, temperature) = match self {
+            Self::Calm => (-7, -9, 8),
+            Self::Upbeat => (12, 14, 3),
+            Self::Film => (16, -18, 12),
+            Self::Clean => (3, 0, 0),
+        };
+        ColorAdjustment {
+            contrast,
+            saturation,
+            temperature,
+            ..ColorAdjustment::default()
+        }
+    }
+
     /// The color and the camera move the style gives a clip, and the transition after it.
     fn clip_values(self, frame_rate: FrameRate) -> (ColorAdjustment, Transition, Option<Camera>) {
         let (transition, transition_micros, camera, zoom) = match self {
@@ -58,7 +74,8 @@ impl VideoStyle {
         let transition = Transition {
             kind: transition,
             duration: frame_rate.nearest_frame(transition_micros).max(1),
-            sound: Some(TransitionSound::Silent),
+            // Upbeat keeps the sound that comes with its push.
+            sound: (self != Self::Upbeat).then_some(TransitionSound::Silent),
         };
 
         (
@@ -110,20 +127,7 @@ impl VideoStyle {
     pub(crate) fn apply(self, video: &mut Video) {
         let (grade, transition, camera) = self.clip_values(video.frame_rate);
         let old_grade = video.style.map(Self::grade);
-        let first_round_grade = video.style.map(|style| {
-            let (contrast, saturation, temperature) = match style {
-                Self::Calm => (-7, -9, 8),
-                Self::Upbeat => (12, 14, 3),
-                Self::Film => (16, -18, 12),
-                Self::Clean => (3, 0, 0),
-            };
-            ColorAdjustment {
-                contrast,
-                saturation,
-                temperature,
-                ..ColorAdjustment::default()
-            }
-        });
+        let first_round_grade = video.style.map(Self::first_round_grade);
         let last = video.clips.len().saturating_sub(1);
 
         for (index, clip) in video.clips.iter_mut().enumerate() {
@@ -155,6 +159,34 @@ impl VideoStyle {
         }
         (video.caption_style, video.caption_look) = self.captions();
         video.style = Some(self);
+    }
+
+    /// Takes the style of the whole video off. What was set by hand stays, and no clip becomes
+    /// "set by hand", so a later style applies to it.
+    pub(crate) fn remove(video: &mut Video) {
+        let Some(style) = video.style.take() else {
+            return;
+        };
+        let grades = [style.grade(), style.first_round_grade()];
+
+        for clip in &mut video.clips {
+            let custom = video
+                .style_overrides
+                .get(&clip.clip_id)
+                .copied()
+                .unwrap_or_default();
+            if !custom.color && grades.contains(&clip.color) {
+                clip.color = ColorAdjustment::default();
+            }
+            if !custom.transition {
+                clip.transition = None;
+            }
+            if !custom.camera {
+                clip.camera = None;
+            }
+        }
+        video.caption_style = CaptionStyle::default();
+        video.caption_look = TextLook::default();
     }
 
     /// Styles what is inside `from..to`, whose edges are on cuts, over what was set by hand. The
