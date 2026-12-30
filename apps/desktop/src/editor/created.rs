@@ -1,11 +1,12 @@
 use editor_agent::{Scope, dollars};
-use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
+use editor_core::{Clip, ClipId, MediaId, Operation, Project, swap_clip};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px,
 };
 
 use super::chat::price_up;
+use super::track_heads::track_name;
 use crate::assistant::RAISE_MICRO_DOLLARS;
 use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
@@ -245,24 +246,43 @@ pub fn muted(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-pub fn aside_note(prompt: &str, aside: Aside) -> Div {
-    let text = match aside {
+pub fn aside_note(job: &Job, aside: Aside, project: &Project) -> Div {
+    let text: String = match aside {
         Aside::ClipChanged => tr(
             "The clip changed while this was made, so it was not replaced. The result is kept with \
              the media",
             "Пока создавалось, клип изменили, поэтому он не заменён. Результат добавлен в медиа",
-        ),
+        )
+        .into(),
         Aside::OtherVariant => tr(
             "This is another variant of the same edit. The clip already has one, so this one is \
              kept with the media",
             "Это ещё один вариант той же правки. В клипе уже стоит другой, а этот добавлен в медиа",
-        ),
+        )
+        .into(),
+        Aside::Locked(kind, index) => {
+            let change = job.order.change.as_ref();
+            let video = change.and_then(|change| project.video(change.video_id));
+            let track = video.map_or_else(
+                || tr("Another track", "Другая дорожка").to_owned(),
+                |video| {
+                    let name = track_name(video, kind, index);
+                    format!("{} «{name}»", tr("The track", "Дорожка"))
+                },
+            );
+            let rest = tr(
+                "is locked, so the clip was not replaced. The result is kept with the media",
+                "заблокирована, поэтому клип не заменён. Результат добавлен в медиа",
+            );
+            format!("{track} {rest}")
+        }
         Aside::AdviceOnly => tr(
             "“Advice only” is on, so the video was not changed. The result is kept with the media",
             "Включено «Только советует», поэтому ролик не изменён. Результат добавлен в медиа",
-        ),
+        )
+        .into(),
     };
-    card("warning", prompt.to_owned(), text.into(), Vec::new())
+    card("warning", job.order.prompt.clone(), text, Vec::new())
 }
 
 /// The picture of a made file, outlined while it is the chosen one.
@@ -315,7 +335,7 @@ pub fn show_version(
         if old.media_id == new.media_id {
             return;
         }
-        if let Some(operations) = swap_clip(session.project(), change.video_id, old.clip_id, new) {
+        if let Ok(operations) = swap_clip(session.project(), change.video_id, old.clip_id, new) {
             session.apply(Operation::Batch { operations }, window, cx);
         }
     });

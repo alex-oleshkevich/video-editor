@@ -113,7 +113,10 @@ Asked what is missing or what to shoot (\"чего не хватает?\"), answ
 call suggest_shots with one to three shots, each with its seconds, in the person's language. If \
 nothing is missing, say so. Also call it after an edit that leaves one camera shot for over \
 10 s; saying so is not enough.\n\
-Check the result once, run review before export and repair each speech scrap it finds. \
+Check the result once and run review before export. For each speech scrap it finds, read the \
+transcript around it first: delete it only if the sentence keeps its meaning without it, else \
+extend it to give it its sentence back. A negation, a number, a name or a condition is never a \
+scrap. \
 Deliver the format, post text and exports asked for. Then say what changed, at what time and why, with a measured number if you have one, \
 and what is queued or unverified; end with one concrete next step. Be brief, in the person's \
 language, and report impersonally (\"Паузы вырезаны\"), never \"I did\".\n\

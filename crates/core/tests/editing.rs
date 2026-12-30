@@ -7,7 +7,7 @@ use editor_core::{
     Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
     StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase, Title, TitleId,
     TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
-    VideoStyle, can_replace, sent_range, split_screen, swap_clip, value_at,
+    VideoStyle, is_as_sent, sent_range, split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -2315,25 +2315,39 @@ fn a_reply_is_counted_whole_around_a_step_of_the_person() {
     assert_eq!(editor.project().videos[0].clips.len(), 1);
 }
 
-// A result that arrives late does not undo what the person did meanwhile.
-// GIVEN a clip as it was when its new version was asked for
-// WHEN the person trims it, deletes it or locks its track
-// THEN the new version may not take its place; an edit of another clip leaves it free
+// A result that arrives late does not undo what the person did meanwhile, and a lock is named.
+// GIVEN a clip with a caption, as it was when its new version was asked for
+// WHEN the person trims or deletes it, or locks its track or the captions
+// THEN it is not as sent after an edit of it, and an edit of another clip leaves it free
+// AND the swap is refused with the locked track
 #[test]
 fn a_late_result_replaces_only_an_untouched_clip() {
-    let (editor, video_id) = project_with_clips(&[30, 60]);
+    let (mut editor, video_id) = project_with_clips(&[30, 60]);
+    add_caption(&mut editor, video_id, 40);
     let sent = editor.project().videos[0].clips[1].clone();
-    let after = |change: fn(&mut Video)| {
+    let changed = |change: fn(&mut Video)| {
         let mut project = Project::clone(editor.project());
         change(&mut project.videos[0]);
-        can_replace(&project, video_id, &sent)
+        project
+    };
+    let as_sent = |change| is_as_sent(&changed(change), video_id, &sent);
+    let refusal = |change| {
+        let new = Clip::new(sent.media_id, 0, sent.duration);
+        swap_clip(&changed(change), video_id, sent.clip_id, new).unwrap_err()
     };
 
-    assert!(can_replace(editor.project(), video_id, &sent));
-    assert!(after(|video| video.clips[0].duration = 10));
-    assert!(!after(|video| video.clips[1].duration = 50));
-    assert!(!after(|video| drop(video.clips.pop())));
-    assert!(!after(|video| video.tracks.main.is_locked = true));
+    assert!(is_as_sent(editor.project(), video_id, &sent));
+    assert!(as_sent(|video| video.clips[0].duration = 10));
+    assert!(!as_sent(|video| video.clips[1].duration = 50));
+    assert!(!as_sent(|video| drop(video.clips.pop())));
+    assert!(matches!(
+        refusal(|video| video.tracks.main.is_locked = true),
+        OperationError::LockedTrack(TrackKind::Main, 0)
+    ));
+    assert!(matches!(
+        refusal(|video| video.tracks.captions.is_locked = true),
+        OperationError::LockedTrack(TrackKind::Captions, 0)
+    ));
 }
 
 // Detached sound stays where it was and travels with its clip.

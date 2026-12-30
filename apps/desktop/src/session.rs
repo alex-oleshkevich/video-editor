@@ -24,7 +24,7 @@ use gpui::{
     Task, WeakEntity, Window,
 };
 
-use crate::creation::{Change, Place, arrival};
+use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch};
 use crate::editor::track_name;
@@ -83,7 +83,7 @@ pub fn add_to_closed(
     }
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
-            let operation = arrival(editor.project(), change.as_ref(), None, media.clone());
+            let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
             if editor.apply(operation).is_err() {
                 editor
                     .apply(Operation::AddMedia { media })
@@ -1553,6 +1553,7 @@ impl Session {
     }
 
     /// A paid file that a creation job finished: it joins the sources, not yet the timeline.
+    /// Returns why a change did not take its place.
     pub fn add_created(
         &mut self,
         media: Media,
@@ -1561,21 +1562,25 @@ impl Session {
         asked_by: Option<MessageId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Aside> {
         self.analyse(&media, cx);
         // What the agent asked for is a part of its step, also when it arrives later.
         let author = asked_by.map_or(Author::Person, Author::Agent);
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
-        let operation = arrival(self.editor.project(), change, place, media.clone());
+        let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_as(author, operation) {
-            Err(_) => {
+            Err(error) => {
                 let mut change = change.cloned();
                 if let Some(change) = &mut change {
+                    if change.is_placed {
+                        aside = Aside::locked(&error);
+                    }
                     change.is_placed = false;
                 }
-                let keep = arrival(self.editor.project(), change.as_ref(), None, media.clone());
+                let (keep, _) =
+                    arrival(self.editor.project(), change.as_ref(), None, media.clone());
                 self.editor
                     .apply_as(author, keep)
                     .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
@@ -1583,6 +1588,8 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
+
+        aside
     }
 
     /// Returns the clip the next file of the same import goes after.

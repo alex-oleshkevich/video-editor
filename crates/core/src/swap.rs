@@ -1,12 +1,13 @@
 use crate::cut::{cut_caption, cut_silent_overlay, cuts, is_own_sound};
-use crate::{Clip, ClipId, MediaKind, MusicClip, Operation, Project, TrackKind, VideoId};
+use crate::{
+    Clip, ClipId, MediaKind, MusicClip, Operation, OperationError, Project, TrackKind, VideoId,
+};
 
-/// Whether a result made from `sent` may take its place with no newer edit lost: the clip is
-/// still as it was, and its track is not locked.
-pub fn can_replace(project: &Project, video_id: VideoId, sent: &Clip) -> bool {
-    project.video(video_id).is_some_and(|video| {
-        video.clips.contains(sent) && !video.tracks.get(TrackKind::Main, 0).is_locked
-    })
+/// Whether a result made from `sent` may take its place with no newer edit lost.
+pub fn is_as_sent(project: &Project, video_id: VideoId, sent: &Clip) -> bool {
+    project
+        .video(video_id)
+        .is_some_and(|video| video.clips.contains(sent))
 }
 
 /// The steps that put `new` where the clip `old` is; what lies on the picture stays on it.
@@ -15,9 +16,15 @@ pub fn swap_clip(
     video_id: VideoId,
     old_id: ClipId,
     mut new: Clip,
-) -> Option<Vec<Operation>> {
-    let video = project.video(video_id)?;
-    let index = video.clips.iter().position(|clip| clip.clip_id == old_id)?;
+) -> Result<Vec<Operation>, OperationError> {
+    let video = project
+        .video(video_id)
+        .ok_or(OperationError::NotFound("video"))?;
+    let index = video
+        .clips
+        .iter()
+        .position(|clip| clip.clip_id == old_id)
+        .ok_or(OperationError::NotFound("clip"))?;
     let old = &video.clips[index];
     // Heard or muted as before, so a detached voice never plays next to a second copy of itself.
     new.is_muted = old.is_muted;
@@ -38,9 +45,10 @@ pub fn swap_clip(
     Operation::Batch {
         operations: steps.clone(),
     }
-    .apply(&mut after)
-    .ok()?;
-    let left = after.video(video_id)?;
+    .apply(&mut after)?;
+    let left = after
+        .video(video_id)
+        .ok_or(OperationError::NotFound("video"))?;
     let end = left.duration();
     let old_end: i64 = video.clips[..=index].iter().map(|clip| clip.duration).sum();
     let new_end = old_end - old.duration + new_duration;
@@ -217,5 +225,5 @@ pub fn swap_clip(
         }
     }
 
-    Some(steps)
+    Ok(steps)
 }
