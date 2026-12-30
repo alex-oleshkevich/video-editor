@@ -544,9 +544,8 @@ impl ExportDialog {
             .session
             .read(cx)
             .project()
-            .media
-            .iter()
-            .filter(|media| media.kind == MediaKind::Image && !media.is_sticker_canvas())
+            .listed_media()
+            .filter(|media| media.kind == MediaKind::Image)
             .map(|media| (media.media_id, media.name.clone()))
             .collect();
         popover_surface()
