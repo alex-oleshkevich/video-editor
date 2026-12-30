@@ -1,13 +1,13 @@
 use editor_agent::{FOLDED_LINES, FilePlace, PermissionFile, PermissionKind, PermissionRequest};
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnimationElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::{ChatView, choice};
 use crate::assistant::Exchange;
 use crate::language::tr;
-use crate::parts::plain_button;
+use crate::parts::{fade_in, plain_button};
 use crate::theme;
 
 /// Above the number of files a card shows with their changes, so these name the other blocks.
@@ -17,7 +17,11 @@ const TITLE_BLOCK: usize = 997;
 const DETAILS_BLOCK: usize = 996;
 
 impl ChatView {
-    pub(super) fn permissions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
+    pub(super) fn permissions(
+        &self,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Vec<AnimationElement<Div>> {
         exchange
             .permissions
             .iter()
@@ -86,7 +90,7 @@ impl ChatView {
                         .child(label)
                 });
 
-                div()
+                let question = div()
                     .mt(px(20.0))
                     .flex()
                     .flex_col()
@@ -103,7 +107,9 @@ impl ChatView {
                     .children(reach)
                     .children(command)
                     .children(details)
-                    .children(buttons)
+                    .children(buttons);
+
+                fade_in(("permission-in", card), question)
             })
             .collect()
     }
