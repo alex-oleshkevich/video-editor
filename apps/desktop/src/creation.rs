@@ -388,6 +388,8 @@ pub enum Aside {
     /// The clip holds another variant of the same change.
     OtherVariant,
     Locked(TrackKind, u32),
+    /// The video was closed or deleted when the result arrived.
+    NotOpen,
     AdviceOnly,
 }
 
@@ -1044,7 +1046,8 @@ pub fn arrival(
             },
             None => added,
         };
-        return (operation, None);
+        let is_placed = change.is_some_and(|change| change.is_placed);
+        return (operation, is_placed.then_some(Aside::NotOpen));
     };
     let added = Operation::Batch {
         operations: vec![
@@ -1063,13 +1066,13 @@ pub fn arrival(
         return (added, None);
     }
     // A newer trim of the person wins: the result is only added.
-    if !is_as_sent(project, change.video_id, &change.clip) {
-        let aside = if holds_variant(project, change) {
-            Aside::OtherVariant
-        } else {
-            Aside::ClipChanged
-        };
-        return (added, Some(aside));
+    let is_changed = !is_as_sent(project, change.video_id, &change.clip);
+    // A second extension would go in front of the first, also after a clip still as sent.
+    if (is_changed || change.is_extension) && holds_variant(project, change) {
+        return (added, Some(Aside::OtherVariant));
+    }
+    if is_changed {
+        return (added, Some(Aside::ClipChanged));
     }
 
     let mut after = project.clone();
@@ -1255,6 +1258,14 @@ impl Jobs {
                     } => format!(
                         "done, media_id {media_id}. It was not replaced: {}",
                         OperationError::LockedTrack(*kind, *index)
+                    ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::NotOpen),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. The video was not open, so the clip was not \
+                         replaced"
                     ),
                     State::Done {
                         media_id,
@@ -1706,7 +1717,12 @@ impl Jobs {
         let is_video = job.order.kind == Kind::Video;
         let call_id = called(&job.call_id);
         let media_id = imported.media.media_id;
-        let mut aside = is_held.then_some(Aside::AdviceOnly);
+        let is_missed = open.is_none() && change.as_ref().is_some_and(|change| change.is_placed);
+        let mut aside = if is_held {
+            Some(Aside::AdviceOnly)
+        } else {
+            is_missed.then_some(Aside::NotOpen)
+        };
         cx.spawn(async move |jobs, cx| {
             let was_open = open.is_some();
             if let Some((session, window)) = open {

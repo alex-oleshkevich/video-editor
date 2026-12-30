@@ -276,6 +276,13 @@ pub fn aside_note(job: &Job, aside: Aside, project: &Project) -> Div {
             );
             format!("{track} {rest}")
         }
+        Aside::NotOpen => tr(
+            "The video was not open when this was ready, so the clip was not replaced. The result \
+             is kept with the media",
+            "Когда всё было готово, ролик был закрыт, поэтому клип не заменён. Результат добавлен в \
+             медиа",
+        )
+        .into(),
         Aside::AdviceOnly => tr(
             "“Advice only” is on, so the video was not changed. The result is kept with the media",
             "Включено «Только советует», поэтому ролик не изменён. Результат добавлен в медиа",
