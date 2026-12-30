@@ -1166,7 +1166,7 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
         AgentEvent::Halted(Halt::Budget(LedgerError::OverLimit { .. }, Some(_)))
     ));
     events.recv_timeout(WAIT).unwrap();
-    agent.resume_cheaper();
+    agent.resume_cheaper(None);
     while !matches!(
         events.recv_timeout(WAIT).unwrap(),
         AgentEvent::TurnEnded(TurnEnd::Done)

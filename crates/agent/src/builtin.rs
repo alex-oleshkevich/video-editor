@@ -53,7 +53,7 @@ impl From<ApiError> for Halt {
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
-    ResumeCheaper,
+    ResumeCheaper(Option<Confirmation>),
     Cancel,
 }
 
@@ -146,8 +146,8 @@ impl BuiltinAgent {
     }
 
     /// The same as `resume`, with the cheaper model for the rest of the task.
-    pub fn resume_cheaper(&self) {
-        let _ = self.commands.send(Command::ResumeCheaper);
+    pub fn resume_cheaper(&self, confirmation: Option<Confirmation>) {
+        let _ = self.commands.send(Command::ResumeCheaper(confirmation));
     }
 
     pub fn cancel(&self) {
@@ -200,19 +200,21 @@ impl Session {
                     Some(task) => (task, confirmation),
                     None => continue,
                 },
-                Command::ResumeCheaper => match (self.halted.take(), &self.settings.cheaper) {
-                    (Some(mut task), Some(cheaper)) => {
-                        task.model = cheaper.clone();
-                        if !takes_images(&task.model) {
-                            drop_pictures(&mut task.turn);
+                Command::ResumeCheaper(confirmation) => {
+                    match (self.halted.take(), &self.settings.cheaper) {
+                        (Some(mut task), Some(cheaper)) => {
+                            task.model = cheaper.clone();
+                            if !takes_images(&task.model) {
+                                drop_pictures(&mut task.turn);
+                            }
+                            (task, confirmation)
                         }
-                        (task, None)
+                        (halted, _) => {
+                            self.halted = halted;
+                            continue;
+                        }
                     }
-                    (halted, _) => {
-                        self.halted = halted;
-                        continue;
-                    }
-                },
+                }
                 // A stopped task that the person cancels can no longer be resumed or paid for.
                 Command::Cancel => {
                     if let Some(halted) = self.halted.take() {

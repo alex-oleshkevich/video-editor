@@ -1080,9 +1080,20 @@ impl Assistant {
     }
 
     pub fn use_cheaper_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.take_question().is_some() {
-            self.resume(window, cx, BuiltinAgent::resume_cheaper);
-        }
+        let Some(Problem::OverLimit {
+            cheaper_micro_dollars: Some(price),
+            ..
+        }) = self.take_question()
+        else {
+            return;
+        };
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        // A press on a price: the switch says nothing more about this request.
+        exchange.skips_questions = None;
+        let yes = Confirmation::given_by_the_person(&exchange.task_id, price);
+        self.resume(window, cx, |agent| agent.resume_cheaper(Some(yes)));
     }
 
     pub fn allow_price(&mut self, window: &mut Window, cx: &mut Context<Self>) {
