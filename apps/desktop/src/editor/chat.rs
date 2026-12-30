@@ -373,8 +373,11 @@ impl ChatView {
         }
         let is_busy = assistant.is_busy() || self.first.is_some();
 
-        self.message
-            .update(cx, |message, cx| message.set_value("", window, cx));
+        self.message.update(cx, |message, cx| {
+            message.set_value("", window, cx);
+            // A press with the mouse left the focus on the button: letters would edit the video.
+            message.focus(window, cx);
+        });
         self.scroll.scroll_to_bottom();
         if is_busy {
             let video_id = self.session.read(cx).video_id();
@@ -1991,10 +1994,15 @@ impl Render for ChatView {
                             .flex()
                             .flex_none()
                             .flex_col()
-                            .items_end()
                             .gap(px(4.0))
                             .child(bubble("waiting-message", text, theme::muted()))
-                            .child(div().text_color(theme::muted()).child(when))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .text_color(theme::muted())
+                                    .child(when),
+                            )
                     }))
                     .children(super::created::unanswered_payment(cx))
                     .children(unread_settings_warning(cx)),
