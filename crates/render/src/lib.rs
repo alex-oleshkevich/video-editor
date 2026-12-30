@@ -466,8 +466,7 @@ fn shown_text<'a>(caption: &CaptionLayer<'a>) -> &'a str {
     if caption.style != CaptionStyle::OneWord {
         return caption.text;
     }
-    let word = current_word(caption).unwrap_or(0);
-    let word = caption.text.split_whitespace().nth(word);
+    let word = current_word(caption).and_then(|index| caption.text.split_whitespace().nth(index));
     word.unwrap_or_default()
 }
 
@@ -591,7 +590,9 @@ impl Compositor {
         let (fonts, painter) = (&mut self.fonts, &mut self.painter);
         let mut placed = Vec::new();
 
-        if let Some(caption) = &scene.caption {
+        // With no word to show, not even the plate of the text is drawn.
+        let caption = scene.caption.as_ref();
+        if let Some(caption) = caption.filter(|caption| !shown_text(caption).is_empty()) {
             let style = caption.style;
             let is_inset = is_inset(caption, width, height);
             let lines = self
