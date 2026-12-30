@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use anyhow::{Result, anyhow};
-use editor_core::{Caption, Media, MediaId, Operation, Project, SpokenWord, VideoId};
+use editor_core::{Media, MediaId, Project, SpokenWord, VideoId};
 use editor_media::{
     Analysis, LOCAL_MODELS, Model, SpeechOptions, Word, analyze, download, lower_priority,
 };
@@ -153,34 +153,6 @@ pub fn audible(project: &Project, video_id: VideoId) -> Vec<&Media> {
         .filter_map(|clip| project.media(clip.media_id))
         .filter(|media| media.has_audio)
         .collect()
-}
-
-/// New captions in place of the old ones, as one step of the history.
-pub fn replace_captions(project: &Project, video_id: VideoId, captions: Vec<Caption>) -> Operation {
-    let placed = project.video(video_id).and_then(|video| {
-        video
-            .default_caption_center_y()
-            .map(|center_y| Operation::SetCaptionSettings {
-                video_id,
-                words_per_line: video.words_per_line,
-                center_y: Some(center_y),
-                key_look: video.caption_key_look.clone(),
-            })
-    });
-    let old = project.video(video_id).into_iter();
-    let deleted = old
-        .flat_map(|video| &video.captions)
-        .map(|caption| Operation::DeleteCaption {
-            video_id,
-            caption_id: caption.caption_id,
-        });
-    let added = captions
-        .into_iter()
-        .map(|caption| Operation::AddCaption { video_id, caption });
-
-    Operation::Batch {
-        operations: deleted.chain(added).chain(placed).collect(),
-    }
 }
 
 /// The words of each source, from the project's analysis files where they can be used again.
