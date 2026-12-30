@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use editor_agent::AlreadyOnBeat;
 use editor_core::{Edge, Item, MediaId, MusicClip, Operation, TimeBase, TrackKind, Video, VideoId};
 use gpui::{App, AppContext, Context, Subscription, Window};
 
@@ -213,6 +214,7 @@ impl TimelineView {
                     return;
                 }
                 session.message = None;
+                let is_on_beat = cut.as_ref().is_err_and(|error| error.is::<AlreadyOnBeat>());
                 if let Ok(Some(operation)) = cut {
                     let moved = match &operation {
                         Operation::CutRanges { ranges, .. } => Some(ranges.len()),
@@ -240,6 +242,10 @@ impl TimelineView {
                         (CutBy::Scenes, true) => tr(
                             "Nothing to cut: the picture does not change between phrases",
                             "Резать нечего: в паузах между фразами кадр не меняется",
+                        ),
+                        (CutBy::Beats, _) if is_on_beat => tr(
+                            "The cuts are already on the beat",
+                            "Склейки уже стоят на битах",
                         ),
                         (CutBy::Beats, false) => tr(
                             "No clip can end on a beat outside words. Speech needs captions first",

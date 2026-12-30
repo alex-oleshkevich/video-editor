@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use anyhow::{Result, ensure};
@@ -9,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
 use crate::ledger::{Confirmation, Ledger, LedgerError};
-use crate::models::{Catalog, Model, Work, dollars, reads_higher};
+use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
@@ -40,6 +41,15 @@ pub enum Halt {
     TooManySteps,
 }
 
+impl From<ApiError> for Halt {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Overrun(error) => Self::Budget(error, None),
+            error => Self::Api(error),
+        }
+    }
+}
+
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
@@ -59,6 +69,7 @@ struct Task {
 pub struct BuiltinAgent {
     catalog_fetched_at: u64,
     submission: Mutex<Submission>,
+    questions_off: Arc<AtomicBool>,
     commands: commands::UnboundedSender<Command>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -77,8 +88,10 @@ impl BuiltinAgent {
             .build()?;
 
         let catalog_fetched_at = settings.catalog_fetched_at;
+        let questions_off = Arc::new(AtomicBool::new(false));
         let session = Session {
             settings,
+            questions_off: questions_off.clone(),
             events,
             history: VecDeque::new(),
             halted: None,
@@ -98,6 +111,7 @@ impl BuiltinAgent {
 
         let agent = Self {
             catalog_fetched_at,
+            questions_off,
             submission: Mutex::default(),
             commands,
             stop: Some(stop),
@@ -113,6 +127,12 @@ impl BuiltinAgent {
         let _ = self
             .commands
             .send(Command::Prompt(message, submission.clone()));
+    }
+
+    /// Whether the person turned questions off for the message the agent works on: from the
+    /// next call on. Only the app says so, from its settings.
+    pub fn set_questions_off(&self, is_off: bool) {
+        self.questions_off.store(is_off, Ordering::Relaxed);
     }
 
     pub fn prices_are_fresh(&self) -> bool {
@@ -150,6 +170,7 @@ impl Drop for BuiltinAgent {
 
 struct Session {
     settings: BuiltinSettings,
+    questions_off: Arc<AtomicBool>,
     events: Sender<AgentEvent>,
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
@@ -335,6 +356,12 @@ impl Session {
                 of_model => of_model.min(MAX_OUTPUT_TOKENS),
             },
         };
+        let questions_off = Arc::clone(&self.questions_off);
+        let mut unasked = questions_off.load(Ordering::Relaxed).then(|| {
+            Confirmation::questions_turned_off(&task.task_id, move || {
+                questions_off.load(Ordering::Relaxed)
+            })
+        });
         let reserved = self
             .settings
             .ledger
@@ -343,7 +370,7 @@ impl Session {
                 &self.settings.project_id,
                 model,
                 request(model),
-                confirmation,
+                unasked.as_mut().or(confirmation),
             )
             .map_err(|refusal| {
                 let cheaper = match &refusal {
@@ -364,7 +391,6 @@ impl Session {
                 Halt::Budget(refusal, cheaper)
             })?;
         let estimate = reserved.estimate_micro_dollars();
-        let call_id = reserved.call_id().to_owned();
 
         let Ok(runtime) = RUNTIME.as_ref() else {
             reserved.release();
@@ -393,15 +419,7 @@ impl Session {
             })
             .await
             .unwrap_or(Err(ApiError::Network));
-        if !task.submission.is_stopped()
-            && let Ok(micro_dollars) = self.settings.ledger.cost_of(&call_id)
-            && reads_higher(micro_dollars, estimate)
-        {
-            let _ = self
-                .events
-                .send(AgentEvent::PriceIncreased { micro_dollars });
-        }
-        let reply = reply.map_err(Halt::Api)?;
+        let reply = reply.map_err(Halt::from)?;
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
         self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);

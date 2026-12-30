@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use editor_agent::{Catalog, Model, Price, Usage, Work};
@@ -472,6 +473,20 @@ impl Render for ModelsPage {
         let rows: Vec<Div> = (0..WORKS.len()).map(|row| self.row(row, cx)).collect();
 
         div().children(rows).children(note)
+    }
+}
+
+/// What the chat input shows for the model the built-in agent answers with.
+pub fn chat_model_name(catalog: Option<&Catalog>, chosen: &BTreeMap<String, String>) -> String {
+    let listed = chosen.get(Work::Chat.name()).and_then(|model_id| {
+        catalog?
+            .for_work(Work::Chat)
+            .find(|model| &model.model_id == model_id)
+    });
+
+    match listed {
+        Some(model) => short_name(model).to_owned(),
+        None => tr("Auto", "Авто").to_owned(),
     }
 }
 

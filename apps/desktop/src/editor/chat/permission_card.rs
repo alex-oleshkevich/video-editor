@@ -4,10 +4,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::{ChatView, choice};
+use super::{ChatView, choice, stop_asking_line};
 use crate::assistant::Exchange;
-use crate::language::tr;
-use crate::parts::plain_button;
+use crate::language::{Language, tr};
+use crate::parts::{icon, plain_button, quiet_button};
+use crate::projects::plural;
+use crate::settings::Settings;
 use crate::theme;
 
 /// Above the number of files a card shows with their changes, so these name the other blocks.
@@ -15,6 +17,7 @@ const OTHER_FILES_BLOCK: usize = 998;
 const COMMAND_BLOCK: usize = 999;
 const TITLE_BLOCK: usize = 997;
 const DETAILS_BLOCK: usize = 996;
+const TURNED_DOWN_BLOCK: usize = 995;
 
 impl ChatView {
     pub(super) fn permissions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
@@ -34,47 +37,7 @@ impl ChatView {
                         (false, tr("Don't allow", "Не разрешать")),
                     ]
                 };
-                // Blocks and buttons go by the request, so a card keeps its own when it moves.
                 let card = request.request_id as usize;
-                let is_edit = matches!(
-                    request.kind,
-                    PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
-                );
-                let files = request.files.iter().enumerate().map(|(file_index, file)| {
-                    self.permission_file((card, file_index), file, is_edit, cx)
-                });
-                let other_files =
-                    (!request.other_files.is_empty()).then(|| self.other_files(request, cx));
-                let text = |block, name: &str, lines: &[String]| {
-                    (!lines.is_empty())
-                        .then(|| self.shown_text((card, block), name, lines, cx).mb(px(12.0)))
-                };
-                // Under the app's own words comes the title in the agent's words and language.
-                let title = (!request.title.is_empty()).then(|| {
-                    self.shown_text(
-                        (card, TITLE_BLOCK),
-                        tr("title", "название"),
-                        &request.title,
-                        cx,
-                    )
-                    .mb(px(8.0))
-                    .text_size(px(12.0))
-                });
-                let reach = (!request.reach.is_empty()).then(|| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .mb(px(12.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .children(request.reach.iter().map(|line| div().child(line.clone())))
-                });
-                let command = text(COMMAND_BLOCK, tr("command", "команду"), &request.command);
-                let details = text(
-                    DETAILS_BLOCK,
-                    tr("details", "подробности"),
-                    &request.details,
-                );
                 let buttons = answers.map(|(is_allowed, label)| {
                     let request_id = request.request_id;
                     choice(("permission", card * 2 + usize::from(is_allowed)), label)
@@ -85,27 +48,140 @@ impl ChatView {
                         }))
                         .child(label)
                 });
+                let can_stop_asking = request.kind != PermissionKind::StartWithoutAsking
+                    && !cx.global::<Settings>().skips_questions;
+                let stop_asking = can_stop_asking.then(|| {
+                    stop_asking_line(("stop-asking", card)).on_click(cx.listener(
+                        |chat, _, _, cx| {
+                            chat.assistant
+                                .update(cx, |assistant, cx| assistant.stop_asking(cx));
+                        },
+                    ))
+                });
 
-                div()
-                    .mt(px(20.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .children(heading(request).map(|heading| {
-                        div()
-                            .mb(px(4.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(heading)
-                    }))
-                    .children(title)
-                    .children(files)
-                    .children(other_files)
-                    .children(reach)
-                    .children(command)
-                    .children(details)
+                self.permission_facts(request, cx)
                     .children(buttons)
+                    .children(stop_asking)
             })
             .collect()
+    }
+
+    /// What was refused without a question, folded, and the way to be asked about it.
+    pub(super) fn turned_down(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let count = exchange.turned_down_count;
+        if count == 0 {
+            return None;
+        }
+        let block = (index, TURNED_DOWN_BLOCK);
+        let label = match Language::current() {
+            Language::English if count == 1 => "Refused 1 request".to_owned(),
+            Language::English => format!("Refused {count} requests"),
+            Language::Russian => format!(
+                "{} {count} {}",
+                plural(count, ["Отклонён", "Отклонено", "Отклонено"]),
+                plural(count, ["запрос", "запроса", "запросов"]),
+            ),
+        };
+        let requests = exchange
+            .turned_down
+            .iter()
+            .filter(|_| self.unfolded.contains(&block))
+            .map(|request| self.permission_facts(request, cx));
+        let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
+        let repeat = (is_last && !exchange.is_busy()).then(|| {
+            let label = tr("Repeat with questions", "Повторить с вопросами");
+            quiet_button(("repeat-with-questions", index), label)
+                .self_start()
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    chat.assistant.update(cx, |assistant, cx| {
+                        assistant.repeat_with_questions(index, window, cx);
+                    });
+                }))
+        });
+
+        Some(
+            div()
+                .mt(px(20.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(icon("close", px(16.0), theme::muted()))
+                        .child(fold_button(block, label.clone(), label, cx)),
+                )
+                .children(requests)
+                .children(repeat),
+        )
+    }
+
+    /// All that a request would do, in the words of the app and then of the agent.
+    fn permission_facts(&self, request: &PermissionRequest, cx: &Context<Self>) -> Div {
+        // Blocks go by the request, so a card keeps its own when it moves.
+        let card = request.request_id as usize;
+        let is_edit = matches!(
+            request.kind,
+            PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
+        );
+        let files =
+            request.files.iter().enumerate().map(|(file_index, file)| {
+                self.permission_file((card, file_index), file, is_edit, cx)
+            });
+        let other_files = (!request.other_files.is_empty()).then(|| self.other_files(request, cx));
+        let text = |block, name: &str, lines: &[String]| {
+            (!lines.is_empty())
+                .then(|| self.shown_text((card, block), name, lines, cx).mb(px(12.0)))
+        };
+        // Under the app's own words comes the title in the agent's words and language.
+        let title = (!request.title.is_empty()).then(|| {
+            self.shown_text(
+                (card, TITLE_BLOCK),
+                tr("title", "название"),
+                &request.title,
+                cx,
+            )
+            .mb(px(8.0))
+            .text_size(px(12.0))
+        });
+        let reach = (!request.reach.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .mb(px(12.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .children(request.reach.iter().map(|line| div().child(line.clone())))
+        });
+        let command = text(COMMAND_BLOCK, tr("command", "команду"), &request.command);
+        let details = text(
+            DETAILS_BLOCK,
+            tr("details", "подробности"),
+            &request.details,
+        );
+        div()
+            .mt(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .children(heading(request).map(|heading| {
+                div()
+                    .mb(px(4.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(heading)
+            }))
+            .children(title)
+            .children(files)
+            .children(other_files)
+            .children(reach)
+            .children(command)
+            .children(details)
     }
 
     fn permission_file(

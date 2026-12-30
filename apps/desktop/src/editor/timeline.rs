@@ -455,7 +455,7 @@ impl TimelineView {
         let video = self.session.read(cx).video();
         self.fitted = Fitted {
             clips: video.clips.len(),
-            frames: video.duration(),
+            frames: shown_end(video),
         };
         self.zoom = FIT_ZOOM;
         self.scroll = 0.0;
@@ -483,7 +483,7 @@ impl TimelineView {
             scroll: 0.0,
             ..self.scale(video)
         };
-        (scale.x(video.duration()) + GUTTER - self.width).max(0.0)
+        (scale.x(shown_end(video)) + GUTTER - self.width).max(0.0)
     }
 
     pub fn zoom_by(&mut self, steps: i32, cx: &mut Context<Self>) {
@@ -1501,6 +1501,8 @@ impl TimelineView {
                 _ => None,
             },
             markers: video.markers.iter().map(|frame| scale.x(*frame)).collect(),
+            past_end: (video.duration() > 0 && shown_end(video) > video.duration())
+                .then(|| scale.x(video.duration())),
         }
     }
 
@@ -1671,6 +1673,8 @@ struct Picture {
     /// The corners of the frame that is being drawn.
     frame: Option<((f32, f32), (f32, f32))>,
     markers: Vec<f32>,
+    /// Where the video ends, if music goes on after it.
+    past_end: Option<f32>,
 }
 
 struct ClipPicture {
@@ -1736,6 +1740,9 @@ impl Picture {
         });
         for line in self.volume {
             line.paint(bounds, window);
+        }
+        if let Some(x) = self.past_end {
+            paint_past_end(bounds, x, window);
         }
         let border = gpui::BorderStyle::Solid;
         for (left, top, width, height) in self.outlines {
@@ -2039,7 +2046,7 @@ impl Render for TimelineView {
         self.width = (window_room(window).width - chat_width(cx)).into();
         let session = self.session.read(cx);
         let video = session.video();
-        let (clips, frames) = (video.clips.len(), video.duration());
+        let (clips, frames) = (video.clips.len(), shown_end(video));
         let has_grown = clips > self.fitted.clips && frames > self.fitted.frames;
         // Not during a drag, which would lose the cut it holds.
         let has_shrunk = self.drag.is_none() && frames * MUCH_SHORTER < self.fitted.frames;
@@ -2406,6 +2413,27 @@ fn ruler_labels(scale: &Scale, duration: i64, width: f32) -> Vec<(f32, SharedStr
         .take_while(|(x, _)| x + LABEL_WIDTH <= width)
         .map(|(x, seconds)| (x, clock_text(seconds).into()))
         .collect()
+}
+
+/// The timeline goes on to the end of the music; playback and export stop at the video's.
+fn shown_end(video: &Video) -> i64 {
+    video
+        .music
+        .iter()
+        .map(|music| music.start + music.duration)
+        .fold(video.duration(), i64::max)
+}
+
+fn paint_past_end(bounds: Bounds<Pixels>, x: f32, window: &mut Window) {
+    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let left = x.max(HEADS_WIDTH);
+    let ground = area(bounds, left, 0.0, (width - left).max(0.0), height);
+    window.paint_quad(gpui::fill(ground, theme::shade()));
+    // Scrolled under the track names, the end has no line to show.
+    if x >= HEADS_WIDTH {
+        let line = area(bounds, x, 0.0, 1.0, height);
+        window.paint_quad(gpui::fill(line, theme::muted()));
+    }
 }
 
 /// Moves on every frame of playback, so it is a view of its own.

@@ -1,3 +1,4 @@
+use editor_agent::dollars;
 use gpui::{
     Action, AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, accesskit::Toggled, div, prelude::*,
@@ -7,11 +8,11 @@ use gpui_component::tooltip::Tooltip;
 
 use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
 use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline};
-use crate::assistant::{Assistant, Problem};
-use crate::language::tr;
+use crate::assistant::{Assistant, Problem, Watching};
+use crate::language::{spent_dollars, tr};
 use crate::parts::{icon, plain_button, spinner};
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{AgentKind, Settings};
 use crate::theme;
 
 const BUTTON_HEIGHT: f32 = 22.0;
@@ -35,13 +36,48 @@ fn activity(assistant: &Assistant) -> Option<Activity> {
             exchange.problem,
             Some(Problem::Ask { .. } | Problem::OverLimit { .. } | Problem::CostIncreased { .. })
         );
-        asks_money || !exchange.permissions.is_empty()
+        asks_money
+            || !exchange.permissions.is_empty()
+            || (exchange.is_busy()
+                && matches!(
+                    exchange.watching,
+                    Some(Watching::Offered(_) | Watching::Short { .. })
+                ))
     });
 
     if is_waiting {
         Some(Activity::Waiting)
     } else {
         assistant.is_busy().then_some(Activity::Working)
+    }
+}
+
+/// What the last task or the project cost so far, and the limit of the task.
+fn spent_text(assistant: &Assistant, agent_kind: AgentKind) -> Option<String> {
+    let task = assistant
+        .exchanges
+        .last()
+        .filter(|task| !task.is_restored)
+        .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
+    let spent = tr("Spent", "Потрачено");
+
+    if let Some(exchange) = task.filter(|task| task.spent_micro_dollars > 0) {
+        let spent = format!("{spent} {}", spent_dollars(exchange.spent_micro_dollars));
+        let limit = assistant.task_limit.map(|limit| {
+            let limit = dollars(limit);
+            format!(" {} {}", tr("of", "из"), limit.trim_end_matches(".00"))
+        });
+
+        Some(spent + &limit.unwrap_or_default())
+    } else if task.is_none() && assistant.spent_micro_dollars() > 0 {
+        Some(format!(
+            "{spent} {}",
+            spent_dollars(assistant.spent_micro_dollars())
+        ))
+    } else {
+        assistant
+            .is_on_subscription()
+            .then(|| tr("On your subscription", "По подписке").to_owned())
     }
 }
 
@@ -112,6 +148,8 @@ impl Render for StatusBar {
             None => (mark("chat", has_agent), tr("Agent", "Агент")),
         };
 
+        let money = spent_text(self.assistant.read(cx), settings.agent.kind());
+
         div()
             .size_full()
             .flex()
@@ -144,6 +182,7 @@ impl Render for StatusBar {
                 ToggleTimeline,
             ))
             .child(div().flex_1())
+            .children(money.map(|money| div().mr(px(8.0)).text_color(theme::muted()).child(money)))
             .child(toggle(
                 agent_mark,
                 agent_name,
