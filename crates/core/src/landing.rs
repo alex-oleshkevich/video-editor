@@ -9,7 +9,7 @@ const TITLE_MICROS: i64 = 3_000_000;
 const SHORTEST_BLOCK_MICROS: i64 = 1_000_000;
 
 /// What is dragged to the timeline, as far as its place there depends on it. Lengths are frames.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Dropped {
     Sound {
         length: i64,
