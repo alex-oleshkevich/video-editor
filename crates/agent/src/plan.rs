@@ -71,7 +71,6 @@ pub fn saved_steps(texts: Vec<String>) -> Vec<PlanStep> {
 /// How far the agent has changed the video for one message.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Changes {
-    pub length_at_start: i64,
     pub clips_added: u32,
 }
 
@@ -116,46 +115,16 @@ impl Advice {
 pub struct ChangesByVideo(Vec<(VideoId, Changes)>);
 
 impl ChangesByVideo {
-    /// `videos` with their length before the agent touched them.
-    pub fn new(videos: impl IntoIterator<Item = (VideoId, i64)>) -> Self {
-        let start = |(video_id, length_at_start)| {
-            let changes = Changes {
-                length_at_start,
-                clips_added: 0,
-            };
-            (video_id, changes)
-        };
-
-        Self(videos.into_iter().map(start).collect())
-    }
-
     pub fn of(&self, video_id: VideoId) -> Changes {
         let counted = self.0.iter().find(|(counted, _)| *counted == video_id);
         counted.map_or_else(Changes::default, |(_, changes)| *changes)
     }
 
-    pub fn set_start_length(&mut self, video_id: VideoId, length: i64) {
-        if let Some((_, changes)) = self.0.iter_mut().find(|(counted, _)| *counted == video_id) {
-            changes.length_at_start = length;
-        } else {
-            self.0.push((
-                video_id,
-                Changes {
-                    length_at_start: length,
-                    ..Changes::default()
-                },
-            ));
-        }
-    }
-
-    /// A video the agent made during the message starts empty.
-    pub fn add_video(&mut self, video_id: VideoId) {
-        self.0.push((video_id, Changes::default()));
-    }
-
     pub fn add_clips(&mut self, video_id: VideoId, count: u32) {
         if let Some((_, changes)) = self.0.iter_mut().find(|(counted, _)| *counted == video_id) {
             changes.clips_added = changes.clips_added.saturating_add(count);
+        } else {
+            self.0.push((video_id, Changes { clips_added: count }));
         }
     }
 }
@@ -163,9 +132,15 @@ impl ChangesByVideo {
 impl Changes {
     /// Whether the next edit is a big one: clips change their order, more than one is added, or
     /// more than a fifth of the length goes.
-    pub fn needs_plan(self, length_after: i64, adds_clip: bool, moves_clip: bool) -> bool {
+    pub fn needs_plan(
+        self,
+        length_before: i64,
+        length_after: i64,
+        adds_clip: bool,
+        moves_clip: bool,
+    ) -> bool {
         moves_clip
             || (adds_clip && self.clips_added > 0)
-            || length_after < self.length_at_start - self.length_at_start / 5
+            || length_after < length_before - length_before / 5
     }
 }

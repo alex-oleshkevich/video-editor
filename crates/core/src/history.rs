@@ -15,6 +15,7 @@ use crate::storage::{folder_inside, validate};
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_STEPS: usize = 100;
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOADED_STEP_ID: u64 = u64::MAX / 2;
 // Room in the history file for what stands around the entries.
 const HISTORY_WRAPPER_BYTES: u64 = 256;
 
@@ -149,6 +150,7 @@ impl History {
 
 enum EditKind {
     Regular,
+    Arrival,
     Render,
     Return(u64),
 }
@@ -183,7 +185,7 @@ impl<W: Write> Write for HistoryWriter<W> {
 /// What the history of a video holds of one reply of the agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplySteps {
-    /// The step number just before its first step in effect, or 0 for the start.
+    /// The step to return to when undoing the reply, or 0 for the start.
     pub before: u64,
     /// Its steps that are in the video, and its steps that were taken back.
     pub applied: usize,
@@ -228,6 +230,7 @@ impl Editor {
                             && saved.project_id == editor.project.project_id
                             && history.entries.len() <= MAX_HISTORY_STEPS
                             && history.applied <= history.entries.len()
+                            && history.last_step_id <= MAX_LOADED_STEP_ID
                             && history.has_valid_step_ids();
                         let current = history.entries.get(history.applied).map_or_else(
                             || history.entries.last().map(|entry| &entry.after),
@@ -378,16 +381,19 @@ impl Editor {
             .map(|entry| &entry.after)
     }
 
-    pub fn step_predates_reply(
-        &self,
-        video_id: VideoId,
-        step_id: u64,
-        message_id: MessageId,
-    ) -> bool {
-        self.entries(video_id)
+    pub fn length_before_reply(&self, video_id: VideoId, message_id: MessageId) -> i64 {
+        let entries = self.entries(video_id);
+        let Some(first) = entries
             .iter()
-            .take_while(|entry| entry.step_id <= step_id)
-            .all(|entry| entry.author != Author::Agent(message_id))
+            .position(|entry| entry.author == Author::Agent(message_id))
+        else {
+            return self.project.video(video_id).map_or(0, Video::duration);
+        };
+
+        live_steps(entries, self.applied(video_id))
+            .find(|&index| index < first)
+            .map_or(&entries[0].before, |index| &entries[index].after)
+            .duration()
     }
 
     pub fn is_in_effect(&self, video_id: VideoId, index: usize) -> bool {
@@ -424,22 +430,32 @@ impl Editor {
 
         let at = |position| {
             let mut steps = ReplySteps::default();
+            let mut boundary = position;
             let (mut by_person, mut by_agent) = (0, 0);
-            for index in live_steps(entries, position) {
-                let entry = &entries[index];
-                if !entry.is_edit() {
-                    continue;
-                }
-                match entry.author {
-                    author if author == reply => {
-                        steps.applied += 1;
-                        steps.before = step_before(entries, index);
-                        steps.by_person = by_person;
-                        steps.by_agent = by_agent;
+            loop {
+                let mut before = boundary;
+                for index in live_steps(entries, boundary) {
+                    let entry = &entries[index];
+                    if !entry.is_edit() {
+                        continue;
                     }
-                    Author::Person => by_person += 1,
-                    Author::Agent(_) => by_agent += 1,
+                    match entry.author {
+                        author if author == reply => {
+                            steps.applied += usize::from(boundary == position);
+                            before = index;
+                            steps.by_person = by_person;
+                            steps.by_agent = by_agent;
+                        }
+                        Author::Person => by_person += 1,
+                        Author::Agent(_) => by_agent += 1,
+                    }
                 }
+                if before == boundary {
+                    break;
+                }
+                steps.before = step_before(entries, before);
+                boundary = before;
+                (by_person, by_agent) = (steps.by_person, steps.by_agent);
             }
             steps
         };
@@ -480,6 +496,14 @@ impl Editor {
     /// A locked track refuses the edit, whoever makes it.
     pub fn apply_as(&mut self, author: Author, operation: Operation) -> Result<(), OperationError> {
         self.apply_edit(author, operation, EditKind::Regular)
+    }
+
+    pub fn apply_arrival(
+        &mut self,
+        author: Author,
+        operation: Operation,
+    ) -> Result<(), OperationError> {
+        self.apply_edit(author, operation, EditKind::Arrival)
     }
 
     fn apply_edit(

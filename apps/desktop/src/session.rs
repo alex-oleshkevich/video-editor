@@ -86,9 +86,9 @@ pub fn add_to_closed(
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
             let operation = arrival(editor.project(), change.as_ref(), None, media.clone());
-            if editor.apply_as(author, operation).is_err() {
+            if editor.apply_arrival(author, operation).is_err() {
                 editor
-                    .apply_as(author, Operation::AddMedia { media })
+                    .apply_arrival(author, Operation::AddMedia { media })
                     .map_err(|error| StorageError::Damaged(error.to_string()))?;
             }
         }
@@ -1587,16 +1587,17 @@ impl Session {
         let place = place.filter(|place| place.video_id == self.video_id);
         let operation = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
-        let result = match self.editor.apply_as(author, operation) {
+        let result = match self.editor.apply_arrival(author, operation) {
             Err(_) => {
                 let mut change = change.cloned();
                 if let Some(change) = &mut change {
                     change.is_placed = false;
                 }
                 let keep = arrival(self.editor.project(), change.as_ref(), None, media.clone());
-                self.editor
-                    .apply_as(author, keep)
-                    .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
+                self.editor.apply_arrival(author, keep).or_else(|_| {
+                    self.editor
+                        .apply_arrival(author, Operation::AddMedia { media })
+                })
             }
             result => result,
         };

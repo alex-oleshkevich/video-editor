@@ -673,9 +673,9 @@ impl Operation {
                                     && (current.clips != video.clips
                                         || current.width != video.width
                                         || current.height != video.height
+                                        || current.platform != video.platform
                                         || current.style != video.style
                                         || current.style_overrides != video.style_overrides)
-                                || kind == TrackKind::Effects && current.effects != video.effects
                                 || kind == TrackKind::Captions
                                     && (current.caption_style != video.caption_style
                                         || current.caption_look != video.caption_look

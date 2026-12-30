@@ -740,12 +740,7 @@ impl Assistant {
             shots: Vec::new(),
             export_notices: Vec::new(),
             review: None,
-            changes: ChangesByVideo::new(
-                project
-                    .videos
-                    .iter()
-                    .map(|video| (video.video_id, video.duration())),
-            ),
+            changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: agreed.is_some(),
             is_restored: false,
@@ -1457,9 +1452,6 @@ impl Assistant {
             ToolAction::AddVideo { name } => {
                 let added =
                     session.update(cx, |session, cx| session.add_named_video(name, window, cx));
-                if let Some(exchange) = self.exchanges.last_mut() {
-                    exchange.changes.add_video(added);
-                }
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
                 self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
@@ -1897,6 +1889,10 @@ impl Assistant {
                                     video_id,
                                     &operation,
                                     changes,
+                                    session
+                                        .read(cx)
+                                        .editor()
+                                        .length_before_reply(video_id, message_id),
                                     added_clips > 0,
                                     moves_clip,
                                 ))
@@ -2181,8 +2177,6 @@ impl Assistant {
                     ));
                     return;
                 }
-                let resets_start = editor.step_predates_reply(video_id, step_id, message_id);
-                let length = video.duration();
                 let operation = Operation::RestoreVideo {
                     video: Box::new(video.clone()),
                 };
@@ -2192,9 +2186,6 @@ impl Assistant {
                 if let Err(error) = applied {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));
                     return;
-                }
-                if resets_start && let Some(exchange) = self.exchanges.last_mut() {
-                    exchange.changes.set_start_length(video_id, length);
                 }
                 self.edited(&project, &operation, None, false, reply, cx);
             }
@@ -2233,6 +2224,10 @@ impl Assistant {
                     video_id,
                     &operation,
                     changes,
+                    self.session
+                        .read(cx)
+                        .editor()
+                        .length_before_reply(video_id, message_id),
                     added_clips > 0,
                     false,
                 )
@@ -3070,15 +3065,16 @@ fn is_big_edit(
     video_id: VideoId,
     operation: &Operation,
     changes: Changes,
+    length_before: i64,
     adds_clip: bool,
     moves_clip: bool,
 ) -> bool {
     let mut after = project.clone();
 
     operation.apply(&mut after).is_ok()
-        && after
-            .video(video_id)
-            .is_some_and(|video| changes.needs_plan(video.duration(), adds_clip, moves_clip))
+        && after.video(video_id).is_some_and(|video| {
+            changes.needs_plan(length_before, video.duration(), adds_clip, moves_clip)
+        })
 }
 
 pub(crate) fn raise(ledger: &Ledger, offer: &AllowanceOffer) -> Result<Option<i64>, LedgerError> {

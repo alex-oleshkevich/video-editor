@@ -4,10 +4,11 @@ use editor_core::{
     Author, Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip,
     ClipBackground, ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate,
     GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
-    Operation, OperationError, Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem,
-    Split, Sticker, StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase,
-    Title, TitleId, TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound,
-    Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip, value_at,
+    Operation, OperationError, Overlay, OverlayId, Placement, Platform, Pose, Project, Property,
+    SoundItem, Split, Sticker, StickerAppearance, StickerKind, StyleOverride, Target,
+    TextAnimation, TextLook, TimeBase, Title, TitleId, TitleStyle, Track, TrackKind, Transition,
+    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, can_replace, sent_range,
+    split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -849,44 +850,79 @@ fn rename(video_id: VideoId, name: &str) -> Operation {
     }
 }
 
-// A history step predates a reply only before the reply's first edit.
-// GIVEN a 100-frame clip and a reply that trims it to 81 frames
-// WHEN the reply undoes the trim and returns to it
-// THEN start and the earlier step predate the reply
-// AND the trim and later steps do not, even while the trim is undone
+// GIVEN the person grows a video from zero to 40 and then 100 frames
+// WHEN a reply returns to its own cut, to start, or to the earlier 40-frame step
+// THEN its baseline follows only the earlier versions still in effect
+// AND undoing the return uses the 100-frame baseline again
 #[test]
-fn a_step_predates_a_reply_only_before_its_first_edit() {
-    let (mut editor, video_id) = project_with_clips(&[100]);
-    let clip_id = editor.project().videos[0].clips[0].clip_id;
+fn the_length_before_a_reply_follows_the_history_in_effect() {
+    let (mut editor, video_id) = project_with_clips(&[]);
+    let clip = Clip::new(editor.project().media[0].media_id, 0, 40);
+    let clip_id = clip.clip_id;
     let message_id = MessageId::new();
     let author = Author::Agent(message_id);
-    editor.apply(rename(video_id, "Before")).unwrap();
+    let trim = |by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+    editor
+        .apply(Operation::InsertClip {
+            video_id,
+            index: 0,
+            clip,
+        })
+        .unwrap();
     let earlier = editor.entries(video_id)[0].step_id;
+    editor.apply(trim(60)).unwrap();
+
+    for (target, length) in [(0, 0), (earlier, 40)] {
+        for by in [Author::Person, author] {
+            let mut editor = editor.clone();
+            editor.return_to(author, video_id, target).unwrap();
+            assert_eq!(editor.length_before_reply(video_id, message_id), length);
+            editor.undo_as(by, video_id).unwrap();
+            assert_eq!(editor.length_before_reply(video_id, message_id), 100);
+        }
+    }
+
+    editor.apply_as(author, trim(-19)).unwrap();
+    let cut = editor.entries(video_id)[2].step_id;
+    editor.undo_as(author, video_id).unwrap();
+    editor.return_to(author, video_id, cut).unwrap();
+    assert_eq!(durations(&editor), [81]);
+    assert_eq!(editor.length_before_reply(video_id, message_id), 100);
+
+    editor.apply(trim(-10)).unwrap();
+    editor.apply_as(author, rename(video_id, "After")).unwrap();
+    assert_eq!(editor.length_before_reply(video_id, message_id), 100);
+}
+
+// GIVEN a reply edits an existing video
+// WHEN the reply adds a second video
+// THEN the second video's baseline is its empty timeline
+#[test]
+fn a_video_added_in_the_reply_starts_at_zero_frames() {
+    let (mut editor, video_id) = project_with_clips(&[100]);
+    let message_id = MessageId::new();
+    let author = Author::Agent(message_id);
+    let video = Video::vertical("Second");
+    let added = video.video_id;
+
+    editor.apply_as(author, rename(video_id, "First")).unwrap();
     editor
         .apply_as(
             author,
-            Operation::TrimClip {
-                video_id,
-                clip_id,
-                edge: Edge::End,
-                by: -19,
+            Operation::AddVideo {
+                video: Box::new(video),
+                after: None,
             },
         )
         .unwrap();
-    let trimmed = editor.entries(video_id)[1].step_id;
 
-    assert!(editor.step_predates_reply(video_id, 0, message_id));
-    assert!(editor.step_predates_reply(video_id, earlier, message_id));
-    assert!(!editor.step_predates_reply(video_id, trimmed, message_id));
-
-    editor.undo_as(author, video_id).unwrap();
-    assert_eq!(durations(&editor), [100]);
-    assert!(!editor.step_predates_reply(video_id, trimmed, message_id));
-    editor.return_to(author, video_id, trimmed).unwrap();
-    assert_eq!(durations(&editor), [81]);
-    editor.apply(rename(video_id, "After")).unwrap();
-    let later = editor.entries(video_id).last().unwrap().step_id;
-    assert!(!editor.step_predates_reply(video_id, later, message_id));
+    assert_eq!(editor.length_before_reply(added, message_id), 0);
+    assert_eq!(editor.length_before_reply(video_id, message_id), 100);
 }
 
 // A return and a later edit keep the newer versions.
@@ -937,6 +973,38 @@ fn an_agent_edit_keeps_the_steps_the_person_undid() {
         editor.undo(video_id);
         assert_eq!(editor.project().videos[0].name, "A");
     }
+}
+
+// GIVEN the person undid two versions of a video
+// WHEN a generated clip arrives on the timeline
+// THEN both newer versions remain and undoing the arrival restores the open video
+#[test]
+fn a_persons_arrival_keeps_the_steps_the_person_undid() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let before = editor.project().videos[0].clone();
+    for name in ["A", "B"] {
+        editor.apply(rename(video_id, name)).unwrap();
+    }
+    editor.undo(video_id);
+    editor.undo(video_id);
+
+    let clip = Clip::new(before.clips[0].media_id, 0, 30);
+    editor
+        .apply_arrival(
+            Author::Person,
+            Operation::InsertClip {
+                video_id,
+                index: 1,
+                clip,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(durations(&editor), [90, 30]);
+    assert_eq!(editor.video_at_step(video_id, 1).unwrap().name, "A");
+    assert_eq!(editor.video_at_step(video_id, 2).unwrap().name, "B");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0], before);
 }
 
 // An agent can undo an earlier reply and edit in one step.
@@ -1237,6 +1305,154 @@ fn an_agent_cannot_return_to_a_different_style_or_format_on_a_locked_track() {
         assert_eq!(editor.project().videos[0], edited);
         editor.return_to(Author::Person, video_id, step_id).unwrap();
         assert_eq!(editor.project().videos[0], earlier);
+    }
+}
+
+fn sample_title(track: u32) -> Title {
+    Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 30,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track,
+        animation: TextAnimation::default(),
+    }
+}
+
+// GIVEN a video with one track locked and a saved version that differs in one field
+// WHEN the agent restores that version
+// THEN the lock refuses the edit if that field belongs to its track
+#[test]
+fn a_restore_checks_each_field_of_a_locked_track() {
+    type Change = fn(&mut Video);
+    let cases: &[(&str, TrackKind, u32, Change)] = &[
+        ("track", TrackKind::Main, 0, |v| {
+            v.tracks.main.is_muted = true
+        }),
+        ("frame_rate", TrackKind::Main, 0, |v| {
+            v.frame_rate = FrameRate::SIXTY
+        }),
+        ("clips", TrackKind::Main, 0, |v| v.clips[0].duration -= 1),
+        ("width", TrackKind::Main, 0, |v| v.width = 720),
+        ("height", TrackKind::Main, 0, |v| v.height = 1280),
+        ("platform", TrackKind::Main, 0, |v| {
+            v.platform = Some(Platform::Stories)
+        }),
+        ("style", TrackKind::Main, 0, |v| {
+            v.style = Some(VideoStyle::Calm)
+        }),
+        ("style_overrides", TrackKind::Main, 0, |v| {
+            v.style_overrides.insert(
+                v.clips[0].clip_id,
+                StyleOverride {
+                    color: true,
+                    ..StyleOverride::default()
+                },
+            );
+        }),
+        ("caption_style", TrackKind::Captions, 0, |v| {
+            v.caption_style = CaptionStyle::Marker
+        }),
+        ("caption_look", TrackKind::Captions, 0, |v| {
+            v.caption_look.weight = Some(700)
+        }),
+        ("words_per_line", TrackKind::Captions, 0, |v| {
+            v.words_per_line = Some(4)
+        }),
+        ("caption_center_y", TrackKind::Captions, 0, |v| {
+            v.caption_center_y = Some(500)
+        }),
+        ("caption_key_look", TrackKind::Captions, 0, |v| {
+            v.caption_key_look.weight = Some(700)
+        }),
+        ("progress_bar", TrackKind::Text, 0, |v| {
+            v.progress_bar = Some(v.default_progress_bar())
+        }),
+        ("captions", TrackKind::Captions, 0, |v| v.captions.clear()),
+        ("overlays", TrackKind::Overlays, 0, |v| v.overlays.clear()),
+        ("effects", TrackKind::Effects, 0, |v| v.effects.clear()),
+        ("titles", TrackKind::Text, 1, |v| v.titles.clear()),
+        ("music", TrackKind::Music, 1, |v| v.music.clear()),
+    ];
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    add_caption(&mut editor, video_id, 0);
+    let mut project = Project::clone(editor.project());
+    let media_id = project.media[0].media_id;
+    let video = &mut project.videos[0];
+    video.overlays.push(Overlay::new(media_id, 0, 30, false));
+    video.titles.push(sample_title(1));
+    video.effects.push(EffectLayer {
+        effect_id: EffectId::new(),
+        start: 0,
+        duration: 30,
+        kind: Some(EffectKind::Grain),
+        strength_percent: 100,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    });
+    video.music.push(MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start: 0,
+        duration: 30,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 1,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        anchor_clip_id: None,
+        keyframes: Vec::new(),
+    });
+
+    let restore = |kind, index, change: Change| {
+        let mut editor = Editor::new(project.clone());
+        editor
+            .apply(Operation::SetTrack {
+                video_id,
+                kind,
+                index,
+                track: Track {
+                    is_locked: true,
+                    ..Track::default()
+                },
+            })
+            .unwrap();
+        let mut target = editor.project().videos[0].clone();
+        change(&mut target);
+
+        editor.apply_as(
+            Author::Agent(MessageId::new()),
+            Operation::RestoreVideo {
+                video: Box::new(target),
+            },
+        )
+    };
+    for &(field, kind, index, change) in cases {
+        assert_eq!(
+            restore(kind, index, change),
+            Err(OperationError::LockedTrack(kind, index)),
+            "{field}"
+        );
+        let unrelated = if kind == TrackKind::Effects {
+            TrackKind::Main
+        } else {
+            TrackKind::Effects
+        };
+        if field != "frame_rate" {
+            assert_eq!(restore(unrelated, 0, change), Ok(()), "{field}");
+        }
+        if field == "progress_bar" {
+            assert_eq!(restore(TrackKind::Text, 1, change), Ok(()), "{field}");
+        }
     }
 }
 
@@ -2735,6 +2951,7 @@ fn only_an_agent_step_is_the_agents_to_undo() {
 #[test]
 fn a_reply_is_counted_whole_around_a_step_of_the_person() {
     let (mut editor, video_id) = project_with_clips(&[90]);
+    editor.apply(rename(video_id, "Before the reply")).unwrap();
     let clip_id = editor.project().videos[0].clips[0].clip_id;
     let split = |at| Operation::SplitClip {
         video_id,
@@ -2749,6 +2966,7 @@ fn a_reply_is_counted_whole_around_a_step_of_the_person() {
 
     let steps = editor.reply_steps(video_id, message_id).unwrap();
     assert_eq!((steps.applied, steps.undone, steps.by_person), (2, 0, 1));
+    assert_eq!(steps.before, editor.entries(video_id)[0].step_id);
 
     editor
         .return_to(Author::Person, video_id, steps.before)
@@ -2756,6 +2974,53 @@ fn a_reply_is_counted_whole_around_a_step_of_the_person() {
     let steps = editor.reply_steps(video_id, message_id).unwrap();
     assert_eq!((steps.applied, steps.undone, steps.by_person), (0, 2, 1));
     assert_eq!(editor.project().videos[0].clips.len(), 1);
+}
+
+// GIVEN an earlier reply and a later reply that adds a title, undoes it and returns to start
+// WHEN the person uses Undo on the later reply
+// THEN one return gives the earlier reply with the title still undone
+#[test]
+fn one_chat_undo_takes_back_an_edit_hidden_by_the_same_reply() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    editor
+        .apply_as(
+            Author::Agent(MessageId::new()),
+            rename(video_id, "Earlier reply"),
+        )
+        .unwrap();
+    let earlier = editor.entries(video_id)[0].step_id;
+    let message_id = MessageId::new();
+    let author = Author::Agent(message_id);
+    editor
+        .apply_as(
+            author,
+            Operation::AddTitle {
+                video_id,
+                title: sample_title(0),
+            },
+        )
+        .unwrap();
+    editor.undo_as(author, video_id).unwrap();
+    editor.return_to(author, video_id, 0).unwrap();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!(
+        (
+            steps.before,
+            steps.applied,
+            steps.undone,
+            steps.by_person,
+            steps.by_agent
+        ),
+        (earlier, 1, 1, 0, 0)
+    );
+    editor
+        .return_to(Author::Person, video_id, steps.before)
+        .unwrap();
+
+    assert_eq!(editor.project().videos[0].name, "Earlier reply");
+    assert!(editor.project().videos[0].titles.is_empty());
+    assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 0);
 }
 
 // Undoing a reply keeps later edits available and is itself undoable.

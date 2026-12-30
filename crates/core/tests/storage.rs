@@ -323,6 +323,97 @@ fn saved_and_opened(folder: &std::path::Path, editor: Editor) -> Editor {
     SaveQueue::new().open(folder).unwrap().editor
 }
 
+// GIVEN a closed project with two undone steps
+// WHEN a paid result adds a variant through the save queue
+// THEN both newer steps survive reopening and undo restores the previously open video
+#[test]
+fn a_paid_arrival_keeps_the_undone_steps_of_a_closed_project() {
+    let folder = temporary_folder("closed-arrival");
+    let project = project_with_a_clip_look();
+    let project_id = project.project_id.to_string();
+    let before = project.videos[0].clone();
+    let video_id = before.video_id;
+    let mut media = project.media[0].clone();
+    media.media_id = MediaId::new();
+    media.file = "generated.mp4".into();
+    media.is_generated = true;
+    let variant = GeneratedVariant {
+        media_id: media.media_id,
+        original: before.clips[0].clone(),
+        is_extension: false,
+    };
+    let mut editor = Editor::new(project);
+    for name in ["First", "Second"] {
+        editor
+            .apply(Operation::RenameVideo {
+                video_id,
+                name: name.into(),
+            })
+            .unwrap();
+    }
+    editor.undo(video_id);
+    editor.undo(video_id);
+    let saves = SaveQueue::new();
+    saves.put_editor(folder.clone(), editor);
+    assert!(saves.write().is_empty());
+
+    saves
+        .change_editor(&folder, &project_id, |editor| {
+            editor
+                .apply_arrival(
+                    Author::Person,
+                    Operation::Batch {
+                        operations: vec![
+                            Operation::AddMedia { media },
+                            Operation::RememberVariant {
+                                video_id,
+                                variant: Box::new(variant.clone()),
+                            },
+                        ],
+                    },
+                )
+                .map_err(|error| StorageError::Damaged(error.to_string()))
+        })
+        .unwrap();
+
+    let mut editor = saves.open(&folder).unwrap().editor;
+    assert_eq!(editor.project().videos[0].generated_variants, [variant]);
+    assert_eq!(editor.video_at_step(video_id, 1).unwrap().name, "First");
+    assert_eq!(editor.video_at_step(video_id, 2).unwrap().name, "Second");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0], before);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// GIVEN a saved video with a history counter at the integer limit
+// WHEN the project opens and the person makes an edit
+// THEN the saved video is available and the edit starts a new history
+#[test]
+fn a_history_counter_needs_room_for_new_edits() {
+    let folder = temporary_folder("history-counter");
+    let project = Project::new("Coffee");
+    let video_id = project.videos[0].video_id;
+    let mut editor = Editor::new(project);
+    let rename = |name: &str| Operation::RenameVideo {
+        video_id,
+        name: name.into(),
+    };
+    editor.apply(rename("First")).unwrap();
+    saved_and_opened(&folder, editor);
+    let path = folder.join("history").join(format!("{video_id}.json"));
+    let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["history"]["last_step_id"] = u64::MAX.into();
+    fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let mut editor = SaveQueue::new().open(&folder).unwrap().editor;
+    assert_eq!(editor.project().videos[0].name, "First");
+    assert!(editor.entries(video_id).is_empty());
+    editor.apply(rename("Second")).unwrap();
+    assert_eq!(editor.entries(video_id)[0].step_id, 1);
+    assert_eq!(editor.project().videos[0].name, "Second");
+    fs::remove_dir_all(folder).unwrap();
+}
+
 // A history too large for its file keeps the newest steps.
 // GIVEN 40 edits of a video whose history is over 16 MiB
 // WHEN the project is saved and opened again
