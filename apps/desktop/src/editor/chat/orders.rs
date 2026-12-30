@@ -1,0 +1,660 @@
+//! What the person ordered in the chat, and what the jobs of a task are doing and have made.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use editor_core::{ClipId, MediaId, MediaKind, Operation, swap_clip};
+use gpui::{
+    AnyElement, App, Context, Div, ElementId, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, px,
+};
+
+use super::create_form::Making;
+use super::{Answer, ChatView, price_up};
+use crate::account::KEY_CHANGES;
+use crate::creation::{Access, Change, Job, Jobs, Kind, Problem, State, model_for, total_price};
+use crate::editor::created::{
+    act_button, aside_note, card, cost_increased, frames_needed, muted, problem_text, question,
+    show_clip, show_version, use_variant, variant_picture,
+};
+use crate::editor::media_panel::PREVIEW_HEIGHT;
+use crate::editor::sound_panel::wave;
+use crate::language::tr;
+use crate::parts::{button, clock_text, icon, spinner, wide_button};
+use crate::settings::Settings;
+use crate::theme;
+
+const TILE_WIDTH: f32 = 126.0;
+const TILE_HEIGHT: f32 = 224.0;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+
+impl ChatView {
+    /// The jobs of this project.
+    fn project_jobs<'a>(&self, cx: &'a App) -> impl Iterator<Item = &'a Job> {
+        let session = self.session.read(cx);
+        let folder = session.folder().to_owned();
+        let project_id = session.project().project_id.to_string();
+
+        self.jobs
+            .read(cx)
+            .list
+            .iter()
+            .filter(move |job| job.folder == folder && job.belongs_to(&project_id))
+    }
+
+    /// The orders of this project that no message on the screen shows, by `task_id`, each with
+    /// the number of messages before it.
+    pub(super) fn orders(&self, cx: &App) -> Vec<(usize, String)> {
+        let exchanges = &self.assistant.read(cx).exchanges;
+        let mut orders: Vec<(usize, String)> = Vec::new();
+        for job in self.project_jobs(cx) {
+            let is_shown = exchanges
+                .iter()
+                .any(|exchange| exchange.task_id() == job.task_id)
+                || orders.iter().any(|(_, task_id)| *task_id == job.task_id);
+            if is_shown {
+                continue;
+            }
+            let place = self.order_places.get(&job.task_id);
+            let before = place.map_or(self.opened_with, |(before, _)| *before);
+            orders.push((before.min(exchanges.len()), job.task_id.clone()));
+        }
+
+        orders
+    }
+
+    /// The bubble of one order with what its jobs did.
+    pub(super) fn order(&self, task_id: &str, cx: &Context<Self>) -> Option<Div> {
+        let job = self.project_jobs(cx).find(|job| job.task_id == task_id)?;
+        let making = Making::of(&job.order);
+        // The description of music is rewritten in the order: the person reads what they typed.
+        let typed = self.order_places.get(task_id).map_or_else(
+            || SharedString::from(job.order.prompt.clone()),
+            |(_, typed)| typed.clone(),
+        );
+        let bubble = div().flex().justify_end().child(
+            div()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .bg(theme::raised())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::muted())
+                        .child(icon(making.mark(), px(14.0), theme::muted()))
+                        .child(making.label()),
+                )
+                .child(typed),
+        );
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(8.0))
+                .child(bubble)
+                .children(self.made(task_id, cx)),
+        )
+    }
+
+    /// The jobs of one task with their actions: under an order and under a message of the agent.
+    pub(super) fn made(&self, task_id: &str, cx: &Context<Self>) -> Vec<AnyElement> {
+        let session = self.session.read(cx);
+        let folder = session.folder();
+        let jobs = self.jobs.read(cx);
+        let mine: Vec<&Job> = self
+            .project_jobs(cx)
+            .filter(|job| job.task_id == task_id)
+            .collect();
+        if mine.is_empty() {
+            return Vec::new();
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for job in &mine {
+            let State::Done {
+                aside,
+                library_failed,
+                price_increased,
+                ..
+            } = &job.state
+            else {
+                rows.push(self.waiting(job, cx));
+                continue;
+            };
+            if let Some(aside) = aside {
+                rows.push(aside_note(job, *aside, session.project()).into_any_element());
+            }
+            if *library_failed {
+                let text = tr(
+                    "Saved to the project, but not to the library. Save it to the library from Media.",
+                    "Сохранено в проекте, но не в библиотеке. Сохраните в библиотеку из «Медиа».",
+                );
+                let title = job.order.prompt.clone();
+                rows.push(card("warning", title, text.into(), Vec::new()).into_any_element());
+            }
+            if let Some(cost) = price_increased {
+                let job_id = job.job_id;
+                let close = act_button(("job-price-seen", job_id as usize), tr("Close", "Закрыть"))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.jobs
+                            .update(cx, |jobs, cx| jobs.close_price_note(job_id, cx));
+                    }));
+                let title = job.order.prompt.clone();
+                let text = cost_increased(*cost);
+                rows.push(card("warning", title, text, vec![close]).into_any_element());
+            }
+        }
+
+        // The changes of a clip that the row under a reply of the agent offers already.
+        let is_reply = self
+            .assistant
+            .read(cx)
+            .exchanges
+            .iter()
+            .any(|exchange| exchange.task_id() == task_id);
+        let offered = if is_reply {
+            self.changes(cx).1
+        } else {
+            Vec::new()
+        };
+        // The variants of one order stand together, the rest after them.
+        let mut done = jobs.new_variants(folder, task_id);
+        for job in &mine {
+            if let State::Done { media_id, .. } = job.state
+                && !done.contains(&media_id)
+            {
+                done.push(media_id);
+            }
+        }
+        done.retain(|media_id| !offered.iter().any(|(id, _)| id == media_id));
+        let results: Vec<(MediaId, &Job)> = done
+            .into_iter()
+            .filter_map(|media_id| {
+                let is_of = |job: &&&Job| matches!(job.state, State::Done { media_id: made, .. } if made == media_id);
+
+                Some((media_id, *mine.iter().find(is_of)?))
+            })
+            .collect();
+        let video_id = session.video_id();
+        // A change that was placed, of the video on screen.
+        let changes: Vec<&Change> = results
+            .iter()
+            .filter_map(|(_, job)| job.order.change.as_ref())
+            .filter(|change| change.is_placed && change.video_id == video_id)
+            .collect();
+        let on_clip = changes.last().and_then(|change| {
+            let clips = &session.video().clips;
+            let clip = clips
+                .iter()
+                .find(|clip| clip.clip_id == change.clip.clip_id)?;
+            Some(clip.media_id)
+        });
+        let is_listed = |media_id: &MediaId| results.iter().any(|(id, _)| id == media_id);
+        let chosen = self
+            .chosen_result
+            .as_ref()
+            .filter(|(task, _)| task == task_id)
+            .map(|(_, media_id)| *media_id)
+            .or(on_clip)
+            .filter(is_listed)
+            .or_else(|| {
+                let first_picture = results
+                    .iter()
+                    .find(|(_, job)| matches!(job.order.kind, Kind::Video | Kind::Image));
+                first_picture.map(|(media_id, _)| *media_id)
+            });
+
+        let mut tiles = Vec::new();
+        for &(media_id, job) in &results {
+            match job.order.kind {
+                Kind::Music | Kind::Effect => {
+                    rows.extend(self.sound_row(media_id, job, cx));
+                }
+                Kind::Video | Kind::Image => {
+                    tiles.extend(self.tile(media_id, job, chosen == Some(media_id), cx));
+                }
+            }
+        }
+        if !tiles.is_empty() {
+            let tiles = div().flex().flex_wrap().gap(px(8.0)).children(tiles);
+            rows.push(tiles.into_any_element());
+        }
+        rows.extend(
+            changes
+                .last()
+                .filter(|change| !change.is_extension)
+                .and_then(|change| self.compare_row(change.clip.clip_id, cx)),
+        );
+
+        rows
+    }
+
+    /// A job that has not made its file yet.
+    fn waiting(&self, job: &Job, cx: &Context<Self>) -> AnyElement {
+        if let Some(question) = question(job, &self.jobs, cx) {
+            return question.into_any_element();
+        }
+        let job_id = job.job_id;
+        let act = |id: &'static str,
+                   label: String,
+                   action: fn(&mut Jobs, u64, &mut Context<Jobs>)| {
+            act_button((id, job_id as usize), label).on_click(cx.listener(move |chat, _, _, cx| {
+                chat.cancelling = None;
+                chat.jobs.update(cx, |jobs, cx| action(jobs, job_id, cx));
+                cx.notify();
+            }))
+        };
+        let ask_first = |id: &'static str, label: &'static str| {
+            act_button((id, job_id as usize), label).on_click(cx.listener(move |chat, _, _, cx| {
+                chat.cancelling = Some(job_id);
+                cx.notify();
+            }))
+        };
+        let remove = || act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard);
+
+        let (mark, text, actions): (&str, String, Vec<Stateful<Div>>) = match &job.state {
+            State::Running | State::Failed { is_kept: true, .. }
+                if self.cancelling == Some(job_id) =>
+            {
+                let give_up = act(
+                    "job-discard",
+                    tr("Give up result", "Отказаться от результата").into(),
+                    Jobs::discard,
+                );
+                let keep = act_button(("job-keep", job_id as usize), tr("Keep", "Оставить"))
+                    .on_click(cx.listener(|chat, _, _, cx| {
+                        chat.cancelling = None;
+                        cx.notify();
+                    }));
+                (
+                    "warning",
+                    tr(
+                        "It may be paid already. Give up the result?",
+                        "Возможно, уже оплачено. Отказаться от результата?",
+                    )
+                    .into(),
+                    vec![give_up, keep],
+                )
+            }
+            State::Running => {
+                return div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(spinner(("creating", job_id as usize)))
+                    .child(div().flex_1().child(tr("Creating", "Создаётся")))
+                    .child(ask_first("job-cancel", tr("Cancel", "Отменить")))
+                    .into_any_element();
+            }
+            State::Failed {
+                problem,
+                cost_micro_dollars,
+                is_kept,
+            } => {
+                let is_kept = *is_kept;
+                let model = match &self.jobs.read(cx).access {
+                    Access::Ready(catalog) if !is_kept => {
+                        let chosen = &cx.global::<Settings>().models;
+                        model_for(catalog, chosen, &job.order, job.thoroughness)
+                    }
+                    _ => None,
+                };
+                // Money that may be gone is said first, whatever the model can start from.
+                let misfit = model.filter(|model| {
+                    !matches!(problem, Problem::Lost) && !job.order.fits_frames(model)
+                });
+                let quote = model.and_then(|model| job.order.quote(model));
+                let other = quote
+                    .as_ref()
+                    .and_then(|quote| job.other_model(quote))
+                    .map(str::to_owned);
+                // A retry that buys anew says what it costs.
+                let again = quote.as_ref().map_or_else(
+                    || tr("Retry", "Повторить").to_owned(),
+                    |quote| {
+                        format!(
+                            "{} · {}",
+                            tr("Retry", "Повторить"),
+                            price_up(total_price(quote.estimate, job.variants))
+                        )
+                    },
+                );
+                let kept = if is_kept && !matches!(problem, Problem::Lost) {
+                    tr(
+                        ". Retry will only try to recover this result",
+                        ". Повтор попробует восстановить этот результат",
+                    )
+                } else {
+                    ""
+                };
+                let cost = match cost_micro_dollars {
+                    0 => String::new(),
+                    cost => format!(". {} {}", tr("Cost: up to", "Расход: до"), price_up(*cost)),
+                };
+                let mut actions = vec![if is_kept && !matches!(problem, Problem::Lost) {
+                    ask_first("job-remove", tr("Remove", "Убрать"))
+                } else {
+                    remove()
+                }];
+                if !matches!(problem, Problem::Lost) && misfit.is_none() {
+                    actions.insert(
+                        0,
+                        act_button(("job-retry", job_id as usize), again).on_click(cx.listener(
+                            move |chat, _, _, cx| {
+                                chat.cancelling = None;
+                                chat.jobs
+                                    .update(cx, |jobs, cx| jobs.retry(job_id, quote.clone(), cx));
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                if misfit.is_some()
+                    || matches!(
+                        problem,
+                        Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
+                    )
+                {
+                    let label = tr("Open settings", "Открыть настройки");
+                    actions.push(
+                        act_button(("job-settings", job_id as usize), label).on_click(cx.listener(
+                            |chat, _, window, cx| chat.answer(Answer::Settings, window, cx),
+                        )),
+                    );
+                }
+                let text = match (misfit, other) {
+                    (Some(model), _) => {
+                        format!("{}{cost}", frames_needed(&job.order, &model.name))
+                    }
+                    (None, Some(model)) => format!(
+                        "{}{cost}{kept}\n{} {model}",
+                        problem_text(*problem),
+                        tr("Another model now:", "Теперь другая модель:")
+                    ),
+                    (None, None) => format!("{}{cost}{kept}", problem_text(*problem)),
+                };
+                ("warning", text, actions)
+            }
+            State::Ask { .. }
+            | State::OverLimit { .. }
+            | State::CostIncreased { .. }
+            | State::Restored { .. }
+            | State::Done { .. } => {
+                return div().into_any_element();
+            }
+        };
+
+        card(mark, job.order.prompt.clone(), text, actions).into_any_element()
+    }
+
+    /// The replacements of a clip that are ready, the newest first: those of this run and those
+    /// the video remembers.
+    fn clip_changes(&self, clip_id: ClipId, cx: &App) -> Vec<(MediaId, Change)> {
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
+        let is_of_clip = |change: &Change| {
+            change.is_placed && change.video_id == video_id && change.clip.clip_id == clip_id
+        };
+        let mut changes: Vec<(MediaId, Change)> = self
+            .project_jobs(cx)
+            .filter_map(|job| match (&job.state, &job.order.change) {
+                (State::Done { media_id, .. }, Some(change)) if is_of_clip(change) => {
+                    Some((*media_id, change.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        changes.reverse();
+        for variant in session.video().generated_variants.iter().rev() {
+            let is_listed = changes.iter().any(|(id, _)| *id == variant.media_id);
+            if !is_listed && variant.original.clip_id == clip_id {
+                changes.push((variant.media_id, Change::from_variant(video_id, variant)));
+            }
+        }
+
+        changes
+    }
+
+    /// The before and after of the newest change of a clip, and the way back.
+    fn compare_row(&self, clip_id: ClipId, cx: &Context<Self>) -> Option<AnyElement> {
+        let changes = self.clip_changes(clip_id, cx);
+        let (_, change) = changes
+            .iter()
+            .rev()
+            .find(|(_, change)| !change.is_extension)?;
+        let before = change.before.clone();
+        let original_clip = change.clip.clone();
+        let video_id = change.video_id;
+        let original = change.clone();
+        let is_comparing = self.session.read(cx).compare.is_some();
+        let label = if is_comparing {
+            tr("Stop comparing", "Закрыть сравнение")
+        } else {
+            tr("Compare", "Сравнить")
+        };
+        let back = tr("Back to the original", "Вернуть как было");
+        let key = clip_id.to_string();
+
+        let compare = wide_button(SharedString::from(format!("compare-{key}")), label)
+            .on_click(cx.listener(move |chat, _, window, cx| {
+                let before = (!is_comparing)
+                    .then(|| {
+                        before.clone().or_else(|| {
+                            let mut project = (**chat.session.read(cx).project()).clone();
+                            let operations =
+                                swap_clip(&project, video_id, clip_id, original_clip.clone())
+                                    .ok()?;
+                            Operation::Batch { operations }.apply(&mut project).ok()?;
+                            Some(Arc::new(project))
+                        })
+                    })
+                    .flatten();
+                if before.is_some() {
+                    show_clip(&chat.session, clip_id, window, cx);
+                }
+                chat.session.update(cx, |session, cx| {
+                    session.compare = before;
+                    cx.notify();
+                });
+            }))
+            .child(label);
+        let restore = act_button(SharedString::from(format!("restore-{key}")), back).on_click(
+            cx.listener(move |chat, _, window, cx| {
+                chat.stop_comparing(cx);
+                let clip = original.clip.clone();
+                show_version(&chat.session, &original, clip, window, cx);
+            }),
+        );
+
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(compare)
+                .child(restore)
+                .into_any_element(),
+        )
+    }
+
+    /// "Use" for a replacement of a clip, "Insert" for everything else, and nothing for a
+    /// replacement in another video.
+    fn put_button(
+        &self,
+        id: impl Into<ElementId>,
+        media_id: MediaId,
+        change: Option<&Change>,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let video_id = self.session.read(cx).video_id();
+        if change.is_some_and(|change| change.is_placed && change.video_id != video_id) {
+            return None;
+        }
+        let change = change
+            .filter(|change| change.is_placed && !change.is_extension)
+            .cloned();
+        let label = if change.is_some() {
+            tr("Use", "Поставить")
+        } else {
+            tr("Insert", "Вставить")
+        };
+
+        Some(
+            wide_button(id, label)
+                .bg(theme::track())
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    // The tile under the button only previews.
+                    cx.stop_propagation();
+                    if let Some(change) = &change {
+                        use_variant(&chat.session, media_id, change, window, cx);
+                        return;
+                    }
+                    chat.session.update(cx, |session, cx| {
+                        let Some(media) = session.project().media(media_id).cloned() else {
+                            return;
+                        };
+                        session.insert_media(&media, None, window, cx);
+                    });
+                }))
+                .child(label),
+        )
+    }
+
+    fn tile(
+        &self,
+        media_id: MediaId,
+        job: &Job,
+        is_chosen: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let media = session.project().media(media_id)?;
+        let length = (media.kind == MediaKind::Video).then(|| {
+            clock_text(media.time_base.ticks_to_micros(media.duration) / MICROS_PER_SECOND)
+        });
+        let task_id = job.task_id.clone();
+        let id = SharedString::from(format!("result-{}", job.job_id));
+        let put = is_chosen
+            .then(|| {
+                let id = SharedString::from(format!("put-{}", job.job_id));
+                self.put_button(id, media_id, job.order.change.as_ref(), cx)
+            })
+            .flatten();
+        let tile = variant_picture(session, media_id, id, (TILE_WIDTH, TILE_HEIGHT), is_chosen)?;
+
+        Some(
+            tile.on_click(cx.listener(move |chat, _, _, cx| {
+                chat.chosen_result = Some((task_id.clone(), media_id));
+                chat.session.update(cx, |session, cx| {
+                    session.preview_source(media_id, 0, PREVIEW_HEIGHT, cx);
+                });
+                cx.notify();
+            }))
+            .children(length.map(|length| {
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(8.0))
+                    .px(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(theme::shade())
+                    .text_size(px(11.0))
+                    .child(length)
+            }))
+            .children(put.map(|put| {
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .bottom(px(8.0))
+                    .child(put)
+            }))
+            .into_any_element(),
+        )
+    }
+
+    fn sound_row(&self, media_id: MediaId, job: &Job, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let media = session.project().media(media_id)?;
+        let path = session.media_file(media)?;
+        let micros = media.time_base.ticks_to_micros(media.duration);
+        let number = self
+            .project_jobs(cx)
+            .filter(|other| {
+                other.order.kind == job.order.kind
+                    && other.job_id <= job.job_id
+                    && matches!(other.state, State::Done { .. })
+            })
+            .count();
+        let name = format!("{} {number}", Making::of(&job.order).label());
+        let is_playing = self.listening.is_playing(&path);
+        let play_label = if is_playing {
+            tr("Stop", "Остановить")
+        } else {
+            tr("Play", "Слушать")
+        };
+        let id = SharedString::from(format!("play-{}", job.job_id));
+        let play = button(id, format!("{play_label}: {name}"))
+            .size(px(24.0))
+            .justify_center()
+            .child(icon(
+                if is_playing { "pause" } else { "play" },
+                px(16.0),
+                theme::text(),
+            ))
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                chat.listening.toggle(
+                    path.clone(),
+                    micros,
+                    |chat: &mut Self| &mut chat.listening,
+                    cx,
+                );
+            }));
+        let id = SharedString::from(format!("put-{}", job.job_id));
+        let put = self.put_button(id, media_id, job.order.change.as_ref(), cx);
+
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme::raised())
+                .child(play)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(div().truncate().child(name))
+                        .child(wave(session, media_id, micros)),
+                )
+                .child(muted(clock_text(micros / MICROS_PER_SECOND)))
+                .children(put.map(|put| div().flex_none().w(px(76.0)).child(put)))
+                .into_any_element(),
+        )
+    }
+
+    /// A card with a price on it needs the key and the models, also when the form never opened.
+    pub(super) fn look_for_key(&mut self, cx: &mut Context<Self>) {
+        let key_changes = KEY_CHANGES.load(Ordering::Relaxed);
+        if self.key_changes == Some(key_changes) {
+            return;
+        }
+        let has_waiting = self
+            .project_jobs(cx)
+            .any(|job| !matches!(job.state, State::Done { .. }));
+        if has_waiting {
+            self.key_changes = Some(key_changes);
+            self.jobs.update(cx, |jobs, cx| jobs.refresh(cx));
+        }
+    }
+}

@@ -1,12 +1,17 @@
+mod create_form;
+mod orders;
 mod permission_card;
 mod review_panel;
 mod selection;
 mod shot_card;
 mod work;
 
+pub(super) use create_form::Making;
 pub(super) use work::stop_button;
 
-use std::collections::HashSet;
+use create_form::{Closed, CreateForm, Ordered};
+
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use editor_agent::{
@@ -14,23 +19,22 @@ use editor_agent::{
 };
 use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
+    FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
-use gpui_component::{Sizable, Size};
+use gpui_component::{Icon, Sizable, Size};
 
 use super::CloseTop;
-use super::create_tab::problem_text as creation_problem_text;
 use super::created::{
-    act_button, add_label, aside_note, earlier_charge, may_stop_asking, show_clip, show_version,
-    stop_asking_line, task_questions, use_variant, variant_picture,
+    act_button, add_label, earlier_charge, may_stop_asking, show_clip, show_version,
+    stop_asking_line, use_variant, variant_picture,
 };
 use super::history_text::EditKind;
 use super::status_bar::{Activity, activity};
@@ -39,13 +43,14 @@ use crate::app::Workspace;
 use crate::assistant::{
     Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
 };
-use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
+use crate::creation::{self, Change as ClipChange, Job, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
+use crate::playback::Listening;
 use crate::projects::plural;
-use crate::session::{Panel, RequestFiles, Session};
+use crate::session::{RequestFiles, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
 use crate::theme;
 
@@ -114,7 +119,21 @@ pub struct ChatView {
     placeholder: &'static str,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
-    _subscriptions: [Subscription; 5],
+    create: Entity<CreateForm>,
+    /// The "+" of the input, where the keyboard goes after an order.
+    create_focus: FocusHandle,
+    /// By `task_id`: how many messages stand before an order, and what the person typed for it.
+    order_places: HashMap<String, (usize, SharedString)>,
+    /// The messages that were there when the project opened.
+    opened_with: usize,
+    /// The job whose cancel waits for the person's yes.
+    cancelling: Option<u64>,
+    listening: Listening,
+    /// The result the person marked, with the task it belongs to.
+    chosen_result: Option<(String, MediaId)>,
+    /// The count of key changes that the last look at the key saw.
+    key_changes: Option<u64>,
+    _subscriptions: [Subscription; 8],
 }
 
 /// A message of the person, at the right edge.
@@ -169,7 +188,17 @@ impl ChatView {
             input
         });
         let jobs = creation::jobs(cx);
+        let create = cx.new(|cx| CreateForm::new(session.clone(), workspace.clone(), window, cx));
         let subscriptions = [
+            // The chat is drawn from its cache, so a change in the form has to reach it.
+            cx.observe(&create, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&create, window, |chat, _, ordered: &Ordered, window, cx| {
+                chat.note_order(ordered, window, cx);
+            }),
+            cx.subscribe_in(&create, window, |chat, _, _: &Closed, window, cx| {
+                chat.message
+                    .update(cx, |message, cx| message.focus(window, cx));
+            }),
             cx.observe_in(&jobs, window, |chat, _, window, cx| {
                 chat.compare_newest(window, cx);
                 cx.notify();
@@ -200,7 +229,16 @@ impl ChatView {
 
         Self::read_catalog(cx);
 
+        let opened_with = assistant.read(cx).exchanges.len();
         let mut chat = Self {
+            create,
+            create_focus: cx.focus_handle().tab_stop(true),
+            order_places: HashMap::new(),
+            opened_with,
+            cancelling: None,
+            listening: Listening::default(),
+            chosen_result: None,
+            key_changes: None,
             session,
             workspace,
             assistant,
@@ -222,6 +260,31 @@ impl ChatView {
         chat.update_placeholder(window, cx);
 
         chat
+    }
+
+    pub(in crate::editor) fn open_form(
+        &mut self,
+        making: Making,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create
+            .update(cx, |create, cx| create.open(making, window, cx));
+    }
+
+    fn note_order(&mut self, ordered: &Ordered, window: &mut Window, cx: &mut Context<Self>) {
+        let jobs = self.jobs.read(cx);
+        let job = jobs.list.iter().find(|job| job.job_id == ordered.job_id);
+        if let Some(task_id) = job.map(|job| job.task_id.clone()) {
+            let before = self.assistant.read(cx).exchanges.len();
+            self.order_places
+                .insert(task_id, (before, ordered.typed.clone()));
+        }
+        self.scroll.scroll_to_bottom();
+        // Deferred: the dialog about the face gives the focus back to what it came from.
+        let plus = self.create_focus.clone();
+        window.defer(cx, move |window, cx| plus.focus(window, cx));
+        cx.notify();
     }
 
     fn update_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -322,113 +385,6 @@ impl ChatView {
             session.compare = None;
             cx.notify();
         });
-    }
-
-    fn aside_notes(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let session = self.session.read(cx);
-        let folder = session.folder();
-        let task_id = exchange.task_id();
-
-        self.jobs
-            .read(cx)
-            .list
-            .iter()
-            .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| match job.state {
-                State::Done { aside, .. } => aside.map(|aside| (job, aside)),
-                _ => None,
-            })
-            .map(|(job, aside)| aside_note(job, aside, session.project()).mt(px(20.0)))
-            .collect()
-    }
-
-    /// The new videos made in variants. None is on the timeline: a click opens Media, where the
-    /// person takes one from.
-    fn new_variants(
-        &self,
-        index: usize,
-        exchange: &Exchange,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let session = self.session.read(cx);
-        let tiles: Vec<_> = self
-            .jobs
-            .read(cx)
-            .new_variants(session.folder(), &exchange.task_id())
-            .into_iter()
-            .enumerate()
-            .filter_map(|(at, media_id)| {
-                let tile =
-                    variant_picture(session, media_id, ("new-variant", at), VARIANT_SIZE, false)?;
-
-                Some(tile.on_click(cx.listener(|chat, _, _, cx| {
-                    chat.session.update(cx, |session, cx| {
-                        session.show_panel(Some(Panel::Media), cx);
-                    });
-                })))
-            })
-            .collect();
-
-        (!tiles.is_empty()).then(|| {
-            div()
-                .id(("new-variants", index))
-                .mt(px(16.0))
-                .flex()
-                .flex_wrap()
-                .gap(px(8.0))
-                .children(tiles)
-        })
-    }
-
-    /// The questions about a price that the jobs of this message wait on.
-    fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let folder = self.session.read(cx).folder();
-
-        task_questions(folder, &exchange.task_id(), cx)
-            .into_iter()
-            .map(|card| card.mt(px(20.0)))
-            .collect()
-    }
-
-    /// What the agent's creations are doing, when no card asks about them.
-    fn job_rows(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
-        let exchanges = &self.assistant.read(cx).exchanges;
-        let task_id = exchanges[index].task_id();
-        // A request sent again shows them once, under the newest reply.
-        if exchanges[index + 1..]
-            .iter()
-            .any(|later| later.task_id() == task_id)
-        {
-            return Vec::new();
-        }
-        let folder = self.session.read(cx).folder();
-
-        self.jobs
-            .read(cx)
-            .list
-            .iter()
-            .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| match job.state {
-                State::Running => {
-                    let text = creating_text(job.order.kind).into();
-                    Some(step_row(job.job_id as usize, text, true))
-                }
-                State::Failed { problem, .. } => Some(
-                    div()
-                        .flex()
-                        .gap(px(12.0))
-                        .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(creation_problem_text(problem)),
-                        )
-                        .into_any_element(),
-                ),
-                _ => None,
-            })
-            .collect()
     }
 
     fn variants(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
@@ -659,8 +615,12 @@ impl ChatView {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.create.read(cx).making().is_some() {
+            self.create.update(cx, |create, cx| create.close(cx));
+            self.message
+                .update(cx, |message, cx| message.focus(window, cx));
         // A card that asks is answered first.
-        if self.returning.take().is_some() {
+        } else if self.returning.take().is_some() {
             cx.notify();
         } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
             self.stop(window, cx);
@@ -741,10 +701,21 @@ impl ChatView {
             exchange.question.clone(),
             theme::text(),
         );
-        let questions = self.questions(exchange, cx);
-        let job_rows = self.job_rows(index, cx);
+        let task_id = exchange.task_id();
+        let exchanges = &self.assistant.read(cx).exchanges;
+        // A request sent again shows its jobs once, under the newest reply.
+        let is_newest_of_task = !exchanges[index + 1..]
+            .iter()
+            .any(|later| later.task_id() == task_id);
+        let made = if is_newest_of_task {
+            self.made(&task_id, cx)
+        } else {
+            Vec::new()
+        };
+        let folder = self.session.read(cx).folder();
+        let is_asking = self.jobs.read(cx).of_task(folder, &task_id).any(Job::asks);
         // While it waits for the person there is nothing to wait for on their side.
-        let steps = (exchange.is_busy() && questions.is_empty())
+        let steps = (exchange.is_busy() && !is_asking)
             .then(|| steps(exchange))
             .flatten();
         let done_steps = (!exchange.is_busy())
@@ -820,14 +791,15 @@ impl ChatView {
             .children(done_steps)
             .children(reply)
             .children(self.variants(index, cx))
-            .children(self.new_variants(index, exchange, cx))
             .children(steps)
-            .children(
-                (!job_rows.is_empty())
-                    .then(|| div().mt(px(16.0)).flex().flex_col().children(job_rows)),
-            )
-            .children(questions)
-            .children(self.aside_notes(exchange, cx))
+            .children((!made.is_empty()).then(|| {
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(made)
+            }))
             .children(self.change_row(index, exchange, cx))
             .children(self.stopped_row(index, exchange, cx))
             .children(self.return_card(index, exchange, cx))
@@ -1007,6 +979,7 @@ impl ChatView {
                     .child(
                         quiet_button(("change-plan", index), change).on_click(cx.listener(
                             move |chat, _, window, cx| {
+                                chat.create.update(cx, |create, cx| create.close(cx));
                                 chat.assistant.update(cx, |assistant, cx| {
                                     assistant.decline_plan(index, cx);
                                 });
@@ -1434,7 +1407,63 @@ impl ChatView {
         });
     }
 
+    /// The "+" that opens the menu of what can be created.
+    fn create_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let chat = cx.weak_entity();
+
+        Button::new("chat-create")
+            .ghost()
+            .with_size(Size::Small)
+            .icon(Icon::empty().path("icons/plus.svg"))
+            .accessibility_label(tr("Create", "Создать"))
+            .track_focus(&self.create_focus)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let menu = menu.label(tr("Create", "Создать"));
+                Making::ALL.into_iter().fold(menu, |menu, making| {
+                    let menu = if making == Making::Change {
+                        menu.separator()
+                    } else {
+                        menu
+                    };
+                    let icon = Icon::empty().path(format!("icons/{}.svg", making.mark()));
+                    let item = PopupMenuItem::new(making.label()).icon(icon);
+                    let chat = chat.clone();
+
+                    menu.item(item.on_click(move |_, window, cx| {
+                        let chat = chat.clone();
+                        // After the menu has given the focus back.
+                        window.defer(cx, move |window, cx| {
+                            let _ = chat.update(cx, |chat, cx| {
+                                chat.open_form(making, window, cx);
+                            });
+                        });
+                    }))
+                })
+            })
+    }
+
     fn input(&self, can_send: bool, cx: &Context<Self>) -> Div {
+        if self.create.read(cx).making().is_some() {
+            let prompt = self.create.read(cx).prompt();
+
+            return div()
+                .mt(px(16.0))
+                .flex_none()
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(theme::raised())
+                .relative()
+                .child(self.create.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .bottom(px(8.0))
+                        .child(self.create_menu(cx)),
+                )
+                .child(field_ring(prompt, 12.0));
+        }
+
         let (ground, mark) = if can_send {
             (theme::white(), theme::black())
         } else {
@@ -1446,7 +1475,12 @@ impl ChatView {
             .rounded(px(14.0))
             .bg(ground)
             .hover(|style| style.opacity(0.9))
-            .on_click(cx.listener(|chat, _, window, cx| chat.send(window, cx)))
+            .on_click(cx.listener(|chat, event: &ClickEvent, window, cx| {
+                // The second press of a double click that bought must not send.
+                if event.click_count() <= 1 {
+                    chat.send(window, cx);
+                }
+            }))
             .child(icon("send", px(16.0), mark));
 
         div()
@@ -1475,6 +1509,7 @@ impl ChatView {
                     .items_center()
                     .gap(px(4.0))
                     .mb(px(6.0))
+                    .child(div().flex_none().child(self.create_menu(cx)))
                     .child(div().flex_none().child(mode_menu(cx)))
                     .child(div().flex_1().min_w_0().flex().child(model_button(
                         &self.workspace,
@@ -1816,15 +1851,6 @@ fn is_pause_shown(exchange: &Exchange) -> bool {
     exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled
 }
 
-fn creating_text(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Video => tr("Creating video", "Создаёт видео"),
-        Kind::Image => tr("Creating image", "Создаёт картинку"),
-        Kind::Music => tr("Creating music", "Создаёт музыку"),
-        Kind::Effect => tr("Creating sound", "Создаёт звук"),
-    }
-}
-
 fn watching_text(is_running: bool) -> &'static str {
     if is_running {
         tr("Watching your videos", "Смотрит видео")
@@ -2010,6 +2036,7 @@ fn problem(exchange: &Exchange) -> Option<Div> {
 
 impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.look_for_key(cx);
         // Follows new text, unless the person scrolled up to read.
         if self.scroll.offset().y + self.scroll.max_offset().y <= px(STEP_HEIGHT) {
             self.scroll.scroll_to_bottom();
@@ -2021,12 +2048,15 @@ impl Render for ChatView {
             .last()
             .is_some_and(|exchange| exchange.state == TurnState::Cancelling);
         let can_send = !is_stopping && !self.message.read(cx).value().trim().is_empty();
-        let exchanges: Vec<Div> = assistant
-            .exchanges
-            .iter()
-            .enumerate()
-            .map(|(index, exchange)| self.exchange(index, exchange, cx))
-            .collect();
+        let orders = self.orders(cx);
+        let mut messages: Vec<Div> = Vec::new();
+        for count in 0..=assistant.exchanges.len() {
+            if let Some(index) = count.checked_sub(1) {
+                messages.push(self.exchange(index, &assistant.exchanges[index], cx));
+            }
+            let ordered = orders.iter().filter(|(before, _)| *before == count);
+            messages.extend(ordered.filter_map(|(_, task_id)| self.order(task_id, cx)));
+        }
 
         div()
             .size_full()
@@ -2050,7 +2080,7 @@ impl Render for ChatView {
                     .gap(px(20.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(exchanges)
+                    .children(messages)
                     .children(self.first.as_ref().map(|first| {
                         bubble("first-message", first.text.clone().into(), theme::muted())
                     }))
