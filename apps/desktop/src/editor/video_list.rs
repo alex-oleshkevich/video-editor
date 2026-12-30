@@ -364,7 +364,10 @@ impl EditorView {
                 };
             let delete = if is_only {
                 item(
-                    tr("The only video stays", "Единственное видео не удалить"),
+                    tr(
+                        "Add another video to delete this one",
+                        "Добавьте другое видео, чтобы удалить это",
+                    ),
                     Self::ask_to_delete_video,
                 )
                 .disabled(true)

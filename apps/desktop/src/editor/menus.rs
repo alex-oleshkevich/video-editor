@@ -3,8 +3,8 @@ use gpui::{Action, App, Context, Entity};
 use gpui_component::menu::PopupMenu;
 
 use super::{
-    ClearRange, CopyItems, CutItems, DeleteClip, DuplicateItems, FitTimeline, MuteItems,
-    PasteItems, SelectAll, ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked,
+    ClearRange, CopyItems, CutItems, DeleteClip, DuplicateItems, FitTimeline, JoinPhrases,
+    MuteItems, PasteItems, SelectAll, ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked,
     ToggleFullScreen, ToggleMarker, TogglePlayback, ToggleSnapping, TrimEnd, TrimStart,
 };
 use crate::language::tr;
@@ -15,7 +15,8 @@ fn with(menu: PopupMenu, name: &'static str, action: impl Action) -> PopupMenu {
 }
 
 /// What can be done with everything that is selected.
-fn about_selected(menu: PopupMenu, picked: &[Item]) -> PopupMenu {
+fn about_selected(menu: PopupMenu, session: &Session, cx: &App) -> PopupMenu {
+    let picked = session.picked();
     let has_clips = picked.iter().any(|item| matches!(item, Item::Clip(_)));
     let mut menu = with(menu, tr("Copy", "Копировать"), CopyItems);
     menu = with(menu, tr("Cut", "Вырезать"), CutItems);
@@ -38,6 +39,19 @@ fn about_selected(menu: PopupMenu, picked: &[Item]) -> PopupMenu {
             TrimEnd,
         );
         menu = with(menu, tr("Sound on or off", "Звук вкл/выкл"), MuteItems);
+    }
+    if let Some(phrase) = session.selected_phrase() {
+        let can_split = phrase.split(session.playback.read(cx).frame()).is_some();
+        menu = menu.separator().menu_with_disabled(
+            tr("Split", "Разрезать"),
+            Box::new(SplitClip),
+            !can_split,
+        );
+        menu = menu.menu_with_disabled(
+            tr("Join with the next", "Соединить со следующей"),
+            Box::new(JoinPhrases),
+            session.joined_phrase().is_none(),
+        );
     }
     let clips = picked.iter().filter(|item| matches!(item, Item::Clip(_)));
     if clips.count() == 2 {
@@ -84,7 +98,7 @@ pub fn on_timeline(
             ToggleSnapping,
         )
     } else {
-        about_selected(menu, &picked)
+        about_selected(menu, session.read(cx), cx)
     };
     let menu = with(menu.separator(), tr("Marker", "Метка"), ToggleMarker);
 
@@ -112,6 +126,6 @@ pub fn on_preview(menu: PopupMenu, session: &Entity<Session>, cx: &App) -> Popup
             PasteItems,
         )
     } else {
-        about_selected(menu, &picked)
+        about_selected(menu, session.read(cx), cx)
     }
 }

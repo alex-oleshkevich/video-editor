@@ -1,4 +1,5 @@
 use std::fs::{DirEntry, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
@@ -18,7 +19,7 @@ use image::{Frame, RgbaImage};
 const SOURCES: &str = "sources";
 const RENDERS: &str = "renders";
 const RENDER_COVER_HEIGHT: u32 = 256;
-const MAX_NAME_CHARS: usize = 60;
+pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;
@@ -319,7 +320,7 @@ fn add_renders(finished: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Pr
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let (video, platform) = stem.rsplit_once(", ").unwrap_or((&stem, ""));
         let detail = if project.videos.len() > 1 && !platform.is_empty() {
-            format!("{video}, {platform}")
+            format!("{platform}, {video}")
         } else {
             platform.to_owned()
         };
@@ -377,6 +378,7 @@ pub fn picture(path: &Path, ticks: i64, height: u32) -> Option<Arc<RenderImage>>
     let mut picture = None;
     editor_media::thumbnails(path, &[ticks], height, |_, thumbnail| {
         picture = render_image(thumbnail.width, thumbnail.height, thumbnail.bgra);
+        Ok(())
     })
     .ok()?;
     picture
@@ -666,6 +668,19 @@ pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf
         &safe_name(name),
         &format!(".{extension}"),
     ))
+}
+
+/// A new text file beside the exports; it never replaces one.
+pub fn write_beside_renders(
+    folder: &Path,
+    name: &str,
+    extension: &str,
+    text: &str,
+) -> Result<PathBuf> {
+    let path = render_path(folder, name, extension)?;
+    File::create_new(&path)?.write_all(text.as_bytes())?;
+
+    Ok(path)
 }
 
 pub fn renders_folder(folder: &Path) -> Result<PathBuf> {

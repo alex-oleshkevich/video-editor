@@ -42,6 +42,8 @@ const TRAVEL: Pixels = px(8.0);
 const SLIDE_SPRING: SpringConfig = SpringConfig::new(1600.0, 80.0, 1.0);
 /// In shares of the way to go.
 const SLIDE_SETTLED: f32 = 0.005;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_HUNDREDTH: i64 = 10_000;
 pub const TILE_WIDTH: f32 = 126.0;
 pub const TILE_HEIGHT: f32 = 96.0;
 
@@ -789,9 +791,19 @@ pub fn clock_text(seconds: i64) -> String {
     }
 }
 
-/// `0:05 – 0:09`, from one frame of the video to another.
+/// `0:05 – 0:09`, from one frame of the video to another; `0:05.20 – 0:05.70` inside one second.
 pub fn span_text(frame_rate: FrameRate, from: i64, to: i64) -> String {
-    let time = |frame| clock_text(frame_rate.frames_to_micros(frame) / 1_000_000);
+    let [from, to] = [from, to].map(|frame| frame_rate.frames_to_micros(frame));
+    let is_inside_second = from / MICROS_PER_SECOND == to / MICROS_PER_SECOND;
+    let time = |micros: i64| {
+        let clock = clock_text(micros / MICROS_PER_SECOND);
+        if is_inside_second {
+            let hundredths = micros % MICROS_PER_SECOND / MICROS_PER_HUNDREDTH;
+            format!("{clock}.{hundredths:02}")
+        } else {
+            clock
+        }
+    };
 
     format!("{} – {}", time(from), time(to))
 }

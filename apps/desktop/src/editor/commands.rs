@@ -13,8 +13,8 @@ use super::track_heads::{add_track, set_track, track_name};
 use super::{
     ClearRange, CopyItems, CopySettings, CutItems, DeleteClip, DuplicateItems, EDITING_KEYS,
     EditTextByEnter, EditorView, FitTimeline, FreezeFrame, GoToEnd, GoToStart, ImportFiles,
-    KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport, PasteItems, Pause,
-    PlaceOverVideo, Play, PlayBack, PreviousCut, RangeEnd, RangeStart, Redo, ReplaceSource,
+    JoinPhrases, KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport, PasteItems,
+    Pause, PlaceOverVideo, Play, PlayBack, PreviousCut, RangeEnd, RangeStart, Redo, ReplaceSource,
     STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext, SelectPrevious, ShowPalette,
     ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack, StepForward, ToggleAgent,
     ToggleFullScreen, ToggleMarker, ToggleMaterials, TogglePlayback, ToggleProperties, ToggleRange,
@@ -59,6 +59,8 @@ pub enum Need {
     Clips,
     Cut,
     Splittable,
+    /// A selected phrase with another after it.
+    Joinable,
     PlainSpeed,
     Text,
     Undo,
@@ -153,6 +155,7 @@ pub fn table() -> Vec<Command> {
         keyed(SelectBelow, ("Select on the track below", "Выделить на дорожке ниже"), "chevron-down", &["alt-down"], step, Nothing),
         keyed(SelectAll, ("Select all", "Выделить всё"), "check", &["secondary-a"], edit, Nothing),
         keyed(SplitClip, ("Split at the playhead", "Разрезать на бегунке"), "split", &["s", "secondary-b"], edit, Need::Splittable),
+        keyed(JoinPhrases, ("Join with the next", "Соединить со следующей"), "merge", &[], edit, Need::Joinable),
         keyed(TrimStart, ("Trim start to the playhead", "Обрезать начало до бегунка"), "split", &["q"], edit, Clips),
         keyed(TrimEnd, ("Trim end to the playhead", "Обрезать конец до бегунка"), "split", &["w"], edit, Clips),
         keyed(FreezeFrame, ("Freeze frame", "Стоп-кадр"), "pause", &["shift-f"], edit, Clip),
@@ -359,17 +362,21 @@ impl Command {
             Need::Clip => has_clip,
             Need::Clips => !session.video().clips.is_empty(),
             Need::Cut => session.video().clips.len() > 1,
-            Need::Splittable => {
-                has_clip
-                    || session.selected_music().is_some()
-                    || session.selected_effect().is_some()
-                    || !session.video().clips.is_empty()
-            }
+            Need::Splittable => match session.selected_phrase() {
+                Some(phrase) => phrase.split(session.playback.read(cx).frame()).is_some(),
+                None => {
+                    has_clip
+                        || session.selected_music().is_some()
+                        || session.selected_effect().is_some()
+                        || !session.video().clips.is_empty()
+                }
+            },
+            Need::Joinable => session.joined_phrase().is_some(),
             Need::PlainSpeed => session
                 .selected_clip()
                 .is_some_and(|placed| placed.clip.speed_percent == 100),
             Need::Text => session.selected_title().is_some(),
-            Need::Undo => session.editor().can_undo(session.video_id()),
+            Need::Undo => session.can_undo(),
             Need::Redo => session.editor().can_redo(session.video_id()),
             Need::Copied => session.has_copied(),
             Need::PointPlace => point_at_playhead(session, cx).is_some(),
@@ -398,7 +405,34 @@ impl Command {
                 "Выделите два клипа, у второго темп 1×",
             ),
             Need::Clip => tr("Select a clip first", "Сначала выделите клип"),
-            Need::Clips | Need::Splittable => tr("The video is empty", "Ролик пуст"),
+            Need::Splittable if session.selected_phrase().is_some() => {
+                let phrase = session.selected_phrase()?;
+                if phrase.text.split_whitespace().count() < 2 {
+                    tr(
+                        "Choose a phrase with two words or more",
+                        "Выберите фразу из двух слов или больше",
+                    )
+                } else {
+                    tr(
+                        "Put the playhead on the phrase",
+                        "Поставьте бегунок на фразу",
+                    )
+                }
+            }
+            Need::Joinable => match session.selected_phrase() {
+                None => tr(
+                    "Select a caption phrase first",
+                    "Сначала выделите фразу субтитров",
+                ),
+                Some(phrase) if session.video().captions.last() == Some(phrase) => {
+                    tr("Choose an earlier phrase", "Выберите фразу раньше")
+                }
+                Some(_) => tr("Shorten a phrase first", "Сначала сократите фразу"),
+            },
+            Need::Clips | Need::Splittable => tr(
+                "Add a clip to the video first",
+                "Сначала добавьте клип в видео",
+            ),
             Need::Cut => tr("Needs two clips", "Нужно два клипа"),
             Need::PlainSpeed => tr("Select a clip at 1× pace", "Выделите клип с темпом 1×"),
             Need::Text => tr("Select a text first", "Сначала выделите текст"),
@@ -417,9 +451,10 @@ impl Command {
                 "Select one item with sound",
                 "Выделите один элемент со звуком",
             ),
-            Need::FocusedOverVideo if session.video().clips.is_empty() => {
-                tr("The video is empty", "Ролик пуст")
-            }
+            Need::FocusedOverVideo if session.video().clips.is_empty() => tr(
+                "Add a clip to the video first",
+                "Сначала добавьте клип в видео",
+            ),
             Need::Focused | Need::FocusedOverVideo => tr(
                 "Choose a file in Media first",
                 "Сначала выберите файл в «Медиа»",

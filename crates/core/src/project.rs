@@ -7,6 +7,7 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
+use crate::operation::Operation;
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
 use crate::sticker::Sticker;
@@ -107,9 +108,25 @@ pub struct GeneratedVariant {
     pub media_id: MediaId,
     pub original: Clip,
     pub is_extension: bool,
+    /// What lay on the original clip, so that going back to it can undo what a shorter result cut.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub layers: ClipLayers,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipLayers {
+    /// Where the clip started when they were saved.
+    pub start: i64,
+    pub captions: Vec<Caption>,
+    pub titles: Vec<Title>,
+    pub overlays: Vec<Overlay>,
+    pub effects: Vec<EffectLayer>,
 }
 
 pub(crate) const MAX_GENERATED_VARIANTS: usize = 100;
+/// Of one kind, saved with a variant.
+pub(crate) const MAX_SAVED_LAYERS: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Video {
@@ -498,8 +515,14 @@ pub struct EffectLayer {
     pub effect_id: EffectId,
     pub start: i64,
     pub duration: i64,
-    pub kind: EffectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EffectKind>,
+    /// Of the effect only.
     pub strength_percent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub color: ColorAdjustment,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
 }
@@ -509,17 +532,21 @@ impl EffectLayer {
         self.start + self.duration
     }
 
-    pub fn effect_at(&self, frame: i64) -> Effect {
-        Effect {
-            kind: self.kind,
-            strength_percent: value_at(
-                &self.keyframes,
-                Property::EffectStrengthPercent,
-                frame - self.start,
-                self.strength_percent as f32,
-            )
-            .round() as u32,
-        }
+    pub fn effect_at(&self, frame: i64) -> Option<Effect> {
+        self.kind.map(|kind| Effect {
+            kind,
+            strength_percent: self.strength_at(frame),
+        })
+    }
+
+    pub fn strength_at(&self, frame: i64) -> u32 {
+        value_at(
+            &self.keyframes,
+            Property::EffectStrengthPercent,
+            frame - self.start,
+            self.strength_percent as f32,
+        )
+        .round() as u32
     }
 
     pub fn with_span(&self, start: i64, duration: i64, head: i64) -> Self {
@@ -1047,10 +1074,12 @@ impl Video {
             };
             [Some(clip.media_id), background].into_iter().flatten()
         });
-        let variants = self
-            .generated_variants
-            .iter()
-            .flat_map(|variant| [variant.media_id, variant.original.media_id]);
+        let variants = self.generated_variants.iter().flat_map(|variant| {
+            let overlays = variant.layers.overlays.iter();
+            [variant.media_id, variant.original.media_id]
+                .into_iter()
+                .chain(overlays.map(|overlay| overlay.media_id))
+        });
 
         clips
             .chain(self.music.iter().map(|music| music.media_id))
@@ -1332,6 +1361,39 @@ impl Video {
             .find(|placed| (placed.start..placed.end()).contains(&frame))
     }
 
+    /// Empty when `clip` is not on the video as it is here.
+    pub(crate) fn layers_on(&self, clip: &Clip) -> ClipLayers {
+        let Some(placed) = self.placed_clips().find(|placed| placed.clip == clip) else {
+            return ClipLayers::default();
+        };
+        let (start, end) = (placed.start, placed.start + clip.duration);
+        let is_on = |from: i64, duration: i64| from < end && from + duration > start;
+
+        ClipLayers {
+            start,
+            captions: (self.captions.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+            titles: (self.titles.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+            overlays: (self.overlays.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+            effects: (self.effects.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub fn placed_clip(&self, clip_id: ClipId) -> Option<PlacedClip<'_>> {
         self.placed_clips()
             .find(|placed| placed.clip.clip_id == clip_id)
@@ -1383,6 +1445,26 @@ impl Video {
         let is_free = self.caption_center_y.is_none() && self.height > self.width;
 
         is_free.then_some(CAPTION_CENTER_Y)
+    }
+
+    /// The first phrase of a video also moves the captions to their usual place.
+    pub fn add_caption(&self, caption: Caption) -> Operation {
+        let video_id = self.video_id;
+        let added = Operation::AddCaption { video_id, caption };
+        match self.default_caption_center_y() {
+            Some(center_y) if self.captions.is_empty() => Operation::Batch {
+                operations: vec![
+                    added,
+                    Operation::SetCaptionSettings {
+                        video_id,
+                        words_per_line: self.words_per_line,
+                        center_y: Some(center_y),
+                        key_look: self.caption_key_look.clone(),
+                    },
+                ],
+            },
+            _ => added,
+        }
     }
 
     pub fn shown_key_look(&self) -> TextLook {

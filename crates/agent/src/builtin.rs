@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -13,12 +13,15 @@ use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
-use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
+use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{AgentEvent, AgentFailure, Message, ToolCall, ToolReply, TurnEnd};
 
 const MAX_STEPS: u32 = 40;
 const MAX_OUTPUT_TOKENS: u64 = 4096;
 const MAX_HISTORY_BYTES: usize = 400_000;
+const REFUSED: &str = "Refused: ";
+const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
+     the answer needs them.";
 
 pub struct BuiltinSettings {
     pub client: Client,
@@ -44,7 +47,7 @@ pub enum Halt {
 impl From<ApiError> for Halt {
     fn from(error: ApiError) -> Self {
         match error {
-            ApiError::Overrun(error) => Self::Budget(error, None),
+            ApiError::Budget(error) => Self::Budget(error, None),
             error => Self::Api(error),
         }
     }
@@ -53,7 +56,7 @@ impl From<ApiError> for Halt {
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
-    ResumeCheaper,
+    ResumeCheaper(Option<Confirmation>),
     Cancel,
 }
 
@@ -70,6 +73,7 @@ pub struct BuiltinAgent {
     catalog_fetched_at: u64,
     submission: Mutex<Submission>,
     questions_off: Arc<AtomicBool>,
+    paying: Arc<AtomicUsize>,
     commands: commands::UnboundedSender<Command>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -89,9 +93,11 @@ impl BuiltinAgent {
 
         let catalog_fetched_at = settings.catalog_fetched_at;
         let questions_off = Arc::new(AtomicBool::new(false));
+        let paying = Arc::new(AtomicUsize::new(0));
         let session = Session {
             settings,
             questions_off: questions_off.clone(),
+            paying: paying.clone(),
             events,
             history: VecDeque::new(),
             halted: None,
@@ -112,6 +118,7 @@ impl BuiltinAgent {
         let agent = Self {
             catalog_fetched_at,
             questions_off,
+            paying,
             submission: Mutex::default(),
             commands,
             stop: Some(stop),
@@ -135,6 +142,11 @@ impl BuiltinAgent {
         self.questions_off.store(is_off, Ordering::Relaxed);
     }
 
+    /// A chat call is still out: its cost comes with `TaskSpent`, also after the turn ended.
+    pub fn is_paying(&self) -> bool {
+        self.paying.load(Ordering::Acquire) > 0
+    }
+
     pub fn prices_are_fresh(&self) -> bool {
         Catalog::prices_are_fresh(self.catalog_fetched_at)
     }
@@ -146,8 +158,8 @@ impl BuiltinAgent {
     }
 
     /// The same as `resume`, with the cheaper model for the rest of the task.
-    pub fn resume_cheaper(&self) {
-        let _ = self.commands.send(Command::ResumeCheaper);
+    pub fn resume_cheaper(&self, confirmation: Option<Confirmation>) {
+        let _ = self.commands.send(Command::ResumeCheaper(confirmation));
     }
 
     pub fn cancel(&self) {
@@ -171,6 +183,7 @@ impl Drop for BuiltinAgent {
 struct Session {
     settings: BuiltinSettings,
     questions_off: Arc<AtomicBool>,
+    paying: Arc<AtomicUsize>,
     events: Sender<AgentEvent>,
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
@@ -200,19 +213,21 @@ impl Session {
                     Some(task) => (task, confirmation),
                     None => continue,
                 },
-                Command::ResumeCheaper => match (self.halted.take(), &self.settings.cheaper) {
-                    (Some(mut task), Some(cheaper)) => {
-                        task.model = cheaper.clone();
-                        if !takes_images(&task.model) {
-                            drop_pictures(&mut task.turn);
+                Command::ResumeCheaper(confirmation) => {
+                    match (self.halted.take(), &self.settings.cheaper) {
+                        (Some(mut task), Some(cheaper)) => {
+                            task.model = cheaper.clone();
+                            if !takes_images(&task.model) {
+                                drop_pictures(&mut task.turn);
+                            }
+                            (task, confirmation)
                         }
-                        (task, None)
+                        (halted, _) => {
+                            self.halted = halted;
+                            continue;
+                        }
                     }
-                    (halted, _) => {
-                        self.halted = halted;
-                        continue;
-                    }
-                },
+                }
                 // A stopped task that the person cancels can no longer be resumed or paid for.
                 Command::Cancel => {
                     if let Some(halted) = self.halted.take() {
@@ -254,9 +269,10 @@ impl Session {
         }
     }
 
-    // Old pictures are not sent again, and old turns go when the history grows.
+    // Old pictures and guides are not sent again, and old turns go when the history grows.
     fn remember(&mut self, mut turn: Vec<Value>) {
         drop_pictures(&mut turn);
+        drop_guides(&mut turn);
         self.history.push_back(turn);
 
         let size = |turn: &Vec<Value>| -> usize { turn.iter().map(|m| m.to_string().len()).sum() };
@@ -272,8 +288,9 @@ impl Session {
             json!({ "type": "text", "text": message.text }),
         ];
         let settings = &self.settings;
-        if let Some(png) = message.frame_png.filter(|_| takes_images(&settings.model)) {
-            content.push(image_part(&png));
+        if let Some(frame) = message.frame.filter(|_| takes_images(&settings.model)) {
+            content.push(json!({ "type": "text", "text": frame.line }));
+            content.push(image_part(&frame.png));
         }
 
         Task {
@@ -328,23 +345,25 @@ impl Session {
 
     async fn step(
         &mut self,
-        task: &Task,
+        task: &mut Task,
         confirmation: Option<&mut Confirmation>,
         tools: &[Value],
     ) -> Result<Reply, Halt> {
-        // The budget line is read before every call, so the model sees what earlier steps left.
-        let mut system = INSTRUCTIONS.to_owned();
+        // The budget is read before every call, so the model sees what earlier steps left.
         let left = self
             .settings
             .ledger
             .left(&task.task_id, &self.settings.project_id);
-        if let Ok(left) = left {
+        // It goes last and stays: a change to an earlier message would end the cache.
+        let budget = left.ok().map(|left| {
             let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
-            system.push_str(&format!("\nBudget left for this task: {left}."));
-        }
-        let mut messages = vec![json!({ "role": "system", "content": system })];
+            let content = format!("From the editor: budget left for this task: {left}.");
+            json!({ "role": "user", "content": content })
+        });
+        let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
         messages.extend(self.history.iter().flatten().cloned());
         messages.extend_from_slice(&task.turn);
+        messages.extend(budget.clone());
 
         let model = &task.model;
         let request = |model: &Model| ChatRequest {
@@ -390,6 +409,7 @@ impl Session {
                 };
                 Halt::Budget(refusal, cheaper)
             })?;
+        task.turn.extend(budget);
         let estimate = reserved.estimate_micro_dollars();
 
         let Ok(runtime) = RUNTIME.as_ref() else {
@@ -401,9 +421,10 @@ impl Session {
             reserved.checked(submission.clone(), self.settings.catalog_fetched_at),
         );
         let client = self.settings.client.clone();
-        let ledger = self.settings.ledger.clone();
         let task_id = task.task_id.clone();
         let events = self.events.clone();
+        let paying = self.paying.clone();
+        paying.fetch_add(1, Ordering::Release);
         // A cancelled turn drops the join handle, so the submitted request can still settle.
         let reply = runtime
             .spawn(async move {
@@ -414,7 +435,9 @@ impl Session {
                         }
                     })
                     .await;
-                report_spent(&ledger, &events, &task_id);
+                report_spent(&events, &task_id);
+                // After the report: whoever sees no call out has it already.
+                paying.fetch_sub(1, Ordering::Release);
                 reply
             })
             .await
@@ -434,7 +457,16 @@ impl Session {
         let mut results = Vec::new();
         let mut frames = Vec::new();
         for tool_use in reply.tool_uses {
-            let (text, frames_png) = self.use_tool(&tool_use).await;
+            let (mut text, frames_png) = self.use_tool(&tool_use).await;
+            let is_open_already = tool_use.name == OPEN_SKILL
+                && !text.starts_with(REFUSED)
+                && turn
+                    .iter()
+                    .chain(&results)
+                    .any(|message| message["content"] == text.as_str());
+            if is_open_already {
+                text = "This guide is already open above.".to_owned();
+            }
             calls.push(json!({
                 "id": tool_use.tool_call_id,
                 "type": "function",
@@ -451,9 +483,14 @@ impl Session {
         turn.push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
         turn.append(&mut results);
         // A tool result takes text only, so the frames follow as a message.
-        if takes_images && !frames.is_empty() {
-            let mut content = vec![json!({ "type": "text", "text": "Frames from the tools." })];
-            content.extend(frames.iter().map(|png| image_part(png)));
+        if !frames.is_empty() {
+            let mut content = Vec::new();
+            if takes_images {
+                content.push(json!({ "type": "text", "text": "Frames from the tools." }));
+                content.extend(frames.iter().map(|png| image_part(png)));
+            } else {
+                content.push(json!({ "type": "text", "text": NO_PICTURES }));
+            }
             turn.push(json!({ "role": "user", "content": content }));
         }
     }
@@ -462,7 +499,7 @@ impl Session {
     async fn use_tool(&self, tool_use: &ToolUse) -> (String, Vec<Vec<u8>>) {
         match self.run_tool(tool_use).await {
             Ok(done) => done,
-            Err(reason) => (format!("Refused: {reason}"), Vec::new()),
+            Err(reason) => (format!("{REFUSED}{reason}"), Vec::new()),
         }
     }
 
@@ -471,9 +508,13 @@ impl Session {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
         };
-        let action = arguments
-            .map_err(anyhow::Error::from)
-            .and_then(|arguments| action(&tool_use.name, arguments))
+        let arguments = arguments.map_err(|error| error.to_string())?;
+        if let Some(answer) = built_in(&tool_use.name, &arguments) {
+            return answer
+                .map(|text| (text.to_owned(), Vec::new()))
+                .map_err(|error| error.to_string());
+        }
+        let action = action(&tool_use.name, arguments)
             .map_err(|error| error.to_string())?
             .ok_or("unknown tool")?;
 
@@ -491,13 +532,10 @@ impl Session {
     }
 }
 
-fn report_spent(ledger: &Ledger, events: &Sender<AgentEvent>, task_id: &str) {
-    if let Ok(micro_dollars) = ledger.spent_on_task(task_id) {
-        let _ = events.send(AgentEvent::TaskSpent {
-            task_id: task_id.to_owned(),
-            micro_dollars,
-        });
-    }
+fn report_spent(events: &Sender<AgentEvent>, task_id: &str) {
+    let _ = events.send(AgentEvent::TaskSpent {
+        task_id: task_id.to_owned(),
+    });
 }
 
 fn takes_images(model: &Model) -> bool {
@@ -506,8 +544,35 @@ fn takes_images(model: &Model) -> bool {
 
 fn drop_pictures(turn: &mut [Value]) {
     for message in turn {
-        if let Some(parts) = message["content"].as_array_mut() {
-            parts.retain(|part| part["type"] == "text");
+        let Some(parts) = message["content"].as_array_mut() else {
+            continue;
+        };
+        // The line before the pictures speaks of them, so it goes with them.
+        if let Some(first) = parts.iter().position(|part| part["type"] != "text") {
+            parts.truncate(first.saturating_sub(1));
+            parts.push(json!({ "type": "text", "text": "Pictures were here and are gone now." }));
+        }
+    }
+}
+
+// A guide is long and built in, so a later turn opens it again when it needs it.
+// Results are matched by their order, because a provider may repeat or omit call ids.
+fn drop_guides(turn: &mut [Value]) {
+    let mut opens_guide = VecDeque::new();
+    for message in turn {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            opens_guide = calls
+                .iter()
+                .map(|call| call["function"]["name"] == OPEN_SKILL)
+                .collect();
+        } else if message["role"] == "tool" {
+            let is_guide = opens_guide.pop_front() == Some(true);
+            let is_refused = message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(REFUSED));
+            if is_guide && !is_refused {
+                message["content"] = "This guide was read. Open it again if you need it.".into();
+            }
         }
     }
 }

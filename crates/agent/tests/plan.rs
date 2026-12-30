@@ -34,6 +34,7 @@ fn advice_only_tells_a_change_from_a_look() {
     let export = ToolAction::Export {
         platforms,
         is_youtube: false,
+        options: Default::default(),
     };
 
     assert!(export.changes_something());

@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use crate::animation::Property;
 use crate::project::{
     Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Overlay, Project, Video,
 };
+use crate::style::StyleOverride;
 use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
@@ -42,10 +45,10 @@ fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     (!merged.is_empty()).then_some(Cuts(merged))
 }
 
-/// A sound that travels with a clip and comes from the same media is that clip's detached sound,
-/// so it is cut where the clip is cut.
-pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip) -> bool {
-    music.anchor_clip_id == Some(clip.clip_id) && music.media_id == clip.media_id
+/// A sound of a video file that travels with a clip is that clip's detached sound, also after the
+/// clip got another source, so it is cut where the clip is cut.
+pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip, sound: &Media) -> bool {
+    music.anchor_clip_id == Some(clip.clip_id) && sound.kind == MediaKind::Video
 }
 
 /// The part of the sound between two frames counted from its start.
@@ -85,7 +88,7 @@ fn cut_own_sounds(project: &Project, video: &mut Video, cuts: &Cuts) {
         let Some(media) = project.media(music.media_id) else {
             continue;
         };
-        if !is_own_sound(placed.clip, music) {
+        if !is_own_sound(placed.clip, music, media) {
             continue;
         }
 
@@ -139,7 +142,9 @@ pub(crate) fn cut_ranges(
     };
 
     cut_own_sounds(project, video, &cuts);
-    video.clips = kept_clips(project, video, &cuts, move_keyframes);
+    let mut style_overrides = BTreeMap::new();
+    video.clips = kept_clips(project, video, &cuts, &mut style_overrides, move_keyframes);
+    video.style_overrides = style_overrides;
     let end = video.duration();
 
     video
@@ -251,6 +256,7 @@ fn kept_clips(
     project: &Project,
     video: &Video,
     cuts: &Cuts,
+    style_overrides: &mut BTreeMap<ClipId, StyleOverride>,
     move_keyframes: impl Fn(&mut Clip, i64),
 ) -> Vec<Clip> {
     let mut clips = Vec::new();
@@ -282,6 +288,9 @@ fn kept_clips(
             let mut piece = clip.clone();
             if index > 0 {
                 piece.clip_id = ClipId::new();
+            }
+            if let Some(custom) = video.style_overrides.get(&clip.clip_id) {
+                style_overrides.insert(piece.clip_id, *custom);
             }
             if let Some(time_base) = time_base {
                 piece.source_start = clip.source_ticks_at(offset, video.frame_rate, time_base);

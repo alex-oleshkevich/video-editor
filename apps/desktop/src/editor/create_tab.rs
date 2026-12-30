@@ -728,8 +728,8 @@ impl CreateTab {
                     "Ни одна модель не изменит этот клип. Попробуйте клип покороче",
                 ),
                 _ => tr(
-                    "No price is known for this, so it cannot be made",
-                    "Цена неизвестна, поэтому создать нельзя",
+                    "No price is known for this, so it cannot be made. Choose another model in Settings",
+                    "Цена неизвестна, поэтому создать нельзя. Выберите другую модель в настройках",
                 ),
             };
             return muted(text).into_any_element();
@@ -798,6 +798,7 @@ impl CreateTab {
         let folder: PathBuf = self.session.read(cx).folder().to_owned();
         let jobs = self.jobs.clone();
         let jobs = jobs.read(cx);
+        let video_id = self.session.read(cx).video_id();
         let mine = |job: &&Job| job.folder == folder && self.shows(job.order.kind);
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -813,7 +814,8 @@ impl CreateTab {
                 } => {
                     done.push(*media_id);
                     if let Some(aside) = aside {
-                        rows.push(aside_note(&job.order.prompt, *aside).into_any_element());
+                        let project = self.session.read(cx).project();
+                        rows.push(aside_note(job, *aside, project).into_any_element());
                     }
                     if *library_failed {
                         rows.push(
@@ -821,8 +823,8 @@ impl CreateTab {
                                 "warning",
                                 job.order.prompt.clone(),
                                 tr(
-                                    "Saved to the project. Could not save to the library.",
-                                    "Сохранено в проекте. Не удалось сохранить в библиотеке.",
+                                    "Saved to the project, but not to the library. Save it to the library from Media.",
+                                    "Сохранено в проекте, но не в библиотеке. Сохраните в библиотеку из «Медиа».",
                                 )
                                 .into(),
                                 Vec::new(),
@@ -844,7 +846,7 @@ impl CreateTab {
                     let change = job.order.change.clone();
                     changes.extend(
                         change
-                            .filter(|change| change.is_placed)
+                            .filter(|change| change.is_placed && change.video_id == video_id)
                             .map(|change| (*media_id, change)),
                     );
                 }
@@ -1110,7 +1112,8 @@ impl CreateTab {
                                             video_id,
                                             clip_id,
                                             original_for_compare.clone(),
-                                        )?;
+                                        )
+                                        .ok()?;
                                         Operation::Batch { operations }.apply(&mut project).ok()?;
                                         Some(Arc::new(project))
                                     })
@@ -1468,8 +1471,8 @@ pub(super) fn problem_text(problem: Problem) -> &'static str {
             "Нет ключа OpenRouter. Добавьте его в настройках",
         ),
         Problem::NoKeychain => tr(
-            "The system keychain is not available",
-            "Связка ключей системы недоступна",
+            "The system keychain is not available. Unlock it and press “Retry”",
+            "Связка ключей системы недоступна. Разблокируйте её и нажмите «Повторить»",
         ),
         Problem::KeyRefused => tr(
             "OpenRouter refused the key. Check it in Settings",
@@ -1479,7 +1482,10 @@ pub(super) fn problem_text(problem: Problem) -> &'static str {
             "No network. Check the connection and retry",
             "Нет сети. Проверьте подключение и повторите",
         ),
-        Problem::Timeout => tr("The model took too long", "Модель отвечала слишком долго"),
+        Problem::Timeout => tr(
+            "The model took too long. Press “Retry”",
+            "Модель отвечала слишком долго. Нажмите «Повторить»",
+        ),
         Problem::RateLimit => tr(
             "Too many requests, try in a minute",
             "Слишком много запросов, повторите через минуту",
@@ -1489,38 +1495,44 @@ pub(super) fn problem_text(problem: Problem) -> &'static str {
             "На счёте OpenRouter закончились деньги. Пополните его на openrouter.ai",
         ),
         Problem::Refused => tr(
-            "The model could not make it",
-            "Модель не смогла это сделать",
+            "The model could not make it. Create it again with other words",
+            "Модель не смогла это сделать. Создайте заново другими словами",
         ),
-        Problem::NoPrice => tr("No price is known for this", "Цена неизвестна"),
-        Problem::NoBudget => tr("The budget file cannot be read", "Не читается файл бюджета"),
+        Problem::NoPrice => tr(
+            "No price is known for this. Choose another model in Settings",
+            "Цена неизвестна. Выберите другую модель в настройках",
+        ),
+        Problem::NoBudget => tr(
+            "The budget file cannot be read. Restart the app and try again",
+            "Не читается файл бюджета. Перезапустите приложение и повторите",
+        ),
         Problem::UnconfirmedPayment => tr(
             "An earlier payment is unconfirmed. Spending is paused. Check OpenRouter Activity",
             "Предыдущий платёж не подтверждён. Расходы приостановлены. Проверьте историю OpenRouter",
         ),
         Problem::BadFile => tr(
-            "The file that came back cannot be used",
-            "Полученный файл нельзя использовать",
+            "The file that came back cannot be used. Press “Retry”",
+            "Полученный файл нельзя использовать. Нажмите «Повторить»",
         ),
         Problem::Busy => tr(
-            "Another copy of the app is handling this job",
-            "Задание выполняется в другом экземпляре приложения",
+            "Another copy of the app is handling this job. Close it and press “Retry”",
+            "Задание выполняется в другой копии приложения. Закройте её и нажмите «Повторить»",
         ),
         Problem::RecoveryUnreadable => tr(
-            "The saved job cannot be read",
-            "Не удалось прочитать сохранённое задание",
+            "The saved job cannot be read. Check OpenRouter before you create it again",
+            "Не удалось прочитать сохранённое задание. Проверьте расходы в OpenRouter, прежде чем создавать снова",
         ),
         Problem::SaveFailed => tr(
             "Could not save the created file to the project. Retry saves it locally.",
             "Не удалось сохранить файл в проекте. Повтор сохранит его локально.",
         ),
         Problem::RemoveFailed => tr(
-            "The app could not remove this creation",
-            "Не удалось удалить это создание",
+            "The app could not remove this creation. Restart the app and remove it again",
+            "Не удалось удалить это создание. Перезапустите приложение и удалите ещё раз",
         ),
         Problem::AdviceOnly => tr(
-            "“Advice only” is on, so nothing was bought",
-            "Включено «Только советует», поэтому ничего не куплено",
+            "“Advice only” is on, so nothing was bought. Turn it off in the chat and press “Retry”",
+            "Включено «Только советует», поэтому ничего не куплено. Выключите это в чате и нажмите «Повторить»",
         ),
         Problem::NoFrames => tr(
             "This model cannot start from these frames, so nothing was bought. Choose another video model in Settings",

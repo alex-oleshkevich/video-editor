@@ -50,6 +50,7 @@ impl Exchange {
             },
             problem: None,
             spent_micro_dollars: 0,
+            spent_read: None,
             cost_before: 0,
             edited: Vec::new(),
             is_writing: false,
@@ -69,6 +70,8 @@ impl Exchange {
                 selected: Selected::Items(Vec::new()),
                 playhead: 0,
                 left_panel: None,
+                chosen_media_id: None,
+                previewed: None,
                 open: None,
             },
         }

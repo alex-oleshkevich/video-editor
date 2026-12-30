@@ -414,6 +414,16 @@ impl Editor {
             return self.apply(operation).map(|()| true);
         };
         let entry = Arc::make_mut(entry);
+        // A drag that made a layer goes on changing it, and its step stays the one that adds it.
+        let operation = match (&entry.operation, operation) {
+            (
+                Operation::AddEffectLayer { layer: added, .. },
+                Operation::SetEffectLayer { video_id, layer },
+            ) if added.effect_id == layer.effect_id => {
+                Operation::AddEffectLayer { video_id, layer }
+            }
+            (_, operation) => operation,
+        };
         if entry.operation == operation {
             return Ok(false);
         }

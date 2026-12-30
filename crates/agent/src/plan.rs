@@ -134,6 +134,11 @@ impl ChangesByVideo {
         counted.map_or_else(Changes::default, |(_, changes)| *changes)
     }
 
+    /// A video the agent made during the message starts empty.
+    pub fn add_video(&mut self, video_id: VideoId) {
+        self.0.push((video_id, Changes::default()));
+    }
+
     pub fn add_clips(&mut self, video_id: VideoId, count: u32) {
         if let Some((_, changes)) = self.0.iter_mut().find(|(counted, _)| *counted == video_id) {
             changes.clips_added = changes.clips_added.saturating_add(count);

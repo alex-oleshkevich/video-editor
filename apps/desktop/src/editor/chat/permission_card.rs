@@ -211,8 +211,8 @@ impl ChatView {
         } else {
             is_edit.then(|| {
                 note(tr(
-                    "The agent did not send the change",
-                    "Агент не прислал саму правку",
+                    "The agent did not send the change. If you are not sure, do not allow it",
+                    "Агент не прислал саму правку. Если не уверены, не разрешайте",
                 ))
             })
         };

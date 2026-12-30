@@ -1,6 +1,8 @@
+use std::path::Path;
+
 use editor_agent::dollars;
 use gpui::{
-    Action, AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    Action, AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, accesskit::Toggled, div, prelude::*,
     px,
 };
@@ -9,6 +11,7 @@ use gpui_component::tooltip::Tooltip;
 use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
 use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline};
 use crate::assistant::{Assistant, Problem, Watching};
+use crate::creation::{self, Job};
 use crate::language::{spent_dollars, tr};
 use crate::parts::{icon, plain_button, spinner};
 use crate::session::Session;
@@ -21,16 +24,16 @@ const BUTTON_HEIGHT: f32 = 22.0;
 pub struct StatusBar {
     session: Entity<Session>,
     assistant: Entity<Assistant>,
-    _changed: [Subscription; 3],
+    _changed: [Subscription; 4],
 }
 
 #[derive(Clone, Copy)]
-enum Activity {
+pub(super) enum Activity {
     Working,
     Waiting,
 }
 
-fn activity(assistant: &Assistant) -> Option<Activity> {
+pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option<Activity> {
     let is_waiting = assistant.exchanges.last().is_some_and(|exchange| {
         let asks_money = matches!(
             exchange.problem,
@@ -38,6 +41,10 @@ fn activity(assistant: &Assistant) -> Option<Activity> {
         );
         asks_money
             || !exchange.permissions.is_empty()
+            || creation::jobs(cx)
+                .read(cx)
+                .of_task(folder, &exchange.task_id())
+                .any(Job::asks)
             || (exchange.is_busy()
                 && matches!(
                     exchange.watching,
@@ -91,6 +98,7 @@ impl StatusBar {
             _changed: [
                 cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&assistant, |_, _, cx| cx.notify()),
+                cx.observe(&creation::jobs(cx), |_, _, cx| cx.notify()),
                 cx.observe_global::<Settings>(|_, cx| cx.notify()),
             ],
             session,
@@ -136,7 +144,16 @@ impl Render for StatusBar {
             let color = if is_on { theme::text() } else { theme::muted() };
             icon(name, px(14.0), color).into_any_element()
         };
-        let (agent_mark, agent_name) = match activity(self.assistant.read(cx)) {
+        let folder = self.session.read(cx).folder();
+        let assistant = self.assistant.read(cx);
+        let is_payment_unanswered = creation::jobs(cx).read(cx).unanswered.is_some();
+        // A shown plan waits for "Build".
+        let agent_activity = if is_payment_unanswered || assistant.shown_plan(cx).is_some() {
+            Some(Activity::Waiting)
+        } else {
+            activity(assistant, folder, cx)
+        };
+        let (agent_mark, agent_name) = match agent_activity {
             Some(Activity::Working) => (
                 spinner("agent-works").into_any_element(),
                 tr("Agent", "Агент"),

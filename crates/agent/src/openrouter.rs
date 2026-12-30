@@ -57,7 +57,9 @@ pub enum ApiError {
     #[error("the provider receipt could not be saved")]
     Receipt,
     #[error(transparent)]
-    Overrun(LedgerError),
+    Budget(LedgerError),
+    #[error("the person allows no such request now")]
+    Barred,
     #[error("the person stopped the request before it was sent")]
     Stopped,
     #[error("OpenRouter refused the key")]
@@ -338,14 +340,24 @@ impl Client {
                 .body(body.clone())
                 .timeout(timeout);
             let checked = reservation
-                .check_cost_hold()
+                .check_before_sending()
                 .and_then(|()| reservation.prepare_receipt());
             if let Err(error) = checked {
                 reservation.release();
                 return Err(match error {
-                    LedgerError::CostIncreased { .. } => ApiError::Overrun(error),
+                    LedgerError::CostIncreased { .. }
+                    | LedgerError::OverLimit { .. }
+                    | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
                     _ => ApiError::Receipt,
                 });
+            }
+            if reservation
+                .is_allowed
+                .as_ref()
+                .is_some_and(|is_allowed| !is_allowed())
+            {
+                reservation.release();
+                return Err(ApiError::Barred);
             }
             if reservation
                 .submission
@@ -422,6 +434,20 @@ impl Client {
         });
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools);
+        }
+        // Claude caches only when asked; the other chat models cache by themselves.
+        let model_id = reservation.model().trim_start_matches('~');
+        if !request.is_watching && model_id.starts_with("anthropic/") {
+            let mark = json!({ "type": "ephemeral" });
+            body["cache_control"] = mark.clone();
+            // An entry is written only at a mark: this one outlives a turn that changes messages.
+            if let Some(system) = body["messages"].get_mut(0)
+                && system["role"] == "system"
+                && let Some(text) = system["content"].as_str()
+            {
+                system["content"] =
+                    json!([{ "type": "text", "text": text, "cache_control": mark }]);
+            }
         }
         // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
         if request.is_watching {

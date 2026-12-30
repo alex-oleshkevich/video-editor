@@ -129,6 +129,7 @@ actions!(
         Undo,
         Redo,
         SplitClip,
+        JoinPhrases,
         FreezeFrame,
         DeleteClip,
         EditText,
@@ -454,6 +455,10 @@ impl EditorView {
         });
     }
 
+    pub fn came_back_from_settings(&self, cx: &mut App) {
+        self.chat.update(cx, |_, cx| ChatView::read_catalog(cx));
+    }
+
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Result(_))) {
             self.close_overlay(window, cx);
@@ -585,6 +590,11 @@ impl EditorView {
                 });
             }
         }
+        let is_full_screen = self.full_screen.is_some();
+        self.preview.update(cx, |preview, cx| {
+            preview.is_full_screen = is_full_screen;
+            cx.notify();
+        });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1113,6 +1123,11 @@ impl Render for EditorView {
                 editor
                     .session
                     .update(cx, |session, cx| session.split_at_playhead(window, cx));
+            }))
+            .on_action(cx.listener(|editor, _: &JoinPhrases, window, cx| {
+                editor
+                    .session
+                    .update(cx, |session, cx| session.join_phrases(window, cx));
             }))
             .on_action(cx.listener(|editor, _: &DeleteClip, window, cx| {
                 if editor

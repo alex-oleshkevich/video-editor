@@ -339,8 +339,8 @@ fn trash_project(folder: &Path) -> Result<(), &'static str> {
     trash::delete(folder).map_err(|_| {
         tracing::warn!("cannot move a project to the trash");
         tr(
-            "The system trash did not take the project, so it stays where it is. The disk may have no trash, or you have no access",
-            "Корзина системы не приняла проект, поэтому он остался на месте. Возможно, на этом диске нет корзины или нет прав",
+            "The system trash did not take the project, so it stays where it is. You can delete its folder in your file manager",
+            "Корзина системы не приняла проект, поэтому он остался на месте. Его папку можно удалить в файловом менеджере",
         )
     })
 }

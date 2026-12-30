@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
-    Author, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
+    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
     DEFAULT_PICTURE_MICROS, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS,
     Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
     OperationError, Overlay, OverlayId, PlacedClip, Project, ProjectHold, SaveQueue, StorageError,
@@ -25,7 +25,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::creation::{Change, Place, arrival};
+use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch};
 use crate::editor::track_name;
@@ -38,6 +38,7 @@ mod left_area;
 mod range;
 mod selection;
 mod sticker;
+pub use sticker::write_canvas;
 
 pub use left_area::LeftArea;
 pub use range::range_within;
@@ -73,19 +74,22 @@ pub fn rename_project(folder: &Path, name: String) -> Result<(), StorageError> {
     })
 }
 
+/// Returns false when the project already has the media.
 pub fn add_to_closed(
     folder: &Path,
     project_id: &str,
     media: Media,
     change: Option<&Change>,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
         change.is_placed = false;
     }
+    let mut is_new = false;
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
-            let operation = arrival(editor.project(), change.as_ref(), None, media.clone());
+            is_new = true;
+            let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
             if editor.apply(operation).is_err() {
                 editor
                     .apply(Operation::AddMedia { media })
@@ -93,7 +97,8 @@ pub fn add_to_closed(
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(is_new)
 }
 
 pub fn write_waiting() -> Vec<(PathBuf, StorageError)> {
@@ -140,6 +145,12 @@ impl Filmstrip {
         let earlier = self.pictures.iter().take(index + 1).rev().flatten().next();
         earlier.or_else(|| self.pictures.iter().skip(index).flatten().next())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySave {
+    Saving,
+    Saved,
 }
 
 pub struct Export {
@@ -253,6 +264,11 @@ pub struct Session {
     pub analysis_progress: Option<(i64, i64)>,
     pub has_speech_model: Option<bool>,
     pub source_picture: Option<Arc<RenderImage>>,
+    /// The file and the source time of `source_picture`.
+    pub source_moment: Option<(MediaId, i64)>,
+    pub chosen_media_id: Option<MediaId>,
+    /// The files of the project that went to the library since it was opened.
+    pub library_saves: HashMap<MediaId, LibrarySave>,
     /// What the person asked for when making the project, for the chat to take.
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
@@ -260,6 +276,8 @@ pub struct Session {
     /// Whose screen color the next click on the source picture gives.
     pub screen_pick: Option<Target>,
     source_picture_job: Option<Task<()>>,
+    /// No video's history holds a removal: undo takes it from here until the project changes.
+    removed_media: Option<(MediaId, Arc<Project>)>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The wav of a voice take that is not on the timeline yet.
@@ -336,10 +354,14 @@ impl Session {
                 analysis_progress: None,
                 has_speech_model: None,
                 source_picture: None,
+                source_moment: None,
+                chosen_media_id: None,
+                library_saves: HashMap::new(),
                 starting_idea: String::new(),
                 restored_chat: Vec::new(),
                 screen_pick: None,
                 source_picture_job: None,
+                removed_media: None,
                 exports: Vec::new(),
                 message: None,
                 voice_take: None,
@@ -389,6 +411,9 @@ impl Session {
         if self.range.take().is_some() {
             cx.notify();
         }
+        if self.chosen_media_id.take().is_some() {
+            cx.notify();
+        }
         if !self.also.is_empty() {
             self.also.clear();
             cx.notify();
@@ -419,6 +444,41 @@ impl Session {
         self.selected_captions
     }
 
+    pub fn selected_phrase(&self) -> Option<&Caption> {
+        let Some(CaptionSelection::Phrase(selected)) = self.selected_captions else {
+            return None;
+        };
+        self.video()
+            .captions
+            .iter()
+            .find(|caption| caption.caption_id == selected)
+    }
+
+    /// The selected phrase with the next one added, and the id of the one that goes away.
+    pub fn joined_phrase(&self) -> Option<(Caption, CaptionId)> {
+        let phrase = self.selected_phrase()?;
+        let mut captions = self.video().captions.iter();
+        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
+        let next = captions.next()?;
+
+        Some((phrase.joined(next)?, next.caption_id))
+    }
+
+    pub fn join_phrases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((caption, caption_id)) = self.joined_phrase() else {
+            return;
+        };
+        let video_id = self.video_id;
+        let operations = vec![
+            Operation::UpdateCaption { video_id, caption },
+            Operation::DeleteCaption {
+                video_id,
+                caption_id,
+            },
+        ];
+        self.apply(Operation::Batch { operations }, window, cx);
+    }
+
     pub fn selected_music(&self) -> Option<&MusicClip> {
         let music_id = self.selected_music?;
         self.video()
@@ -445,7 +505,12 @@ impl Session {
     pub fn select_effect(&mut self, effect_id: EffectId, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_effect = Some(effect_id);
-        self.show_panel(Some(Panel::Effects), cx);
+        // The color panel edits a layer too.
+        let panel = match self.panel() {
+            Some(Panel::Color) => Panel::Color,
+            _ => Panel::Effects,
+        };
+        self.show_panel(Some(panel), cx);
     }
 
     pub fn select_captions(&mut self, captions: CaptionSelection, cx: &mut Context<Self>) {
@@ -466,6 +531,7 @@ impl Session {
     pub fn select_overlay(&mut self, overlay_id: OverlayId, cx: &mut Context<Self>) {
         self.also.clear();
         self.range = None;
+        self.chosen_media_id = None;
         self.selected_overlay = Some(overlay_id);
         self.selected_clip = None;
         self.selected_title = None;
@@ -487,6 +553,7 @@ impl Session {
     pub fn select_title(&mut self, title_id: TitleId, cx: &mut Context<Self>) {
         self.also.clear();
         self.range = None;
+        self.chosen_media_id = None;
         self.selected_title = Some(title_id);
         self.selected_clip = None;
         self.selected_overlay = None;
@@ -529,6 +596,50 @@ impl Session {
         &self.folder
     }
 
+    /// Copies a file of the project into the library; the task says whether it is there. `None`
+    /// when it is there or on its way already.
+    pub fn save_to_library(
+        &mut self,
+        media: &Media,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
+        let media_id = media.media_id;
+        let name = media.name.clone();
+        let is_generated = media.is_generated;
+        if self.library_saves.contains_key(&media_id) {
+            return None;
+        }
+        self.library_saves.insert(media_id, LibrarySave::Saving);
+        cx.notify();
+
+        Some(cx.spawn(async move |session, cx| {
+            let saved = cx
+                .background_spawn(async move {
+                    files::save_to_library(&path, name, false, is_generated)
+                })
+                .await;
+            let is_saved = saved.is_ok();
+            let _ = session.update(cx, |session, cx| {
+                if is_saved {
+                    session.library_saves.insert(media_id, LibrarySave::Saved);
+                } else {
+                    tracing::warn!(%media_id, "cannot save to the library");
+                    session.library_saves.remove(&media_id);
+                    session.message = Some(
+                        tr(
+                            "Could not save to the library. Check the free disk space",
+                            "Не удалось сохранить в библиотеку. Проверьте место на диске",
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+            });
+            is_saved
+        }))
+    }
+
     pub fn media_file(&self, media: &Media) -> Option<PathBuf> {
         media_path(&self.folder, &media.file)
     }
@@ -564,6 +675,21 @@ impl Session {
         one_step(chosen.filter_map(change).collect())
     }
 
+    /// Whether the clips have the same value, so it can show as the current choice.
+    pub fn clips_share<T: PartialEq>(
+        &self,
+        clip_ids: &[ClipId],
+        value: impl Fn(&Clip) -> T,
+    ) -> bool {
+        let clips = self.video().clips.iter();
+        let mut values = clips
+            .filter(|clip| clip_ids.contains(&clip.clip_id))
+            .map(value);
+        let first = values.next();
+
+        values.all(|value| Some(value) == first)
+    }
+
     /// The two clips at the cut that is closest to the playhead.
     pub fn nearest_cut(&self, cx: &App) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
         let frame = self.playback.read(cx).frame();
@@ -594,8 +720,19 @@ impl Session {
         self.screen_pick = None;
         self.source_picture = None;
         self.source_picture_job = None;
+        let removed = match operation {
+            Operation::SetMediaRemoved {
+                media_id,
+                is_removed: true,
+            } => Some(media_id),
+            _ => None,
+        };
         let result = self.editor.apply(operation);
+        let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
+        if let Some(media_id) = removed {
+            self.removed_media = Some((media_id, self.project().clone()));
+        }
     }
 
     pub fn open_render_edit(
@@ -608,7 +745,13 @@ impl Session {
             edit.project_id == self.project().project_id
                 && self.project().video(video.video_id).is_some()
         }) else {
-            self.message = Some(tr("This edit is unavailable", "Этот монтаж недоступен").into());
+            self.message = Some(
+                tr(
+                    "This edit is unavailable. Open another finished video",
+                    "Этот монтаж недоступен. Откройте другое готовое видео",
+                )
+                .into(),
+            );
             cx.notify();
             return false;
         };
@@ -626,7 +769,8 @@ impl Session {
         opened
     }
 
-    fn finish_operation(
+    /// Tells the person why an operation was refused.
+    pub fn finish_operation(
         &mut self,
         result: Result<(), OperationError>,
         window: &mut Window,
@@ -642,10 +786,8 @@ impl Session {
                 cx.notify();
             }
             Err(OperationError::InvalidProject(reason)) => {
-                self.message = Some(format!(
-                    "{} {reason}",
-                    tr("Edit refused.", "Правка отклонена.")
-                ));
+                tracing::info!(reason, "operation refused");
+                self.message = Some(invalid_edit_text(&reason).to_owned());
                 cx.notify();
             }
             result => self.finish_edit(result.map_err(|error| error.to_string()), window, cx),
@@ -753,8 +895,19 @@ impl Session {
         self.editor.applied(self.video_id)
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.removed_media.is_some() || self.editor.can_undo(self.video_id)
+    }
+
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo_video(self.video_id, window, cx);
+        let Some((media_id, _)) = self.removed_media.take() else {
+            return self.undo_video(self.video_id, window, cx);
+        };
+        let brought_back = Operation::SetMediaRemoved {
+            media_id,
+            is_removed: false,
+        };
+        self.apply(brought_back, window, cx);
     }
 
     pub fn undo_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
@@ -784,7 +937,17 @@ impl Session {
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let number = self.project().videos.len() + 1;
-        let video = Video::vertical(format!("{} {number}", tr("Video", "Видео")));
+        let name = format!("{} {number}", tr("Video", "Видео"));
+        self.add_named_video(name, window, cx);
+    }
+
+    pub fn add_named_video(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> VideoId {
+        let video = Video::vertical(name);
         let video_id = video.video_id;
 
         self.apply(
@@ -796,6 +959,29 @@ impl Session {
             cx,
         );
         self.open_video(video_id, window, cx);
+        video_id
+    }
+
+    pub fn show(
+        &mut self,
+        items: Vec<Item>,
+        frame: Option<i64>,
+        is_playing: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_source_preview(cx);
+        if !items.is_empty() {
+            self.pick(items, cx);
+        }
+        self.playback.update(cx, |playback, cx| {
+            if let Some(frame) = frame {
+                playback.seek(frame, window, cx);
+            }
+            if is_playing.is_some_and(|wanted| wanted != playback.is_playing()) {
+                playback.toggle(window, cx);
+            }
+        });
     }
 
     /// The copy lands after its original and opens.
@@ -855,6 +1041,7 @@ impl Session {
         self.selected_music = None;
         self.selected_overlay = None;
         self.selected_effect = None;
+        self.also.clear();
         self.range = None;
 
         let project = self.project().clone();
@@ -871,6 +1058,24 @@ impl Session {
             return;
         }
         let frame = self.playback.read(cx).frame();
+        // A selected phrase never falls back to cutting the video.
+        if let Some(phrase) = self.selected_phrase() {
+            if let Some((first, second)) = phrase.split(frame) {
+                let video_id = self.video_id;
+                let operations = vec![
+                    Operation::UpdateCaption {
+                        video_id,
+                        caption: first,
+                    },
+                    Operation::AddCaption {
+                        video_id,
+                        caption: second,
+                    },
+                ];
+                self.apply(Operation::Batch { operations }, window, cx);
+            }
+            return;
+        }
         if let Some(layer) = self.selected_effect() {
             if layer.start < frame && frame < layer.end() {
                 let video_id = self.video_id;
@@ -1019,6 +1224,11 @@ impl Session {
         }
 
         self.done_message = None;
+        if let Some((_, project)) = &self.removed_media
+            && project != self.project()
+        {
+            self.removed_media = None;
+        }
         // What was refused before this edit is old news.
         self.message = None;
 
@@ -1406,6 +1616,7 @@ impl Session {
     }
 
     /// A paid file that a creation job finished: it joins the sources, not yet the timeline.
+    /// Returns why a change did not take its place.
     pub fn add_created(
         &mut self,
         media: Media,
@@ -1414,21 +1625,25 @@ impl Session {
         asked_by: Option<MessageId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Aside> {
         self.analyse(&media, cx);
         // What the agent asked for is a part of its step, also when it arrives later.
         let author = asked_by.map_or(Author::Person, Author::Agent);
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
-        let operation = arrival(self.editor.project(), change, place, media.clone());
+        let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_as(author, operation) {
-            Err(_) => {
+            Err(error) => {
                 let mut change = change.cloned();
                 if let Some(change) = &mut change {
+                    if change.is_placed {
+                        aside = Aside::locked(&error);
+                    }
                     change.is_placed = false;
                 }
-                let keep = arrival(self.editor.project(), change.as_ref(), None, media.clone());
+                let (keep, _) =
+                    arrival(self.editor.project(), change.as_ref(), None, media.clone());
                 self.editor
                     .apply_as(author, keep)
                     .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
@@ -1436,6 +1651,8 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
+
+        aside
     }
 
     /// Returns the clip the next file of the same import goes after.
@@ -1564,7 +1781,10 @@ impl Session {
         let (source_start, length) = Self::source_range(media, video.frame_rate, range);
 
         if media.kind == MediaKind::Audio {
-            let (start, duration, track) = video.place_for_music(playhead, length);
+            // At the very end one frame of it would be left.
+            let shortest = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
+            let from = playhead.min(video.duration() - length.min(shortest));
+            let (start, duration, track) = video.place_for_music(from, length);
             Operation::AddMusic {
                 video_id,
                 music: MusicClip {
@@ -1826,6 +2046,7 @@ impl Session {
             return;
         };
         let (folder, file) = (self.folder.clone(), media.file.clone());
+        self.source_moment = Some((media_id, ticks));
         self.source_picture = None;
         self.source_picture_job = Some(cx.spawn(async move |session, cx| {
             let picture = cx
@@ -1839,8 +2060,8 @@ impl Session {
                     session.screen_pick = None;
                     session.message = Some(
                         tr(
-                            "Could not preview this moment",
-                            "Не удалось показать этот момент",
+                            "Could not preview this moment. Try another moment",
+                            "Не удалось показать этот момент. Выберите другой",
                         )
                         .into(),
                     );
@@ -1879,7 +2100,10 @@ impl Session {
     fn make_filmstrip(&mut self, media: &Media, path: PathBuf, cx: &mut Context<Self>) {
         let media_id = media.media_id;
         let time_base = media.time_base;
-        let length = time_base.ticks_to_micros(media.duration).max(1);
+        let length = match media.kind {
+            MediaKind::Image => 1,
+            _ => time_base.ticks_to_micros(media.duration).max(1),
+        };
         let step_micros = MIN_THUMBNAIL_MICROS.max(length / MAX_THUMBNAILS);
         let count = (length + step_micros - 1) / step_micros;
         self.filmstrips.insert(
@@ -1898,7 +2122,8 @@ impl Session {
         let (ready, pictures) = std::sync::mpsc::channel();
         let work = cx.background_spawn(async move {
             editor_media::thumbnails(&path, &positions, THUMBNAIL_HEIGHT, |index, thumbnail| {
-                let _ = ready.send((index, thumbnail));
+                // Nobody waits for the pictures of a closed project.
+                Ok(ready.send((index, thumbnail))?)
             })
         });
 
@@ -2296,6 +2521,23 @@ impl Session {
         }
     }
 
+    pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
+        let before = self.exports.len();
+        // From the end, so that what is removed moves nothing still to be looked at.
+        for index in (0..before).rev() {
+            let export = &self.exports[index];
+            let is_over = matches!(
+                export.state,
+                ExportState::Done(_) | ExportState::Failed { .. } | ExportState::CopyFailed { .. }
+            );
+            if export.video_id == video_id && !is_over {
+                self.cancel_export(index, cx);
+            }
+        }
+
+        before - self.exports.len()
+    }
+
     pub fn cancel_export(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.exports.len() {
             if let ExportState::Running(job) | ExportState::Copying { job, .. } =
@@ -2402,7 +2644,14 @@ impl Export {
             .map_or(tr("Video", "Видео"), |video| video.name.as_str());
         match self.target {
             Some(_) => self.name.to_string(),
-            None => format!("{video_name}, {}", self.name),
+            None => {
+                // `safe_name` cuts the end, and the platform and the part must stay.
+                let room =
+                    files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
+                let video_name: String = video_name.chars().take(room).collect();
+                let video_name = video_name.trim_end_matches([' ', ',']);
+                format!("{video_name}, {}", self.name)
+            }
         }
     }
 
@@ -2448,11 +2697,30 @@ pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
     format!("{platform} {number} {} {count}", tr("of", "из")).into()
 }
 
+/// The validator's words are for the log and the agent, not for the person.
+fn invalid_edit_text(reason: &str) -> &'static str {
+    if reason.ends_with("too many overlapping effect layers") {
+        tr(
+            "Too many effect layers at one moment. Move or delete one",
+            "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
+        )
+    } else {
+        tr(
+            "The edit was not made. Try it another way",
+            "Правка не сделана. Сделайте по-другому",
+        )
+    }
+}
+
 pub fn refused_text(refused: &[String]) -> String {
     match refused {
         [name] => match Language::current() {
-            Language::English => format!("Could not open “{name}”. The file may be damaged"),
-            Language::Russian => format!("Не удалось открыть «{name}». Возможно, файл повреждён"),
+            Language::English => {
+                format!("Could not open “{name}”. The file may be damaged, try another copy")
+            }
+            Language::Russian => format!(
+                "Не удалось открыть «{name}». Возможно, файл повреждён, возьмите другую копию"
+            ),
         },
         [] => String::new(),
         names => {
@@ -2462,12 +2730,14 @@ pub fn refused_text(refused: &[String]) -> String {
                 Language::English => {
                     let named = named.join("”, “");
                     let more = (rest > 0).then(|| format!(" and {rest} more"));
-                    format!("Could not open “{named}”{}", more.unwrap_or_default())
+                    let more = more.unwrap_or_default();
+                    format!("Could not open “{named}”{more}. Try other copies of these files")
                 }
                 Language::Russian => {
                     let named = named.join("», «");
                     let more = (rest > 0).then(|| format!(" и ещё {rest}"));
-                    format!("Не удалось открыть «{named}»{}", more.unwrap_or_default())
+                    let more = more.unwrap_or_default();
+                    format!("Не удалось открыть «{named}»{more}. Возьмите другие копии этих файлов")
                 }
             }
         }

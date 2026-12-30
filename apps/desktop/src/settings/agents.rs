@@ -475,14 +475,14 @@ impl SettingsView {
                     .px_0()
                     .aria_label(label);
 
-                Some(
-                    under_row().py(px(12.0)).flex().child(
-                        inset()
-                            .child(command)
-                            .relative()
-                            .child(field_ring(&self.command, 8.0)),
-                    ),
-                )
+                let field = under_row().py(px(12.0)).flex().child(
+                    inset()
+                        .child(command)
+                        .relative()
+                        .child(field_ring(&self.command, 8.0)),
+                );
+
+                Some(div().child(field).children(self.model_row(kind, cx)))
             }
             AgentKind::ClaudeCode | AgentKind::Codex => self.model_row(kind, cx),
             AgentKind::Gemini
@@ -492,8 +492,8 @@ impl SettingsView {
             | AgentKind::Antigravity
             | AgentKind::Grok => {
                 let limits = tr(
-                    "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings.",
-                    "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек.",
+                    "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings. Use it only if you trust it.",
+                    "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек. Используйте его, только если доверяете ему.",
                 );
                 let note = under_row()
                     .py(px(12.0))

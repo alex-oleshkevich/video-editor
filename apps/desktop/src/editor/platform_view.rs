@@ -230,6 +230,11 @@ impl FormatBar {
     }
 
     fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A row that changes nothing also ends the warning about a bad own size.
+        self.session.update(cx, |session, cx| {
+            session.message = None;
+            cx.notify();
+        });
         let video = self.session.read(cx).video();
         let (size, platform) = ((video.width, video.height), video.platform);
 

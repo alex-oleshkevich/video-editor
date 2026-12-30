@@ -141,6 +141,12 @@ impl SpeechTab {
         self.data.as_ref().is_some_and(|data| data.is_missing)
     }
 
+    pub fn has_words(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| !data.words.is_empty())
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         if !self.is_open || session.panel() != Some(Panel::Captions) {
@@ -570,15 +576,6 @@ impl SpeechTab {
             .child(div().child(tr("Pauses", "Паузы")))
             .child(longer)
             .child(keep)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme::muted())
-                    .child(tr(
-                        "Words are never clipped. One undo brings everything back",
-                        "Слова не обрезаются. Всё можно вернуть одной отменой",
-                    )),
-            )
     }
 }
 
@@ -618,7 +615,10 @@ impl Render for SpeechTab {
             let text = if data.is_missing {
                 ""
             } else {
-                tr("There is no speech in the video", "В видео нет речи")
+                tr(
+                    "There is no speech in the video. Add a clip with speech",
+                    "В видео нет речи. Добавьте клип с речью",
+                )
             };
             return div().child(note(text));
         }

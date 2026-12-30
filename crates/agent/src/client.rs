@@ -706,9 +706,10 @@ fn prompt(session_id: SessionId, message: Message, takes_images: bool) -> Prompt
         ContentBlock::Text(TextContent::new(message.view)),
         ContentBlock::Text(TextContent::new(message.text)),
     ];
-    if let Some(png) = message.frame_png.filter(|_| takes_images) {
+    if let Some(frame) = message.frame.filter(|_| takes_images) {
+        blocks.push(ContentBlock::Text(TextContent::new(frame.line)));
         blocks.push(ContentBlock::Image(ImageContent::new(
-            base64(&png),
+            base64(&frame.png),
             "image/png",
         )));
     }

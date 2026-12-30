@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+pub use editor_core::{FRAME_RATES, SHORT_SIDES};
 use editor_core::{FrameRate, Platform, Video};
 use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec};
 use gpui::SharedString;
@@ -8,9 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::part_name;
 
-pub const SHORT_SIDES: [u32; 5] = [540, 720, 1080, 1440, 2160];
-/// `None` keeps the rate of the project.
-pub const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
 /// `None` lets the quality decide.
 pub const VIDEO_MEGABITS: [Option<u32>; 8] = [
     None,

@@ -5,13 +5,15 @@ mod shot_card;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use editor_agent::{AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars};
-use editor_core::MediaId;
+use editor_agent::{
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
+};
+use editor_core::{MediaId, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window,
-    div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -22,13 +24,16 @@ use gpui_component::{Sizable, Size};
 
 use super::create_tab::problem_text as creation_problem_text;
 use super::created::{
-    act_button, add_label, aside_note, earlier_charge, may_stop_asking, question, show_clip,
-    show_version, stop_asking_line, use_variant, variant_picture,
+    act_button, add_label, aside_note, earlier_charge, may_stop_asking, show_clip, show_version,
+    stop_asking_line, task_questions, use_variant, variant_picture,
 };
 use super::history_text::EditKind;
+use super::status_bar::{Activity, activity};
 use crate::account;
 use crate::app::Workspace;
-use crate::assistant::{Assistant, Exchange, Problem, StepKind, THOROUGHNESS, TurnState, Watching};
+use crate::assistant::{
+    Assistant, Exchange, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+};
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
@@ -57,6 +62,18 @@ enum Answer {
     Continue,
 }
 
+/// Sent when the turn ends well, if the video and the agent are still those it was typed for.
+struct Waiting {
+    video_id: VideoId,
+    agent: (AgentKind, Option<AgentCommand>),
+    text: String,
+}
+
+fn chosen_agent(cx: &App) -> (AgentKind, Option<AgentCommand>) {
+    let agent = &cx.global::<Settings>().agent;
+    (agent.kind(), agent.command())
+}
+
 pub struct ChatView {
     session: Entity<Session>,
     workspace: WeakEntity<Workspace>,
@@ -66,6 +83,7 @@ pub struct ChatView {
     jobs: Entity<Jobs>,
     /// Only for the name of the chosen model.
     catalog: Option<Catalog>,
+    waiting: Option<Waiting>,
     /// The variant the person marked in the row under a reply.
     chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
@@ -73,6 +91,20 @@ pub struct ChatView {
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
     _subscriptions: [Subscription; 4],
+}
+
+/// A message of the person, at the right edge.
+fn bubble(id: impl Into<ElementId>, text: SharedString, color: Hsla) -> Div {
+    div().flex().flex_none().justify_end().child(
+        div()
+            .id(id)
+            .min_w_0()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(12.0))
+            .bg(theme::raised())
+            .child(selectable(text).text_color(color)),
+    )
 }
 
 impl ChatView {
@@ -105,8 +137,14 @@ impl ChatView {
                 chat.compare_newest(window, cx);
                 cx.notify();
             }),
-            cx.observe(&assistant, |_, _, cx| cx.notify()),
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe_in(&assistant, window, |chat, _, window, cx| {
+                chat.settle(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&session, window, |chat, _, window, cx| {
+                chat.settle(window, cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     chat.send(window, cx);
@@ -114,15 +152,7 @@ impl ChatView {
             }),
         ];
 
-        cx.spawn(async move |chat, cx| {
-            let saved = cx.background_spawn(async { account::saved_catalog() });
-            let catalog = saved.await;
-            let _ = chat.update(cx, |chat, cx| {
-                chat.catalog = catalog;
-                cx.notify();
-            });
-        })
-        .detach();
+        Self::read_catalog(cx);
 
         Self {
             session,
@@ -132,6 +162,7 @@ impl ChatView {
             message,
             scroll: ScrollHandle::new(),
             jobs,
+            waiting: None,
             chosen: None,
             unfolded: HashSet::new(),
             compared: None,
@@ -139,10 +170,24 @@ impl ChatView {
         }
     }
 
+    /// Also after Settings, where a model is picked and the list is fetched.
+    pub fn read_catalog(cx: &mut Context<Self>) {
+        cx.spawn(async move |chat, cx| {
+            let saved = cx.background_spawn(async { account::saved_catalog() });
+            let catalog = saved.await;
+            let _ = chat.update(cx, |chat, cx| {
+                chat.catalog = catalog;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The changes of a clip that this chat's requests made, the newest first, with the
     /// message that asked for the newest.
     fn changes(&self, cx: &Context<Self>) -> (Option<usize>, Vec<(MediaId, ClipChange)>) {
         let folder = self.session.read(cx).folder();
+        let video_id = self.session.read(cx).video_id();
         let tasks: Vec<String> = self
             .assistant
             .read(cx)
@@ -153,11 +198,21 @@ impl ChatView {
         let mut asked_by = None;
         let mut changes: Vec<(MediaId, ClipChange)> = Vec::new();
         for job in self.jobs.read(cx).list.iter().rev() {
-            let (State::Done { media_id, .. }, Some(change)) = (&job.state, &job.order.change)
+            let (
+                State::Done {
+                    media_id, aside, ..
+                },
+                Some(change),
+            ) = (&job.state, &job.order.change)
             else {
                 continue;
             };
-            if job.folder != folder || change.is_extension || !change.is_placed {
+            if matches!(aside, Some(creation::Aside::AdviceOnly))
+                || job.folder != folder
+                || change.video_id != video_id
+                || change.is_extension
+                || !change.is_placed
+            {
                 continue;
             }
             let exchange = tasks.iter().position(|task| *task == job.task_id);
@@ -200,7 +255,8 @@ impl ChatView {
     }
 
     fn aside_notes(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let folder = self.session.read(cx).folder();
+        let session = self.session.read(cx);
+        let folder = session.folder();
         let task_id = exchange.task_id();
 
         self.jobs
@@ -212,7 +268,7 @@ impl ChatView {
                 State::Done { aside, .. } => aside.map(|aside| (job, aside)),
                 _ => None,
             })
-            .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
+            .map(|(job, aside)| aside_note(job, aside, session.project()).mt(px(20.0)))
             .collect()
     }
 
@@ -257,14 +313,9 @@ impl ChatView {
     /// The questions about a price that the jobs of this message wait on.
     fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
         let folder = self.session.read(cx).folder();
-        let task_id = exchange.task_id();
 
-        self.jobs
-            .read(cx)
-            .list
-            .iter()
-            .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| question(job, &self.jobs, cx))
+        task_questions(folder, &exchange.task_id(), cx)
+            .into_iter()
             .map(|card| card.mt(px(20.0)))
             .collect()
     }
@@ -385,28 +436,106 @@ impl ChatView {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A turn can have ended with its news not heard yet: what waited goes first.
+        self.settle(window, cx);
         let text = self.message.read(cx).value().trim().to_owned();
-        if text.is_empty() || self.assistant.read(cx).is_busy() {
+        let assistant = self.assistant.read(cx);
+        let is_stopping = assistant
+            .exchanges
+            .last()
+            .is_some_and(|exchange| exchange.state == TurnState::Cancelling);
+        if text.is_empty() || is_stopping {
             return;
         }
+        let is_busy = assistant.is_busy();
 
         self.message
             .update(cx, |message, cx| message.set_value("", window, cx));
         self.scroll.scroll_to_bottom();
+        if is_busy {
+            let video_id = self.session.read(cx).video_id();
+            let agent = chosen_agent(cx);
+            let waiting = self.waiting.get_or_insert_with(|| Waiting {
+                video_id,
+                agent,
+                text: String::new(),
+            });
+            if !waiting.text.is_empty() {
+                waiting.text.push('\n');
+            }
+            waiting.text.push_str(&text);
+            cx.notify();
+        } else {
+            self.assistant
+                .update(cx, |assistant, cx| assistant.send(text, window, cx));
+        }
+    }
+
+    /// Sends the waiting message after a turn that ended well, or gives it back.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(waiting) = self.waiting.as_ref() else {
+            return;
+        };
+        let session = self.session.read(cx);
+        let assistant = self.assistant.read(cx);
+        let is_same_video = waiting.video_id == session.video_id();
+        if is_same_video && assistant.is_busy() {
+            return;
+        }
+        let chosen = chosen_agent(cx);
+        // A shown plan is a question too: words typed before it must not agree to it.
+        let is_sent = is_same_video
+            && waiting.agent == chosen
+            && !matches!(
+                activity(assistant, session.folder(), cx),
+                Some(Activity::Waiting)
+            )
+            && assistant.exchanges.last().is_some_and(|last| {
+                last.state == TurnState::Done
+                    && last.problem.is_none()
+                    && last.agent == chosen.0
+                    && last.turned_down_count == 0
+                    && last
+                        .plan
+                        .as_ref()
+                        .is_none_or(|plan| plan.state != PlanState::Shown)
+            });
+        if !is_sent {
+            self.give_back(window, cx);
+        } else if let Some(Waiting { text, .. }) = self.waiting.take() {
+            self.scroll.scroll_to_bottom();
+            self.assistant
+                .update(cx, |assistant, cx| assistant.send(text, window, cx));
+        }
+    }
+
+    /// Puts the waiting message back into the input, before what is typed there.
+    fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Waiting { mut text, .. }) = self.waiting.take() else {
+            return;
+        };
+        let typed = self.message.read(cx).value();
+        if !typed.is_empty() {
+            text.push('\n');
+            text.push_str(&typed);
+        }
+        self.message
+            .update(cx, |message, cx| message.set_value(text, window, cx));
+        cx.notify();
+    }
+
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Before the cancel: a stopped turn can still end as done.
+        self.give_back(window, cx);
         self.assistant
-            .update(cx, |assistant, cx| assistant.send(text, window, cx));
+            .update(cx, |assistant, cx| assistant.cancel(cx));
     }
 
     fn exchange(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Div {
-        let question = div().flex().justify_end().child(
-            div()
-                .id(("question", index))
-                .min_w_0()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .bg(theme::raised())
-                .child(selectable(exchange.question.clone())),
+        let question = bubble(
+            ("question", index),
+            exchange.question.clone(),
+            theme::text(),
         );
         let questions = self.questions(exchange, cx);
         let job_rows = self.job_rows(index, cx);
@@ -549,7 +678,11 @@ impl ChatView {
             .gap(px(8.0))
             .children(steps);
         if self.assistant.read(cx).shown_plan(cx) != Some(index) {
-            return Some(card);
+            let was_not_run = plan.state == PlanState::Declined
+                || (exchange.is_restored && plan.state == PlanState::Shown);
+            let note = tr("This plan was not run", "Этот план не запускали");
+            let note = div().text_color(theme::muted()).child(note);
+            return Some(card.children(was_not_run.then_some(note)));
         }
 
         let chosen = THOROUGHNESS
@@ -569,7 +702,11 @@ impl ChatView {
         });
         let build = tr("Build", "Собрать");
         let build_label = match plan.price() {
-            Some(price) => format!("{} {}", tr("Build for", "Собрать за"), price_up(price)),
+            Some(price) => format!(
+                "{} {}",
+                tr("Build for about", "Собрать примерно за"),
+                price_up(price)
+            ),
             None => build.to_owned(),
         };
         let change = tr("Change", "Изменить");
@@ -926,9 +1063,19 @@ impl ChatView {
                     tr("Finish without this", "Закончить без этого").to_owned(),
                 ),
             ],
-            Problem::Ask { .. } => vec![
-                (Answer::Allow, tr("Allow", "Разрешить").to_owned()),
-                (Answer::Refuse, tr("Do not", "Не разрешать").to_owned()),
+            Problem::Ask {
+                estimate_micro_dollars,
+                ..
+            } => vec![
+                (
+                    Answer::Allow,
+                    format!(
+                        "{} {}",
+                        tr("Continue for", "Продолжить за"),
+                        price_up(*estimate_micro_dollars)
+                    ),
+                ),
+                (Answer::Refuse, tr("Not now", "Не сейчас").to_owned()),
             ],
             Problem::NoKey | Problem::NoKeychain | Problem::KeyRefused => {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
@@ -1040,12 +1187,26 @@ impl ChatView {
                 chat_model_name(self.catalog.as_ref(), &settings.models),
                 Page::Models,
             ),
-            outside => (outside.name().to_owned(), Page::Agent),
+            outside => {
+                let chosen = settings.agent.models.get(&outside).and_then(|models| {
+                    let chosen = models.chosen.as_ref()?;
+                    models
+                        .offered
+                        .iter()
+                        .find(|model| &model.model_id == chosen)
+                });
+                let name = match chosen {
+                    Some(model) => model.name.clone(),
+                    None => outside.name().to_owned(),
+                };
+                (name, Page::Agent)
+            }
         };
         let workspace = self.workspace.clone();
 
         plain_button("chat-model", name.clone())
             .h(px(28.0))
+            .flex_shrink_1()
             .min_w_0()
             .px(px(8.0))
             .rounded(px(6.0))
@@ -1077,8 +1238,7 @@ impl ChatView {
             .hover(|style| style.bg(theme::white().opacity(0.9)))
             .on_click(cx.listener(move |chat, _, window, cx| {
                 if is_busy {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.cancel(cx));
+                    chat.stop(window, cx);
                 } else {
                     chat.send(window, cx);
                 }
@@ -1266,26 +1426,7 @@ fn problem_text(problem: &Problem) -> String {
                 )
             };
         }
-        Problem::Ask {
-            estimate_micro_dollars,
-            threshold_micro_dollars,
-            ..
-        } => {
-            let price = price_up(*estimate_micro_dollars);
-            let threshold = dollars(*threshold_micro_dollars);
-            // Asked because the switch went on: nothing was above what the person set.
-            let is_above = estimate_micro_dollars > threshold_micro_dollars;
-            return match (is_russian, is_above) {
-                (true, true) => format!(
-                    "Следующий шаг стоит до {price}. Вы просили спрашивать, если дороже {threshold}."
-                ),
-                (false, true) => format!(
-                    "The next step costs up to {price}. You asked to be asked above {threshold}."
-                ),
-                (true, false) => format!("Следующий шаг стоит до {price}."),
-                (false, false) => format!("The next step costs up to {price}."),
-            };
-        }
+        Problem::Ask { .. } => tr("Go on with the next step?", "Сделать следующий шаг?"),
         Problem::NoKey => tr(
             "The built-in agent needs your OpenRouter key. Add it in Settings",
             "Встроенному агенту нужен ваш ключ OpenRouter. Добавьте его в настройках",
@@ -1481,6 +1622,19 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
             tr("Looking through your memes", "Смотрю мемы"),
             tr("Looked through your memes", "Посмотрел мемы"),
         ),
+        StepKind::AddVideo => (
+            tr("Adding a video", "Добавляю видео"),
+            tr("Added a video", "Добавил видео"),
+        ),
+        StepKind::Show => (
+            tr("Showing the place", "Показываю место"),
+            tr("Showed the place", "Показал место"),
+        ),
+        StepKind::Stop => (tr("Stopping", "Останавливаю"), tr("Stopped", "Остановил")),
+        StepKind::SaveToLibrary => (
+            tr("Saving to the library", "Сохраняю в библиотеку"),
+            tr("Saved to the library", "Сохранил в библиотеку"),
+        ),
         StepKind::Undo => (
             tr("Undoing", "Отменяю"),
             tr("Undid a change", "Отменил изменение"),
@@ -1535,9 +1689,10 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
-        TurnState::Stopped(AgentFailure::Crashed) => {
-            tr("The assistant stopped", "Помощник остановился")
-        }
+        TurnState::Stopped(AgentFailure::Crashed) => tr(
+            "The assistant stopped. Send the request again",
+            "Помощник остановился. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::UnsafeConfiguration) => tr(
             "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP and try again.",
             "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP и попробуйте ещё раз.",
@@ -1606,10 +1761,9 @@ impl Render for ChatView {
             .pb(px(12.0))
             .text_size(px(12.0))
             .line_height(px(18.0))
-            .on_action(cx.listener(|chat, _: &Escape, _, cx| {
+            .on_action(cx.listener(|chat, _: &Escape, window, cx| {
                 if chat.assistant.read(cx).is_busy() {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.cancel(cx));
+                    chat.stop(window, cx);
                 } else {
                     cx.propagate();
                 }
@@ -1625,6 +1779,10 @@ impl Render for ChatView {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(exchanges)
+                    .children(self.waiting.as_ref().map(|waiting| {
+                        let text = waiting.text.clone().into();
+                        bubble("waiting-message", text, theme::muted())
+                    }))
                     .children(super::created::unanswered_payment(cx))
                     .children(unread_settings_warning(cx)),
             )
@@ -1657,5 +1815,10 @@ fn refusal_text(why: Refused) -> String {
         .to_owned(),
     };
 
-    format!("{refused}: {reason}.")
+    let next = tr(
+        "Ask the agent again, in smaller steps",
+        "Попросите агента ещё раз, по частям",
+    );
+
+    format!("{refused}: {reason}. {next}.")
 }

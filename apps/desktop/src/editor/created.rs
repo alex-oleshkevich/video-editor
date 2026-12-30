@@ -1,13 +1,16 @@
+use std::path::Path;
+
 use editor_agent::{Scope, dollars};
-use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
+use editor_core::{Clip, ClipId, MediaId, Operation, Project, swap_clip, version_ceiling};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px,
 };
 
 use super::chat::price_up;
+use super::track_heads::track_name;
 use crate::assistant::RAISE_MICRO_DOLLARS;
-use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
+use crate::creation::{self, Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
@@ -62,15 +65,13 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
             estimate_micro_dollars,
             new_model,
         } => {
-            let price = price_up(*estimate_micro_dollars);
             let create = create_label(job.variants, *estimate_micro_dollars);
-            let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
-            if let Some(model) = new_model {
-                text = format!(
-                    "{} {model}\n{text}",
+            let text = new_model.as_ref().map_or_else(String::new, |model| {
+                format!(
+                    "{} {model}",
                     tr("Another model now:", "Теперь другая модель:")
-                );
-            }
+                )
+            });
             let allowed = jobs.clone();
             let allow = primary_button(("job-allow", job_id as usize), create)
                 .whitespace_nowrap()
@@ -148,12 +149,22 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
 
-    Some(card(
-        "warning",
-        job.order.prompt.clone(),
-        format!("{}. {waits}", text.trim_end_matches('.')),
-        actions,
-    ))
+    let body = match text.trim_end_matches('.') {
+        "" => waits.to_owned(),
+        text => format!("{text}. {waits}"),
+    };
+
+    Some(card("warning", job.order.prompt.clone(), body, actions))
+}
+
+/// The cards of one request: what its jobs ask the person.
+pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<Div> {
+    let jobs = creation::jobs(cx);
+
+    jobs.read(cx)
+        .of_task(folder, task_id)
+        .filter_map(|job| question(job, &jobs, cx))
+        .collect()
 }
 
 /// What keeps spending stopped: a charge of before, not the request that shows it.
@@ -271,19 +282,50 @@ pub fn muted(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-pub fn aside_note(prompt: &str, aside: Aside) -> Div {
-    let text = match aside {
+pub fn aside_note(job: &Job, aside: Aside, project: &Project) -> Div {
+    let text: String = match aside {
         Aside::ClipChanged => tr(
             "The clip changed while this was made, so it was not replaced. The result is kept with \
              the media",
             "Пока создавалось, клип изменили, поэтому он не заменён. Результат добавлен в медиа",
-        ),
+        )
+        .into(),
+        Aside::OtherVariant => tr(
+            "This is another variant of the same edit. The clip already has one, so this one is \
+             kept with the media",
+            "Это ещё один вариант той же правки. В клипе уже стоит другой, а этот добавлен в медиа",
+        )
+        .into(),
+        Aside::Locked(kind, index) => {
+            let change = job.order.change.as_ref();
+            let video = change.and_then(|change| project.video(change.video_id));
+            let track = video.map_or_else(
+                || tr("Another track", "Другая дорожка").to_owned(),
+                |video| {
+                    let name = track_name(video, kind, index);
+                    format!("{} «{name}»", tr("The track", "Дорожка"))
+                },
+            );
+            let rest = tr(
+                "is locked, so the clip was not replaced. The result is kept with the media",
+                "заблокирована, поэтому клип не заменён. Результат добавлен в медиа",
+            );
+            format!("{track} {rest}")
+        }
+        Aside::NotOpen => tr(
+            "The video was not open when this was ready, so the clip was not replaced. The result \
+             is kept with the media",
+            "Когда всё было готово, ролик был закрыт, поэтому клип не заменён. Результат добавлен в \
+             медиа",
+        )
+        .into(),
         Aside::AdviceOnly => tr(
             "“Advice only” is on, so the video was not changed. The result is kept with the media",
             "Включено «Только советует», поэтому ролик не изменён. Результат добавлен в медиа",
-        ),
+        )
+        .into(),
     };
-    card("warning", prompt.to_owned(), text.into(), Vec::new())
+    card("warning", job.order.prompt.clone(), text, Vec::new())
 }
 
 /// The picture of a made file, outlined while it is the chosen one.
@@ -325,6 +367,10 @@ pub fn show_version(
     cx: &mut App,
 ) {
     session.update(cx, |session, cx| {
+        // A copy of a video has the same clip ids, and the change is of the video it was made in.
+        if session.video_id() != change.video_id {
+            return;
+        }
         let clips = &session.video().clips;
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;
@@ -332,8 +378,9 @@ pub fn show_version(
         if old.media_id == new.media_id {
             return;
         }
-        if let Some(operations) = swap_clip(session.project(), change.video_id, old.clip_id, new) {
-            session.apply(Operation::Batch { operations }, window, cx);
+        match swap_clip(session.project(), change.video_id, old.clip_id, new) {
+            Ok(operations) => session.apply(Operation::Batch { operations }, window, cx),
+            Err(error) => session.finish_operation(Err(error), window, cx),
         }
     });
 }
@@ -354,6 +401,7 @@ pub fn use_variant(
     let mut change = change.clone();
     if let Some(current) = current {
         change.clip = current;
+        change.clip.duration = version_ceiling(&project, change.video_id, &change.clip);
     }
     let new = project
         .media(media_id)

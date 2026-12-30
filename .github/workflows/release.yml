@@ -4,11 +4,6 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      macos:
-        description: Build the Mac app too
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -19,7 +14,7 @@ concurrency:
 
 jobs:
   macos:
-    if: github.ref_type == 'tag' || inputs.macos
+    if: github.ref_type == 'tag'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -136,7 +131,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: video-editor-linux-x86_64
-          path: ${{ runner.temp }}/linux/video-editor-linux-*.tar.gz
+          path: |
+            ${{ runner.temp }}/linux/video-editor-linux-*.AppImage
+            ${{ runner.temp }}/linux/video-editor-linux-*-sources.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -212,3 +209,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" files
+
+  # Its own job: a failed run can be repeated after the GitHub release exists. The log is public.
+  denrei:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install SOPS
+        run: bash scripts/ci-sops.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Record the release in Denrei
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+        run: |
+          set -o pipefail
+          key=$(sops --decrypt --extract '["api_key"]' .secrets/denrei.yaml)
+          echo "::add-mask::$key"
+          releases="https://denrei.dev/api/workspaces/alexo/projects/01a2ad3b-c67c-7052-91e9-4b13a2383f72/releases"
+          auth="Authorization: Bearer $key"
+          tag=${GITHUB_REF_NAME#v}
+          for version in "$tag" "$tag+android"; do
+            id=$(curl --fail --silent --show-error --header "$auth" \
+              --get --data-urlencode "version=$version" "$releases" |
+              jq -r 'if length == 1 then .[0].release_id else empty end')
+            if [ -z "$id" ]; then
+              [[ $version == *+android ]] && continue
+              echo "::error::Denrei has no release $version."
+              exit 1
+            fi
+            curl --fail --silent --show-error --output /dev/null --header "$auth" \
+              --header 'Content-Type: application/json' --data '{}' "$releases/$id/ship"
+          done

@@ -42,7 +42,7 @@ impl Submission {
         state == SubmissionState::Started as u8 || state == SubmissionState::StoppedAfterStart as u8
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         let state = self.0.load(Ordering::Relaxed);
         state == SubmissionState::Stopped as u8 || state == SubmissionState::StoppedAfterStart as u8
     }
@@ -68,6 +68,14 @@ pub trait PaidRequest {
 pub struct Reserved<R> {
     pub(crate) reservation: Reservation,
     pub(crate) request: R,
+}
+
+impl<R> Checked<R> {
+    /// Asked at every attempt to send: a switch can go on between two of them.
+    pub fn only_while(mut self, is_allowed: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.0.reservation.is_allowed = Some(Arc::new(is_allowed));
+        self
+    }
 }
 
 impl<R> Reserved<R> {

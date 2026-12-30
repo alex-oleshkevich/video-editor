@@ -152,12 +152,12 @@ impl LibraryView {
                 tracing::warn!(%error, "cannot read the library");
                 State::Failed(match error {
                     LibraryError::Newer => tr(
-                        "The library was made by a newer version of the app",
-                        "Библиотека создана более новой версией приложения",
+                        "The library was made by a newer version of the app. Update the app to open it",
+                        "Библиотека создана более новой версией приложения. Обновите приложение, чтобы открыть её",
                     ),
                     _ => tr(
-                        "Could not open the library",
-                        "Не удалось открыть библиотеку",
+                        "Could not open the library. Restart the app and try again",
+                        "Не удалось открыть библиотеку. Перезапустите приложение и повторите",
                     ),
                 })
             }
@@ -333,8 +333,8 @@ impl LibraryView {
                     view.session.update(cx, |session, cx| {
                         session.message = Some(
                             tr(
-                                "Could not change the library",
-                                "Не удалось изменить библиотеку",
+                                "Could not change the library. Check the free disk space and try again",
+                                "Не удалось изменить библиотеку. Проверьте место на диске и повторите",
                             )
                             .into(),
                         );
@@ -799,8 +799,8 @@ impl LibraryView {
                 let is_missing = entry.path.is_none();
                 let source = if is_missing {
                     tr(
-                        "The file is missing from the library",
-                        "Файла нет в библиотеке",
+                        "The file is missing from the library. Delete this entry and save the file again",
+                        "Файла нет в библиотеке. Удалите эту запись и сохраните файл заново",
                     )
                     .into()
                 } else {
