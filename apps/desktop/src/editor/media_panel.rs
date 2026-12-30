@@ -241,8 +241,8 @@ impl MediaPanel {
             )
             .when(!self.has_notes, |panel| {
                 panel.child(tr(
-                    "For picture matches, ask the agent to describe scenes (paid).",
-                    "Для поиска по кадрам попросите агента описать сцены (платно).",
+                    "For picture matches, ask the agent to describe scenes.",
+                    "Для поиска по кадрам попросите агента описать сцены.",
                 ))
             })
             .child(

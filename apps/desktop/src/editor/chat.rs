@@ -567,41 +567,22 @@ impl ChatView {
                 assistant.set_thoroughness(index, choice, cx);
             });
         });
-        let price = match plan.price() {
-            Some(price) => {
-                let price = price_up(price);
-                match Language::current() {
-                    Language::English => format!("It will cost about {price}"),
-                    Language::Russian => format!("Обойдётся примерно в {price}"),
-                }
-            }
-            None if exchange.agent != AgentKind::BuiltIn => tr(
-                "It runs on your agent's account: the price is not known in advance",
-                "Работа идёт по учётной записи вашего агента: цена заранее неизвестна",
-            )
-            .to_owned(),
-            None => tr(
-                "The price is not known in advance",
-                "Цена заранее неизвестна",
-            )
-            .to_owned(),
-        };
-        let thoroughness = div()
-            .mt(px(8.0))
-            .child(choose)
-            .child(div().mt(px(12.0)).text_size(px(12.0)).child(price));
         let build = tr("Build", "Собрать");
+        let build_label = match plan.price() {
+            Some(price) => format!("{} {}", tr("Build for", "Собрать за"), price_up(price)),
+            None => build.to_owned(),
+        };
         let change = tr("Change", "Изменить");
 
         Some(
-            card.child(thoroughness).child(
+            card.child(div().mt(px(8.0)).child(choose)).child(
                 div()
                     .mt(px(8.0))
                     .flex()
                     .items_center()
                     .gap(px(16.0))
                     .child(
-                        primary_button(("build", index), build).on_click(cx.listener(
+                        primary_button(("build", index), build_label).on_click(cx.listener(
                             move |chat, _, window, cx| {
                                 chat.scroll.scroll_to_bottom();
                                 chat.assistant.update(cx, |assistant, cx| {

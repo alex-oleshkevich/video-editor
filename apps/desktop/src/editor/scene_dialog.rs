@@ -160,8 +160,8 @@ impl Render for SceneDescriptions {
         let status = match &self.rows {
             None => Some(tr("Reading…", "Читаем…")),
             Some(rows) if rows.is_empty() => Some(tr(
-                "Nobody has described this file yet. Ask the agent to describe its scenes (paid).",
-                "Этот файл ещё не описан. Попросите агента описать его сцены (платно).",
+                "Nobody has described this file yet. Ask the agent to describe its scenes.",
+                "Этот файл ещё не описан. Попросите агента описать его сцены.",
             )),
             Some(_) => None,
         };
