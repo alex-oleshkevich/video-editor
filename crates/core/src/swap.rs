@@ -1,5 +1,5 @@
 use crate::cut::is_own_sound;
-use crate::{Clip, ClipId, Operation, Project, TrackKind, VideoId};
+use crate::{Clip, ClipId, MusicClip, Operation, Project, TrackKind, VideoId};
 
 /// Whether a result made from `sent` may take its place with no newer edit lost: the clip is
 /// still as it was, and its track is not locked.
@@ -43,10 +43,19 @@ pub fn swap_clip(
     let left = after.video(video_id)?;
     let end = left.duration();
     let old_end: i64 = video.clips[..=index].iter().map(|clip| clip.duration).sum();
+    let lost = (old.duration - new_duration).max(0);
+    let new_end = old_end - old.duration + new_duration;
     // What starts after the old clip moves with the later clips. The rest is put back where it
-    // was, and no longer than the video, as the new clip may be shorter.
+    // was. A shorter new clip takes from its end: what ended on the old clip ends on the new one,
+    // and what ran past it loses as many frames as the clip did.
     let put_back = |start: i64, duration: i64| {
-        let duration = duration.min(end - start);
+        let stop = start + duration;
+        let stop = if stop <= old_end {
+            stop.min(new_end)
+        } else {
+            stop - lost
+        };
+        let duration = stop.min(end) - start;
         (start < old_end && duration > 0).then_some(duration)
     };
 
@@ -121,10 +130,27 @@ pub fn swap_clip(
         }
     }
     for music in &video.music {
+        let kept = left.music.iter().find(|k| k.music_id == music.music_id);
         let Some(anchor_id) = music.anchor_clip_id else {
+            // DeleteClip cuts and moves free music as if the video stayed shorter. Music the
+            // steps did not touch stays as it is if it already ran past the end or is locked.
+            let ran_past = music.start + music.duration > video.duration();
+            let is_locked = video.tracks.get(TrackKind::Music, music.track).is_locked;
+            let is_left = kept == Some(music) && (ran_past || is_locked);
+            let duration = music.duration.min(end - music.start);
+            if !is_left && duration > 0 {
+                let music = MusicClip {
+                    duration,
+                    fade_in: music.fade_in.min(duration),
+                    fade_out: music.fade_out.min(duration),
+                    ..music.clone()
+                };
+                if kept != Some(&music) {
+                    steps.push(Operation::UpdateMusic { video_id, music });
+                }
+            }
             continue;
         };
-        let kept = left.music.iter().find(|k| k.music_id == music.music_id);
         // A sound of another clip follows that clip if the new one has another length.
         let (start, track) = match kept {
             Some(kept) if kept.start != music.start => (kept.start, kept.track),

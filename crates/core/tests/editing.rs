@@ -1292,6 +1292,111 @@ fn what_is_on_a_later_clip_moves_with_it_when_a_swap_shortens() {
     assert_eq!(*editor.project(), before);
 }
 
+// A new version of the same length leaves the background music as it was.
+// GIVEN two clips of 90 frames, and music from 0 to 60 and from 60 to 180 on one track
+// WHEN the first clip is swapped for another of the same length
+// THEN both pieces are as before, and one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_the_background_music() {
+    let (mut editor, video_id) = project_with_two_pieces_of_music();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].music, before.videos[0].music);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// With a shorter new version the background music ends with the video.
+// GIVEN two clips of 90 frames, and music from 0 to 60 and from 60 to 180 on one track
+// WHEN the first clip is swapped for one that is 5 frames shorter
+// THEN the music runs from 0 to 60 and from 60 to 175
+// AND one undo gives the project back
+#[test]
+fn a_shorter_swapped_clip_keeps_the_background_music_to_the_end() {
+    let (mut editor, video_id) = project_with_two_pieces_of_music();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 85,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let spans: Vec<_> = editor.project().videos[0]
+        .music
+        .iter()
+        .map(|music| (music.start, music.duration))
+        .collect();
+    assert_eq!(spans, [(0, 60), (60, 115)]);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+fn project_with_two_pieces_of_music() -> (Editor, VideoId) {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let media_id = editor.project().media[0].media_id;
+    for (start, duration) in [(0, 60), (60, 120)] {
+        let music = MusicClip {
+            music_id: MusicId::new(),
+            media_id,
+            start,
+            duration,
+            source_start: 0,
+            volume_percent: 80,
+            fade_in: 0,
+            fade_out: 0,
+            track: 0,
+            is_ducked: false,
+            is_voice: false,
+            is_denoised: false,
+            keyframes: Vec::new(),
+            anchor_clip_id: None,
+        };
+        editor
+            .apply(Operation::AddMusic { video_id, music })
+            .unwrap();
+    }
+
+    (editor, video_id)
+}
+
+// What runs over the cut gives way to the picture of the next clip.
+// GIVEN two clips of 90 frames, a caption from 80 to 90 and another from 90 to 100
+// WHEN the first clip is swapped for one that is 5 frames shorter
+// THEN the first caption runs from 80 to 85 and the second starts at 85
+#[test]
+fn a_shorter_swapped_clip_ends_its_caption_at_its_new_end() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    add_caption(&mut editor, video_id, 80);
+    add_caption(&mut editor, video_id, 90);
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 85,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let spans: Vec<_> = editor.project().videos[0]
+        .captions
+        .iter()
+        .map(|caption| (caption.start, caption.duration))
+        .collect();
+    assert_eq!(spans, [(80, 5), (85, 10)]);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast
