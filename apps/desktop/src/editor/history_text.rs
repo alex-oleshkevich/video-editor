@@ -27,7 +27,8 @@ pub fn edit_kind(operation: &Operation) -> EditKind {
         | Operation::MoveClip { .. }
         | Operation::DeleteClip { .. }
         | Operation::SetClipSpeed { .. }
-        | Operation::ReplaceClipSource { .. } => EditKind::Clips,
+        | Operation::ReplaceClipSource { .. }
+        | Operation::ReplaceClip { .. } => EditKind::Clips,
         Operation::SetClipColor { .. } | Operation::SetClipFilter { .. } => EditKind::Color,
         Operation::SetClipEffect { .. }
         | Operation::SetLook { .. }
@@ -126,6 +127,7 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::ReplaceClipSource { .. } => {
             tr("Replaced a clip source", "Заменён исходник клипа")
         }
+        Operation::ReplaceClip { .. } => tr("Replaced a clip", "Заменён клип"),
         Operation::SetClipSpeed { speed_percent, .. } => {
             return percent(tr("Clip speed", "Скорость клипа"), *speed_percent);
         }
@@ -180,6 +182,7 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::SetLook { range: Some(_), .. } => {
             tr("Styled a range", "Применён стиль к отрезку")
         }
+        Operation::SetLook { style: None, .. } => tr("Took the style off", "Стиль снят"),
         Operation::SetLook { .. } => tr("Styled the whole video", "Применён стиль ко всему видео"),
         Operation::AddEffectLayer { .. } => tr("Added an effect layer", "Добавлен слой эффекта"),
         Operation::SetEffectLayer { .. } => tr("Changed an effect layer", "Изменён слой эффекта"),
@@ -369,6 +372,7 @@ fn changed_clip(operation: &Operation) -> Option<ClipId> {
         | Operation::SetClipFilter { clip_id, .. }
         | Operation::SetClipEffect { clip_id, .. }
         | Operation::SetClipTransition { clip_id, .. } => Some(*clip_id),
+        Operation::ReplaceClip { clip, .. } => Some(clip.clip_id),
         _ => None,
     }
 }

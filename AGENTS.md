@@ -153,8 +153,8 @@ one from outside: no UI tests, no new dependency and no raw `gradlew` or `cargo`
 
 - A branch is `t3/<topic>`; its pull request goes to `master`, titled `VID-12 What changes`.
   The author merges it when a reviewer approved its current commit and the checks are green.
-- CI runs Linux on every push. A Mac runs only for `master`, for the merge train `t3/train` and by
-  hand (`gh workflow run ci.yml --ref <branch>`).
+- CI runs Linux on every push. A Mac runs only for the merge train, when `t3/train` is
+  pushed, and for a release tag.
 - A tag `v<version in Cargo.toml>`, with an optional `-suffix`, runs `release.yml`: it builds
   macOS, Linux and Android, publishes them and ships the `VID` release of the same version, and
   `<version>+android` if there is one. Create the Denrei release before the tag. A tag needs the

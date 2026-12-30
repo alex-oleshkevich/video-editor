@@ -146,7 +146,10 @@ fn file_tile(index: usize, file: &PickedFile) -> AnyElement {
         Picture::Sound => (Some("sound"), None),
         Picture::Unreadable => (
             Some("warning"),
-            Some(tr("Cannot read this file", "Файл не читается")),
+            Some(tr(
+                "Cannot read this file. Add another copy of it",
+                "Файл не читается. Добавьте другую его копию",
+            )),
         ),
     };
     let label: SharedString = state

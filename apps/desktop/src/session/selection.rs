@@ -141,8 +141,8 @@ impl Session {
         if is_look_dropped {
             self.message = Some(
                 tr(
-                    "The second clip’s color and effects do not carry over",
-                    "Цвет и эффекты второго клипа не переносятся",
+                    "The second clip’s color and effects did not carry over. Undo brings them back",
+                    "Цвет и эффекты второго клипа не перенеслись. «Отменить» вернёт их",
                 )
                 .to_owned(),
             );
@@ -400,8 +400,8 @@ impl Session {
                 } else if is_left_in_media {
                     session.message = Some(
                         tr(
-                            "Another video was opened, so the files are in Media",
-                            "Открыто другое видео, поэтому файлы лежат в «Медиа»",
+                            "Another video was opened, so the files are in Media. Add them from there",
+                            "Открыто другое видео, поэтому файлы лежат в «Медиа». Добавьте их оттуда",
                         )
                         .into(),
                     );
