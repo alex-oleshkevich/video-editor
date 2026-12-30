@@ -706,6 +706,40 @@ async fn the_reservation_covers_the_price_cap() {
     assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
 }
 
+// A chat is asked about by its listed price and limited by the most it can cost.
+// GIVEN a chat listed at about $0.01 that can cost about $0.02, and a question above $0.015
+// WHEN it is reserved
+// THEN no question is asked
+// AND with a task limit of $0.015 it is refused
+#[test]
+fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = || ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let model = chat_model();
+    let mut asking = limits(DOLLAR);
+    asking.confirm_above = Some(15_000);
+    set_limits(&ledger, asking).unwrap();
+
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request(), None)
+        .unwrap();
+    assert!(reserved.estimate_micro_dollars() > 15_000);
+    reserved.release();
+
+    set_limits(&ledger, limits(15_000)).unwrap();
+    assert!(matches!(
+        ledger.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::OverLimit { .. })
+    ));
+}
+
 #[tokio::test]
 async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
     let folder = Folder::new();
