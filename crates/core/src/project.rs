@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ulid::Ulid;
@@ -927,23 +927,30 @@ fn is_zero(frames: &i64) -> bool {
 impl Media {
     /// An animation that starts over when it ends.
     pub fn is_loop(&self) -> bool {
-        self.file
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+        is_loop_file(&self.file)
     }
 
     /// Whether it was filmed, and so may cover a jump. A sticker or an animated meme was not: a
     /// photo counts only in a format a camera writes, which has nothing to see through.
     pub fn is_footage(&self) -> bool {
-        match self.kind {
-            MediaKind::Video => !self.is_loop(),
-            MediaKind::Image => self.file.extension().is_some_and(|extension| {
-                ["jpg", "jpeg", "heic", "heif"]
-                    .iter()
-                    .any(|photo| extension.eq_ignore_ascii_case(photo))
-            }),
-            MediaKind::Audio => false,
-        }
+        is_footage_file(self.kind, &self.file)
+    }
+}
+
+pub(crate) fn is_loop_file(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+}
+
+pub(crate) fn is_footage_file(kind: MediaKind, file: &Path) -> bool {
+    match kind {
+        MediaKind::Video => !is_loop_file(file),
+        MediaKind::Image => file.extension().is_some_and(|extension| {
+            ["jpg", "jpeg", "heic", "heif"]
+                .iter()
+                .any(|photo| extension.eq_ignore_ascii_case(photo))
+        }),
+        MediaKind::Audio => false,
     }
 }
 
@@ -1109,37 +1116,48 @@ impl Video {
             .max(1)
     }
 
-    /// The `wanted` track when it is unlocked and empty in these frames, else the lowest one that
-    /// is, else a new one on top. The items of `except` do not count: they are the ones moved.
+    /// Whether the track is unlocked and empty in these frames. The items of `except` do not
+    /// count: they are the ones moved.
+    pub fn is_free_track(
+        &self,
+        kind: TrackKind,
+        track: u32,
+        (start, duration): (i64, i64),
+        except: &[Item],
+    ) -> bool {
+        let overlaps = |from: i64, length: i64| {
+            from < start.saturating_add(duration) && start < from.saturating_add(length)
+        };
+
+        !self.tracks.get(kind, track).is_locked
+            && match kind {
+                TrackKind::Music => !self.music.iter().any(|music| {
+                    music.track == track
+                        && !except.contains(&Item::Music(music.music_id))
+                        && overlaps(music.start, music.duration)
+                }),
+                TrackKind::Text => !self.titles.iter().any(|title| {
+                    title.track == track
+                        && !except.contains(&Item::Title(title.title_id))
+                        && overlaps(title.start, title.duration)
+                }),
+                TrackKind::Main
+                | TrackKind::Overlays
+                | TrackKind::Captions
+                | TrackKind::Effects => true,
+            }
+    }
+
+    /// The `wanted` track when it is free in these frames, else the lowest one that is, else a
+    /// new one on top.
     pub fn free_track(
         &self,
         kind: TrackKind,
         wanted: u32,
-        (start, duration): (i64, i64),
+        span: (i64, i64),
         except: &[Item],
     ) -> u32 {
-        let overlaps = |from: i64, length: i64| {
-            from < start.saturating_add(duration) && start < from.saturating_add(length)
-        };
-        let is_free = |track: &u32| {
-            !self.tracks.get(kind, *track).is_locked
-                && match kind {
-                    TrackKind::Music => !self.music.iter().any(|music| {
-                        music.track == *track
-                            && !except.contains(&Item::Music(music.music_id))
-                            && overlaps(music.start, music.duration)
-                    }),
-                    TrackKind::Text => !self.titles.iter().any(|title| {
-                        title.track == *track
-                            && !except.contains(&Item::Title(title.title_id))
-                            && overlaps(title.start, title.duration)
-                    }),
-                    TrackKind::Main
-                    | TrackKind::Overlays
-                    | TrackKind::Captions
-                    | TrackKind::Effects => true,
-                }
-        };
+        let is_free = |track: &u32| self.is_free_track(kind, *track, span, except);
         let count = self.track_count(kind);
         if wanted < MAX_TRACKS && is_free(&wanted) {
             return wanted;
@@ -1156,6 +1174,13 @@ impl Video {
         titles.sort_by_key(|title| title.track);
 
         titles
+    }
+
+    /// The place in the main track of the cut nearest to `frame`.
+    pub fn cut_near(&self, frame: i64) -> usize {
+        self.placed_clips()
+            .take_while(|placed| placed.start + placed.clip.duration / 2 < frame)
+            .count()
     }
 
     /// Where new music of `length` frames goes from `from`: its start, its length cut to the

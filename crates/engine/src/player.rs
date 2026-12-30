@@ -318,7 +318,10 @@ impl Worker {
                 self.maker.set_project(project.clone(), video_id);
                 self.project = project;
                 self.video_id = video_id;
-                self.show(self.current_frame());
+                // A playing video goes on with the new project: a seek is what stops it.
+                if !matches!(self.state, State::Playing { .. }) {
+                    self.show(self.current_frame());
+                }
             }
             Command::SetSize(width, height) => {
                 self.size = Some((width, height));
