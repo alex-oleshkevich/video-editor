@@ -42,6 +42,8 @@ pub(crate) const MAX_WORDS_PER_LINE: u32 = 20;
 pub(crate) const MAX_KEYFRAMES: usize = 500;
 /// The beats of the longest music a person cuts to, with room.
 const MAX_SHAKES: usize = 2000;
+/// Eight keep the volume within 2% of the straight line of a fade.
+const FADE_STEPS: i64 = 8;
 /// A day at 60 frames a second, to either side of the start.
 pub(crate) const MAX_KEYFRAME_AT: u64 = 24 * 60 * 60 * 60;
 const MIN_OVERLAY_SCALE_PERCENT: u32 = 10;
@@ -1971,24 +1973,32 @@ fn keep_fades(
     cut: i64,
 ) {
     let is_volume = |keyframe: &Keyframe| keyframe.property == Property::VolumePercent;
+    let mut times: BTreeSet<i64> = keyframes
+        .iter()
+        .filter(|keyframe| is_volume(keyframe))
+        .map(|keyframe| keyframe.at)
+        .collect();
+    let is_set = !times.is_empty();
     let is_cut = cut < *fade_in || duration - cut < *fade_out;
     let has_fade = *fade_in > 0 || *fade_out > 0;
-    if !is_cut && !(has_fade && keyframes.iter().any(is_volume)) {
+    let is_silent = volume_percent == 0 && !is_set;
+    if is_silent || !has_fade || !(is_cut || is_set) {
         return;
     }
 
-    let full = *fade_in;
-    let falls = duration - *fade_out;
-    let mut times = BTreeSet::from([0, full, falls, duration]);
-    if falls < full {
-        times.insert((falls + full) / 2);
+    let full = (*fade_in).min(duration);
+    let falls = (duration - *fade_out).max(0);
+    times.extend([0, full, falls, duration]);
+    // Close points follow the curve of the fades and of the volume that was set next to them.
+    let stops: Vec<i64> = times.iter().copied().collect();
+    for pair in stops.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let is_faded = from < full || to > falls;
+        let is_next_to_fade = from == full || to == falls;
+        if is_faded || (is_set && is_next_to_fade) {
+            times.extend((1..FADE_STEPS).map(|step| from + (to - from) * step / FADE_STEPS));
+        }
     }
-    times.extend(
-        keyframes
-            .iter()
-            .filter(|key| is_volume(key))
-            .map(|key| key.at),
-    );
 
     let faded = times.into_iter().map(|at| {
         let volume = value_at(
