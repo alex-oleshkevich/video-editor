@@ -67,6 +67,8 @@ const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start
                                    the text.";
 const OTHER_VIDEO: &str = "The person opened another video: nothing was changed. Stop now.";
 const PLAN_WAITS: &str = "The plan waits for the person: nothing was changed. Stop now.";
+const PLAN_ALREADY_AGREED: &str = "The person already approved the plan. Do not ask again: \
+                                   go on with it now.";
 const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. Call undo, then \
                                   propose_plan with every step, the undone ones too.";
 const PERSONS_STEP: &str = "The last change is the person's own and was left as it is. They can \
@@ -2299,6 +2301,13 @@ impl Assistant {
                 steps,
                 estimated_cost_cents,
             } => {
+                if is_agreed && !self.is_advice_only() {
+                    let _ = reply.send(ToolReply::Done {
+                        text: PLAN_ALREADY_AGREED.into(),
+                        frames_png: Vec::new(),
+                    });
+                    return;
+                }
                 // A plan is for the open video: edits of another one do not stand in its way.
                 let editor = session.read(cx).editor();
                 let top = editor.entries(video_id)[..editor.applied(video_id)].last();
