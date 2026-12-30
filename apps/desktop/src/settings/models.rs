@@ -27,6 +27,8 @@ const MICRO_PER_DOLLAR: i64 = 1_000_000;
 const PRICE_SECONDS: u32 = 10;
 const SECONDS_PER_MINUTE: u32 = 60;
 const SECONDS_PER_HOUR: u32 = 3_600;
+// Tenths of a cent.
+const SHOWN_HOUR_STEP: i64 = 1_000;
 
 const WORKS: [(Work, Label); 8] = [
     (Work::Chat, Label("Chat and editing", "Чат и монтаж")),
@@ -547,11 +549,12 @@ fn price_text(model: &Model, work: Work) -> Option<String> {
                 seconds: SECONDS_PER_MINUTE,
             })
             .map(money),
+        // The price of a second is rounded up, so an hour of them is a hair above the listed one.
         (_, Work::Transcribe) => model
             .estimate(Usage::Speech {
                 seconds: SECONDS_PER_HOUR,
             })
-            .map(money),
+            .map(|hour| money(hour - hour % SHOWN_HOUR_STEP)),
         _ => None,
     }
 }

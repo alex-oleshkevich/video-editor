@@ -24,13 +24,12 @@ use crate::key::ApiKey;
 use crate::ledger::{LedgerError, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
-    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, TranscribeRequest,
-    VideoRequest,
+    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
 };
 use crate::tools::base64;
 
 const API_BASE: &str = "https://openrouter.ai/api/v1/";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
@@ -48,7 +47,6 @@ const MAX_CHAT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
-const MAX_TRANSCRIPT_CHARS: usize = 20_000;
 const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
 const MAX_CODE_BYTES: usize = 40;
 
@@ -78,6 +76,10 @@ pub enum ApiError {
     JobFailed,
     #[error("the network failed")]
     Network,
+    #[error("the live session broke off")]
+    Disconnected,
+    #[error("the key has no access to live speech")]
+    NoLiveAccess,
     #[error("the answer took too long")]
     Timeout,
     #[error("the answer is larger than the app takes")]
@@ -178,11 +180,59 @@ pub struct Reply {
     pub cost_micro_dollars: Option<i64>,
 }
 
+/// Every connection that carries the key is made with these.
+pub(crate) fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(IDLE_TIMEOUT)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        // A proxy from the environment would see the key and skip the address check.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+}
+
+/// The last checks of a paid request. On an error nothing may be sent, and the money goes back.
+pub(crate) fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
+    if reservation
+        .catalog_fetched_at
+        .is_some_and(|date| !Catalog::prices_are_fresh(date))
+    {
+        return Err(ApiError::PriceExpired);
+    }
+    let checked = reservation
+        .check_before_sending()
+        .and_then(|()| reservation.prepare_receipt());
+    if let Err(error) = checked {
+        return Err(match error {
+            LedgerError::CostIncreased { .. }
+            | LedgerError::OverLimit { .. }
+            | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
+            _ => ApiError::Receipt,
+        });
+    }
+    if reservation
+        .is_allowed
+        .as_ref()
+        .is_some_and(|is_allowed| !is_allowed())
+    {
+        return Err(ApiError::Barred);
+    }
+    if reservation
+        .submission
+        .as_ref()
+        .is_some_and(|submission| !submission.start())
+    {
+        return Err(ApiError::Stopped);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    base: Url,
-    key: Option<ApiKey>,
+    pub(crate) base: Url,
+    pub(crate) key: Option<ApiKey>,
     is_local: bool,
     request_timeout: Duration,
 }
@@ -214,15 +264,7 @@ impl Client {
         is_local: bool,
         request_timeout: Duration,
     ) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(IDLE_TIMEOUT)
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            // A proxy from the environment would see the key and skip the address check.
-            .no_proxy()
-            .dns_resolver(Arc::new(PublicOnly))
-            .build()?;
+        let http = http_builder().build()?;
         let base = Url::parse(base).map_err(|_| ApiError::UnsafeAddress)?;
 
         Ok(Self {
@@ -329,45 +371,14 @@ impl Client {
         let body = body.to_string();
         let mut attempt = 1;
         loop {
-            if reservation
-                .catalog_fetched_at
-                .is_some_and(|date| !Catalog::prices_are_fresh(date))
-            {
-                reservation.release();
-                return Err(ApiError::PriceExpired);
-            }
             let request = self
                 .request(Method::POST, url.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.clone())
                 .timeout(timeout);
-            let checked = reservation
-                .check_before_sending()
-                .and_then(|()| reservation.prepare_receipt());
-            if let Err(error) = checked {
+            if let Err(error) = before_sending(&mut reservation) {
                 reservation.release();
-                return Err(match error {
-                    LedgerError::CostIncreased { .. }
-                    | LedgerError::OverLimit { .. }
-                    | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
-                    _ => ApiError::Receipt,
-                });
-            }
-            if reservation
-                .is_allowed
-                .as_ref()
-                .is_some_and(|is_allowed| !is_allowed())
-            {
-                reservation.release();
-                return Err(ApiError::Barred);
-            }
-            if reservation
-                .submission
-                .as_ref()
-                .is_some_and(|submission| !submission.start())
-            {
-                reservation.release();
-                return Err(ApiError::Stopped);
+                return Err(error);
             }
             let sent = request.send().await;
             let (error, is_free, wait) = match sent {
@@ -583,56 +594,6 @@ impl Client {
         }
 
         saved
-    }
-
-    /// The words of a recording; the model tells the language.
-    #[instrument(
-        skip_all,
-        fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
-        level = Level::WARN,
-        err(Debug, level = Level::WARN)
-    )]
-    pub async fn transcribe(
-        &self,
-        checked: Checked<TranscribeRequest<'_>>,
-    ) -> Result<String, ApiError> {
-        let Checked(Reserved {
-            reservation,
-            request,
-        }) = checked;
-        let body = json!({
-            "model": reservation.model(),
-            "input_audio": { "data": base64(request.wav), "format": "wav" },
-        });
-        let (response, reservation) = self
-            .submit(
-                "audio/transcriptions",
-                &body,
-                self.request_timeout,
-                reservation,
-            )
-            .await?;
-        let generation_id = generation_header(&response).map(str::to_owned);
-        let answer: Result<Transcript, ApiError> = json_body(response, MAX_JSON_BYTES).await;
-        let reported = answer
-            .as_ref()
-            .ok()
-            .and_then(|answer| answer.usage.as_ref());
-        let cost = match reported.and_then(UsageBlock::cost) {
-            Some(cost) => Some(cost),
-            None => self.generation_cost(generation_id.as_deref()).await,
-        };
-        if let Some(cost) = cost {
-            let _ = reservation.settle(cost, Some(i64::from(request.seconds)));
-        }
-
-        let text = answer?.text;
-        Ok(text
-            .trim()
-            .chars()
-            .filter(|character| !character.is_control() || *character == '\n')
-            .take(MAX_TRANSCRIPT_CHARS)
-            .collect())
     }
 
     /// A picture, saved to `destination`.
@@ -871,7 +832,7 @@ struct Streamed {
     generation_saved: bool,
 }
 
-fn generation_header(response: &Response) -> Option<&str> {
+pub(crate) fn generation_header(response: &Response) -> Option<&str> {
     response.headers().get("x-generation-id")?.to_str().ok()
 }
 
@@ -1094,12 +1055,6 @@ struct GenerationData {
 }
 
 #[derive(Deserialize)]
-struct Transcript {
-    text: String,
-    usage: Option<UsageBlock>,
-}
-
-#[derive(Deserialize)]
 struct ImageAnswer {
     #[serde(default)]
     data: Vec<Picture>,
@@ -1163,7 +1118,7 @@ fn retry_after(response: &Response) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
+pub(crate) async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
     let code = response.status().as_u16();
     let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();

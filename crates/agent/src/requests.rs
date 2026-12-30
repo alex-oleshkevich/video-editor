@@ -150,9 +150,9 @@ pub struct SoundRequest<'a> {
     pub prompt: &'a str,
 }
 
-/// The recording of the person, and nothing else.
-pub struct TranscribeRequest<'a> {
-    pub wav: &'a [u8],
+/// The speech of the person, and nothing else.
+pub struct TranscribeRequest {
+    /// The most the live session can last: its price is held before it starts.
     pub seconds: u32,
 }
 
@@ -234,7 +234,7 @@ impl PaidRequest for SoundRequest<'_> {
     }
 }
 
-impl PaidRequest for TranscribeRequest<'_> {
+impl PaidRequest for TranscribeRequest {
     fn work(&self) -> Work {
         Work::Transcribe
     }

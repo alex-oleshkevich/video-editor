@@ -367,6 +367,7 @@ impl ChatView {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A turn can have ended with its news not heard yet: what waited goes first.
         self.settle(window, cx);
+        self.drop_dictation(window, cx);
         let text = self.message.read(cx).value().trim().to_owned();
         let assistant = self.assistant.read(cx);
         let is_stopping = assistant
@@ -523,7 +524,7 @@ impl ChatView {
             self.message
                 .update(cx, |message, cx| message.focus(window, cx));
         // A card that asks is answered first.
-        } else if self.returning.take().is_some() || self.drop_dictation() {
+        } else if self.returning.take().is_some() || self.drop_dictation(window, cx) {
             cx.notify();
         } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
             self.stop(window, cx);
@@ -1403,6 +1404,8 @@ impl ChatView {
             .child(
                 div().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
+                        // What is heard is written here: an edit would be written over.
+                        .readonly(self.is_dictating())
                         .appearance(false)
                         .text_size(px(12.0))
                         .line_height(px(18.0))

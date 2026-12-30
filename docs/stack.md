@@ -73,6 +73,7 @@
 | `agent-client-protocol` | 5.10.0 | клиент ACP | Apache-2.0 |
 | `rmcp` | 3.17.0 | MCP-сервер с инструментами редактора | Apache-2.0 |
 | `reqwest` | 0.13.5 | OpenRouter, каталог мемов | MIT / Apache-2.0 |
+| `tokio-tungstenite` | 0.30.0 | WebSocket для диктовки | MIT |
 | `whisper-rs` | 0.16.0 | речь в текст на компьютере | Unlicense |
 | `ort` | 2.0.0-rc.15 | вырезание человека, эмбеддинги | MIT / Apache-2.0 |
 | `fastembed` | 8.1.2 | поиск мемов и сцен по смыслу | Apache-2.0 |

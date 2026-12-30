@@ -37,8 +37,10 @@ const SAMPLE_SOUND_SECONDS: u32 = 10;
 
 /// US dollars as millionths of a millionth: a token costs less than a micro-dollar.
 type Pico = u64;
-// $0.001: a dearer "second" of a speech model is a price of another unit.
-const MAX_HEARD_SECOND: Pico = 1_000_000_000;
+const SECONDS_PER_HOUR: u64 = 60 * 60;
+// The live speech models are not in the list of models; each has a page with its price an hour.
+const LIVE_TRANSCRIPTION: [&str; 2] =
+    ["elevenlabs/scribe-v3-live", "elevenlabs/scribe-v2-realtime"];
 const MAX_PRICE_AGE: u64 = 24 * 60 * 60;
 
 /// Reads a non-negative decimal as `value * 10^digits`, rounded up. No float is involved.
@@ -149,7 +151,7 @@ impl Work {
             Self::Image => ["google/gemini-nano-banana-3"; 2],
             Self::Music => ["google/lyria-4", "google/lyria-3-clip-preview"],
             Self::Sound => ["bytedance-seed/seed-audio-1-5"; 2],
-            Self::Transcribe => ["elevenlabs/scribe-v3"; 2],
+            Self::Transcribe => ["elevenlabs/scribe-v3-live"; 2],
         }
     }
 }
@@ -260,7 +262,9 @@ impl Model {
             (Work::Image, Price::Image { .. }) => gives("image"),
             (Work::Music, Price::Song(_)) => gives("audio"),
             (Work::Sound, Price::AudioSecond(_)) => gives("speech"),
-            (Work::Transcribe, Price::AudioSecond(_)) => gives("transcription"),
+            (Work::Transcribe, Price::AudioSecond(_)) => {
+                LIVE_TRANSCRIPTION.contains(&self.model_id.as_str())
+            }
             _ => false,
         }
     }
@@ -553,17 +557,31 @@ impl Catalog {
             });
         }
         let images: HashMap<String, Price> = image_prices.join_all().await.into_iter().collect();
+        let mut live = JoinSet::new();
+        for model_id in LIVE_TRANSCRIPTION {
+            let client = client.clone();
+            // One that does not load is not listed.
+            live.spawn(async move {
+                let path = format!("models/{model_id}/endpoints");
+                let answer: Result<DescribedModel, ApiError> = client.public(&path).await;
+                answer
+                    .ok()
+                    .and_then(|answer| live_model(model_id, answer.data))
+            });
+        }
+        let live: Vec<Model> = live.join_all().await.into_iter().flatten().collect();
         let videos: HashMap<String, ListedVideo> = videos
             .entries::<ListedVideo>()
             .map(|video| (video.id.clone(), video))
             .collect();
 
-        let models = all
-            .entries::<Listed>()
-            // A batch variant answers only to the batch API.
-            .filter(|listed| is_model_id(&listed.id) && !listed.id.ends_with(":batch"))
-            .map(|listed| model(listed, &videos, &images))
-            .collect();
+        let mut models = live;
+        models.extend(
+            all.entries::<Listed>()
+                // A batch variant answers only to the batch API.
+                .filter(|listed| is_model_id(&listed.id) && !listed.id.ends_with(":batch"))
+                .map(|listed| model(listed, &videos, &images)),
+        );
         let fetched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -660,6 +678,53 @@ struct ListedImage {
 }
 
 #[derive(Deserialize)]
+struct DescribedModel {
+    data: Described,
+}
+
+#[derive(Deserialize)]
+struct Described {
+    name: String,
+    endpoints: Vec<PricedEndpoint>,
+}
+
+#[derive(Deserialize)]
+struct PricedEndpoint {
+    pricing: HourPrice,
+}
+
+#[derive(Deserialize)]
+struct HourPrice {
+    /// Dollars for an hour of the session, for a live speech model.
+    prompt: String,
+}
+
+// The dearest endpoint, as any of them can serve the session.
+fn live_model(model_id: &str, described: Described) -> Option<Model> {
+    let hours: Option<Vec<u64>> = described
+        .endpoints
+        .iter()
+        .map(|endpoint| scaled(&endpoint.pricing.prompt, PICO_DIGITS))
+        .collect();
+    let hour = hours?.into_iter().max().filter(|hour| *hour > 0)?;
+
+    Some(Model {
+        model_id: model_id.to_owned(),
+        name: described.name,
+        inputs: vec!["audio".to_owned()],
+        outputs: vec!["text".to_owned()],
+        parameters: Vec::new(),
+        max_output_tokens: 0,
+        price: Price::AudioSecond(hour.div_ceil(SECONDS_PER_HOUR)),
+        durations: Vec::new(),
+        resolutions: Vec::new(),
+        tasks: Vec::new(),
+        required_inputs: Vec::new(),
+        frame_images: Vec::new(),
+    })
+}
+
+#[derive(Deserialize)]
 struct Endpoints {
     endpoints: Vec<Endpoint>,
 }
@@ -729,11 +794,6 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
 
     if gives("audio") && request > 0 {
         return (input == 0 && output == 0).then_some(Price::Song(request));
-    }
-    // Speech to text bills the seconds it hears. A price by the token or the hour has no such unit.
-    if gives("transcription") {
-        let is_per_second = input <= MAX_HEARD_SECOND && output == 0 && request == 0;
-        return is_per_second.then_some(Price::AudioSecond(input));
     }
     // A sound model bills the seconds it makes; a voice model bills the text.
     if gives("speech") && input == 0 && output > 0 {
