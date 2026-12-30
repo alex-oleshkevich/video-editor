@@ -2084,7 +2084,7 @@ impl Render for ExportDialog {
                     .absolute()
                     .left(px(EDGE))
                     .top(px(24.0))
-                    .text_size(px(24.0))
+                    .text_size(px(14.0))
                     .line_height(px(32.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Export", "Экспорт")),

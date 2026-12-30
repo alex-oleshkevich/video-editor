@@ -601,7 +601,7 @@ impl Render for ExportResult {
                     .justify_between()
                     .child(
                         div()
-                            .text_xl()
+                            .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr("Video ready", "Видео готово")),
                     )
