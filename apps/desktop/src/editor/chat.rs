@@ -1,6 +1,10 @@
 mod permission_card;
 mod review_panel;
+mod selection;
 mod shot_card;
+mod work;
+
+pub(super) use work::stop_button;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -22,6 +26,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Sizable, Size};
 
+use super::CloseTop;
 use super::create_tab::problem_text as creation_problem_text;
 use super::created::{
     act_button, add_label, aside_note, earlier_charge, may_stop_asking, show_clip, show_version,
@@ -32,13 +37,15 @@ use super::status_bar::{Activity, activity};
 use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, fade_in, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, clock_text, fade_in, field_ring, icon, plain_button, primary_button, quiet_button,
+    spinner,
 };
+use crate::projects::plural;
 use crate::session::{Panel, RequestFiles, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
 use crate::theme;
@@ -100,6 +107,12 @@ pub struct ChatView {
     chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
     unfolded: HashSet<(usize, usize)>,
+    /// The reply whose return the person was asked about.
+    returning: Option<usize>,
+    /// The finished replies whose steps the person opened.
+    opened_steps: HashSet<usize>,
+    /// What the input says while it is empty.
+    placeholder: &'static str,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
     _subscriptions: [Subscription; 5],
@@ -150,8 +163,7 @@ impl ChatView {
         let message = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .auto_grow(1, INPUT_LINES)
-                .submit_on_enter(true)
-                .placeholder(tr("What should change?", "Что изменить?"));
+                .submit_on_enter(true);
             if !idea.is_empty() {
                 input.set_value(idea, window, cx);
             }
@@ -166,26 +178,30 @@ impl ChatView {
             cx.observe_in(&assistant, window, |chat, _, window, cx| {
                 chat.take_unsent(window, cx);
                 chat.settle(window, cx);
+                chat.update_placeholder(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&session, window, |chat, _, window, cx| {
                 chat.settle(window, cx);
+                chat.forget_return(cx);
                 cx.notify();
             }),
             cx.observe_global_in::<Settings>(window, |chat, window, cx| {
                 chat.settle(window, cx);
+                chat.update_placeholder(window, cx);
                 cx.notify();
             }),
-            cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    chat.send(window, cx);
-                }
+            cx.subscribe_in(&message, window, |chat, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => chat.send(window, cx),
+                // The Send button is grey while there is nothing to send.
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }),
         ];
 
         Self::read_catalog(cx);
 
-        Self {
+        let mut chat = Self {
             session,
             workspace,
             assistant,
@@ -198,8 +214,30 @@ impl ChatView {
             first_files: Vec::new(),
             chosen: None,
             unfolded: HashSet::new(),
+            returning: None,
+            opened_steps: HashSet::new(),
+            placeholder: "",
             compared: None,
             _subscriptions: subscriptions,
+        };
+        chat.update_placeholder(window, cx);
+
+        chat
+    }
+
+    fn update_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let assistant = self.assistant.read(cx);
+        let text = if assistant.is_busy() || self.first.is_some() {
+            tr("You can add something", "Можно дописать")
+        } else if assistant.paused().is_some() {
+            tr("Or write what to change", "Или напишите, что поменять")
+        } else {
+            tr("What should change?", "Что изменить?")
+        };
+        if self.placeholder != text {
+            self.placeholder = text;
+            self.message
+                .update(cx, |message, cx| message.set_placeholder(text, window, cx));
         }
     }
 
@@ -619,6 +657,7 @@ impl ChatView {
         if let Some(text) = self.take_held() {
             self.put_back(text, window, cx);
         }
+        self.update_placeholder(window, cx);
     }
 
     /// Before what is typed there.
@@ -633,7 +672,18 @@ impl ChatView {
         cx.notify();
     }
 
-    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A card that asks is answered first.
+        if self.returning.take().is_some() {
+            cx.notify();
+        } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
+            self.stop(window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    pub(in crate::editor) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Before the cancel: a stopped turn can still end as done.
         self.give_back(window, cx);
         self.assistant
@@ -708,7 +758,12 @@ impl ChatView {
         let questions = self.questions(index, exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
-        let steps = (exchange.is_busy() && questions.is_empty()).then(|| steps(exchange));
+        let steps = (exchange.is_busy() && questions.is_empty())
+            .then(|| steps(exchange))
+            .flatten();
+        let done_steps = (!exchange.is_busy())
+            .then(|| self.done_steps(index, exchange, cx))
+            .flatten();
         let reply = (!exchange.reply.is_empty()).then(|| {
             div()
                 .id(("reply", index))
@@ -776,6 +831,7 @@ impl ChatView {
             .flex_none()
             .children((index == 0).then(|| self.request_pictures(cx)).flatten())
             .child(question)
+            .children(done_steps)
             .children(reply)
             .children(self.variants(index, cx))
             .children(self.new_variants(index, exchange, cx))
@@ -787,6 +843,8 @@ impl ChatView {
             .children(questions)
             .children(self.aside_notes(exchange, cx))
             .children(self.change_row(index, exchange, cx))
+            .children(self.stopped_row(index, exchange, cx))
+            .children(self.return_card(index, exchange, cx))
             .children(exchange.export_notices.iter().map(|text| {
                 div()
                     .mt(px(12.0))
@@ -812,6 +870,69 @@ impl ChatView {
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
             .children(self.send_again(index, exchange, cx))
+    }
+
+    /// A stopped last reply shows its steps; any other ended one folds them into one row.
+    fn done_steps(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
+        let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
+            && exchange.state == TurnState::Cancelled
+            && !exchange.is_restored;
+        if is_stopped_last {
+            return steps(exchange);
+        }
+        let count = (exchange.steps.iter().filter(|step| !step.is_cut).count()
+            + usize::from(watching_state(exchange).is_some())
+            + usize::from(is_pause_shown(exchange))) as u64;
+        if count == 0 {
+            return None;
+        }
+        let label: SharedString = match Language::current() {
+            Language::English if count == 1 => "1 step".into(),
+            Language::English => format!("{count} steps").into(),
+            Language::Russian => {
+                let unit = plural(count, ["шаг", "шага", "шагов"]);
+                format!("{count} {unit}").into()
+            }
+        };
+        let is_opened = self.opened_steps.contains(&index);
+        let chevron = if is_opened {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        let row = plain_button(("steps", index), label.clone())
+            .aria_expanded(is_opened)
+            .w_full()
+            .h(px(STEP_HEIGHT))
+            .gap(px(12.0))
+            .text_color(theme::muted())
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                if !chat.opened_steps.remove(&index) {
+                    chat.opened_steps.insert(index);
+                }
+                cx.notify();
+            }))
+            .child(icon("check", px(16.0), theme::muted()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(label)
+                    .child(icon(chevron, px(14.0), theme::muted())),
+            )
+            .child(div().flex_1())
+            .child(clock_text(exchange.worked_seconds as i64));
+
+        Some(
+            div()
+                .mt(px(16.0))
+                .flex()
+                .flex_col()
+                .child(row)
+                .children(is_opened.then(|| steps(exchange)).flatten()),
+        )
     }
 
     fn plan(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
@@ -1034,6 +1155,14 @@ impl ChatView {
             .assistant
             .read(cx)
             .change(exchange, self.session.read(cx))?;
+        // A stopped last reply offers its return in the row that says it was stopped.
+        if change.is_applied
+            && exchange.state == TurnState::Cancelled
+            && !exchange.is_restored
+            && index + 1 == self.assistant.read(cx).exchanges.len()
+        {
+            return None;
+        }
         let more = change.by_person + change.by_agent;
         let is_only_mine = change.by_agent == 0;
         let (mark, text): (_, SharedString) = match (change.is_applied, change.is_undone) {
@@ -1094,35 +1223,15 @@ impl ChatView {
             ),
         };
         let undo = change.is_applied.then(|| {
-            let label: SharedString = if more == 0 {
-                tr("Undo", "Отменить").into()
-            } else if is_only_mine {
-                format!(
-                    "{} ({more})",
-                    tr("Undo, my edits too", "Отменить вместе с моими правками")
-                )
-                .into()
-            } else {
-                let (all, unit) = (
-                    tr("Undo all since then", "Отменить всё с этого места"),
-                    tr("more", "ещё"),
-                );
-                match Language::current() {
-                    Language::English => format!("{all} ({more} {unit})"),
-                    Language::Russian => format!("{all} ({unit} {more})"),
-                }
-                .into()
-            };
-            plain_button(("undo-change", index), label.clone())
+            let label = tr("Put it back", "Вернуть как было");
+            plain_button(("undo-change", index), label)
                 .ml_auto()
                 .h(px(28.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.assistant.update(cx, |assistant, cx| {
-                        assistant.undo(index, change, window, cx);
-                    });
+                    chat.ask_to_return(index, change, window, cx);
                 }))
                 .child(label)
         });
@@ -1158,16 +1267,6 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
         let has_failed = matches!(exchange.state, TurnState::Failed | TurnState::Stopped(_));
-        let is_question = matches!(
-            exchange.problem,
-            Some(
-                Problem::OverLimit { .. }
-                    | Problem::CostIncreased { .. }
-                    | Problem::Ask { .. }
-                    | Problem::TooManySteps
-                    | Problem::CostAccepted
-            )
-        );
         // While spending is paused only the pause card has a way forward.
         let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
         // Sending the same again cannot help when no provider takes the model.
@@ -1177,7 +1276,7 @@ impl ChatView {
         );
         if !is_last
             || !has_failed
-            || is_question
+            || exchange.has_question()
             || exchange.is_restored
             || is_paused
             || needs_another_model
@@ -1349,30 +1448,25 @@ impl ChatView {
         });
     }
 
-    fn input(&self, is_busy: bool, cx: &Context<Self>) -> Div {
-        let (label, mark) = if is_busy {
-            let square = div().size(px(10.0)).rounded(px(2.0)).bg(theme::black());
-            (tr("Stop", "Остановить"), square.into_any_element())
+    fn input(&self, can_send: bool, cx: &Context<Self>) -> Div {
+        let (ground, mark) = if can_send {
+            (theme::white(), theme::black())
         } else {
-            (
-                tr("Send", "Отправить"),
-                icon("send", px(16.0), theme::black()).into_any_element(),
-            )
+            (theme::track(), theme::muted())
         };
-        let action = plain_button("send-or-stop", label)
+        let action = plain_button("send", tr("Send", "Отправить"))
             .size(px(28.0))
             .justify_center()
             .rounded(px(14.0))
-            .bg(theme::white())
-            .hover(|style| style.bg(theme::white().opacity(0.9)))
-            .on_click(cx.listener(move |chat, _, window, cx| {
-                if is_busy {
-                    chat.stop(window, cx);
-                } else {
-                    chat.send(window, cx);
-                }
+            .bg(ground)
+            .hover(|style| style.opacity(0.9))
+            .on_click(cx.listener(|chat, _, window, cx| {
+                // The press took the focus: the next letters would edit the video.
+                chat.message
+                    .update(cx, |message, cx| message.focus(window, cx));
+                chat.send(window, cx);
             }))
-            .child(mark);
+            .child(icon("send", px(16.0), mark));
 
         div()
             .mt(px(16.0))
@@ -1384,6 +1478,7 @@ impl ChatView {
             .flex_col()
             .rounded(px(12.0))
             .bg(theme::raised())
+            .children(self.selection_chip(cx))
             .child(
                 div().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
@@ -1684,10 +1779,18 @@ fn formatted(index: usize, text: SharedString) -> TextView {
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-fn steps(exchange: &Exchange) -> Div {
+fn steps(exchange: &Exchange) -> Option<Div> {
+    let rows = step_rows(exchange);
+
+    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
+}
+
+fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
     let mut rows: Vec<AnyElement> = exchange
         .steps
         .iter()
+        // A step that a stop cut off was not done.
+        .filter(|step| !step.is_cut)
         .enumerate()
         .map(|(index, step)| {
             let is_running = step.running > 0;
@@ -1700,52 +1803,52 @@ fn steps(exchange: &Exchange) -> Div {
         })
         .collect();
 
-    let watching = match exchange.watching {
-        Some(Watching::Preparing | Watching::Looking(_)) => Some(true),
-        Some(Watching::Seen) => Some(false),
-        _ => None,
-    };
-    if let Some(is_running) = watching {
+    if let Some(is_running) = watching_state(exchange) {
         let text = watching_text(is_running).into();
         rows.push(step_row(rows.len(), text, is_running));
     }
-
-    let has_running = watching == Some(true) || exchange.steps.iter().any(|step| step.running > 0);
-    let is_quiet = !exchange.is_writing || exchange.is_slow;
-    // Nothing spins while the app waits for the person.
-    let waits = !exchange.permissions.is_empty()
-        || matches!(
-            exchange.watching,
-            Some(Watching::Offered(_) | Watching::Short { .. })
+    if is_pause_shown(exchange) {
+        let text = tr(
+            "Paused: you are changing the video",
+            "Пауза: вы меняете ролик",
         );
-    if !has_running && is_quiet && !waits {
-        let text = if exchange.state == TurnState::Cancelling {
-            tr("Stopping", "Останавливаю")
-        } else if exchange.is_slow {
-            tr("Still waiting for an answer", "Всё ещё жду ответа")
-        } else {
-            tr("Thinking", "Думаю")
-        };
-        rows.push(step_row(rows.len(), text.into(), true));
+        rows.push(marked_row(
+            icon("pause", px(16.0), theme::text()).into_any_element(),
+            text.into(),
+            theme::text(),
+        ));
     }
 
-    div().mt(px(16.0)).flex().flex_col().children(rows)
+    rows
+}
+
+/// `Some(true)` while the files are watched, `Some(false)` when they were.
+fn watching_state(exchange: &Exchange) -> Option<bool> {
+    match exchange.watching {
+        Some(Watching::Preparing | Watching::Looking(_)) => Some(true),
+        Some(Watching::Seen) => Some(false),
+        _ => None,
+    }
+}
+
+fn is_pause_shown(exchange: &Exchange) -> bool {
+    exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled
 }
 
 fn creating_text(kind: Kind) -> &'static str {
     match kind {
-        Kind::Video => tr("Creating video", "Создаю видео"),
-        Kind::Image => tr("Creating image", "Создаю картинку"),
-        Kind::Music => tr("Creating music", "Создаю музыку"),
-        Kind::Effect => tr("Creating sound", "Создаю звук"),
+        Kind::Video => tr("Creating video", "Создаёт видео"),
+        Kind::Image => tr("Creating image", "Создаёт картинку"),
+        Kind::Music => tr("Creating music", "Создаёт музыку"),
+        Kind::Effect => tr("Creating sound", "Создаёт звук"),
     }
 }
 
 fn watching_text(is_running: bool) -> &'static str {
     if is_running {
-        tr("Watching your videos", "Смотрю видео")
+        tr("Watching your videos", "Смотрит видео")
     } else {
-        tr("Watched your videos", "Посмотрел видео")
+        tr("Watched your videos", "Видео просмотрены")
     }
 }
 
@@ -1756,16 +1859,22 @@ fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {
         icon("check", px(16.0), theme::muted()).into_any_element()
     };
 
+    let color = if is_running {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+
+    marked_row(mark, text, color)
+}
+
+fn marked_row(mark: AnyElement, text: SharedString, color: Hsla) -> AnyElement {
     div()
         .h(px(STEP_HEIGHT))
         .flex()
         .items_center()
         .gap(px(12.0))
-        .text_color(if is_running {
-            theme::text()
-        } else {
-            theme::muted()
-        })
+        .text_color(color)
         .child(mark)
         .child(text)
         .into_any_element()
@@ -1774,81 +1883,84 @@ fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {
 fn step_text(kind: StepKind, is_running: bool) -> &'static str {
     let (present, past) = match kind {
         StepKind::Project => (
-            tr("Looking at the project", "Смотрю проект"),
-            tr("Looked at the project", "Посмотрел проект"),
+            tr("Looking at the project", "Смотрит проект"),
+            tr("Looked at the project", "Проект просмотрен"),
         ),
         StepKind::Frames => (
-            tr("Looking at the frames", "Смотрю кадры"),
-            tr("Looked at the frames", "Посмотрел кадры"),
+            tr("Looking at the frames", "Смотрит кадры"),
+            tr("Looked at the frames", "Кадры просмотрены"),
         ),
         StepKind::Speech => (
-            tr("Checking speech", "Проверяю речь"),
-            tr("Speech check ended", "Проверка речи завершена"),
+            tr("Checking speech", "Проверяет речь"),
+            tr("Speech check ended", "Речь проверена"),
         ),
         StepKind::Create => (
-            tr("Starting to create", "Начинаю создавать"),
-            tr("Started creating", "Начал создавать"),
+            tr("Starting to create", "Готовит создание"),
+            tr("Started creating", "Создание запущено"),
         ),
         StepKind::Media => (
-            tr("Looking at your videos", "Смотрю ваши видео"),
-            tr("Looked at your videos", "Посмотрел ваши видео"),
+            tr("Looking at your videos", "Смотрит видео"),
+            tr("Looked at your videos", "Видео просмотрены"),
         ),
         StepKind::Search => (
-            tr("Searching your videos", "Ищу в ваших видео"),
-            tr("Searched your videos", "Поискал в ваших видео"),
+            tr("Searching your videos", "Ищет в видео"),
+            tr("Searched your videos", "Поиск в видео закончен"),
         ),
         StepKind::Memes => (
-            tr("Looking through your memes", "Смотрю мемы"),
-            tr("Looked through your memes", "Посмотрел мемы"),
+            tr("Looking through your memes", "Смотрит мемы"),
+            tr("Looked through your memes", "Мемы просмотрены"),
         ),
         StepKind::AddVideo => (
-            tr("Adding a video", "Добавляю видео"),
-            tr("Added a video", "Добавил видео"),
+            tr("Adding a video", "Добавляет ролик"),
+            tr("Added a video", "Ролик добавлен"),
         ),
         StepKind::Show => (
-            tr("Showing the place", "Показываю место"),
-            tr("Showed the place", "Показал место"),
+            tr("Showing the place", "Показывает место"),
+            tr("Showed the place", "Место показано"),
         ),
-        StepKind::Stop => (tr("Stopping", "Останавливаю"), tr("Stopped", "Остановил")),
+        StepKind::Stop => (
+            tr("Stopping", "Останавливает"),
+            tr("Stopped", "Остановлено"),
+        ),
         StepKind::SaveToLibrary => (
-            tr("Saving to the library", "Сохраняю в библиотеку"),
-            tr("Saved to the library", "Сохранил в библиотеку"),
+            tr("Saving to the library", "Сохраняет в библиотеку"),
+            tr("Saved to the library", "Сохранено в библиотеку"),
         ),
         StepKind::Undo => (
-            tr("Undoing", "Отменяю"),
-            tr("Undid a change", "Отменил изменение"),
+            tr("Undoing", "Отменяет правку"),
+            tr("Undid a change", "Правка отменена"),
         ),
         StepKind::Edit(EditKind::Clips) => (
-            tr("Changing the clips", "Меняю клипы"),
-            tr("Changed the clips", "Изменил клипы"),
+            tr("Changing the clips", "Расставляет клипы"),
+            tr("Changed the clips", "Клипы расставлены"),
         ),
         StepKind::Edit(EditKind::Color) => (
-            tr("Setting the color", "Настраиваю цвет"),
-            tr("Set the color", "Настроил цвет"),
+            tr("Setting the color", "Настраивает цвет"),
+            tr("Set the color", "Цвет настроен"),
         ),
         StepKind::Edit(EditKind::Effects) => (
-            tr("Changing the effects", "Меняю эффекты"),
-            tr("Changed the effects", "Изменил эффекты"),
+            tr("Changing the effects", "Меняет эффекты"),
+            tr("Changed the effects", "Эффекты изменены"),
         ),
         StepKind::Edit(EditKind::Transitions) => (
-            tr("Changing the transitions", "Меняю переходы"),
-            tr("Changed the transitions", "Изменил переходы"),
+            tr("Changing the transitions", "Меняет переходы"),
+            tr("Changed the transitions", "Переходы изменены"),
         ),
         StepKind::Edit(EditKind::Text) => (
-            tr("Changing the text", "Меняю текст"),
-            tr("Changed the text", "Изменил текст"),
+            tr("Changing the text", "Меняет текст"),
+            tr("Changed the text", "Текст изменён"),
         ),
         StepKind::Edit(EditKind::Captions) => (
-            tr("Changing the captions", "Меняю субтитры"),
-            tr("Changed the captions", "Изменил субтитры"),
+            tr("Changing the captions", "Меняет субтитры"),
+            tr("Changed the captions", "Субтитры изменены"),
         ),
         StepKind::Edit(EditKind::Sound) => (
-            tr("Changing the sound", "Меняю звук"),
-            tr("Changed the sound", "Изменил звук"),
+            tr("Changing the sound", "Меняет звук"),
+            tr("Changed the sound", "Звук изменён"),
         ),
         StepKind::Edit(EditKind::Other) => (
-            tr("Changing the video", "Меняю видео"),
-            tr("Changed the video", "Изменил видео"),
+            tr("Changing the video", "Меняет ролик"),
+            tr("Changed the video", "Ролик изменён"),
         ),
     };
 
@@ -1862,8 +1974,10 @@ fn problem(exchange: &Exchange) -> Option<Div> {
 
     let is_claude = exchange.agent == AgentKind::ClaudeCode;
     let text = match exchange.state {
-        TurnState::Running | TurnState::Cancelling | TurnState::Done => return None,
-        TurnState::Cancelled => tr("Stopped", "Остановлено"),
+        // A stopped reply has a row of its own.
+        TurnState::Running | TurnState::Cancelling | TurnState::Done | TurnState::Cancelled => {
+            return None;
+        }
         TurnState::Failed => tr(
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
@@ -1901,8 +2015,6 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "Войдите в агента в терминале",
         ),
     };
-    let mark = (exchange.state != TurnState::Cancelled)
-        .then(|| icon("warning", px(16.0), theme::text()).mt(px(3.0)));
 
     Some(
         div()
@@ -1910,7 +2022,7 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             .flex()
             .gap(px(12.0))
             .text_color(theme::muted())
-            .children(mark)
+            .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
             .child(div().flex_1().min_w_0().child(text)),
     )
 }
@@ -1923,7 +2035,11 @@ impl Render for ChatView {
         }
 
         let assistant = self.assistant.read(cx);
-        let is_busy = assistant.is_busy() || self.first.is_some();
+        let is_stopping = assistant
+            .exchanges
+            .last()
+            .is_some_and(|exchange| exchange.state == TurnState::Cancelling);
+        let can_send = !is_stopping && !self.message.read(cx).value().trim().is_empty();
         let exchanges: Vec<Div> = assistant
             .exchanges
             .iter()
@@ -1940,13 +2056,9 @@ impl Render for ChatView {
             .pb(px(12.0))
             .text_size(px(12.0))
             .line_height(px(18.0))
-            .on_action(cx.listener(|chat, _: &Escape, window, cx| {
-                if chat.first.is_some() || chat.assistant.read(cx).is_busy() {
-                    chat.stop(window, cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
+            // In the text field Escape comes as the field's own action, elsewhere as the editor's.
+            .on_action(cx.listener(|chat, _: &Escape, window, cx| chat.escape(window, cx)))
+            .on_action(cx.listener(|chat, _: &CloseTop, window, cx| chat.escape(window, cx)))
             .child(
                 div()
                     .id("chat")
@@ -1963,12 +2075,29 @@ impl Render for ChatView {
                     }))
                     .children(self.waiting.as_ref().map(|waiting| {
                         let text = waiting.text.clone().into();
-                        bubble("waiting-message", text, theme::muted())
+                        let when = tr(
+                            "Will be sent when the agent is done",
+                            "Уйдёт, когда агент закончит",
+                        );
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(bubble("waiting-message", text, theme::muted()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .text_color(theme::muted())
+                                    .child(when),
+                            )
                     }))
                     .children(super::created::unanswered_payment(cx))
                     .children(unread_settings_warning(cx)),
             )
-            .child(self.input(is_busy, cx))
+            .children(self.docked(cx))
+            .child(self.input(can_send, cx))
     }
 }
 

@@ -9,14 +9,14 @@ use editor_agent::{
     describe_transcript,
 };
 use editor_core::{
-    MediaId, MessageId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech,
-    media_path, write_subtitles,
+    MediaId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech, media_path,
+    write_subtitles,
 };
 use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
 use gpui::{AppContext, Context, Window};
 
-use super::{Assistant, STOPPED, StepKind};
+use super::{Assistant, STOPPED, StepKind, TurnId};
 use crate::cut;
 use crate::editor::speech_job::{
     audible, installed_model, recognise, recognise_with, replace_captions,
@@ -34,7 +34,7 @@ const MICROS_PER_SECOND: i64 = 1_000_000;
 impl Assistant {
     pub(super) fn get_transcript(
         &mut self,
-        message_id: MessageId,
+        turn: TurnId,
         media_id: MediaId,
         range: Range<i64>,
         reply: Sender<ToolReply>,
@@ -94,7 +94,7 @@ impl Assistant {
                                 step.percent = percent;
                                 cx.notify();
                             }
-                            assistant.is_running(message_id)
+                            assistant.is_running(turn)
                         })
                         .unwrap_or(false)
                     {
@@ -139,7 +139,7 @@ impl Assistant {
                 if replied {
                     return;
                 }
-                if !assistant.is_running(message_id) {
+                if !assistant.is_running(turn) {
                     let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                     return;
                 }
@@ -161,7 +161,7 @@ impl Assistant {
 
     pub(super) fn export(
         &mut self,
-        message_id: MessageId,
+        turn: TurnId,
         project: Arc<Project>,
         video_id: VideoId,
         ((platforms, is_youtube), options): ((Vec<Platform>, bool), ExportOptions),
@@ -243,7 +243,7 @@ impl Assistant {
             };
             let _ = assistant.update(cx, |assistant, cx| {
                 // The export is of the video it was asked for, whatever is open by now.
-                if let Some(refusal) = assistant.barred(message_id, None, cx) {
+                if let Some(refusal) = assistant.barred(turn, None, cx) {
                     if let Some(path) = written {
                         cx.background_spawn(async move { std::fs::remove_file(path) })
                             .detach();
@@ -268,7 +268,7 @@ impl Assistant {
                         &files,
                         None,
                         &settings,
-                        Some(message_id),
+                        Some(turn.message_id),
                         cx,
                     );
                     if is_held {
@@ -296,7 +296,7 @@ impl Assistant {
 
     pub(super) fn make_captions(
         &mut self,
-        message_id: MessageId,
+        turn: TurnId,
         video_id: VideoId,
         (media_ids, language): (Vec<MediaId>, Option<SpeechLanguage>),
         reply: Sender<ToolReply>,
@@ -322,6 +322,8 @@ impl Assistant {
         let Some((exchange_index, step_index)) = self.step(StepKind::Speech, cx) else {
             return;
         };
+        // From here, so a stop during the preparation cuts the step.
+        self.exchanges[exchange_index].steps[step_index].running += 1;
         let deadline = Instant::now() + SPEECH_WAIT;
         cx.spawn_in(window, async move |assistant, cx| {
             let prepared = cx
@@ -342,18 +344,18 @@ impl Assistant {
                 Ok(job) => job,
                 Err(reason) => {
                     let _ = reply.send(ToolReply::Refused(String::from(reason)));
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                        cx.notify();
+                    });
                     return;
                 }
             };
-            let _ = assistant.update(cx, |assistant, cx| {
-                assistant.exchanges[exchange_index].steps[step_index].running += 1;
-                cx.notify();
-            });
             let mut replied = false;
             loop {
                 cx.background_executor().timer(SPEECH_POLL).await;
                 let is_over = assistant.update_in(cx, |assistant, window, cx| {
-                    if !assistant.is_running(message_id) {
+                    if !assistant.is_running(turn) {
                         if !replied {
                             let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         }
@@ -397,7 +399,7 @@ impl Assistant {
                             Ok((operation, Some(note)))
                         });
                     assistant.insert(
-                        message_id,
+                        turn,
                         video_id,
                         prepared,
                         false,
@@ -422,7 +424,7 @@ impl Assistant {
 
     pub(super) fn review(
         &mut self,
-        message_id: MessageId,
+        turn: TurnId,
         project: Arc<Project>,
         video_id: VideoId,
         reply: Sender<ToolReply>,
@@ -438,7 +440,7 @@ impl Assistant {
                 )
                 .await;
             let _ = assistant.update(cx, |assistant, cx| {
-                if !assistant.is_running(message_id) {
+                if !assistant.is_running(turn) {
                     let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                     return;
                 }

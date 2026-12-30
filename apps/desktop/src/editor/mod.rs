@@ -394,7 +394,7 @@ impl EditorView {
 
         let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
-        let assistant = chat.read(cx).assistant().clone();
+        let status_bar = cx.new(|cx| StatusBar::new(session.clone(), chat.clone(), cx));
 
         Self {
             workspace: workspace.clone(),
@@ -407,7 +407,7 @@ impl EditorView {
             timeline: cx.new(|cx| TimelineView::new(session.clone(), cx)),
             chat,
             properties_panel: cx.new(|cx| PropertiesPanel::new(session.clone(), window, cx)),
-            status_bar: cx.new(|cx| StatusBar::new(session.clone(), assistant, cx)),
+            status_bar,
             media_panel: cx.new(|cx| MediaPanel::new(session.clone(), editor.clone(), window, cx)),
             text_panel: cx.new(|cx| TextPanel::new(session.clone(), window, cx)),
             captions_panel: cx

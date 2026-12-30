@@ -122,6 +122,9 @@ pub struct Change {
     pub is_extension: bool,
     /// The result takes its place on the timeline; otherwise it is only added to the project.
     pub is_placed: bool,
+    /// The person or the agent stopped the order: its file joins the media alone.
+    #[serde(default)]
+    pub is_stopped: bool,
     /// The person's words with what the model must leave alone.
     pub told: String,
     #[serde(skip)]
@@ -147,6 +150,7 @@ impl Change {
             source_seconds: 0,
             is_extension: variant.is_extension,
             is_placed: true,
+            is_stopped: false,
             told: String::new(),
             before: None,
             source: None,
@@ -175,6 +179,7 @@ impl Change {
                 .ok()?,
             is_extension,
             is_placed,
+            is_stopped: false,
             told: format!("{prompt}. Keep faces and speech unchanged."),
             before: Some(project),
             source: None,
@@ -522,6 +527,11 @@ impl Job {
         matches!(self.state, State::Done { .. } | State::Failed { .. })
     }
 
+    /// A paid file whose import failed: Retry or the next start brings it.
+    fn is_kept(&self) -> bool {
+        matches!(self.state, State::Failed { is_kept: true, .. })
+    }
+
     /// What was agreed to for all the videos the job is still to buy.
     pub fn agreed_price(&self) -> Option<i64> {
         let quote = self.quote.as_ref()?;
@@ -617,6 +627,14 @@ struct Creations(Entity<Jobs>);
 impl Global for Creations {}
 
 type Stopping = Option<Task<std::io::Result<()>>>;
+
+/// What a finished file of a job may do to the video now.
+#[derive(Default)]
+struct Placing {
+    change: Option<Change>,
+    place: Option<Place>,
+    is_held: bool,
+}
 
 pub struct Jobs {
     pub list: Vec<Job>,
@@ -1091,6 +1109,8 @@ pub fn arrival(
     let added = Operation::AddMedia {
         media: media.clone(),
     };
+    // A variant of a stopped order would be a step of the history after the stop.
+    let change = change.filter(|change| !change.is_stopped);
     let Some(change) = change.filter(|change| project.video(change.video_id).is_some()) else {
         let operation = match place.and_then(|place| sound_at(project, place, &media)) {
             Some(sound) => Operation::Batch {
@@ -1575,13 +1595,17 @@ impl Jobs {
                             jobs.update(cx, |jobs, cx| jobs.stop(job_id, Stop::Gone, false, cx));
                         return;
                     }
-                    let is_placed = record.order.change.is_some_and(|change| change.is_placed);
+                    let (is_placed, is_stopped) =
+                        record.order.change.map_or((false, false), |change| {
+                            (change.is_placed, change.is_stopped)
+                        });
                     let _ = jobs.update(cx, |jobs, _| {
                         if let Some(change) = jobs
                             .job_mut(job_id)
                             .and_then(|job| job.order.change.as_mut())
                         {
                             change.is_placed &= is_placed;
+                            change.is_stopped |= is_stopped;
                         }
                     });
                     if let Some(imported) = record.imported {
@@ -1816,36 +1840,44 @@ impl Jobs {
         };
         cx.emit(SpendingChanged(Some(job.task_id.clone())));
         let project_id = job.project_id.clone();
-        let mut change = job.order.change.clone();
-        let mut place = job.order.place;
         let asked_by = job.asked_by.map(|asked| asked.message_id);
-        let is_held = is_held_by_advice(job.asked_by)
-            && (place.is_some() || change.as_ref().is_some_and(|change| change.is_placed));
-        if is_held {
-            place = None;
-            if let Some(change) = &mut change {
-                change.is_placed = false;
-            }
-        }
+        let submission = job.submission.clone();
         let is_video = job.order.kind == Kind::Video;
         let call_id = called(&job.call_id);
         let media_id = imported.media.media_id;
-        let is_missed = open.is_none() && change.as_ref().is_some_and(|change| change.is_placed);
-        let mut aside = is_held.then_some(Aside::AdviceOnly);
         cx.spawn(async move |jobs, cx| {
             let was_open = open.is_some();
+            let mut aside = None;
             if let Some((session, window)) = open {
                 let media = imported.media.clone();
                 let not_placed = window.update(cx, |_, window, cx| {
-                    session.update(cx, |session, cx| {
+                    // Asked here and not earlier: a stop may have come since.
+                    let placing = jobs
+                        .upgrade()
+                        .map(|jobs| jobs.read(cx).placing(job_id))
+                        .unwrap_or_default();
+                    let not_placed = session.update(cx, |session, cx| {
                         if session.project().media(media_id).is_some() {
                             return None;
                         }
-                        session.add_created(media, change.as_ref(), place, asked_by, window, cx)
-                    })
+                        let change = placing.change.as_ref();
+                        session.add_created(media, change, placing.place, asked_by, window, cx)
+                    });
+                    placing.is_held.then_some(Aside::AdviceOnly).or(not_placed)
                 });
-                aside = aside.or(not_placed.ok().flatten());
+                aside = not_placed.ok().flatten();
             }
+            let closed = if was_open {
+                Placing::default()
+            } else {
+                jobs.update(cx, |jobs, _| jobs.placing(job_id))
+                    .unwrap_or_default()
+            };
+            if closed.is_held {
+                aside = Some(Aside::AdviceOnly);
+            }
+            let is_missed = !was_open && closed.change.as_ref().is_some_and(|c| c.is_placed);
+            let stopped = submission.clone();
             let to = folder.clone();
             let media = imported.media.clone();
             let save_ownership = ownership.clone();
@@ -1860,8 +1892,9 @@ impl Jobs {
                             &to,
                             &project_id,
                             media,
-                            change.as_ref(),
+                            closed.change.as_ref(),
                             asked_by,
+                            &stopped,
                         )?
                     };
                     if load_project(&to)?.media(media_id).is_none() {
@@ -1898,7 +1931,9 @@ impl Jobs {
                     job.state = if let Ok(is_added_now) = result {
                         State::Done {
                             media_id,
-                            aside: aside.or((is_missed && is_added_now).then_some(Aside::NotOpen)),
+                            aside: aside
+                                .or((is_missed && is_added_now && !submission.is_stopped())
+                                    .then_some(Aside::NotOpen)),
                             library_failed: imported.library_failed,
                             price_increased: imported.price_increased,
                         }
@@ -1915,6 +1950,28 @@ impl Jobs {
             });
         })
         .detach();
+    }
+
+    fn placing(&self, job_id: u64) -> Placing {
+        let Some(job) = self.list.iter().find(|job| job.job_id == job_id) else {
+            return Placing::default();
+        };
+        let mut change = job.order.change.clone();
+        let mut place = job.order.place;
+        let is_held = is_held_by_advice(job.asked_by)
+            && (place.is_some() || change.as_ref().is_some_and(|change| change.is_placed));
+        if is_held {
+            place = None;
+            if let Some(change) = &mut change {
+                change.is_placed = false;
+            }
+        }
+
+        Placing {
+            change,
+            place,
+            is_held,
+        }
     }
 
     /// The person's yes to the price the job stopped on.
@@ -2073,7 +2130,7 @@ impl Jobs {
             .iter()
             .find(|job| job.job_id == job_id && job.folder == folder)
             .ok_or("This project has no such job; get_project lists them")?;
-        if job.is_over() {
+        if job.is_over() && !job.is_kept() {
             return Err("The job is over already; nothing was changed");
         }
         let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
@@ -2085,16 +2142,17 @@ impl Jobs {
     fn stop_jobs(&mut self, is_chosen: impl Fn(&Job) -> bool, cx: &mut Context<Self>) -> Stopping {
         let mut placements = Vec::new();
         self.list.retain_mut(|job| {
-            if !is_chosen(job) || job.is_over() {
+            if !is_chosen(job) || job.is_over() && !job.is_kept() {
                 return true;
             }
             job.submission.stop();
-            let is_sent = job.submission.has_started();
+            let is_sent = job.is_kept() || job.submission.has_started();
             if is_sent {
                 job.order.place = None;
             }
             if is_sent && let Some(change) = &mut job.order.change {
                 change.is_placed = false;
+                change.is_stopped = true;
                 if let Some(call_id) = called(&job.call_id) {
                     placements.push(call_id);
                 }
@@ -2116,6 +2174,7 @@ impl Jobs {
                 {
                     if let Some(change) = &mut record.order.change {
                         change.is_placed = false;
+                        change.is_stopped = true;
                     }
                 }
             })

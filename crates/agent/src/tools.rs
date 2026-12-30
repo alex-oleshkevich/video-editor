@@ -117,7 +117,9 @@ question or feedback request gets timed findings and no edit.\n\
 Asked what is missing or what to shoot (\"чего не хватает?\"), answer with footage, not edits: \
 call suggest_shots with one to three shots, each with its seconds, in the person's language. If \
 nothing is missing, say so. Also call it after an edit that leaves one camera shot for over \
-10 s; saying so is not enough.\n\
+10 s; saying so is not enough. If the request needs a shot that no source has, finish the \
+video without it, say at what time it is missing and call suggest_shots with it. Never put \
+another shot in its place without saying so.\n\
 Check the result once and run review before export. For each speech scrap it finds, read the \
 transcript around it first: delete it only if the sentence keeps its meaning without it, else \
 extend it to give it its sentence back. A negation, a number, a name or a condition is never a \
