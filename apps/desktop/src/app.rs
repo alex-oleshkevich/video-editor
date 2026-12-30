@@ -411,6 +411,7 @@ impl Workspace {
         let workspace = cx.weak_entity();
 
         Some(dialog_shade(
+            "quit-in",
             move |_, window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| workspace.stay_open(window, cx));
             },

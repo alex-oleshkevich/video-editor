@@ -1,9 +1,10 @@
 use std::f32::consts::TAU;
 
 use gpui::{
-    Anchor, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
-    canvas, div, point, prelude::*, px,
+    Anchor, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, canvas, div, point,
+    prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::popover::Popover;
@@ -144,10 +145,25 @@ impl Render for TitleBarView {
             .ml(px(-3.0))
             .px(px(4.0))
             .gap(px(6.0))
-            .on_click(cx.listener(|bar, _, window, cx| {
-                let _ = bar
-                    .editor
-                    .update(cx, |editor, cx| editor.toggle_videos(window, cx));
+            // The second press lands here when the list of the first click is not drawn yet.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|bar, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 2 {
+                        // Or the button takes the focus from the field.
+                        window.prevent_default();
+                        let _ = bar
+                            .editor
+                            .update(cx, |editor, cx| editor.rename_open_video(window, cx));
+                    }
+                }),
+            )
+            .on_click(cx.listener(|bar, event: &ClickEvent, window, cx| {
+                if event.click_count() == 1 {
+                    let _ = bar
+                        .editor
+                        .update(cx, |editor, cx| editor.toggle_videos(window, cx));
+                }
             }))
             .child(
                 div()

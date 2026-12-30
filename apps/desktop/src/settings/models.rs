@@ -14,7 +14,7 @@ use gpui_component::input::{
 use super::Settings;
 use crate::account;
 use crate::language::{Label, Language, tr};
-use crate::parts::{field_ring, icon, plain_button, popover_surface};
+use crate::parts::{drop_in, field_ring, icon, plain_button, popover_surface};
 use crate::theme;
 
 const TRIGGER_WIDTH: f32 = 220.0;
@@ -332,7 +332,7 @@ impl ModelsPage {
                 .child(tr("Nothing found", "Ничего не найдено"))
         });
 
-        popover_surface()
+        let surface = popover_surface()
             .w(px(POPUP_WIDTH))
             .p(px(POPUP_GAP))
             .capture_action(cx.listener(|page, _: &MoveUp, _, cx| page.step(-1, cx)))
@@ -382,8 +382,9 @@ impl ModelsPage {
                     .line_height(px(16.0))
                     .text_color(theme::muted())
                     .child(price_meaning(work)),
-            )
-            .into_any_element()
+            );
+
+        drop_in(("models-in", popup.row), px(0.0), surface).into_any_element()
     }
 
     fn option(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {

@@ -20,7 +20,7 @@ use crate::editor::created::{
 use crate::editor::media_panel::PREVIEW_HEIGHT;
 use crate::editor::sound_panel::wave;
 use crate::language::tr;
-use crate::parts::{button, clock_text, icon, spinner, wide_button};
+use crate::parts::{button, clock_text, fade_in, icon, spinner, wide_button};
 use crate::session::Session;
 use crate::settings::Settings;
 use crate::theme;
@@ -337,7 +337,7 @@ impl ChatView {
     /// A job that has not made its file yet.
     fn waiting(&self, job: &Job, is_mixed: bool, cx: &Context<Self>) -> AnyElement {
         if let Some(question) = question(job, &self.jobs, cx) {
-            return question.into_any_element();
+            return fade_in(("question-in", job.job_id), question).into_any_element();
         }
         let job_id = job.job_id;
         let act = |id: &'static str,

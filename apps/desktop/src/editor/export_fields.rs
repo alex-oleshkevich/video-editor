@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::{CloseTop, DIALOG_KEY_CONTEXT};
-use crate::parts::{icon, plain_button, popover_surface};
+use crate::parts::{drop_in, icon, plain_button, popover_surface};
 use crate::theme;
 
 pub const CONTROL_WIDTH: f32 = 152.0;
@@ -75,6 +75,7 @@ impl ChoiceField {
     ) -> Div {
         let is_enabled = self.is_enabled;
         let size = (self.list_width, self.item_height);
+        let list_id = ElementId::from((self.id.clone(), "in"));
         let trigger = plain_button(self.id.clone(), format!("{}: {}", self.name, self.value))
             .w(px(self.width))
             .h(px(28.0))
@@ -94,10 +95,16 @@ impl ChoiceField {
             trigger.tab_stop(false).cursor_default()
         };
 
-        let list = self
-            .open
-            .filter(|_| is_enabled)
-            .map(|open| list(self.choices, size, open, on_highlight, on_choose, on_close));
+        let list = self.open.filter(|_| is_enabled).map(|open| {
+            list(
+                (list_id, self.choices),
+                size,
+                open,
+                on_highlight,
+                on_choose,
+                on_close,
+            )
+        });
 
         div().child(trigger).children(list)
     }
@@ -121,7 +128,7 @@ fn ratio_icon((width, height): (u32, u32)) -> Div {
 }
 
 fn list(
-    choices: Vec<Choice>,
+    (id, choices): (ElementId, Vec<Choice>),
     (list_width, item_height): (f32, f32),
     open: OpenList,
     on_highlight: impl Fn(usize, &mut Window, &mut App) + 'static,
@@ -235,6 +242,6 @@ fn list(
         anchored()
             .anchor(Anchor::TopLeft)
             .snap_to_window_with_margin(px(8.0))
-            .child(surface),
+            .child(drop_in(id, px(0.0), surface)),
     )
 }
