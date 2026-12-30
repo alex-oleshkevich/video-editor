@@ -50,6 +50,7 @@ impl Exchange {
             },
             problem: None,
             spent_micro_dollars: 0,
+            spent_read: None,
             cost_before: 0,
             edited: Vec::new(),
             is_writing: false,

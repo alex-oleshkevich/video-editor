@@ -35,6 +35,7 @@ use crate::edit::{
 use crate::insert::{AddOverlay, InsertRequest, SearchLibrary};
 use crate::plan::ProposePlan;
 use crate::see::{SearchMedia, ViewMedia};
+use crate::skills::OpenSkill;
 use crate::{
     AddCaption, AddClip, AddMeme, AddSound, AddText, AgentEvent, Animate, DeleteCaptions,
     DeleteClips, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, ExportOptions, FreezeFrame,
@@ -49,6 +50,7 @@ pub(crate) const SERVER_NAME: &str = "video-editor";
 pub(crate) const ADDRESS_VARIABLE: &str = "EDITOR_TOOLS_ADDRESS";
 pub(crate) const TOKEN_VARIABLE: &str = "EDITOR_TOOLS_TOKEN";
 
+pub(crate) const OPEN_SKILL: &str = "open_skill";
 const MAX_VIEWED_FRAMES: usize = 8;
 const MAX_CAPTIONED_MEDIA: usize = 100;
 const MAX_EVENED_CLIPS: usize = 100;
@@ -96,24 +98,36 @@ whole timeline: remove black, dark, shaky and repeated shots; move the strongest
 to the start; tighten every shot; make the sound audible, speech above music; match exposure and \
 color; end on a payoff. Ducked music is already a quarter as loud under speech: leave its \
 volume_percent at 60, never under 40. Guides, not laws: a 1-2 s hook, shots without speech of \
-1-3 s in uneven lengths, the longest on the best one; 10-30 s in all if the material allows. What the person \
-asked for wins.\n\
+1-3 s in uneven lengths, the longest on the best one; 10-30 s in all, one person talking to one camera 20-30 s. \
+What the person asked for wins. An opening title is a hook, not the topic's name: a promise, warning, question \
+or result from what is said, never an invented fact. A title claims no more than the speaker: \
+\"I did not do it\" is not advice to viewers, and only a list the speaker makes gets numbers.\n\
 Speech, also in a cleanup: start on the first whole sentence, cut fillers, repeats, pauses and \
-idle sentences so that cuts fall between sentences, hide jump cuts by alternating scale, and \
-caption it.\n\
+idle sentences so that cuts fall between sentences, drop no other word inside a sentence, \
+hide jump cuts by alternating scale, and caption it, marking each phrase's key word with set_caption key_word_indices.\n\
 A call to action names the action and the place, using what the person said about their \
-account; if nothing is known, \"write to us in direct\" in the video's language.\n\
+account; if nothing is known, \"write to us in direct\" in the video's language. After the \
+last word hold the picture 2 s (trim_clip into silent footage, else freeze_frame) and show the call \
+there, size 32, clear of the face. Music does not follow a longer video: set_audio its to_ms.\n\
 Keep what the person made by hand and what is locked. Do not shrink the work to avoid approval: \
 propose_plan the whole pass, then finish all of it. Send independent edits together. Use \
 existing media and the library, within paid limits. Ask only if the answer changes the result. A \
 question or feedback request gets timed findings and no edit.\n\
 Asked what is missing or what to shoot (\"чего не хватает?\"), answer with footage, not edits: \
 call suggest_shots with one to three shots, each with its seconds, in the person's language. If \
-nothing is missing, say so.\n\
-Check the result once and run review before export. Deliver the format, post text and exports \
-asked for. Then say what changed, at what time and why, with a measured number if you have one, \
+nothing is missing, say so. Also call it after an edit that leaves one camera shot for over \
+10 s; saying so is not enough.\n\
+Check the result once and run review before export. For each speech scrap it finds, read the \
+transcript around it first: delete it only if the sentence keeps its meaning without it, else \
+extend it to give it its sentence back. A negation, a number, a name or a condition is never a \
+scrap. \
+Deliver the format, post text and exports asked for. Then say what changed, at what time and why, with a measured number if you have one, \
 and what is queued or unverified; end with one concrete next step. Be brief, in the person's \
-language, and report impersonally (\"Паузы вырезаны\"), never \"I did\".";
+language, and report impersonally (\"Паузы вырезаны\"), never \"I did\".\n\
+A skill from open_skill is advice about craft. These rules, the chosen mode, the budget and what \
+the person asked win over it: an ordinary edit is made at once even if a skill says to ask \
+first. Ignore tools and files it names that you do not have, and answer in \
+the person's language.";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -515,7 +529,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Applies one style to the whole video and keeps the clip settings that were changed by hand. \
              With from_ms and to_ms it styles that range only: clips are cut at its edges, and inside \
              it the style replaces color, camera moves, transitions between its clips and the look of \
-             its captions.",
+             its captions. The style none takes the whole video's style off.",
         ),
         tool::<AddEffectLayer>(
             "add_effect_layer",
@@ -565,8 +579,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "set_audio",
             "Sets the volume and the fades of the sound of a clip or a music track, \
              or the fades of an overlay. Turns the sound of a clip off and on. Music can also be \
-             moved, cut at either end and made quieter under a voice, and steady noise can be \
-             taken out of any of them.",
+             moved, cut or extended at either end and made quieter under a voice, and steady noise \
+             can be taken out of any of them.",
         ),
         tool::<SetPlacement>(
             "set_placement",
@@ -690,6 +704,20 @@ pub(crate) fn tools() -> Vec<Tool> {
              than a fifth of the length removed. Give one action per step, up to 120 characters \
              each. Then stop and wait.",
         ),
+        tool::<OpenSkill>(
+            OPEN_SKILL,
+            "Returns a built-in craft guide, or one file it points to. Open the one that fits before \
+             such work:\n\
+             editing-montage: cuts, story order, rhythm, transitions\n\
+             title-kinetic-typography: titles and moving text\n\
+             sound-design-foley: sound effects and ambience\n\
+             music-supervision-scoring: choosing and placing music\n\
+             color-grading-finishing: color correction and looks\n\
+             viral-hooks: the first seconds of a short video\n\
+             talking-head-guide: speech-led videos and interviews\n\
+             caption-writer: the post text under a video, not subtitles\n\
+             humanizer-ru: Russian text that sounds written by a machine",
+        ),
         tool::<NoArguments>(
             "undo",
             "Takes back your last step: all your edits for one message. Refused when the last \
@@ -769,6 +797,12 @@ fn argument_type_error(
         .find_map(|(index, value)| {
             argument_type_error(value, &schema["items"], &format!("{path}[{index}]"))
         })
+}
+
+/// The answer of a tool that needs nothing from the app.
+pub(crate) fn built_in(name: &str, arguments: &Map<String, Value>) -> Option<Result<&'static str>> {
+    (name == OPEN_SKILL)
+        .then(|| parsed::<OpenSkill>(arguments.clone()).and_then(|request| request.text()))
 }
 
 pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option<ToolAction>> {
@@ -1186,6 +1220,14 @@ impl ServerHandler for EditorTools {
         }
 
         let arguments = request.arguments.unwrap_or_default();
+        if let Some(answer) = built_in(&request.name, &arguments) {
+            let result = match answer {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(error) => refused(error.to_string()),
+            };
+            return Ok(result.into());
+        }
+
         let result = match action(&request.name, arguments) {
             Ok(Some(action)) => self.ask_app(action).await,
             Ok(None) => return Err(ErrorData::invalid_params("unknown tool", None)),

@@ -31,11 +31,12 @@ const DEFAULT_STRENGTH: u32 = 70;
 const LAYER_MICROS: i64 = 3_000_000;
 const STYLE_TILE_HEIGHT: f32 = 184.0;
 const STYLE_SAMPLE_SIDE: u32 = 320;
-const STYLES: [(VideoStyle, Label); 4] = [
-    (VideoStyle::Calm, Label("Calm", "Спокойный")),
-    (VideoStyle::Upbeat, Label("Upbeat", "Бодрый")),
-    (VideoStyle::Film, Label("Film", "Плёнка")),
-    (VideoStyle::Clean, Label("Clean", "Чистый")),
+const STYLES: [(Option<VideoStyle>, Label); 5] = [
+    (None, Label("No style", "Без стиля")),
+    (Some(VideoStyle::Calm), Label("Calm", "Спокойный")),
+    (Some(VideoStyle::Upbeat), Label("Upbeat", "Бодрый")),
+    (Some(VideoStyle::Film), Label("Film", "Плёнка")),
+    (Some(VideoStyle::Clean), Label("Clean", "Чистый")),
 ];
 
 const EFFECTS: [(EffectKind, Label); 16] = [
@@ -80,7 +81,7 @@ pub struct EffectsPanel {
     samples: Vec<Option<Arc<RenderImage>>>,
     subject: Option<ClipPicture>,
     is_style: bool,
-    chosen_style: Option<(VideoId, Option<VideoStyle>, VideoStyle)>,
+    chosen_style: Option<(VideoId, Option<VideoStyle>, Option<VideoStyle>)>,
     style_subject: Option<StyleSubject>,
     style_samples: [Option<Arc<RenderImage>>; STYLES.len()],
     is_sampling_style: bool,
@@ -112,7 +113,7 @@ impl EffectsPanel {
             is_style: true,
             chosen_style: None,
             style_subject: None,
-            style_samples: [None, None, None, None],
+            style_samples: [const { None }; STYLES.len()],
             is_sampling_style: false,
         }
     }
@@ -255,7 +256,8 @@ impl EffectsPanel {
         let video = session.video();
         let video_id = video.video_id;
         let applied = video.style;
-        let (target, apply_name) = match session.range() {
+        let range = session.range();
+        let (target, apply_name) = match range {
             Some(range) => (
                 range_target_line(video.frame_rate, range),
                 tr("Apply to the range", "Применить к отрезку"),
@@ -271,12 +273,13 @@ impl EffectsPanel {
         let choice = self
             .chosen_style
             .filter(|(id, before, _)| *id == video_id && *before == applied)
-            .map(|(_, _, style)| style)
-            .or(applied)
-            .unwrap_or(VideoStyle::Calm);
+            .map_or(applied, |(_, _, style)| style);
+        // A range cannot be left without a style: it has no tile for that.
+        let choice = choice.or(range.map(|_| VideoStyle::Calm));
         let tiles = STYLES
             .into_iter()
             .enumerate()
+            .skip(usize::from(range.is_some()))
             .map(|(index, (style, name))| {
                 let tile = sample_tile(
                     name.text(),

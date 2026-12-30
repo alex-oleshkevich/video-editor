@@ -267,13 +267,17 @@ fn hashtags(typed: &str) -> Vec<String> {
 fn passed_limit(text: &str, tags: &[String]) -> String {
     if text.chars().count() > MAX_POST_CHARS {
         return tr(
-            "The text is over 2200 characters",
-            "Текст длиннее 2200 знаков",
+            "The text is over 2200 characters. Make it shorter",
+            "Текст длиннее 2200 знаков. Сократите его",
         )
         .into();
     }
     if tags.len() > MAX_HASHTAGS {
-        return tr("There are more than 30 hashtags", "Хештегов больше 30").into();
+        return tr(
+            "There are more than 30 hashtags. Remove some",
+            "Хештегов больше 30. Уберите лишние",
+        )
+        .into();
     }
 
     let longest = tags.iter().max_by_key(|tag| tag.chars().count());
@@ -283,8 +287,8 @@ fn passed_limit(text: &str, tags: &[String]) -> String {
         .take(SHOWN_TAG_CHARS)
         .collect();
     match Language::current() {
-        Language::English => format!("{start}… is over 64 characters"),
-        Language::Russian => format!("{start}… длиннее 64 знаков"),
+        Language::English => format!("{start}… is over 64 characters. Make it shorter"),
+        Language::Russian => format!("{start}… длиннее 64 знаков. Сократите его"),
     }
 }
 

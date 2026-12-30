@@ -17,11 +17,12 @@ pub struct Thumbnail {
 }
 
 /// Calls `on_ready` with the index into `positions`, in the order the pictures are decoded.
+/// Its error ends the work.
 pub fn thumbnails(
     path: &Path,
     positions: &[i64],
     height: u32,
-    mut on_ready: impl FnMut(usize, Thumbnail),
+    mut on_ready: impl FnMut(usize, Thumbnail) -> Result<()>,
 ) -> Result<()> {
     if height == 0 || height > MAX_SIDE {
         bail!("a thumbnail height must be 1 to {MAX_SIDE}");
@@ -36,7 +37,7 @@ pub fn thumbnails(
         let picture = decoder.frame_at(positions[index])?;
         let thumbnail = render(&mut scaler, &picture, height)
             .with_context(|| format!("cannot make a thumbnail of {}", probe::file_name(path)))?;
-        on_ready(index, thumbnail);
+        on_ready(index, thumbnail)?;
     }
 
     Ok(())

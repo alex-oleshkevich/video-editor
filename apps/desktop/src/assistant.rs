@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, BuiltinAgent,
-    BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation, CreateRequest,
-    Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message, PermissionKind,
-    PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Submission, Suggestion,
-    Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work, Yes, describe_catalog,
-    describe_project, describe_view, read_key,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, AttachedFrame,
+    BuiltinAgent, BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation,
+    CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message,
+    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Submission,
+    Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work, Yes,
+    describe_catalog, describe_project, describe_view, read_key,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
@@ -248,6 +248,7 @@ pub struct Exchange {
     pub state: TurnState,
     pub problem: Option<Problem>,
     pub spent_micro_dollars: i64,
+    spent_read: Option<Task<()>>,
     /// What an outside agent had spent before this turn.
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
@@ -418,6 +419,7 @@ pub struct Assistant {
     saved_turns: Vec<(TurnState, Option<PlanState>)>,
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
+    _spending: Subscription,
     _turns: Subscription,
     _settings: Subscription,
 }
@@ -439,6 +441,16 @@ impl Assistant {
         );
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
+        // A job can be charged, and a limit can rise, after the turn is over.
+        let spending = cx.subscribe(
+            &creation::jobs(cx),
+            |assistant, _, changed: &creation::SpendingChanged, cx| {
+                let last = || assistant.exchanges.last().map(Exchange::task_id);
+                if let Some(task_id) = changed.0.clone().or_else(last) {
+                    assistant.read_task_spent(&task_id, cx);
+                }
+            },
+        );
         let agent = cx.global::<Settings>().agent.kind();
         let exchanges = saved
             .into_iter()
@@ -460,6 +472,7 @@ impl Assistant {
             chat_revision: Arc::default(),
             _exports: exports,
             _settings: settings,
+            _spending: spending,
             _turns: cx.observe_self(Self::save_chat),
         };
         assistant.saved_turns = assistant.turns();
@@ -796,6 +809,7 @@ impl Assistant {
             state: TurnState::Running,
             problem: None,
             spent_micro_dollars: 0,
+            spent_read: None,
             // The row of the task holds its whole cost, so what it had counts on.
             cost_before: cost_now - outside_cost,
             edited: Vec::new(),
@@ -843,7 +857,7 @@ impl Assistant {
                     &history,
                     &platforms,
                 );
-                let frame_png = frames_png(
+                let frame = frames_png(
                     folder,
                     project,
                     video_id,
@@ -852,13 +866,14 @@ impl Assistant {
                     video_pictures,
                 )
                 .ok()
-                .and_then(|mut frames| frames.pop());
-                if frame_png.is_some() {
-                    view.push_str(&format!(
-                        "\nThe attached picture is the app's frame {shown_at}. The person sent no \
-                         picture.",
-                    ));
-                }
+                .and_then(|mut frames| frames.pop())
+                .map(|png| AttachedFrame {
+                    png,
+                    line: format!(
+                        "The attached picture is the app's frame {shown_at}. The person sent no \
+                         picture."
+                    ),
+                });
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
                 } else if !plans_first {
@@ -875,7 +890,7 @@ impl Assistant {
                     task_id,
                     text,
                     view,
-                    frame_png,
+                    frame,
                 };
                 (message, started, task_limit)
             });
@@ -933,6 +948,16 @@ impl Assistant {
             let _ = request.reply.send(false);
         }
         let task_id = exchange.task_id();
+        // A shot that is still being prepared has no job yet for the line below to stop.
+        for ordering in self
+            .exchanges
+            .iter()
+            .filter(|exchange| exchange.task_id == task_id)
+            .flat_map(|exchange| &exchange.shots)
+            .filter_map(|card| card.ordering.as_ref())
+        {
+            ordering.stop();
+        }
         if let Some(saved) =
             creation::jobs(cx).update(cx, |jobs, cx| jobs.stop_request(&task_id, cx))
         {
@@ -1073,9 +1098,20 @@ impl Assistant {
     }
 
     pub fn use_cheaper_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.take_question().is_some() {
-            self.resume(window, cx, BuiltinAgent::resume_cheaper);
-        }
+        let Some(Problem::OverLimit {
+            cheaper_micro_dollars: Some(price),
+            ..
+        }) = self.take_question()
+        else {
+            return;
+        };
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        // A press on a price: the switch says nothing more about this request.
+        exchange.skips_questions = None;
+        let yes = Confirmation::given_by_the_person(&exchange.task_id, price);
+        self.resume(window, cx, |agent| agent.resume_cheaper(Some(yes)));
     }
 
     pub fn allow_price(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1257,16 +1293,28 @@ impl Assistant {
                 cx.background_executor()
                     .timer(Duration::from_millis(POLL_MILLIS))
                     .await;
-                let is_busy = assistant.update_in(cx, |assistant, window, cx| {
+                let goes_on = assistant.update_in(cx, |assistant, window, cx| {
+                    // Read before the events: a call that ends in between is heard next time.
+                    let is_paying = assistant.is_paying();
                     assistant.handle_events(window, cx);
                     assistant.watch_silence(cx);
-                    assistant.is_busy()
+                    is_paying || assistant.is_busy()
                 });
-                if !matches!(is_busy, Ok(true)) {
+                if !matches!(goes_on, Ok(true)) {
                     return;
                 }
             }
         }));
+    }
+
+    fn is_paying(&self) -> bool {
+        matches!(
+            &self.running,
+            Some(Running {
+                backend: Backend::BuiltIn { agent, .. },
+                ..
+            }) if agent.is_paying()
+        )
     }
 
     fn watch_silence(&mut self, cx: &mut Context<Self>) {
@@ -1307,20 +1355,9 @@ impl Assistant {
                 self.drop_agent();
             }
             AgentEvent::Stopped(failure) => self.stop(failure, cx),
-            AgentEvent::TaskSpent {
-                task_id,
-                micro_dollars,
-            } => {
+            AgentEvent::TaskSpent { task_id } => {
                 creation::jobs(cx).update(cx, Jobs::refresh_payment);
-                if let Some(exchange) = self
-                    .exchanges
-                    .iter_mut()
-                    .rev()
-                    .find(|exchange| exchange.task_id == task_id)
-                {
-                    exchange.spent_micro_dollars = micro_dollars;
-                    cx.notify();
-                }
+                self.read_task_spent(&task_id, cx);
             }
             AgentEvent::Cost { micro_dollars } => {
                 if let Some(running) = &mut self.running {
@@ -1431,6 +1468,36 @@ impl Assistant {
                 }
             }
         }
+    }
+
+    /// The sum and the limit of a task as the ledger has them now. A newer read replaces one
+    /// that still runs, so an older sum never lands last.
+    fn read_task_spent(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.exchanges.iter().rposition(|it| it.task_id == task_id) else {
+            return;
+        };
+        let task_id = task_id.to_owned();
+        self.exchanges[index].spent_read = Some(cx.spawn(async move |assistant, cx| {
+            let sums = cx
+                .background_spawn(async move {
+                    let ledger = account::ledger().ok()?;
+                    let spent = ledger.spent_on_task(&task_id).ok()?;
+                    Some((spent, ledger.task_limit(&task_id).ok()?))
+                })
+                .await;
+            let Some((spent, limit)) = sums else {
+                return;
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                if index + 1 == assistant.exchanges.len() {
+                    assistant.task_limit = limit;
+                }
+                if let Some(exchange) = assistant.exchanges.get_mut(index) {
+                    exchange.spent_micro_dollars = spent;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// The built-in agent writes its own calls; an outside agent only says what it spent.
@@ -1761,6 +1828,7 @@ impl Assistant {
                                     task_id,
                                     variants,
                                     asked_by,
+                                    Submission::default(),
                                     cx,
                                 );
                                 (job_id, jobs.submission(job_id))
@@ -2685,8 +2753,9 @@ impl Assistant {
                 assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
                     // The line under the input counts the whole task, so the look too.
-                    exchange.spent_micro_dollars =
-                        exchange.spent_micro_dollars.saturating_add(spent);
+                    let task_id = exchange.task_id();
+                    assistant.read_task_spent(&task_id, cx);
+                    let exchange = &mut assistant.exchanges[exchange_index];
                     if !matches!(exchange.watching, Some(Watching::Looking(_))) {
                         cx.notify();
                         return;

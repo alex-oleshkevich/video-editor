@@ -615,7 +615,10 @@ impl Render for SpeechTab {
             let text = if data.is_missing {
                 ""
             } else {
-                tr("There is no speech in the video", "В видео нет речи")
+                tr(
+                    "There is no speech in the video. Add a clip with speech",
+                    "В видео нет речи. Добавьте клип с речью",
+                )
             };
             return div().child(note(text));
         }

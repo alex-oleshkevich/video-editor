@@ -257,6 +257,7 @@ pub struct Reservation {
     /// Pico-dollars per input and output token that the estimate used.
     pub(crate) token_prices: Option<(u64, u64)>,
     pub(crate) submission: Option<Submission>,
+    pub(crate) is_allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(crate) catalog_fetched_at: Option<u64>,
     /// The lock of a running video job. The system ends it when the process dies.
     claim: Option<File>,
@@ -1151,6 +1152,7 @@ impl Ledger {
                             spared: None,
                             token_prices: None,
                             submission: None,
+                            is_allowed: None,
                             catalog_fetched_at: None,
                             claim: Some(claim),
                         },
@@ -1348,6 +1350,7 @@ impl Ledger {
                 spared: spared.clone(),
                 token_prices: None,
                 submission: None,
+                is_allowed: None,
                 catalog_fetched_at: None,
                 claim: None,
             })

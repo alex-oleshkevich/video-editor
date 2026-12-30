@@ -10,10 +10,10 @@ use editor_agent::{
 };
 use editor_core::{MediaId, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window,
-    div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -94,7 +94,7 @@ pub struct ChatView {
 }
 
 /// A message of the person, at the right edge.
-fn bubble(id: impl Into<ElementId>, text: SharedString) -> Div {
+fn bubble(id: impl Into<ElementId>, text: SharedString, color: Hsla) -> Div {
     div().flex().flex_none().justify_end().child(
         div()
             .id(id)
@@ -103,7 +103,7 @@ fn bubble(id: impl Into<ElementId>, text: SharedString) -> Div {
             .py(px(8.0))
             .rounded(px(12.0))
             .bg(theme::raised())
-            .child(selectable(text)),
+            .child(selectable(text).text_color(color)),
     )
 }
 
@@ -198,11 +198,17 @@ impl ChatView {
         let mut asked_by = None;
         let mut changes: Vec<(MediaId, ClipChange)> = Vec::new();
         for job in self.jobs.read(cx).list.iter().rev() {
-            let (State::Done { media_id, .. }, Some(change)) = (&job.state, &job.order.change)
+            let (
+                State::Done {
+                    media_id, aside, ..
+                },
+                Some(change),
+            ) = (&job.state, &job.order.change)
             else {
                 continue;
             };
-            if job.folder != folder
+            if matches!(aside, Some(creation::Aside::AdviceOnly))
+                || job.folder != folder
                 || change.video_id != video_id
                 || change.is_extension
                 || !change.is_placed
@@ -249,7 +255,8 @@ impl ChatView {
     }
 
     fn aside_notes(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let folder = self.session.read(cx).folder();
+        let session = self.session.read(cx);
+        let folder = session.folder();
         let task_id = exchange.task_id();
 
         self.jobs
@@ -261,7 +268,7 @@ impl ChatView {
                 State::Done { aside, .. } => aside.map(|aside| (job, aside)),
                 _ => None,
             })
-            .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
+            .map(|(job, aside)| aside_note(job, aside, session.project()).mt(px(20.0)))
             .collect()
     }
 
@@ -525,7 +532,11 @@ impl ChatView {
     }
 
     fn exchange(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Div {
-        let question = bubble(("question", index), exchange.question.clone());
+        let question = bubble(
+            ("question", index),
+            exchange.question.clone(),
+            theme::text(),
+        );
         let questions = self.questions(exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
@@ -1674,9 +1685,10 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
-        TurnState::Stopped(AgentFailure::Crashed) => {
-            tr("The assistant stopped", "Помощник остановился")
-        }
+        TurnState::Stopped(AgentFailure::Crashed) => tr(
+            "The assistant stopped. Send the request again",
+            "Помощник остановился. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::UnsafeConfiguration) => tr(
             "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP and try again.",
             "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP и попробуйте ещё раз.",
@@ -1764,8 +1776,8 @@ impl Render for ChatView {
                     .track_scroll(&self.scroll)
                     .children(exchanges)
                     .children(self.waiting.as_ref().map(|waiting| {
-                        bubble("waiting-message", waiting.text.clone().into())
-                            .text_color(theme::muted())
+                        let text = waiting.text.clone().into();
+                        bubble("waiting-message", text, theme::muted())
                     }))
                     .children(super::created::unanswered_payment(cx))
                     .children(unread_settings_warning(cx)),
@@ -1799,5 +1811,10 @@ fn refusal_text(why: Refused) -> String {
         .to_owned(),
     };
 
-    format!("{refused}: {reason}.")
+    let next = tr(
+        "Ask the agent again, in smaller steps",
+        "Попросите агента ещё раз, по частям",
+    );
+
+    format!("{refused}: {reason}. {next}.")
 }

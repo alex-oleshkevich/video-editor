@@ -9,9 +9,9 @@ use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Effect, EffectId, EffectLayer,
-    Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay, OverlayId,
-    ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
+    Caption, CaptionId, CaptionStyle, Clip, ClipId, ClipLayers, ColorAdjustment, Effect, EffectId,
+    EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay,
+    OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
 use crate::storage::{MAX_FRAME_SIDE, MAX_FRAMES, MIN_FRAME_SIDE, validate};
@@ -164,6 +164,11 @@ pub enum Operation {
         media_id: MediaId,
         source_start: i64,
     },
+    /// Puts `clip` in the place of the clip with its id. It has the same length, so nothing moves.
+    ReplaceClip {
+        video_id: VideoId,
+        clip: Box<Clip>,
+    },
     SetClipVolume {
         video_id: VideoId,
         clip_id: ClipId,
@@ -255,7 +260,8 @@ pub enum Operation {
     },
     SetLook {
         video_id: VideoId,
-        style: VideoStyle,
+        /// `None` takes the style of the whole video off.
+        style: Option<VideoStyle>,
         /// Frames of the video, the end left out. The clips are cut at its edges.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range: Option<(i64, i64)>,
@@ -420,6 +426,7 @@ impl Operation {
             | Self::DeleteClip { .. }
             | Self::SetClipSpeed { .. }
             | Self::ReplaceClipSource { .. }
+            | Self::ReplaceClip { .. }
             | Self::SetClipVolume { .. }
             | Self::SetClipMuted { .. }
             | Self::SetClipColor { .. }
@@ -491,6 +498,7 @@ impl Operation {
             | Self::DeleteClip { video_id, .. }
             | Self::SetClipSpeed { video_id, .. }
             | Self::ReplaceClipSource { video_id, .. }
+            | Self::ReplaceClip { video_id, .. }
             | Self::SetClipVolume { video_id, .. }
             | Self::SetClipMuted { video_id, .. }
             | Self::SetClipColor { video_id, .. }
@@ -637,17 +645,25 @@ impl Operation {
                 project.videos.retain(|video| video.video_id != *video_id);
             }
             Self::RememberVariant { video_id, variant } => {
-                let variants = &mut video_mut(project, *video_id)?.generated_variants;
+                let video = video_mut(project, *video_id)?;
+                let variants = &mut video.generated_variants;
                 if variants
                     .iter()
                     .all(|saved| saved.media_id != variant.media_id)
                 {
                     let mut variant = GeneratedVariant::clone(variant);
+                    variant.layers = ClipLayers::default();
                     if let Some(first) = variants.iter().find(|saved| {
                         !saved.is_extension && saved.original.clip_id == variant.original.clip_id
                     }) {
                         variant.original = first.original.clone();
+                        variant.layers = first.layers.clone();
                     }
+                    // An extension cuts nothing.
+                    if !variant.is_extension && variant.layers == ClipLayers::default() {
+                        variant.layers = video.layers_on(&variant.original);
+                    }
+                    let variants = &mut video.generated_variants;
                     if variants.len() == MAX_GENERATED_VARIANTS {
                         variants.remove(0);
                     }
@@ -825,6 +841,7 @@ impl Operation {
                 }
                 video_mut(project, *video_id)?.clips[index] = clip;
             }
+            Self::ReplaceClip { video_id, clip } => replace_clip(project, *video_id, clip)?,
             Self::SetClipSpeed {
                 video_id,
                 clip_id,
@@ -1005,12 +1022,19 @@ impl Operation {
                 video_id,
                 style,
                 range: None,
-            } => style.apply(video_mut(project, *video_id)?),
+            } => {
+                let video = video_mut(project, *video_id)?;
+                match style {
+                    Some(style) => style.apply(video),
+                    None => VideoStyle::remove(video),
+                }
+            }
             Self::SetLook {
                 video_id,
                 style,
                 range: Some((from, to)),
             } => {
+                let style = style.ok_or(OperationError::OutOfRange("style of a range"))?;
                 let current = video(project, *video_id)?;
                 if *from < 0 || from >= to || *to > current.duration() {
                     return Err(OperationError::OutOfRange("range"));
@@ -1280,20 +1304,10 @@ fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32
     None
 }
 
-fn insert_clip(
-    project: &mut Project,
-    video_id: VideoId,
-    index: usize,
-    clip: &Clip,
-) -> Result<(), OperationError> {
+fn checked_clip(project: &Project, video: &Video, clip: &Clip) -> Result<(), OperationError> {
     let media = media(project, clip.media_id)?;
     if media.kind == MediaKind::Audio || media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
-    }
-
-    let video = video(project, video_id)?;
-    if index > video.clips.len() {
-        return Err(OperationError::OutOfRange("index"));
     }
     if !(1..=MAX_FRAMES).contains(&clip.duration) || !fits_source(video, media, clip) {
         return Err(OperationError::OutOfRange("duration"));
@@ -1310,6 +1324,38 @@ fn insert_clip(
     }
     checked_fades((clip.fade_in, clip.fade_out), clip.duration)?;
 
+    Ok(())
+}
+
+fn replace_clip(
+    project: &mut Project,
+    video_id: VideoId,
+    clip: &Clip,
+) -> Result<(), OperationError> {
+    let current = video(project, video_id)?;
+    let index = clip_index(current, clip.clip_id)?;
+    if clip.duration != current.clips[index].duration {
+        return Err(OperationError::OutOfRange("duration"));
+    }
+    checked_clip(project, current, clip)?;
+    video_mut(project, video_id)?.clips[index] = clip.clone();
+
+    Ok(())
+}
+
+fn insert_clip(
+    project: &mut Project,
+    video_id: VideoId,
+    index: usize,
+    clip: &Clip,
+) -> Result<(), OperationError> {
+    let video = video(project, video_id)?;
+    if index > video.clips.len() {
+        return Err(OperationError::OutOfRange("index"));
+    }
+    checked_clip(project, video, clip)?;
+
+    let media = media(project, clip.media_id)?;
     let is_first_video = media.kind == MediaKind::Video
         && video.has_default_frame()
         // A platform is a format somebody chose.
@@ -1338,6 +1384,15 @@ fn split_clip(
     }
 
     let time_base = media(project, clip.media_id)?.time_base;
+    // The detached sound can come from another file than the clip shows now.
+    let own_sounds: Vec<_> = video(project, video_id)?
+        .music
+        .iter()
+        .filter_map(|music| {
+            let sound = project.media(music.media_id)?;
+            is_own_sound(&clip, music, sound).then_some((music.music_id, sound.time_base))
+        })
+        .collect();
     let video = video_mut(project, video_id)?;
     // Both halves keep every keyframe and the camera's timing, so moves go on across the cut.
     let mut camera = clip.camera.clone();
@@ -1376,7 +1431,10 @@ fn split_clip(
     for music in &mut video.music {
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
-        if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+        let own_sound = own_sounds.iter().find(|(id, _)| *id == music.music_id);
+        if let Some(&(_, time_base)) = own_sound
+            && (1..music.duration).contains(&head)
+        {
             if video.tracks.get(TrackKind::Music, music.track).is_locked {
                 return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
             }
@@ -2014,7 +2072,7 @@ pub fn can_replace_source(video: &Video, media: &Media, clip: &Clip) -> bool {
     fits_source(video, media, &replaced)
 }
 
-fn fits_source(video: &Video, media: &Media, clip: &Clip) -> bool {
+pub(crate) fn fits_source(video: &Video, media: &Media, clip: &Clip) -> bool {
     if media.kind == MediaKind::Image {
         return true;
     }
@@ -2023,7 +2081,7 @@ fn fits_source(video: &Video, media: &Media, clip: &Clip) -> bool {
     clip.source_start >= 0 && last_frame < media.duration
 }
 
-fn media(project: &Project, media_id: MediaId) -> Result<&Media, OperationError> {
+pub(crate) fn media(project: &Project, media_id: MediaId) -> Result<&Media, OperationError> {
     project
         .media(media_id)
         .ok_or(OperationError::NotFound("media"))
@@ -2155,7 +2213,7 @@ pub(crate) fn checked_filter(filter: Option<Filter>) -> Result<(), OperationErro
     Ok(())
 }
 
-fn checked_effect(effect: Option<Effect>) -> Result<(), OperationError> {
+pub(crate) fn checked_effect(effect: Option<Effect>) -> Result<(), OperationError> {
     if effect.is_some_and(|effect| effect.strength_percent > MAX_STRENGTH_PERCENT) {
         return Err(OperationError::OutOfRange("effect strength"));
     }

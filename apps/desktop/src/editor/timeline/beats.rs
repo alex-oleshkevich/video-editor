@@ -180,8 +180,8 @@ impl TimelineView {
                 finding_beats()
             } else {
                 tr(
-                    "No beats found to cut to",
-                    "Бит не найден, монтировать не по чему",
+                    "No beats found to cut to. Add music with a clear beat",
+                    "Бит не найден. Добавьте музыку с ясным ритмом",
                 )
             };
             session.update(cx, |session, cx| {

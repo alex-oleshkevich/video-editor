@@ -5,7 +5,8 @@ use editor_core::{ClipId, Operation, PlacedClip, TimeBase, Transition, Transitio
 use editor_engine::{ClipPicture, PreviewFrame, transition_samples};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, ParentElement, Render,
-    RenderImage, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
+    RenderImage, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::*,
+    px,
 };
 use image::{Delay, Frame, RgbaImage};
 
@@ -67,6 +68,7 @@ pub struct TransitionsPanel {
     subject: Option<Cut>,
     stills: Vec<Option<Arc<RenderImage>>>,
     moving: Vec<Option<Arc<RenderImage>>>,
+    sample_job: Option<Task<()>>,
     hovered: Option<usize>,
     is_open: bool,
     focus: Vec<FocusHandle>,
@@ -104,6 +106,7 @@ impl TransitionsPanel {
             subject: None,
             stills: Vec::new(),
             moving: Vec::new(),
+            sample_job: None,
             hovered: None,
             is_open: false,
             focus,
@@ -131,6 +134,7 @@ impl TransitionsPanel {
             return;
         }
 
+        self.sample_job = None;
         self.subject = subject.clone();
         for picture in self.stills.drain(..).chain(self.moving.drain(..)).flatten() {
             cx.drop_image(picture, None);
@@ -140,19 +144,19 @@ impl TransitionsPanel {
         };
 
         let folder = self.session.read(cx).folder().to_owned();
-        cx.spawn(async move |panel, cx| {
+        self.sample_job = Some(cx.spawn(async move |panel, cx| {
             let wanted = subject.clone();
             let looked = folder.clone();
             let stills = cx
                 .background_spawn(async move {
                     let shots = TRANSITIONS.map(|(kind, _)| (kind, still_progress(kind)));
-                    draw_samples(&looked, &wanted, &shots)
+                    pictures(draw_samples(&looked, &wanted, &shots), 1)
                 })
                 .await;
             let is_wanted = panel.update(cx, |panel, cx| {
                 let is_wanted = panel.subject.as_ref() == Some(&subject);
                 if is_wanted {
-                    panel.stills = pictures(stills, 1);
+                    panel.stills = stills;
                     cx.notify();
                 }
                 is_wanted
@@ -172,17 +176,19 @@ impl TransitionsPanel {
                             })
                         })
                         .collect();
-                    draw_samples(&folder, &wanted, &shots)
+                    pictures(
+                        draw_samples(&folder, &wanted, &shots),
+                        usize::from(ANIMATION_STEPS) + 1,
+                    )
                 })
                 .await;
             let _ = panel.update(cx, |panel, cx| {
                 if panel.subject.as_ref() == Some(&subject) {
-                    panel.moving = pictures(moving, usize::from(ANIMATION_STEPS) + 1);
+                    panel.moving = moving;
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn tile(&self, index: usize, is_current: bool, is_moving: bool) -> gpui::Stateful<gpui::Div> {

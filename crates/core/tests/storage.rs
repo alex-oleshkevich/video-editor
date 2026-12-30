@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, CaptionWord, Clip, ColorAdjustment, Editor, EffectId, EffectLayer, Filter,
-    FilterKind, FrameRate, GeneratedVariant, Media, MediaId, MediaKind, Operation, Placement,
-    Project, SaveQueue, StorageError, TextLook, TimeBase, Title, TitleId, TitleStyle, Track,
-    Tracks, Transition, folder_inside, load_project, media_path, save_project,
+    Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor, Effect, EffectId,
+    EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media, MediaId,
+    MediaKind, Operation, Overlay, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase,
+    Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
+    save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -116,6 +117,147 @@ fn project_with_a_filter_layer() -> Project {
         color: ColorAdjustment::default(),
         keyframes: Vec::new(),
     });
+    project
+}
+
+// GIVEN a clip with brightness -100, and a filter and an effect of strength 100
+// WHEN the project is saved and loaded
+// THEN the loaded project is the saved one
+#[test]
+fn a_clip_with_a_color_a_filter_and_an_effect_is_saved_and_read_back() {
+    let folder = temporary_folder("clip-look");
+    let project = project_with_a_clip_look();
+
+    save_project(&folder, &project).unwrap();
+
+    assert_eq!(load_project(&folder).unwrap(), project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A project file is not trusted.
+// GIVEN a clip with brightness -101, filter strength 101 or effect strength 101
+// AND the same brightness on the original clip of a generated variant
+// AND a picture without a media file saved with a variant
+// WHEN the project is loaded
+// THEN the load is refused as damaged
+#[test]
+fn a_clip_look_out_of_range_is_refused_on_load() {
+    let folder = temporary_folder("clip-look-range");
+    let damages: [fn(&mut Project); 5] = [
+        |project| project.videos[0].clips[0].color.brightness = -101,
+        |project| {
+            project.videos[0].clips[0]
+                .filter
+                .as_mut()
+                .unwrap()
+                .strength_percent = 101;
+        },
+        |project| {
+            project.videos[0].clips[0]
+                .effect
+                .as_mut()
+                .unwrap()
+                .strength_percent = 101;
+        },
+        |project| {
+            let mut original = project.videos[0].clips[0].clone();
+            original.color.brightness = -101;
+            project.videos[0].generated_variants.push(GeneratedVariant {
+                media_id: original.media_id,
+                original,
+                is_extension: false,
+                layers: Default::default(),
+            });
+        },
+        |project| {
+            let original = project.videos[0].clips[0].clone();
+            let layers = ClipLayers {
+                overlays: vec![Overlay::new(MediaId::new(), 0, 10, false)],
+                ..ClipLayers::default()
+            };
+            project.videos[0].generated_variants.push(GeneratedVariant {
+                media_id: original.media_id,
+                original,
+                is_extension: false,
+                layers,
+            });
+        },
+    ];
+
+    for damage in damages {
+        let mut project = project_with_a_clip_look();
+        damage(&mut project);
+        write_damaged_project(&folder, &project);
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// What lay on a clip before a new version is kept in the file.
+// GIVEN a variant with a title saved with it
+// WHEN the project is saved and loaded
+// THEN the title is still saved with the variant
+#[test]
+fn the_layers_saved_with_a_variant_come_back_from_the_file() {
+    let folder = temporary_folder("saved-layers");
+    let mut project = project_with_a_clip_look();
+    let original = project.videos[0].clips[0].clone();
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 10,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: Default::default(),
+    };
+    project.videos[0].generated_variants.push(GeneratedVariant {
+        media_id: original.media_id,
+        original,
+        is_extension: false,
+        layers: ClipLayers {
+            titles: vec![title],
+            ..ClipLayers::default()
+        },
+    });
+
+    save_project(&folder, &project).unwrap();
+
+    assert_eq!(load_project(&folder).unwrap(), project);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+fn project_with_a_clip_look() -> Project {
+    let mut project = Project::new("Coffee");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "coffee.mp4".into(),
+        file: "coffee.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: 1_000_000,
+        width: 1920,
+        height: 1080,
+        has_audio: false,
+        is_hdr: false,
+        is_generated: false,
+        is_removed: false,
+    });
+    let mut clip = Clip::new(media_id, 0, 30);
+    clip.color.brightness = -100;
+    clip.filter = Some(Filter {
+        kind: FilterKind::Warm,
+        strength_percent: 100,
+    });
+    clip.effect = Some(Effect {
+        kind: EffectKind::Blur,
+        strength_percent: 100,
+    });
+    project.videos[0].clips.push(clip);
     project
 }
 
@@ -384,6 +526,7 @@ fn generated_sources_variants_and_cover_survive_a_save() {
                     media_id: variant_id,
                     original: original_clip.clone(),
                     is_extension: false,
+                    layers: Default::default(),
                 }),
             },
         ],

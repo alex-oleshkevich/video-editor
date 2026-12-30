@@ -27,7 +27,7 @@ use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
 use crate::files;
 use crate::language::{Language, tr};
-use crate::parts::{icon, plain_button};
+use crate::parts::{icon, raised_button};
 use crate::playback::Playback;
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
@@ -1230,23 +1230,22 @@ impl Render for PreviewView {
                         .size_full(),
                     )
                     .child(
-                        plain_button(
+                        raised_button(
                             "close-source",
                             if screen_pick.is_some() {
-                                tr("Cancel color picker", "Отменить выбор цвета")
+                                tr("Cancel", "Отмена")
                             } else {
-                                tr("Back to timeline", "Вернуться к таймлайну")
+                                tr("To timeline", "К таймлайну")
                             },
                         )
-                        .absolute()
-                        .top(TOP_MARGIN)
-                        .right(SIDE_MARGIN)
-                        .bg(theme::raised())
-                        .child(if screen_pick.is_some() {
-                            tr("Cancel", "Отмена")
+                        .aria_label(if screen_pick.is_some() {
+                            tr("Cancel color picker", "Отменить выбор цвета")
                         } else {
                             tr("Back to timeline", "Вернуться к таймлайну")
                         })
+                        .absolute()
+                        .top(TOP_MARGIN)
+                        .right(SIDE_MARGIN)
                         .on_click(move |_, _, cx| {
                             session.update(cx, |session, cx| session.close_source_preview(cx));
                         }),

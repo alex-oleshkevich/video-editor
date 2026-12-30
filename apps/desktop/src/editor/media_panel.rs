@@ -462,8 +462,8 @@ impl MediaPanel {
                     });
                     let name = if is_too_short {
                         tr(
-                            "Cannot replace: shorter than the clip",
-                            "Не заменить: файл короче клипа",
+                            "Trim the clip to replace it with this file",
+                            "Обрежьте клип, чтобы заменить на этот файл",
                         )
                     } else {
                         tr(

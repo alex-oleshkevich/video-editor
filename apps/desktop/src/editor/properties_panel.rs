@@ -1,6 +1,6 @@
 use gpui::{
-    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement, Styled,
-    Subscription, Window, div, px,
+    App, AppContext, Context, Div, Entity, IntoElement, ParentElement, Render, StyleRefinement,
+    Styled, Subscription, Window, div, prelude::*, px,
 };
 
 use super::clip_properties::ClipProperties;
@@ -8,8 +8,8 @@ use super::crop::{self, CropPanel};
 use super::panel::panel_header;
 use super::text_properties::TextProperties;
 use crate::language::tr;
-use crate::parts::is_news;
-use crate::session::Session;
+use crate::parts::{is_news, quiet_button};
+use crate::session::{Panel, Session};
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,6 +21,7 @@ enum Content {
     Music,
     Title,
     Captions,
+    Effect,
 }
 
 /// The properties of what is selected, in the place of the left panel.
@@ -51,6 +52,37 @@ impl PropertiesPanel {
             session,
         }
     }
+
+    fn layer_pointer(&self, cx: &mut Context<Self>) -> Div {
+        let open = quiet_button("open-layer-settings", tr("Open them", "Открыть")).on_click(
+            cx.listener(|panel, _, _, cx| {
+                panel.session.update(cx, |session, cx| {
+                    // A layer with a color or a filter alone was set up in "Color".
+                    let has_effect = session
+                        .selected_effect()
+                        .is_some_and(|layer| layer.kind.is_some());
+                    let panel = if has_effect {
+                        Panel::Effects
+                    } else {
+                        Panel::Color
+                    };
+                    session.show_panel(Some(panel), cx);
+                });
+            }),
+        );
+
+        div()
+            .px(px(16.0))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().text_color(theme::muted()).child(tr(
+                "The effect layer is set up in “Effects” or “Color”.",
+                "Слой эффекта настраивается в «Эффектах» или «Цвете».",
+            )))
+            .child(open)
+    }
 }
 
 fn content(session: &Session, cx: &App) -> Content {
@@ -66,6 +98,8 @@ fn content(session: &Session, cx: &App) -> Content {
         Content::Title
     } else if session.selected_captions().is_some() {
         Content::Captions
+    } else if session.selected_effect().is_some() {
+        Content::Effect
     } else {
         Content::Nothing
     }
@@ -82,6 +116,7 @@ impl Render for PropertiesPanel {
             Content::Music => tr("Sound", "Звук"),
             Content::Title => tr("Text", "Текст"),
             Content::Captions => tr("Captions", "Субтитры"),
+            Content::Effect => tr("Effect layer", "Слой эффекта"),
         };
         let fill = StyleRefinement::default().size_full();
         let body = match content {
@@ -93,6 +128,7 @@ impl Render for PropertiesPanel {
                     "Выделите клип, текст или звук на дорожке или в кадре, чтобы настроить.",
                 ))
                 .into_any_element(),
+            Content::Effect => self.layer_pointer(cx).into_any_element(),
             Content::Crop => self.crop.clone().cached(fill).into_any_element(),
             Content::Clip | Content::Overlay | Content::Music => {
                 self.clip.clone().cached(fill).into_any_element()

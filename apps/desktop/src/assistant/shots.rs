@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use editor_agent::{CreateRequest, Creation, Shot, ToolReply};
+use editor_agent::{CreateRequest, Creation, Shot, Submission, ToolReply};
 use editor_core::{MessageId, Project, VideoId};
 use gpui::{AppContext, Context};
 
@@ -16,7 +16,8 @@ pub struct ShotCard {
     pub price: Price,
     /// Set once the person has asked to have it made.
     pub job_id: Option<u64>,
-    pub is_ordering: bool,
+    /// Set from the press until the job exists, so that Stop reaches the request.
+    pub ordering: Option<Submission>,
 }
 
 const MS_PER_SECOND: i64 = 1000;
@@ -47,6 +48,12 @@ impl Assistant {
         let Some(exchange) = self.exchanges.last_mut() else {
             return;
         };
+        // Stop finds a shot that is being prepared through its card.
+        if exchange.shots.iter().any(|card| card.ordering.is_some()) {
+            let why = "the person is ordering a shot from the card right now; keep that card";
+            let _ = reply.send(ToolReply::Refused(why.into()));
+            return;
+        }
         let message_id = exchange.message_id;
         exchange.shots = shots
             .iter()
@@ -54,7 +61,7 @@ impl Assistant {
                 shot: shot.clone(),
                 price: Price::Loading,
                 job_id: None,
-                is_ordering: false,
+                ordering: None,
             })
             .collect();
         let _ = reply.send(ToolReply::Done {
@@ -101,26 +108,37 @@ impl Assistant {
         let Price::Known(shown) = card.price.clone() else {
             return;
         };
-        if card.is_ordering {
+        if card.ordering.is_some() {
             return;
         }
-        card.is_ordering = true;
+        let submission = Submission::default();
+        card.ordering = Some(submission.clone());
         let shot = card.shot.clone();
         let asked = self.asked_for(&shot, project, video_id, cx);
+        if let Some(exchange) = self
+            .exchanges
+            .iter_mut()
+            .find(|exchange| exchange.message_id == message_id)
+        {
+            exchange.creations.push(submission.clone());
+        }
+        // The yes of the press: "Advice only" chosen after it takes it back.
+        let yes = settings::advice().yes();
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
             let planned = cx.background_spawn(async move { order_of(asked) }).await;
             let _ = assistant.update(cx, |assistant, cx| {
-                let job = planned.ok().map(|planned| {
+                let is_stopped = submission.is_stopped();
+                let job = planned.ok().filter(|_| !is_stopped).map(|planned| {
                     let asked_by = AskedBy {
                         message_id,
-                        yes: Some(settings::advice().yes()),
+                        yes: Some(yes),
                         // The person pressed a price: a dearer one asks.
                         skips_questions: None,
                     };
                     creation::jobs(cx).update(cx, |jobs, cx| {
-                        let job_id = jobs.start_for_task(
+                        jobs.start_for_task(
                             planned,
                             Some(&shown),
                             folder,
@@ -128,9 +146,9 @@ impl Assistant {
                             task_id,
                             1,
                             Some(asked_by),
+                            submission,
                             cx,
-                        );
-                        (job_id, jobs.submission(job_id))
+                        )
                     })
                 });
                 let Some(exchange) = assistant
@@ -143,12 +161,10 @@ impl Assistant {
                 let Some(card) = exchange.shots.get_mut(index) else {
                     return;
                 };
-                card.is_ordering = false;
+                card.ordering = None;
                 match job {
-                    Some((job_id, submission)) => {
-                        card.job_id = Some(job_id);
-                        exchange.creations.extend(submission);
-                    }
+                    Some(job_id) => card.job_id = Some(job_id),
+                    None if is_stopped => {}
                     None => card.price = Price::Unknown,
                 }
                 cx.notify();

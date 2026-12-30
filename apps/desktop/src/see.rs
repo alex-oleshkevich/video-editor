@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use anyhow::{Context as _, Result};
 use editor_agent::{
-    ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
-    Submission, Thoroughness, Work, Yes, in_background, load_notes, notes_from_reply, off_runtime,
-    read_key, save_notes, search, watch_messages,
+    ApiError, ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote,
+    Searchable, Submission, Thoroughness, Work, Yes, in_background, load_notes, notes_from_reply,
+    off_runtime, read_key, save_notes, search, watch_messages,
 };
 use editor_core::{
     Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
@@ -562,18 +562,17 @@ fn positions(media: &Media, at_ms: &[i64]) -> Vec<i64> {
 
 fn frames(folder: &Path, media: &Media, positions: &[i64]) -> Result<Vec<Vec<u8>>> {
     let mut frames = vec![Vec::new(); positions.len()];
-    let mut failed = None;
     thumbnails(
         &file(folder, media)?,
         positions,
         FRAME_HEIGHT,
-        |index, picture| match png(picture.width, picture.height, picture.bgra) {
-            Ok(encoded) => frames[index] = encoded,
-            Err(error) => failed = Some(error),
+        |index, picture| {
+            frames[index] = png(picture.width, picture.height, picture.bgra)?;
+            Ok(())
         },
     )?;
 
-    failed.map_or(Ok(frames), Err)
+    Ok(frames)
 }
 
 fn brightness(scene: &Scene) -> Option<f32> {
@@ -890,13 +889,17 @@ pub async fn watch(
                 return Err(ask(left));
             }
             let estimate = reserved.estimate_micro_dollars();
+            let yes = consent.yes;
+            let checked = reserved
+                .checked(submission.clone(), offer.catalog_fetched_at)
+                .only_while(move || !settings::advice().refuses(yes));
             let reply = client
-                .chat(
-                    reserved.checked(submission.clone(), offer.catalog_fetched_at),
-                    |_| {},
-                )
+                .chat(checked, |_| {})
                 .await
-                .map_err(|error| asked_of_all(problem(error.into())))?;
+                .map_err(|error| match error {
+                    ApiError::Barred => ask(left),
+                    error => asked_of_all(problem(error.into())),
+                })?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
 

@@ -16,6 +16,7 @@ mod plan;
 mod requests;
 mod review;
 mod see;
+mod skills;
 mod tools;
 mod transcript;
 
@@ -38,8 +39,8 @@ pub use edit::{
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
     FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
     SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
-    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip,
-    freeze_frame,
+    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice, ToolKeyframe,
+    TrimClip, freeze_frame,
 };
 pub use edit::{
     AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
@@ -70,6 +71,7 @@ pub use see::{
     MAX_WATCHED_SCENES, SceneNote, Searchable, correct_note, load_notes, notes_from_reply,
     save_notes, search, watch_messages,
 };
+pub use skills::OpenSkill;
 pub use tools::CREATION_TIMEOUT;
 pub use tools::{Shot, SpeechLanguage, Suggestion};
 pub use tools::{TOOLS_ARGUMENT, run_tools_bridge};
@@ -115,7 +117,13 @@ pub struct Message {
     /// What the person looks at, from `describe_view`.
     pub view: String,
     /// The frame of `Screen::shown_frame`.
-    pub frame_png: Option<Vec<u8>>,
+    pub frame: Option<AttachedFrame>,
+}
+
+/// An agent that takes no images gets neither the picture nor the line about it.
+pub struct AttachedFrame {
+    pub png: Vec<u8>,
+    pub line: String,
 }
 
 pub enum AgentEvent {
@@ -130,10 +138,9 @@ pub enum AgentEvent {
     Cost {
         micro_dollars: i64,
     },
-    /// All that the built-in agent's current task has cost, by the ledger.
+    /// The ledger has a new sum for this task of the built-in agent.
     TaskSpent {
         task_id: String,
-        micro_dollars: i64,
     },
     /// The app said no to a question of the agent by itself.
     Refused(Refused),

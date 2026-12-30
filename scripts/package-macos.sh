@@ -97,6 +97,7 @@ cp scripts/ffmpeg-macos.sh "$stage/$sources/build-ffmpeg.sh"
 cp -R "$prefix/share/ffmpeg-licenses" "$contents/Resources/licenses"
 printf 'Corresponding sources are in %s.tar.gz beside this app archive.\n' "$sources" \
     > "$contents/Resources/licenses/sources.txt"
+for skill in crates/agent/skills/*; do cp "$skill/LICENSE" "$contents/Resources/licenses/skill-${skill##*/}.txt"; done
 
 # install_name_tool breaks a signature, and Apple Silicon runs no unsigned code.
 for library in "$frameworks/"*.dylib; do

@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use editor_agent::{
     AddClip, AddMeme, AddSound, AddSticker, AddText, AlreadyOnBeat, Animate, CUT_MARGIN_MICROS,
     CatalogKind, CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay,
-    DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, SceneNote,
-    Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor, SetEffect,
-    SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show, SplitClip, Spoken, TrimClip,
-    beat_cut, correct_note, cut_said, cut_waste, describe_catalog, describe_project, describe_view,
-    load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
+    DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, OpenSkill,
+    SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
+    SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
+    SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note, cut_said, cut_waste,
+    describe_catalog, describe_project, describe_view, load_notes, said_words, same_media,
+    save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
     ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
     MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId,
+    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
 };
 use serde_json::json;
 
@@ -473,6 +474,35 @@ fn every_edit_request_does_what_it_says() {
         source_from_ms: None,
     }));
     assert_eq!(quieter.music[0].volume_percent, 30);
+}
+
+// set_look with none takes the style of the whole video off.
+// GIVEN a video with a style
+// WHEN set_look gets the style none, and then the same with a range
+// THEN the video has no style, and the range is refused
+#[test]
+fn set_look_takes_the_style_off() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    sample.project.videos[0].style = Some(VideoStyle::Calm);
+    let request = |range: serde_json::Value| {
+        let mut call = json!({"style": "none"});
+        call.as_object_mut()
+            .unwrap()
+            .extend(range.as_object().unwrap().clone());
+        EditRequest::SetLook(arguments::<SetLook>(call))
+    };
+
+    let plain = edited(&sample, request(json!({}))).unwrap();
+    let refused =
+        request(json!({"from_ms": 0, "to_ms": 1000})).operation(&sample.project, video_id);
+
+    assert_eq!(plain.style, None);
+    assert!(refused.is_err());
+    assert_eq!(
+        arguments::<SetLook>(json!({"style": "none"})).style,
+        StyleChoice::None
+    );
 }
 
 // The agent cannot make an edit that does not name one real thing.
@@ -1213,6 +1243,26 @@ fn a_cut_leaves_no_piece_that_would_jump() {
         panic!("not a cut");
     };
     assert_eq!(ranges, vec![(75, 147)]);
+}
+
+// A skill built into the app opens by its name, and nothing else opens.
+// GIVEN the skills of the app
+// WHEN the agent opens viral-hooks and then its file hook-checklist
+// THEN it gets the text of each
+// AND an unknown skill, an unknown file and a path are errors
+#[test]
+fn a_skill_opens_only_by_a_built_in_name() {
+    let open =
+        |value| -> anyhow::Result<&str> { serde_json::from_value::<OpenSkill>(value)?.text() };
+
+    let skill = open(json!({ "skill": "viral-hooks" })).unwrap();
+    assert!(skill.contains("# Viral hooks"));
+    let file = open(json!({ "skill": "viral-hooks", "reference": "hook-checklist" })).unwrap();
+    assert!(file.contains("# Hook checklist"));
+
+    assert!(open(json!({ "skill": "color" })).is_err());
+    assert!(open(json!({ "skill": "viral-hooks", "reference": "catalog" })).is_err());
+    assert!(open(json!({ "skill": "viral-hooks", "reference": "../SKILL" })).is_err());
 }
 
 // "Remove these" after Ctrl+A reaches every selected item, and "what is there?" a file.

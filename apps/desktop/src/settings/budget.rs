@@ -13,6 +13,7 @@ use gpui_component::notification::Notification;
 
 use super::Settings;
 use crate::account;
+use crate::creation::{self, SpendingChanged};
 use crate::files;
 use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{Segmented, field_ring, icon};
@@ -464,8 +465,14 @@ impl Render for BudgetPage {
 }
 
 fn write(before: Limits, after: Limits, cx: &App) -> Task<Result<()>> {
-    cx.background_spawn(async move {
+    let jobs = creation::jobs(cx).downgrade();
+    let written = cx.background_spawn(async move {
         account::ledger()?.edit_limits_chosen_by_the_person(before, after)?;
+        anyhow::Ok(())
+    });
+    cx.spawn(async move |cx| {
+        written.await?;
+        let _ = jobs.update(cx, |_, cx| cx.emit(SpendingChanged(None)));
         Ok(())
     })
 }

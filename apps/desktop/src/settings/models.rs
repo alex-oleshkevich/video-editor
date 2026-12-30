@@ -436,8 +436,8 @@ impl ModelsPage {
                 "Нет связи. Это сохранённый раньше список",
             ),
             List::Failed => tr(
-                "No connection, so there is no list of models yet",
-                "Нет связи, поэтому списка моделей пока нет",
+                "No connection, so there is no list of models yet. Check the network and try again",
+                "Нет связи, поэтому списка моделей пока нет. Проверьте сеть и повторите",
             ),
         };
         let mark =
