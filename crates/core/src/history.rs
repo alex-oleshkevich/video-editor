@@ -378,6 +378,18 @@ impl Editor {
             .map(|entry| &entry.after)
     }
 
+    pub fn step_predates_reply(
+        &self,
+        video_id: VideoId,
+        step_id: u64,
+        message_id: MessageId,
+    ) -> bool {
+        self.entries(video_id)
+            .iter()
+            .take_while(|entry| entry.step_id <= step_id)
+            .all(|entry| entry.author != Author::Agent(message_id))
+    }
+
     pub fn is_in_effect(&self, video_id: VideoId, index: usize) -> bool {
         live_steps(self.entries(video_id), self.applied(video_id))
             .take_while(|&live_index| live_index >= index)

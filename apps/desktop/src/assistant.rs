@@ -2181,6 +2181,7 @@ impl Assistant {
                     ));
                     return;
                 }
+                let resets_start = editor.step_predates_reply(video_id, step_id, message_id);
                 let length = video.duration();
                 let operation = Operation::RestoreVideo {
                     video: Box::new(video.clone()),
@@ -2192,7 +2193,7 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));
                     return;
                 }
-                if let Some(exchange) = self.exchanges.last_mut() {
+                if resets_start && let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.set_start_length(video_id, length);
                 }
                 self.edited(&project, &operation, None, false, reply, cx);

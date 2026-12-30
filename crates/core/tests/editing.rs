@@ -849,6 +849,46 @@ fn rename(video_id: VideoId, name: &str) -> Operation {
     }
 }
 
+// A history step predates a reply only before the reply's first edit.
+// GIVEN a 100-frame clip and a reply that trims it to 81 frames
+// WHEN the reply undoes the trim and returns to it
+// THEN start and the earlier step predate the reply
+// AND the trim and later steps do not, even while the trim is undone
+#[test]
+fn a_step_predates_a_reply_only_before_its_first_edit() {
+    let (mut editor, video_id) = project_with_clips(&[100]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let message_id = MessageId::new();
+    let author = Author::Agent(message_id);
+    editor.apply(rename(video_id, "Before")).unwrap();
+    let earlier = editor.entries(video_id)[0].step_id;
+    editor
+        .apply_as(
+            author,
+            Operation::TrimClip {
+                video_id,
+                clip_id,
+                edge: Edge::End,
+                by: -19,
+            },
+        )
+        .unwrap();
+    let trimmed = editor.entries(video_id)[1].step_id;
+
+    assert!(editor.step_predates_reply(video_id, 0, message_id));
+    assert!(editor.step_predates_reply(video_id, earlier, message_id));
+    assert!(!editor.step_predates_reply(video_id, trimmed, message_id));
+
+    editor.undo_as(author, video_id).unwrap();
+    assert_eq!(durations(&editor), [100]);
+    assert!(!editor.step_predates_reply(video_id, trimmed, message_id));
+    editor.return_to(author, video_id, trimmed).unwrap();
+    assert_eq!(durations(&editor), [81]);
+    editor.apply(rename(video_id, "After")).unwrap();
+    let later = editor.entries(video_id).last().unwrap().step_id;
+    assert!(!editor.step_predates_reply(video_id, later, message_id));
+}
+
 // A return and a later edit keep the newer versions.
 // GIVEN three versions named A, B and C, with C undone
 // WHEN the person returns to A
