@@ -1336,12 +1336,12 @@ impl Session {
         video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
-    ) {
+    ) -> bool {
         let before = self.newest_step(video_id);
         add(self, cx);
         let added = self.newest_step(video_id);
         if added == before {
-            return;
+            return false;
         }
         // An edit the person made while the files were copied stays a step of its own.
         if step.is_some() && *step == before {
@@ -1349,6 +1349,8 @@ impl Session {
             self.save_soon(cx);
         }
         *step = added;
+
+        true
     }
 
     fn newest_step(&self, video_id: VideoId) -> Option<SystemTime> {
@@ -1659,6 +1661,7 @@ impl Session {
         };
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
+        let known_screen = self.green_screen(&media.file);
 
         // The person may open another video while the file is read.
         let video_id = self.video_id;
@@ -1668,7 +1671,8 @@ impl Session {
                     let volume = meme_sound
                         .map(|micros| meme_volume(&path, micros))
                         .transpose()?;
-                    anyhow::Ok((has_green_screen(&path)?, volume))
+                    let has_screen = known_screen.map_or_else(|| has_green_screen(&path), Ok)?;
+                    anyhow::Ok((has_screen, volume))
                 })
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {

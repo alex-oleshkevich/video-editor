@@ -499,7 +499,14 @@ impl PreviewView {
         let Some(held) = self.held_title.clone() else {
             return;
         };
+        // An edit since the last frame leaves the held title worked out for what is gone.
+        let session = self.session.read(cx);
+        let is_current =
+            Arc::ptr_eq(&held.base, session.project()) && held.video_id == session.video_id();
         self.put_back(window, cx);
+        if !is_current {
+            return;
+        }
         self.session.update(cx, |session, cx| {
             let center = (held.title.center_x, held.title.center_y);
             session.add_title_to_type(style, Some(held.landing), center, window, cx);

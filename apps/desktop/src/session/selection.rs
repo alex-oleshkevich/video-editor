@@ -9,9 +9,7 @@ use editor_core::{
 };
 use gpui::{AppContext, Context, Window};
 
-use super::{
-    CaptionSelection, Session, copy_into_project, media_frames, read_screen, refused_text,
-};
+use super::{CaptionSelection, Session, copy_into_project, read_screen, refused_text};
 use crate::language::tr;
 
 /// The middle of the frame, where a new title goes unless it is put elsewhere.
@@ -77,7 +75,7 @@ pub fn new_title(style: TitleStyle, landing: Landing, (center_x, center_y): (i32
 }
 
 impl Session {
-    /// Adds a title where `landing` says and selects it.
+    /// Adds a title where `landing` says and selects it. `false` when the edit was refused.
     pub fn add_title(
         &mut self,
         style: TitleStyle,
@@ -85,12 +83,21 @@ impl Session {
         center: (i32, i32),
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let title = new_title(style, landing, center);
         let title_id = title.title_id;
         let video_id = self.video_id;
         self.apply(Operation::AddTitle { video_id, title }, window, cx);
-        self.select_title(title_id, cx);
+        let is_added = self
+            .video()
+            .titles
+            .iter()
+            .any(|title| title.title_id == title_id);
+        if is_added {
+            self.select_title(title_id, cx);
+        }
+
+        is_added
     }
 
     /// Gives one phrase this style. With no phrase the whole track takes it.
@@ -149,7 +156,9 @@ impl Session {
         let Some(landing) = shown.or_else(at_playhead) else {
             return;
         };
-        self.add_title(style, landing, center, window, cx);
+        if !self.add_title(style, landing, center, window, cx) {
+            return;
+        }
         // The person types on the picture, so the playhead has to rest on the title.
         let end = self.video().duration();
         self.playback.update(cx, |playback, cx| {
@@ -469,23 +478,39 @@ impl Session {
                     Some((name, is_generated)) => (Some(name), is_generated),
                     None => (None, false),
                 };
+                let original = path.clone();
                 let imported =
                     copy_into_project(&session, folder.clone(), path, name, stop.clone(), cx).await;
 
                 match imported {
                     Ok(mut media) => {
                         media.is_generated |= is_generated;
-                        let has_screen = if media.kind == MediaKind::Audio {
-                            None
-                        } else {
-                            let file = media.file.clone();
-                            let read = cx
-                                .background_spawn(async move { read_screen(&folder, &file) })
-                                .await;
-                            read.inspect_err(|error| {
-                                tracing::info!(error = format!("{error:#}"), "overlay refused");
-                            })
-                            .ok()
+                        // In the sources before the next file is looked up, so two equal files
+                        // are copied once.
+                        let _ = session.update_in(cx, |session, window, cx| {
+                            session.add_source(&media, window, cx)
+                        });
+                        // Only what goes over the video is keyed.
+                        let is_keyed = place.is_over_the_video && media.kind != MediaKind::Audio;
+                        let known = session.read_with(cx, |session, _| {
+                            session
+                                .green_screen(&original)
+                                .or_else(|| session.green_screen(&media.file))
+                        });
+                        let has_screen = match known.ok().flatten() {
+                            _ if !is_keyed => None,
+                            Some(known) => Some(known),
+                            None => {
+                                let file = media.file.clone();
+                                let read = cx
+                                    .background_spawn(async move { read_screen(&folder, &file) })
+                                    .await;
+                                read.inspect_err(|error| {
+                                    let error = format!("{error:#}");
+                                    tracing::info!(error, "overlay refused");
+                                })
+                                .ok()
+                            }
                         };
                         files.push((media, has_screen));
                     }
@@ -518,9 +543,6 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for (media, _) in &files {
-            self.add_source(media, window, cx);
-        }
         if self.video_id != video_id {
             let message = tr(
                 "Another video was opened, so the files are in Media",
@@ -533,7 +555,8 @@ impl Session {
 
         // Music is cut to the length of the video, so sounds go after the pictures.
         files.sort_by_key(|(media, _)| media.kind == MediaKind::Audio);
-        let before = self.editor.applied(video_id);
+        // Joined one by one: at its limit the history does not grow, so steps cannot be counted.
+        let mut step = None;
         // The first sound starts where the files were dropped, not after the pictures.
         let (mut picture_frame, mut sound_frame) = (place.frame, place.frame);
         let mut unread = Vec::new();
@@ -548,8 +571,6 @@ impl Session {
                 frame: *frame,
                 ..place
             };
-            // The next file of its sort follows this one.
-            *frame += media_frames(&media, rate);
             let (_, dropped) = Self::dropped(&media, rate, None);
             let dropped = dropped.with_green_screen(has_screen);
             let found = || self.project().landing(self.video(), dropped, at);
@@ -560,18 +581,23 @@ impl Session {
                     continue;
                 }
             };
-            if landing.kind != TrackKind::Overlays {
-                self.drop_media(media, None, landing, window, cx);
+            let is_placed = if landing.kind != TrackKind::Overlays {
+                self.join_step(&mut step, video_id, cx, |session, cx| {
+                    session.drop_media(media, None, landing, window, cx)
+                })
             } else if let Some(has_screen) = has_screen {
-                self.insert_overlay(&media, landing, (has_screen, None), window, cx);
+                self.join_step(&mut step, video_id, cx, |session, cx| {
+                    session.insert_overlay(&media, landing, (has_screen, None), window, cx)
+                })
             } else {
                 unread.push(media.name);
+                false
+            };
+            // The next file of its sort follows this one.
+            if is_placed {
+                *frame = landing.start + landing.duration;
             }
         }
-        for _ in before + 1..self.editor.applied(video_id) {
-            self.editor.join_last_step(video_id);
-        }
-        self.save_soon(cx);
 
         if !unread.is_empty() {
             let reason = tr(
