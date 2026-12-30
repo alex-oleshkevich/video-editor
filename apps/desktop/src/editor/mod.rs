@@ -1,5 +1,5 @@
 mod captions_panel;
-mod chat;
+pub(crate) mod chat;
 mod clip_properties;
 mod color_panel;
 mod commands;
@@ -448,6 +448,10 @@ impl EditorView {
         &self.session
     }
 
+    pub fn take_first_request(&self, cx: &mut App) -> Option<String> {
+        self.chat.update(cx, |chat, _| chat.take_first())
+    }
+
     pub fn show_projects(&self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
@@ -683,6 +687,12 @@ impl EditorView {
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
+            return;
+        }
+        if self
+            .chat
+            .update(cx, |chat, cx| chat.take_back_first(window, cx))
+        {
             return;
         }
         if self.session.read(cx).screen_pick.is_some() {

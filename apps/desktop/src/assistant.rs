@@ -417,6 +417,8 @@ pub struct Assistant {
     polling: Option<Task<()>>,
     saving_stop: bool,
     stop_reported: bool,
+    /// A message whose agent the person did not let start. The chat takes it back into the input.
+    pub unsent: Option<String>,
     /// The turns as the project's chat file has them.
     saved_turns: Vec<(TurnState, Option<PlanState>)>,
     chat_revision: Arc<AtomicU64>,
@@ -477,6 +479,7 @@ impl Assistant {
             answered_at: None,
             saving_stop: false,
             stop_reported: false,
+            unsent: None,
             saved_turns: Vec::new(),
             chat_revision: Arc::default(),
             _exports: exports,
@@ -695,10 +698,13 @@ impl Assistant {
             let warning_command = warning_command.clone();
             let video_id = self.session.read(cx).video_id();
             let assistant = cx.entity().downgrade();
+            // Only words of the person go back: not a suggestion, a plan or a repeat.
+            let is_typed = matches!(consent, Consent::Unasked) && same_request.is_none();
             window.open_alert_dialog(cx, move |dialog, _, _| {
                 let assistant = assistant.clone();
                 let warning_command = warning_command.clone();
                 let (question, text) = (question.clone(), text.clone());
+                let (cancelled, declined) = (assistant.clone(), question.clone());
                 dialog
                     .confirm()
                     .centered()
@@ -721,8 +727,20 @@ impl Assistant {
                                 assistant.send_as(
                                     question.clone(), text.clone(), consent, same_request, window, cx,
                                 );
+                            } else if is_typed {
+                                assistant.unsent = Some(question.clone());
+                                cx.notify();
                             }
                         });
+                        true
+                    })
+                    .on_cancel(move |_, _, cx| {
+                        if is_typed {
+                            let _ = cancelled.update(cx, |assistant, cx| {
+                                assistant.unsent = Some(declined.clone());
+                                cx.notify();
+                            });
+                        }
                         true
                     })
             });
