@@ -586,14 +586,21 @@ async fn stop_while_the_reservation_waits_sends_nothing() {
 
 // Only a documented refusal releases a rejected POST.
 // GIVEN a $0.30 reservation
-// WHEN the provider replies with 402 or 422
-// THEN 402 releases it and 422 leaves the estimate counted
+// WHEN the provider replies with 402, 422, a 404 or a 404 that found no provider under the price
+// THEN 402 and the routing 404 release it and the others leave the estimate counted
 #[tokio::test]
 async fn only_documented_refusals_release_the_estimate() {
-    for (status, refused) in [(400, true), (402, true), (422, false)] {
+    let unrouted = json!({ "error": { "code": 404, "metadata": { "routing_funnel": [] } } });
+    for (status, body, refused) in [
+        (400, json!(null), true),
+        (402, json!(null), true),
+        (422, json!(null), false),
+        (404, json!(null), false),
+        (404, unrouted, true),
+    ] {
         let folder = Folder::new();
         let ledger = folder.ledger();
-        let server = Server::start(move |_, _| Answer::Status(status));
+        let server = Server::start(move |_, _| Answer::Refusal(status, body.clone()));
         let request = video(&ledger);
         let call_id = request.call_id().to_owned();
 
@@ -610,6 +617,47 @@ async fn only_documented_refusals_release_the_estimate() {
             if refused { 0 } else { 300_000 }
         );
     }
+}
+
+// Watching asks for little reasoning, and no provider may charge more than the estimate used.
+// GIVEN a model at $2 / $10 a million tokens, and $4 / $20 from the first input token on
+// WHEN a watching request is sent
+// THEN it asks for minimal reasoning
+// AND it caps the price at $4 / $20
+#[tokio::test]
+async fn a_watching_request_caps_reasoning_and_price() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    let model = media_model(Price::Tokens {
+        input: 2_000_000,
+        output: 10_000_000,
+        request: 0,
+        long: vec![(1, 4_000_000, 20_000_000)],
+    });
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: true,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+
+    server
+        .client()
+        .chat(checked(reserved), |_| {})
+        .await
+        .unwrap();
+
+    let body = &server.requests()[0].body;
+    assert_eq!(body["reasoning"], json!({ "effort": "minimal" }));
+    assert_eq!(
+        body["provider"],
+        json!({ "max_price": { "prompt": 4.0, "completion": 20.0 } })
+    );
 }
 
 #[tokio::test]

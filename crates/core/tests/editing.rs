@@ -1935,3 +1935,25 @@ fn a_range_over_muted_footage_is_not_heard() {
     assert!(!is_heard(1_000_000, 150));
     assert!(is_heard(1_000_000, 30));
 }
+
+// A project opens on the video the person had last, or on the first when that one is gone.
+// GIVEN a project with a second video
+// WHEN the second video is asked for
+// THEN the second video is shown
+// AND for a video that the project no longer has, the first one is shown
+#[test]
+fn the_last_video_is_opened_and_the_first_when_it_is_gone() {
+    let (mut editor, first_id) = project_with_clips(&[30]);
+    let video = Video::vertical("Second".to_owned());
+    let second_id = video.video_id;
+    editor
+        .apply(Operation::AddVideo {
+            video: Box::new(video),
+        })
+        .unwrap();
+    let opened = editor.project().video_or_first(Some(second_id));
+    assert_eq!(opened.video_id, second_id);
+
+    let opened = editor.project().video_or_first(Some(VideoId::new()));
+    assert_eq!(opened.video_id, first_id);
+}

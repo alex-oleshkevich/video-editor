@@ -12,6 +12,8 @@ const PAUSE_MICROS: i64 = 300_000;
 pub struct Speech {
     pub words: Vec<Range<i64>>,
     pub pauses: Vec<Range<i64>>,
+    /// Between the last word of a sentence and the next word.
+    pub sentences: Vec<i64>,
 }
 
 /// From the captions and the stored analysis of the clips. It reads the disk.
@@ -37,6 +39,7 @@ fn timeline_speech(
 ) -> (Speech, Option<i64>) {
     let mut speech = Speech::default();
     let mut unknown = None;
+    let mut sentence_ends = Vec::new();
     for placed in video.placed_clips() {
         let clip = placed.clip;
         let Some(media) = project.media(clip.media_id) else {
@@ -75,9 +78,15 @@ fn timeline_speech(
             (start < end).then(|| placed.start + start..placed.start + end)
         };
         let words = analysis.transcript.iter().flat_map(|said| &said.words);
-        speech
-            .words
-            .extend(words.filter_map(|word| on_timeline(word.start, word.end)));
+        for word in words {
+            let Some(span) = on_timeline(word.start, word.end) else {
+                continue;
+            };
+            if word.text.ends_with(['.', '!', '?', '…']) {
+                sentence_ends.push(span.end);
+            }
+            speech.words.push(span);
+        }
         speech.pauses.extend(
             analysis
                 .quiet
@@ -102,6 +111,12 @@ fn timeline_speech(
         }));
     }
     speech.words.sort_by_key(|word| word.start);
+    for end in sentence_ends {
+        let next = speech.words.partition_point(|word| word.start < end);
+        if let Some(next) = speech.words.get(next) {
+            speech.sentences.push((end + next.start) / 2);
+        }
+    }
 
     let pause = video.frame_rate.micros_to_frames(PAUSE_MICROS);
     let mut said_until = None;
@@ -148,12 +163,16 @@ pub fn video_parts(
         video.duration(),
         longest_part(video, max_seconds),
         &speech.words,
+        &speech.sentences,
         &speech.pauses,
         &boundaries,
     );
 
     let cuts: Vec<i64> = frames.iter().skip(1).map(|part| part.start).collect();
     let is_quiet = |cut: &i64| {
+        if speech.sentences.contains(cut) {
+            return true;
+        }
         let mut pauses = speech.pauses.iter();
         pauses.any(|pause| pause.start <= *cut && *cut <= pause.end)
     };
@@ -188,6 +207,7 @@ pub fn timed_parts(video: &Video, max_seconds: u32) -> Vec<Range<i64>> {
     parts(
         video.duration(),
         longest_part(video, max_seconds),
+        &[],
         &[],
         &[],
         &[],

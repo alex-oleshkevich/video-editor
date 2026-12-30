@@ -9,7 +9,7 @@ use editor_core::{
 };
 use editor_media::{
     AudioCodec, AudioMixer, Content, Decoder, ExportSettings, Exporter, SAMPLE_RATE, VideoCodec,
-    available_codecs, probe, thumbnails, waveform, with_sound_of,
+    available_codecs, balance, probe, thumbnails, waveform, with_sound_of,
 };
 
 const FRAMES: i64 = 60;
@@ -312,6 +312,42 @@ fn a_speed_change_keeps_the_pitch_and_a_seek_changes_nothing() {
         let hertz = rises as f32 * SAMPLE_RATE as f32 / (left.len() - 4800) as f32;
         assert!((hertz - 440.0).abs() < 5.0, "{speed_percent}%: {hertz} Hz");
     }
+}
+
+// A clip slowed to 0.1x that reaches the end of its source keeps its tone to the last sample.
+// GIVEN a 0.6 second clip of a 440 Hz tone at 10 %, the whole of its source
+// WHEN its last 0.2 seconds are mixed
+// THEN each 10 ms of them reaches the loudness of the tone AND no two samples jump apart
+#[test]
+fn a_slowed_clip_keeps_its_tone_to_the_end_of_the_source() {
+    let dir = TempDir::new("slowed-end");
+    ffmpeg(
+        "-f lavfi -i aevalsrc=0.5*sin(440*2*PI*t):s=48000:d=0.6",
+        &dir.file("tone.wav"),
+    );
+    let mut project = project_with(PathBuf::from("tone.wav"));
+    project.media[0].duration = 600_000;
+    project.videos[0].clips[0].duration = 180;
+    project.videos[0].clips[0].speed_percent = 10;
+    let video_id = project.videos[0].video_id;
+    let mut mixer = AudioMixer::new(&dir.0, Arc::new(project), video_id).expect("mixer");
+
+    let mut samples = vec![0.0; SAMPLE_RATE as usize / 5 * 2];
+    mixer.seek(174).expect("seek");
+    mixer.fill(&mut samples).expect("fill");
+
+    let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
+    let quietest = left
+        .chunks(SAMPLE_RATE as usize / 100)
+        .map(|part| {
+            part.iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        })
+        .fold(f32::MAX, f32::min);
+    // One channel spreads over two, so the tone of 0.5 plays at 0.35 in each.
+    assert!(quietest > 0.33, "{quietest}");
+    // A 440 Hz tone of this loudness moves by 0.020 between two samples.
+    assert!(left.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 0.04));
 }
 
 // Muting the main track takes the sound of every clip and leaves the music.
@@ -779,6 +815,7 @@ fn a_file_takes_the_sound_of_another() {
 // WHEN the video is mixed from the start and again from 3.5 s
 // THEN the music is under half while the voice speaks AND full before and well after it
 // AND both mixes have the same samples from 3.5 s
+// AND the check finds the music heard at 100 percent and not at 10, and a silent end once it stops
 #[test]
 fn ducked_music_falls_under_a_voice_and_a_seek_changes_nothing() {
     let dir = TempDir::new("duck");
@@ -843,6 +880,23 @@ fn ducked_music_falls_under_a_voice_and_a_seek_changes_nothing() {
     assert!(loudest(&ducked, 3..4) < 0.61);
     assert!(loudest(&alone, 3..4) == loudest(&alone, 1..2));
     assert!(ducked[105 * SAMPLES_PER_FRAME * 2..] == seeked[..]);
+
+    // What the check before export hears of the same video.
+    project.videos[0].clips[0].is_muted = false;
+    let heard = |project: &Project| {
+        balance(&dir.0, &Arc::new(project.clone()), video_id, Some(-14.0)).expect("balance")
+    };
+    let full = heard(&project);
+    assert!(full.music_under_voice_db.is_some_and(|db| db < 22.0));
+    assert!(full.end_under_lu.is_some_and(|lu| lu < 15.0));
+    project.videos[0].music[0].volume_percent = 10;
+    assert!(
+        heard(&project)
+            .music_under_voice_db
+            .is_some_and(|db| db > 22.0)
+    );
+    project.videos[0].music[0].duration = 150;
+    assert!(heard(&project).end_under_lu.is_some_and(|lu| lu > 15.0));
 }
 
 // Noise removal quiets a steady noise and keeps the tone over it, and moves nothing in time.
