@@ -385,6 +385,8 @@ fn recognise_piece(
         }
         _ => None,
     };
+    // Whisper looks at the cancel only after it has read the whole piece.
+    check_cancel(cancel)?;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_n_threads(threads);
     params.set_language(Some(language.or(preferred).unwrap_or("auto")));

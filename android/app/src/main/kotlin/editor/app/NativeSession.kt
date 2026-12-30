@@ -59,7 +59,7 @@ internal object NativeSession {
 
     external fun listeningProgress(listening: Long): String
 
-    /** `listen` ends soon after it, with a failure. */
+    /** `listen` ends with a failure after the piece that it reads now. */
     external fun cancelListening(listening: Long)
 
     external fun closeListening(listening: Long)

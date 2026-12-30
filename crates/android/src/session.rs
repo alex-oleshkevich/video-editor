@@ -656,6 +656,7 @@ fn story_parts(video: &Video, max_seconds: u32) -> Vec<ShownPart> {
         video.frame_rate.micros_to_frames(longest),
         &[],
         &[],
+        &[],
         &boundaries,
     );
 
