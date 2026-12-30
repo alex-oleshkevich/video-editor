@@ -231,6 +231,7 @@ impl LibraryView {
 
         let folder = self.session.read(cx).folder().to_owned();
         let project = self.session.read(cx).project().clone();
+        let video_id = self.session.read(cx).video_id();
         let name = entry.item.name.clone();
         let is_meme = entry.item.is_meme;
         let is_generated = matches!(entry.item.origin, Origin::Created { .. });
@@ -249,7 +250,7 @@ impl LibraryView {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.is_inserting = false;
                 view.session.update(cx, |session, cx| match imported {
-                    Ok(media) => session.insert_from_library(media, is_meme, window, cx),
+                    Ok(media) => session.insert_from_library(media, is_meme, video_id, window, cx),
                     Err(_) => {
                         tracing::info!(%library_id, "cannot insert from the library");
                         session.message = Some(refused_text(&[name]));

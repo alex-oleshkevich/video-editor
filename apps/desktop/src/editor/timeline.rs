@@ -737,7 +737,7 @@ impl TimelineView {
         let by = if (x - from_x).abs() < DRAG_START {
             by
         } else {
-            self.snapped(edges, by, &[], video, &scale, cx)
+            self.snapped(edges, by, &[], video, &scale, false, cx)
         };
         let Some(media) = session.project().media(overlay.media_id) else {
             return;

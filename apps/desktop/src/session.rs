@@ -1658,9 +1658,17 @@ impl Session {
         &mut self,
         media: Media,
         is_meme: bool,
+        // The one that was open when the copy began.
+        video_id: VideoId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.video_id != video_id {
+            self.add_source(&media, window, cx);
+            self.message = Some(place_changed());
+            cx.notify();
+            return;
+        }
         if is_meme && media.kind != MediaKind::Audio && self.video().duration() > 0 {
             if self.project().media(media.media_id).is_none() {
                 self.analyse(&media, cx);

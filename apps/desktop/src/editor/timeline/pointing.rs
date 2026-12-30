@@ -229,6 +229,7 @@ impl TimelineView {
     }
 
     /// Moves an edge of the overlay onto a cut, a mark or the playhead when it is close to one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn snapped(
         &self,
         edges: &[i64],
@@ -236,17 +237,21 @@ impl TimelineView {
         moved: &[Item],
         video: &Video,
         scale: &Scale,
+        is_held: bool,
         cx: &App,
     ) -> i64 {
         if !self.is_snapping {
             return by;
         }
         let session = self.session.read(cx);
-        let playhead = session.playback.read(cx).frame();
+        let playback = session.playback.read(cx);
+        // A running playhead would move a held thing between its last frame and the release.
+        let playhead = (!is_held || !playback.is_playing()).then(|| playback.frame());
         let targets = video
             .placed_clips()
             .map(|placed| placed.start)
-            .chain([video.duration(), playhead])
+            .chain([video.duration()])
+            .chain(playhead)
             .chain(video.markers.iter().copied());
         let reach = scale.frames_in(SNAP_REACH);
 

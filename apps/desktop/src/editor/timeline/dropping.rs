@@ -231,7 +231,7 @@ impl TimelineView {
             _ => Vec::new(),
         };
         if let Some(&start) = edges.first() {
-            let by = self.snapped(&edges, 0, &[], video, &scale, cx);
+            let by = self.snapped(&edges, 0, &[], video, &scale, true, cx);
             if by != 0 {
                 pointed.frame = (start + by).clamp(0, video.duration());
                 landing = land(pointed);
