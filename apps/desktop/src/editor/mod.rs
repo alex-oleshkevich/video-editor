@@ -1191,13 +1191,14 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::log_frame_times))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, window, cx| {
                 let paths = paths.paths().to_vec();
-                let is_on_video = editor
-                    .preview
-                    .read(cx)
-                    .is_over_picture(window.mouse_position());
+                let position = window.mouse_position();
+                let preview = editor.preview.read(cx);
+                let is_on_video = preview.is_over_picture(position);
                 if let Some(path) = subtitle_file(&paths).filter(|_| is_on_video) {
-                    let session = editor.session.clone();
-                    import_subtitle_file(session, path.clone(), window, cx);
+                    if preview.can_take_drop(position, cx) {
+                        let session = editor.session.clone();
+                        import_subtitle_file(session, path.clone(), window, cx);
+                    }
                     return;
                 }
                 editor.session.update(cx, |session, cx| {

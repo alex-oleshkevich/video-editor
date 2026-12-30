@@ -40,7 +40,7 @@ pub(super) enum Held {
         media_id: Option<MediaId>,
         /// Where in the source it starts, in its own ticks.
         source_start: i64,
-        /// `None` for a title, which has no file.
+        /// A source of the project or a file of the library. `None` for a title.
         file: Option<PathBuf>,
     },
     /// Files from outside: their length is known once they are read.
@@ -60,7 +60,7 @@ impl Held {
             name: media.name.clone().into(),
             media_id: Some(media.media_id),
             source_start,
-            file: session.media_file(media),
+            file: Some(media.file.clone()),
         }
     }
 
@@ -145,8 +145,13 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only footage can cover a jump, so only for it does a green screen matter.
         if let Held::Source {
-            file: Some(file), ..
+            dropped: Dropped::Picture {
+                is_footage: true, ..
+            },
+            file: Some(file),
+            ..
         } = &held
         {
             self.session
@@ -184,9 +189,7 @@ impl TimelineView {
         let restyled = restyled_at(video, pointed, x < HEADS_WIDTH);
         let land = |pointed| match &held {
             Held::Source { dropped, file, .. } => {
-                let has_screen = file
-                    .as_ref()
-                    .is_some_and(|file| session.is_green_screen(file));
+                let has_screen = file.as_ref().and_then(|file| session.green_screen(file));
                 let dropped = dropped.with_green_screen(has_screen);
                 Some(session.project().landing(video, dropped, pointed))
             }
@@ -285,10 +288,10 @@ impl TimelineView {
         });
     }
 
-    /// What a drop takes: nothing where it is refused.
-    fn take_drop(&mut self) -> Option<Pointed> {
+    /// Where the pointer was and the block that was shown: nothing where it is refused.
+    fn take_drop(&mut self) -> Option<(Pointed, Option<Landing>)> {
         let dropping = self.dropping.take()?;
-        (!dropping.is_refused()).then_some(dropping.pointed)
+        (!dropping.is_refused()).then(|| (dropping.pointed, dropping.landed()))
     }
 
     pub(super) fn drop_media(
@@ -297,12 +300,12 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(place) = self.take_drop() else {
+        let Some((_, Some(landing))) = self.take_drop() else {
             return;
         };
         let DraggedMedia(media, moment) = media.clone();
         self.session.update(cx, |session, cx| {
-            session.drop_media(media, moment, place, window, cx)
+            session.drop_media(media, moment, landing, window, cx)
         });
     }
 
@@ -312,12 +315,12 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(place) = self.take_drop() else {
+        let Some((_, Some(landing))) = self.take_drop() else {
             return;
         };
         let style = title.0;
         self.session.update(cx, |session, cx| {
-            session.add_title(style, place, TITLE_CENTER, true, window, cx);
+            session.add_title(style, landing, TITLE_CENTER, window, cx);
         });
     }
 
@@ -340,7 +343,7 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(place) = self.take_drop() else {
+        let Some((place, shown)) = self.take_drop() else {
             return;
         };
         let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
@@ -349,7 +352,7 @@ impl TimelineView {
             return;
         }
         self.session.update(cx, |session, cx| {
-            session.drop_files(files, place, window, cx)
+            session.drop_files(files, place, shown, window, cx)
         });
     }
 

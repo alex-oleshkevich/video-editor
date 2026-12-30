@@ -111,12 +111,13 @@ fn a_dropped_title_starts_and_lasts_by_where_it_is_dropped() {
     assert_eq!(landed(&project, 0, true), Err(Refused::NoVideo));
 }
 
-// Footage with a green screen never covers a jump.
+// Footage covers a jump only once it is known to have no green screen.
 // GIVEN a video with a jump at frame 100
-// WHEN footage of 600 frames with a green screen is dropped above the video at frame 90
-// THEN it lies from frame 90 to the end and is not a cover
+// WHEN footage of 600 frames is dropped above the video at frame 90
+// THEN with no green screen it covers frames 70 to 130
+// AND with one, or before the file is read, it lies from frame 90 to the end
 #[test]
-fn green_screen_footage_is_not_a_cover() {
+fn footage_covers_a_jump_only_without_a_green_screen() {
     let project = project_with_clips(&[100, 100]);
     let footage = Dropped::Picture {
         length: 600,
@@ -133,11 +134,10 @@ fn green_screen_footage_is_not_a_cover() {
         landing.map(|landing| (landing.start, landing.duration, landing.is_cover))
     };
 
-    assert_eq!(landed(footage), Ok((70, 60, true)));
-    assert_eq!(
-        landed(footage.with_green_screen(true)),
-        Ok((90, 110, false))
-    );
+    let screened = |has_screen| landed(footage.with_green_screen(has_screen));
+    assert_eq!(screened(Some(false)), Ok((70, 60, true)));
+    assert_eq!(screened(Some(true)), Ok((90, 110, false)));
+    assert_eq!(screened(None), Ok((90, 110, false)));
 }
 
 // A sound has nowhere to go when every music track is taken at that time.

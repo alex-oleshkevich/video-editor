@@ -69,6 +69,8 @@ pub enum Toward {
 pub struct Rows {
     pub list: Vec<Row>,
     pub height: f32,
+    /// A track that is not there yet, which only a drag adds.
+    pub new_row: Option<Row>,
     /// The lane of each overlay, counted from the bottom of their row.
     lanes: Vec<u32>,
     /// The lane of an overlay that is being dragged in.
@@ -92,17 +94,17 @@ impl Rows {
         let count = |kind, has_row: bool| {
             let count = video.track_count(kind);
             // One more, unless an empty track that is already there takes any landing.
-            let is_full =
-                !(0..count).any(|track| video.is_free_track(kind, track, (0, i64::MAX), &[]));
-            let more = u32::from(room == Some(kind) && has_row && is_full);
+            let is_full = room == Some(kind)
+                && has_row
+                && !(0..count).any(|track| video.is_free_track(kind, track, (0, i64::MAX), &[]));
+            let more = u32::from(is_full);
             let coming = coming_on(kind).map_or(0, |landing| landing.track + 1);
             (count + more).min(MAX_TRACKS).max(coming)
         };
         let has_text = has_text_row || is_held(TrackKind::Text);
         let has_captions = !video.captions.is_empty() || tracks.captions != Track::default();
-        let has_overlays = !video.overlays.is_empty()
-            || tracks.overlays != Track::default()
-            || is_held(TrackKind::Overlays);
+        let has_overlay_row = !video.overlays.is_empty() || tracks.overlays != Track::default();
+        let has_overlays = has_overlay_row || is_held(TrackKind::Overlays);
         let has_music = has_music_row || is_held(TrackKind::Music);
         let lanes = lanes(&video.overlays);
         let coming_lane = coming_on(TrackKind::Overlays).map_or(0, |landing| {
@@ -139,6 +141,16 @@ impl Rows {
                 rows.push(TrackKind::Music, track, SOUND_HEIGHT);
             }
         }
+
+        rows.new_row = rows.list.iter().copied().find(|row| {
+            let is_past = |has_row: bool| !has_row || row.track >= video.track_count(row.kind);
+            match row.kind {
+                TrackKind::Text => is_past(has_text_row),
+                TrackKind::Music => is_past(has_music_row),
+                TrackKind::Overlays => !has_overlay_row,
+                _ => false,
+            }
+        });
 
         rows
     }

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use editor_core::{
     CameraKind, CaptionId, CaptionStyle, Clip, Dropped, Editor, FrameRate, GreenScreen, Keyframe,
-    MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar, Project, Property, Refused,
-    Target, Title, TitleStyle, TrackKind, VideoId, media_path, value_at,
+    Landing, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar, Project, Property,
+    Refused, Target, Title, TitleStyle, TrackKind, VideoId, media_path, value_at,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_corners};
 use gpui::{
@@ -257,6 +257,7 @@ enum HeldStyle {
 #[derive(Clone)]
 struct HeldTitle {
     title: Title,
+    landing: Landing,
     base: Arc<Project>,
     video_id: VideoId,
 }
@@ -366,15 +367,19 @@ impl PreviewView {
             || session.screen_pick.is_some()
     }
 
+    pub(super) fn can_take_drop(&self, position: Point<Pixels>, cx: &App) -> bool {
+        self.is_over_picture(position) && !self.is_covered(cx)
+    }
+
     /// Shows what the drop would do at this moment.
     fn refresh_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((style, position)) = self.held else {
             return;
         };
-        let is_over = self.place.contains(&position);
-        let is_covered = self.is_covered(cx);
+        let is_over = self.is_over_picture(position);
+        let can_take = self.can_take_drop(position, cx);
         match style {
-            HeldStyle::Title(style) if is_over && !is_covered => {
+            HeldStyle::Title(style) if can_take => {
                 self.draw_title(style, position, window, cx);
             }
             HeldStyle::Title(_) => {
@@ -382,9 +387,9 @@ impl PreviewView {
                 self.refuse(is_over, None, window, cx);
             }
             HeldStyle::Captions => {
-                let target = (is_over && !is_covered).then(|| self.visible_phrase(cx));
+                let target = can_take.then(|| self.visible_phrase(cx));
                 let refused = target.and_then(Result::err);
-                let is_refused = is_over && (is_covered || refused.is_some());
+                let is_refused = is_over && (!can_take || refused.is_some());
                 let reason = refused.map(|refused| (position, refused));
                 self.refuse(is_refused, reason, window, cx);
                 let phrase = target.and_then(Result::ok);
@@ -432,18 +437,17 @@ impl PreviewView {
             along(at.x, self.place.size.width),
             along(at.y, self.place.size.height),
         );
-        let title = new_title(style, landing, center);
         let is_shown = self.held_title.as_ref().is_some_and(|held| {
-            let shown = &held.title;
             Arc::ptr_eq(&held.base, &base)
                 && held.video_id == video_id
-                && (shown.center_x, shown.center_y) == center
-                && (shown.start, shown.duration, shown.track)
-                    == (title.start, title.duration, title.track)
+                && held.landing == landing
+                && (held.title.center_x, held.title.center_y) == center
         });
         if is_shown {
             return;
         }
+
+        let title = new_title(style, landing, center);
 
         let mut editor = Editor::new((*base).clone());
         let operation = Operation::AddTitle {
@@ -455,6 +459,7 @@ impl PreviewView {
         }
         self.held_title = Some(HeldTitle {
             title,
+            landing,
             base,
             video_id,
         });
@@ -497,7 +502,7 @@ impl PreviewView {
         self.put_back(window, cx);
         self.session.update(cx, |session, cx| {
             let center = (held.title.center_x, held.title.center_y);
-            session.add_title_to_type(style, center, window, cx);
+            session.add_title_to_type(style, Some(held.landing), center, window, cx);
         });
     }
 
@@ -526,13 +531,11 @@ impl PreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let shown = self.session.read(cx).held_over_video;
         self.held = None;
         self.refuse(false, None, window, cx);
         self.set_held_over(None, cx);
-        if !self.is_over_picture(window.mouse_position()) || self.is_covered(cx) {
-            return;
-        }
-        let Ok(phrase) = self.visible_phrase(cx) else {
+        let Some(HeldOverVideo::Phrase(phrase)) = shown else {
             return;
         };
         self.session.update(cx, |session, cx| {

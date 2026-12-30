@@ -487,7 +487,10 @@ impl TimelineView {
             scroll: 0.0,
             ..self.scale(video)
         };
-        (scale.x(video.duration()) + GUTTER - self.width).max(0.0)
+        // What is held past the end can be scrolled to.
+        let held = self.dropping.as_ref().and_then(Dropping::landed);
+        let held_end = held.map_or(0, |landing| landing.start + landing.duration);
+        (scale.x(video.duration().max(held_end)) + GUTTER - self.width).max(0.0)
     }
 
     pub fn zoom_by(&mut self, steps: i32, cx: &mut Context<Self>) {
@@ -2086,11 +2089,7 @@ impl Render for TimelineView {
             }
             self.rows_shown = rows.list.len();
         }
-        let shown = Rows::of(video);
-        // A track that is not there yet, which only a drag adds to the rows.
-        let new_row = (rows.list.iter())
-            .find(|row| shown.get(row.kind, row.track).is_none())
-            .copied();
+        let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
         // Once, when the drag starts, the room is brought into view and the video row is kept near
         // its place. Then only the wheel scrolls.
@@ -2101,7 +2100,7 @@ impl Render for TimelineView {
             && let Some(row) = new_row.or(lane_row)
         {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
-            let pushed_down = rows.main_top() - shown.main_top();
+            let pushed_down = rows.main_top() - Rows::of(video).main_top();
             scroll_y = (scroll_y + pushed_down).max(lowest).min(row.top);
         }
         let scroll_y = scroll_y.min(self.max_scroll_y(&rows));

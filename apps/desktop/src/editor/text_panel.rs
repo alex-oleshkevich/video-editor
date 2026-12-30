@@ -374,7 +374,7 @@ impl TextPanel {
             })
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {
-                    session.add_title_to_type(style, TITLE_CENTER, window, cx);
+                    session.add_title_to_type(style, None, TITLE_CENTER, window, cx);
                 });
             }))
             .child(style_sample(style))
@@ -514,7 +514,8 @@ impl TextPanel {
                     .when(!has_clips, |button| button.opacity(0.4))
                     .on_click(cx.listener(|panel, _, window, cx| {
                         panel.session.update(cx, |session, cx| {
-                            session.add_title_to_type(TitleStyle::Large, TITLE_CENTER, window, cx);
+                            let style = TitleStyle::Large;
+                            session.add_title_to_type(style, None, TITLE_CENTER, window, cx);
                         });
                     }))
                     .child(icon("plus", px(16.0), theme::text()))

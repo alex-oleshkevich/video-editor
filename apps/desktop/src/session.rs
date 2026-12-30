@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
     MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay,
-    OverlayId, PlacedClip, Pointed, Project, ProjectHold, Refused, SaveQueue, StorageError, Target,
+    OverlayId, PlacedClip, Project, ProjectHold, Refused, SaveQueue, StorageError, Target,
     TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
 };
 use editor_engine::{
@@ -239,7 +239,7 @@ pub struct Session {
     pub is_typing_requested: bool,
     /// What the timeline shows of a style held over the video.
     pub held_over_video: Option<HeldOverVideo>,
-    green_screens: HashMap<PathBuf, bool>,
+    green_screens: HashMap<PathBuf, Option<bool>>,
     /// Set when files have just been added to the media: the panel shows them.
     pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
@@ -539,40 +539,29 @@ impl Session {
         media_path(&self.folder, &media.file)
     }
 
-    /// Reads off the UI thread whether a dragged file has a green screen, once for each file.
+    /// Asks once for each file, off the UI thread, whether it has a green screen.
     pub fn read_green_screen(&mut self, file: &Path, cx: &mut Context<Self>) {
         if self.green_screens.contains_key(file) {
             return;
         }
-        let file = file.to_owned();
-        self.green_screens.insert(file.clone(), false);
+        self.green_screens.insert(file.to_owned(), None);
+        let (folder, file) = (self.folder.clone(), file.to_owned());
         cx.spawn(async move |session, cx| {
             let path = file.clone();
             let found = cx
-                .background_spawn(async move { has_green_screen(&path) })
+                .background_spawn(async move { read_screen(&folder, &path) })
                 .await;
             let _ = session.update(cx, |session, cx| {
-                session.green_screens.insert(file, found.unwrap_or(false));
+                session.green_screens.insert(file, found.ok());
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// `false` also while the file is still being read.
-    pub fn is_green_screen(&self, file: &Path) -> bool {
-        self.green_screens.get(file) == Some(&true)
-    }
-
-    /// The file to read before this source goes over the video at `place`, when it would.
-    fn overlay_file(&self, media: &Media, place: Pointed) -> Option<PathBuf> {
-        let video = self.video();
-        let (_, dropped) = Self::dropped(media, video.frame_rate, None);
-        let landing = self.project().landing(video, dropped, place).ok()?;
-
-        (landing.kind == TrackKind::Overlays)
-            .then(|| self.media_file(media))
-            .flatten()
+    /// `None` until the file is read, and when it cannot be.
+    pub fn green_screen(&self, file: &Path) -> Option<bool> {
+        self.green_screens.get(file).copied().flatten()
     }
 
     /// The clip the color panel changes: the selected one, or the one on the screen.
@@ -1630,14 +1619,37 @@ impl Session {
     /// Puts a video or a picture of the project above the video, at the playhead.
     pub fn add_overlay(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
         let playhead = self.playback.read(cx).frame();
-        self.add_overlay_at(media, playhead, false, window, cx);
+        let video = self.video();
+        let end = video.duration();
+        if end == 0 || media.kind == MediaKind::Audio {
+            return;
+        }
+
+        // An animation loops, so it stays as long as a picture does.
+        let picture_length = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
+        let length = if media.is_loop() {
+            picture_length
+        } else {
+            media_frames(&media, video.frame_rate)
+        };
+        // At the very end it starts earlier, long enough to be seen and grabbed.
+        let start = playhead.min(end - length.min(picture_length)).max(0);
+        let landing = Landing {
+            kind: TrackKind::Overlays,
+            track: 0,
+            start,
+            duration: length.min(end - start),
+            is_cover: false,
+        };
+        self.add_overlay_at(media, landing, false, window, cx);
     }
 
-    /// `is_dropped`: the person dragged it here, so over a jump it becomes a cover shot.
+    /// `is_dropped`: the person dragged it here. Without that it comes in as a meme does, with its
+    /// sound under the voice.
     fn add_overlay_at(
         &mut self,
         media: Media,
-        playhead: i64,
+        landing: Landing,
         is_dropped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1645,7 +1657,6 @@ impl Session {
         let Some(path) = self.media_file(&media) else {
             return;
         };
-        // Without a drag it comes in as a meme does, with its sound under the voice.
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
 
@@ -1662,7 +1673,7 @@ impl Session {
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {
                 Ok(measured) if session.video_id == video_id => {
-                    session.insert_overlay(&media, playhead, measured, is_dropped, window, cx);
+                    session.insert_overlay(&media, landing, measured, window, cx);
                 }
                 Ok(_) => {
                     let message = tr(
@@ -1682,52 +1693,20 @@ impl Session {
         .detach();
     }
 
+    /// Adds the overlay where `landing` says. The green screen only sets how it is keyed.
     fn insert_overlay(
         &mut self,
         media: &Media,
-        playhead: i64,
+        landing: Landing,
         (has_screen, volume_percent): (bool, Option<u32>),
-        is_dropped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let video = self.video();
-        let end = video.duration();
-        if end == 0 || media.kind == MediaKind::Audio {
-            return;
-        }
-
-        // An animation loops, so it stays as long as a picture does.
-        let picture_length = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
-        let length = if media.is_loop() {
-            picture_length
-        } else {
-            media_frames(media, video.frame_rate)
-        };
-        let (start, duration, is_cover) = if is_dropped {
-            let pointed = Pointed {
-                frame: playhead,
-                track: None,
-                is_over_the_video: true,
-            };
-            let (_, dropped) = Self::dropped(media, video.frame_rate, None);
-            let dropped = dropped.with_green_screen(has_screen);
-            match self.project().landing(video, dropped, pointed) {
-                Ok(landing) => (landing.start, landing.duration, landing.is_cover),
-                Err(refused) => {
-                    self.message = Some(self.refused_drop(refused));
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            // At the very end it starts earlier, long enough to be seen and grabbed.
-            let start = playhead.min(end - length.min(picture_length)).max(0);
-            (start, length.min(end - start), false)
-        };
+        let (start, duration) = (landing.start, landing.duration);
         let mut overlay = Overlay::new(media.media_id, start, duration, has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
-        if is_cover {
+        if landing.is_cover {
             overlay.make_cover(video, media);
         } else {
             let size = (media.width, media.height);
@@ -2477,6 +2456,17 @@ impl Export {
 fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
     let micros = media.time_base.ticks_to_micros(media.duration);
     source_frames(media.kind, micros, frame_rate)
+}
+
+/// `file` is a source of the project or a file of the library. It is read, so call it off the UI
+/// thread.
+fn read_screen(folder: &Path, file: &Path) -> Result<bool> {
+    if file.is_absolute() {
+        return has_green_screen(file);
+    }
+    let source = media_path(folder, file).context("the source is outside the project")?;
+
+    has_green_screen(&source)
 }
 
 /// How long a whole file of this kind is on the timeline.

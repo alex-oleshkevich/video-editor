@@ -29,10 +29,11 @@ pub enum Dropped {
 }
 
 impl Dropped {
-    /// Footage with a green screen is laid over the video, so it never covers a jump.
-    pub fn with_green_screen(mut self, has_screen: bool) -> Self {
+    /// Footage with a green screen is laid over the video, so it never covers a jump. Until the
+    /// file is read (`None`), it may have one.
+    pub fn with_green_screen(mut self, has_screen: Option<bool>) -> Self {
         if let Self::Picture { is_footage, .. } = &mut self {
-            *is_footage &= !has_screen;
+            *is_footage &= has_screen == Some(false);
         }
         self
     }
