@@ -115,7 +115,13 @@ pub struct Message {
     /// What the person looks at, from `describe_view`.
     pub view: String,
     /// The frame of `Screen::shown_frame`.
-    pub frame_png: Option<Vec<u8>>,
+    pub frame: Option<AttachedFrame>,
+}
+
+/// An agent that takes no images gets neither the picture nor the line about it.
+pub struct AttachedFrame {
+    pub png: Vec<u8>,
+    pub line: String,
 }
 
 pub enum AgentEvent {
