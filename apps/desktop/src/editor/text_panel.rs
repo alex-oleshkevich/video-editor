@@ -21,7 +21,7 @@ mod stickers;
 
 pub(super) use stickers::sticker_name;
 
-const PADDING: f32 = 20.0;
+const PADDING: f32 = 16.0;
 const ROW_HEIGHT: f32 = 42.0;
 const TIME_WIDTH: f32 = 40.0;
 pub(super) const STYLES: [(TitleStyle, Label); 6] = [
@@ -295,7 +295,7 @@ impl TextPanel {
                 div()
                     .w(px(TIME_WIDTH))
                     .flex_none()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(theme::muted())
                     .child(time),
             )
@@ -303,7 +303,7 @@ impl TextPanel {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(theme::muted())
                     .child(track),
             )
@@ -410,7 +410,7 @@ fn style_sample(style: TitleStyle) -> AnyElement {
         TitleStyle::Spaced => div()
             .flex()
             .gap(px(3.0))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .children(tr("sunrise", "доброе утро").chars().map(|letter| {
                 div()
                     .min_w(px(3.0))

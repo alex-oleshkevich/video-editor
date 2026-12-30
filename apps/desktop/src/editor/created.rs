@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use editor_agent::{Scope, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, Project, swap_clip, version_ceiling};
 use gpui::{
@@ -8,10 +10,11 @@ use gpui::{
 use super::chat::price_up;
 use super::track_heads::track_name;
 use crate::assistant::RAISE_MICRO_DOLLARS;
-use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
+use crate::creation::{self, Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
+use crate::settings::Settings;
 use crate::theme;
 
 /// The button that agrees to a price, which is that of all the variants together.
@@ -25,8 +28,31 @@ pub(super) fn create_label(variants: u32, total_micro_dollars: i64) -> String {
     }
 }
 
+pub(super) fn add_label() -> String {
+    let amount = dollars(RAISE_MICRO_DOLLARS);
+    let amount = amount.trim_end_matches(".00");
+    format!(
+        "{} {amount} {}",
+        tr("Add", "Добавить"),
+        tr("and continue", "и продолжить")
+    )
+}
+
+/// Whether a price card can offer to turn the questions off.
+pub(super) fn may_stop_asking(cx: &App) -> bool {
+    let settings = cx.global::<Settings>();
+    !settings.skips_questions && !settings.advises_only
+}
+
+/// The quiet line under the answers of a card that asks.
+pub(super) fn stop_asking_line(id: impl Into<ElementId>) -> Stateful<Div> {
+    quiet_button(id, tr("Do not ask again", "Больше не спрашивать"))
+        .self_start()
+        .text_color(theme::muted())
+}
+
 /// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
-pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
+pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     let job_id = job.job_id;
     let act = |id: &'static str, label: String, action: fn(&mut Jobs, u64, &mut Context<Jobs>)| {
         let jobs = jobs.clone();
@@ -39,28 +65,32 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             estimate_micro_dollars,
             new_model,
         } => {
-            let price = price_up(*estimate_micro_dollars);
             let create = create_label(job.variants, *estimate_micro_dollars);
-            let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
-            if let Some(model) = new_model {
-                text = format!(
-                    "{} {model}\n{text}",
+            let text = new_model.as_ref().map_or_else(String::new, |model| {
+                format!(
+                    "{} {model}",
                     tr("Another model now:", "Теперь другая модель:")
-                );
-            }
+                )
+            });
             let allowed = jobs.clone();
             let allow = primary_button(("job-allow", job_id as usize), create)
                 .whitespace_nowrap()
                 .on_click(move |_, _, cx| {
                     allowed.update(cx, |jobs, cx| jobs.allow(job_id, cx));
                 });
-            (
-                text,
-                vec![
-                    allow,
-                    act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
-                ],
-            )
+            let mut actions = vec![
+                allow,
+                act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
+            ];
+            // The switch is for the agent's requests, not for the Create tab.
+            if job.is_asked_by_agent() && may_stop_asking(cx) {
+                let stop =
+                    stop_asking_line(("job-stop-asking", job_id as usize)).on_click(|_, _, cx| {
+                        Settings::change(|settings| settings.skips_questions = true, cx);
+                    });
+                actions.push(stop);
+            }
+            (text, actions)
         }
         State::OverLimit {
             scope,
@@ -80,11 +110,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                 tr("has", "осталось"),
                 dollars(*left_micro_dollars),
             );
-            let add = format!(
-                "{} {}",
-                tr("Add", "Добавить"),
-                dollars(RAISE_MICRO_DOLLARS).trim_end_matches(".00")
-            );
+            let add = add_label();
             let mut actions = vec![
                 act("job-raise", add, Jobs::raise_limit),
                 act(
@@ -100,30 +126,19 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             }
             (text, actions)
         }
-        State::CostIncreased { cost, estimate, .. } => {
+        State::CostIncreased {
+            cost,
+            estimate,
+            is_sum,
+            ..
+        } => {
             // With no price to show, the run that follows asks for one and buys nothing.
-            let (go_on, explained) = match job.agreed_price() {
-                Some(price) => (
-                    create_label(job.variants, price),
-                    tr(
-                        "The Create button accepts that charge and buys this. Remove drops this \
-                         request, and the next paid request asks again",
-                        "Кнопка «Создать» принимает то списание и покупает это. «Убрать» снимает \
-                         этот запрос, а следующий платный спросит снова",
-                    ),
-                ),
-                None => (
-                    tr("Continue", "Продолжить").to_owned(),
-                    tr(
-                        "Continue accepts that charge and asks for the price of this. Remove \
-                         drops this request, and the next paid request asks again",
-                        "«Продолжить» принимает то списание и спрашивает цену этого. «Убрать» \
-                         снимает этот запрос, а следующий платный спросит снова",
-                    ),
-                ),
+            let go_on = match job.agreed_price() {
+                Some(price) => create_label(job.variants, price),
+                None => tr("Continue", "Продолжить").to_owned(),
             };
             (
-                format!("{} {explained}", earlier_charge(*cost, *estimate)),
+                earlier_charge(*cost, *estimate, *is_sum),
                 vec![
                     act("accept-cost", go_on, Jobs::raise_limit),
                     act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
@@ -134,16 +149,37 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
 
-    Some(card(
-        "warning",
-        job.order.prompt.clone(),
-        format!("{}. {waits}", text.trim_end_matches('.')),
-        actions,
-    ))
+    let body = match text.trim_end_matches('.') {
+        "" => waits.to_owned(),
+        text => format!("{text}. {waits}"),
+    };
+
+    Some(card("warning", job.order.prompt.clone(), body, actions))
+}
+
+/// The cards of one request: what its jobs ask the person.
+pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<Div> {
+    let jobs = creation::jobs(cx);
+
+    jobs.read(cx)
+        .of_task(folder, task_id)
+        .filter_map(|job| question(job, &jobs, cx))
+        .collect()
 }
 
 /// What keeps spending stopped: a charge of before, not the request that shows it.
-pub fn earlier_charge(cost: i64, estimate: i64) -> String {
+pub fn earlier_charge(cost: i64, estimate: i64, is_sum: bool) -> String {
+    if is_sum {
+        let more = price_up(cost.saturating_sub(estimate));
+        return match Language::current() {
+            Language::English => {
+                format!("The requests of this task cost {more} more than estimated.")
+            }
+            Language::Russian => {
+                format!("Запросы этой просьбы вышли на {more} дороже оценки.")
+            }
+        };
+    }
     let (cost, estimate) = (price_up(cost), price_up(estimate));
     match Language::current() {
         Language::English => {
@@ -240,7 +276,7 @@ pub fn act_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> S
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .line_height(px(16.0))
         .text_color(theme::muted())
         .child(text.into())

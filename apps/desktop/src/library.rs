@@ -523,7 +523,7 @@ impl LibraryView {
                         .items_center()
                         .justify_center()
                         .gap(px(8.0))
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .line_height(px(16.0))
                         .text_color(theme::muted())
                         .child(icon("warning", px(20.0), theme::muted()))
@@ -556,7 +556,7 @@ impl LibraryView {
                         .mt(px(4.0))
                         .w_full()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .line_height(px(16.0))
                         .text_color(if is_selected {
                             theme::text()
@@ -584,7 +584,7 @@ impl LibraryView {
             .gap(px(8.0))
             .bg(theme::raised())
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .line_height(px(16.0))
             .on_click(cx.listener(|view, _, _, cx| view.choose_files(cx)))
             .child(icon("plus", px(20.0), theme::text()))
@@ -639,7 +639,7 @@ impl LibraryView {
             .children(play)
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(theme::muted())
                     .child(clock_text(item.duration_micros / 1_000_000)),
@@ -840,7 +840,7 @@ impl LibraryView {
                 let description = (!item.description.is_empty()).then(|| {
                     div()
                         .line_clamp(3)
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .line_height(px(16.0))
                         .child(item.description.clone())
                 });
@@ -849,7 +849,7 @@ impl LibraryView {
                     .children(description)
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .line_height(px(16.0))
                             .text_color(theme::muted())
                             .child(source),
@@ -958,7 +958,7 @@ fn search_placeholder(filter: Filter) -> &'static str {
 
 fn input_box() -> Div {
     div()
-        .h(px(36.0))
+        .h(px(28.0))
         .flex_none()
         .px(px(12.0))
         .flex()

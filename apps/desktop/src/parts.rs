@@ -22,12 +22,15 @@ use crate::editor::TITLE_HEIGHT;
 use crate::language::tr;
 use crate::theme;
 
-pub const BUTTON_SIZE: Pixels = px(32.0);
+pub const BUTTON_SIZE: Pixels = px(28.0);
 const QUIET_PADDING: f32 = 6.0;
-const ICON_SIZE: Pixels = px(20.0);
+const ICON_SIZE: Pixels = px(16.0);
 const CLOSE_WIDTH: Pixels = px(40.0);
 const KNOB_SIZE: f32 = 12.0;
 const SLIDER_HEIGHT: Pixels = px(28.0);
+const SEEK_HEIGHT: Pixels = px(22.0);
+const SEEK_TRACK: f32 = 4.0;
+const CUT_GAP: f32 = 4.0;
 const SLIDER_STEP: f32 = 0.05;
 const SPIN_MILLIS: u64 = 1000;
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -187,7 +190,7 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) 
         .bg(theme::white())
         .hover(|style| style.bg(theme::white().opacity(0.9)))
         .text_color(theme::black())
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
@@ -200,7 +203,7 @@ pub fn quiet_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .px(px(QUIET_PADDING))
         .mx(px(-QUIET_PADDING))
         .hover(|style| style.opacity(0.8))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
@@ -215,7 +218,7 @@ pub fn raised_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -
         .justify_center()
         .bg(theme::raised())
         .hover(|style| style.bg(theme::track()))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
 }
@@ -294,7 +297,7 @@ impl RenderOnce for Segmented {
                 .flex_1()
                 .h_full()
                 .justify_center()
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_selected {
                     theme::text()
@@ -368,6 +371,9 @@ pub struct Slider {
     label: &'static str,
     value: f32,
     is_centered: bool,
+    /// Where the clips meet, for a slider that seeks through the video.
+    cuts: Option<Vec<f32>>,
+    step: f32,
     on_slide: OnSlide,
 }
 
@@ -383,6 +389,8 @@ impl Slider {
             label,
             value: value.clamp(0.0, 1.0),
             is_centered: false,
+            cuts: None,
+            step: SLIDER_STEP,
             on_slide: Rc::new(on_slide),
         }
     }
@@ -390,6 +398,13 @@ impl Slider {
     /// The filled part grows from the middle, for values that can go both ways.
     pub fn centered(mut self) -> Self {
         self.is_centered = true;
+        self
+    }
+
+    /// The line under the video: broken where the clips meet, moved by `step` with the arrows.
+    pub fn seek_line(mut self, cuts: Vec<f32>, step: f32) -> Self {
+        self.cuts = Some(cuts);
+        self.step = step;
         self
     }
 }
@@ -404,6 +419,13 @@ impl RenderOnce for Slider {
         let focus = state.read(cx).focus.clone();
         let value = self.value;
         let is_centered = self.is_centered;
+        let cuts = self.cuts;
+        let step_size = self.step;
+        let height = if cuts.is_some() {
+            SEEK_HEIGHT
+        } else {
+            SLIDER_HEIGHT
+        };
 
         let on_down = self.on_slide.clone();
         let on_move = self.on_slide.clone();
@@ -419,7 +441,7 @@ impl RenderOnce for Slider {
             .track_focus(&focus)
             .relative()
             .w_full()
-            .h(SLIDER_HEIGHT)
+            .h(height)
             .rounded(px(6.0))
             .cursor_pointer()
             .focus_visible(|style| style.border_1().border_color(theme::accent()))
@@ -439,8 +461,8 @@ impl RenderOnce for Slider {
             })
             .on_key_down(move |event, window, cx| {
                 let step = match event.keystroke.key.as_str() {
-                    "left" | "down" => -SLIDER_STEP,
-                    "right" | "up" => SLIDER_STEP,
+                    "left" | "down" => -step_size,
+                    "right" | "up" => step_size,
                     _ => return,
                 };
                 on_key(
@@ -458,7 +480,10 @@ impl RenderOnce for Slider {
                         move |bounds, _, cx| state.update(cx, |slider, _| slider.bounds = bounds)
                     },
                     move |bounds, (), window, cx| {
-                        paint_slider(bounds, value, is_centered, window);
+                        match &cuts {
+                            Some(cuts) => paint_seek_line(bounds, value, cuts, window),
+                            None => paint_slider(bounds, value, is_centered, window),
+                        }
                         if state.read(cx).is_held {
                             follow_slider(state, on_move, window);
                         }
@@ -501,6 +526,31 @@ fn paint_slider(bounds: gpui::Bounds<Pixels>, value: f32, is_centered: bool, win
         )
         .corner_radii(px(KNOB_SIZE / 2.0)),
     );
+}
+
+fn paint_seek_line(bounds: gpui::Bounds<Pixels>, value: f32, cuts: &[f32], window: &mut Window) {
+    let middle = bounds.center().y;
+    let room = bounds.size.width - px(KNOB_SIZE);
+    let x = |share: f32| bounds.left() + px(KNOB_SIZE / 2.0) + room * share;
+    let ends = cuts.iter().map(|&cut| x(cut)).chain([bounds.right()]);
+    let mut from = bounds.left();
+    for to in ends {
+        let line = gpui::Bounds::from_corners(
+            point(from, middle - px(SEEK_TRACK / 2.0)),
+            point(
+                (to - px(CUT_GAP / 2.0)).max(from),
+                middle + px(SEEK_TRACK / 2.0),
+            ),
+        );
+        window.paint_quad(gpui::fill(line, theme::track()).corner_radii(px(SEEK_TRACK / 2.0)));
+        from = to + px(CUT_GAP / 2.0);
+    }
+
+    let knob = gpui::Bounds::new(
+        point(x(value) - px(KNOB_SIZE / 2.0), middle - px(KNOB_SIZE / 2.0)),
+        size(px(KNOB_SIZE), px(KNOB_SIZE)),
+    );
+    window.paint_quad(gpui::fill(knob, theme::accent()).corner_radii(px(KNOB_SIZE / 2.0)));
 }
 
 pub fn popover_surface() -> Div {
@@ -588,12 +638,12 @@ pub fn dialog_shade(
 pub fn wide_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_button(id, label)
         .w_full()
-        .h(px(40.0))
+        .h(BUTTON_SIZE)
         .justify_center()
         .gap(px(8.0))
         .bg(theme::raised())
         .hover(|style| style.bg(theme::track()))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
 }
 
@@ -616,7 +666,7 @@ pub fn media_tile_content(media: &Media, picture: Option<Arc<RenderImage>>) -> V
             .justify_center()
             .gap(px(8.0))
             .px(px(8.0))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .line_height(px(16.0))
             .child(icon("sound", px(20.0), theme::text()))
             .child(
@@ -644,7 +694,7 @@ pub fn length_badge(micros: i64) -> Div {
         .px(px(4.0))
         .rounded(px(4.0))
         .bg(theme::shade())
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .line_height(px(16.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::white())

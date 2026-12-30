@@ -40,6 +40,9 @@ impl Exchange {
             steps: Vec::new(),
             permissions: Vec::new(),
             refused: None,
+            skips_questions: None,
+            turned_down: Vec::new(),
+            turned_down_count: 0,
             state: match saved.turn {
                 ChatTurn::Stopped => TurnState::Cancelled,
                 ChatTurn::Done => TurnState::Done,
@@ -47,7 +50,7 @@ impl Exchange {
             },
             problem: None,
             spent_micro_dollars: 0,
-            price_increased: None,
+            spent_read: None,
             cost_before: 0,
             edited: Vec::new(),
             is_writing: false,

@@ -452,7 +452,7 @@ impl TimelineView {
                         .h_full()
                         .flex()
                         .items_center()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(theme::text())
                         .child(div().min_w_0().truncate().child(name)),
                 )
@@ -516,7 +516,7 @@ impl TimelineView {
                 .h(px(row.height))
                 .flex()
                 .items_center()
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .text_color(theme::muted())
                 .child(tr("New track", "Новая дорожка"))
                 .into_any_element(),

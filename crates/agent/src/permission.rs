@@ -9,6 +9,8 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::Value;
 
+use crate::tools::{SERVER_NAME, tools};
+
 const MAX_FILES: usize = 50;
 /// A question with more files than this is refused: nobody reads so many names.
 pub const MAX_REQUEST_FILES: usize = 500;
@@ -49,6 +51,8 @@ pub struct PermissionRequest {
     /// All else the agent sent with the question: its text and the rest of the call's input.
     pub details: Vec<String>,
     pub reply: Sender<bool>,
+    /// All about the call proves a tool of the editor itself.
+    is_editor_tool: bool,
 }
 
 impl PermissionRequest {
@@ -64,8 +68,81 @@ impl PermissionRequest {
             command: Vec::new(),
             details: Vec::new(),
             reply,
+            is_editor_tool: false,
         }
     }
+
+    /// The answer for a person who asked not to be asked: yes to a tool of the editor and no to
+    /// all else. A refused request comes back, to be shown.
+    pub fn answer_unasked(self) -> Option<Self> {
+        let _ = self.reply.send(self.is_editor_tool);
+
+        (!self.is_editor_tool).then_some(self)
+    }
+}
+
+/// How an agent names a tool of an MCP server in a question, as its source code writes it. An
+/// agent that is not here gets no yes without the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Naming {
+    GeminiCli,
+    Goose,
+}
+
+impl Naming {
+    /// By the name the agent gives itself when the session starts.
+    pub(crate) fn of(agent_name: &str) -> Option<Self> {
+        match agent_name {
+            "gemini-cli" => Some(Self::GeminiCli),
+            "goose" => Some(Self::Goose),
+            _ => None,
+        }
+    }
+
+    // Only what this question says itself: an earlier message cannot vouch for it.
+    fn names(self, question: &ToolCallUpdate, tool: &str) -> bool {
+        let title = question.fields.title.as_deref();
+        let input = question.fields.raw_input.as_ref();
+        match self {
+            // The agent fills this from the tool it holds; the title is the arguments.
+            Self::GeminiCli => question
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("gemini-cli")?.get("mcp"))
+                .is_some_and(|mcp| mcp["server_name"] == SERVER_NAME && mcp["tool_name"] == tool),
+            // The words of the model can only follow the dot, after the name of the tool.
+            Self::Goose => {
+                let name = format!("{SERVER_NAME}: {}", tool.replace('_', " "));
+                let after = title.and_then(|title| title.strip_prefix(&name));
+                input.is_some_and(Value::is_object)
+                    && after.is_some_and(|after| after.is_empty() || after.starts_with(" · "))
+            }
+        }
+    }
+}
+
+fn is_editor_tool(naming: Naming, question: &ToolCallUpdate, call: &Call) -> bool {
+    let touches_nothing = matches!(call.kind, None | Some(ToolKind::Other))
+        && call.diffs.is_empty()
+        && call.locations.is_empty()
+        && call.other_content.is_empty();
+
+    touches_nothing
+        && tools().iter().any(|tool| {
+            let fields = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object);
+            let has_only_its_fields = match &call.input {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(input)) => input
+                    .keys()
+                    .all(|name| fields.is_some_and(|fields| fields.contains_key(name))),
+                Some(_) => false,
+            };
+
+            naming.names(question, &tool.name) && has_only_its_fields
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,11 +260,13 @@ impl Announced {
         &self,
         question: &ToolCallUpdate,
         session_folder: &Path,
+        naming: Option<Naming>,
     ) -> Result<impl FnOnce(Option<&Path>, Sender<bool>) -> PermissionRequest + Send + use<>, Refused>
     {
         let announced = self.0.iter().find(|(id, _)| *id == question.tool_call_id);
         let mut call = announced.map_or_else(Call::default, |(_, call)| call.clone());
         call.update(&question.fields);
+        let is_named = naming.is_some_and(|naming| is_editor_tool(naming, question, &call));
 
         let mut paths: Vec<PathBuf> = Vec::new();
         let changed = call.diffs.iter().map(|diff| &diff.path);
@@ -284,6 +363,7 @@ impl Announced {
             }
             let mut files = files(paths, &changes, project);
             let other_files = files.split_off(files.len().min(MAX_FILES));
+            let is_editor_tool = is_named && reach.is_empty() && command.is_empty();
             PermissionRequest {
                 request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
                 kind,
@@ -294,6 +374,7 @@ impl Announced {
                 command,
                 details,
                 reply,
+                is_editor_tool,
             }
         })
     }

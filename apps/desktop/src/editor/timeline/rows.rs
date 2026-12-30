@@ -5,12 +5,12 @@ use editor_core::{Item, Landing, MAX_TRACKS, Overlay, Track, TrackKind, Video};
 use gpui::{Bounds, Pixels, Point, Size, point, px, size};
 use gpui_component::scroll::ScrollbarHandle;
 
-const TEXT_HEIGHT: f32 = 28.0;
+const TEXT_HEIGHT: f32 = 24.0;
 const OVERLAY_HEIGHT: f32 = 32.0;
 /// Between overlays of the same moment.
 const LANE_GAP: f32 = 2.0;
-pub const FILM_HEIGHT: f32 = 64.0;
-const SOUND_HEIGHT: f32 = 36.0;
+pub const FILM_HEIGHT: f32 = 54.0;
+const SOUND_HEIGHT: f32 = 30.0;
 pub const ROW_GAP: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq)]

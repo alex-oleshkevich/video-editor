@@ -36,12 +36,14 @@ use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
 use super::{
-    NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, toggle_playback,
+    NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, chat_width,
+    toggle_playback,
 };
 use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
 use crate::playback::Playback;
 use crate::session::{Filmstrip, Panel, Session, loudest};
+use crate::settings::Settings;
 use crate::theme;
 use beats::BeatMarks;
 pub(super) use beats::CutBy;
@@ -56,11 +58,12 @@ use rows::{FILM_HEIGHT, Rows, RowsScroll};
 pub use rows::{Row, Toward};
 
 const GUTTER: f32 = 24.0;
+const MICROS_PER_SECOND: i64 = 1_000_000;
 const TOOLS_LEFT: f32 = 14.0;
 /// A tool button without its label (paddings, icon, the gap to the next one) and the room one
 /// letter of a label takes. The letter is the Russian one, the wider of the two.
 const TOOL_CHROME: f32 = 48.0;
-const TOOL_LETTER: f32 = 8.2;
+const TOOL_LETTER: f32 = 7.6;
 const TOOL_ICON_ONLY: f32 = 40.0;
 // A button of a lower rank loses its words first when the bar is narrow.
 const RARE: u8 = 0;
@@ -297,7 +300,7 @@ impl TimelineView {
 
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
-            play_controls: cx.new(|cx| PlayControls::new(playback, cx)),
+            play_controls: cx.new(|cx| PlayControls::new(session.clone(), playback, cx)),
             _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, echo, cx| {
                 if echo.read(cx).is_look_only {
                     return;
@@ -1177,8 +1180,8 @@ impl TimelineView {
         let mirror = tr("Mirror", "Отразить");
         let duplicate = tr("Duplicate", "Дублировать");
         let delete = tr("Delete", "Удалить");
-        let by_scene = tr("Cut by scene", "Монтаж по сценам");
-        let by_beat = tr("Cut by beat", "Монтаж под бит");
+        let by_scene = tr("By scene", "По сценам");
+        let by_beat = tr("By beat", "Под бит");
         let has_clips = !session.video().clips.is_empty();
         let is_phrase = session.selected_phrase().is_some();
         let can_join = session.joined_phrase().is_some();
@@ -1190,15 +1193,15 @@ impl TimelineView {
             (has_range, split_edges, FREQUENT),
             (shows_split, split, FREQUENT),
             (is_phrase, join, COMMON),
-            (is_clip, freeze, COMMON),
+            (is_clip, freeze, RARE),
             (is_clip, crop_clip, FREQUENT),
-            (is_clip, rotate, COMMON),
-            (is_clip, mirror, COMMON),
+            (is_clip, rotate, RARE),
+            (is_clip, mirror, RARE),
             (!has_range && !is_clip, duplicate, COMMON),
             (true, delete, FREQUENT),
             (has_range, clear, COMMON),
-            (!has_range, by_scene, RARE),
-            (!has_range, by_beat, RARE),
+            (!has_range, by_scene, COMMON),
+            (!has_range, by_beat, COMMON),
         ];
         const ZOOM_ROOM: f32 = 270.0;
         // The lowest rank that keeps its words.
@@ -1227,7 +1230,7 @@ impl TimelineView {
                 .ghost()
                 .accessibility_label(label)
                 .disabled(!enabled)
-                .h(px(32.0))
+                .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(8.0))
                 .child(icon(
@@ -1298,15 +1301,15 @@ impl TimelineView {
                             .on_click(on_clip(crop::start)),
                     )
                     .child(
-                        action("freeze", "pause", freeze, COMMON, is_clip)
+                        action("freeze", "pause", freeze, RARE, is_clip)
                             .on_click(act(Session::freeze_at_playhead)),
                     )
                     .child(
-                        action("rotate", "rotate", rotate, COMMON, is_clip)
+                        action("rotate", "rotate", rotate, RARE, is_clip)
                             .on_click(on_clip(crop::rotate)),
                     )
                     .child(
-                        action("mirror", "mirror", mirror, COMMON, is_clip)
+                        action("mirror", "mirror", mirror, RARE, is_clip)
                             .on_click(on_clip(crop::mirror)),
                     )
             })
@@ -1318,12 +1321,12 @@ impl TimelineView {
             })
             .child(delete_tool)
             .child(
-                action("cut-by-scene", "film", by_scene, RARE, has_clips).on_click(cx.listener(
+                action("cut-by-scene", "film", by_scene, COMMON, has_clips).on_click(cx.listener(
                     |timeline, _, window, cx| timeline.cut_by(CutBy::Scenes, window, cx),
                 )),
             )
             .child(
-                action("cut-by-beat", "sound", by_beat, RARE, has_clips).on_click(
+                action("cut-by-beat", "sound", by_beat, COMMON, has_clips).on_click(
                     cx.listener(|timeline, _, window, cx| {
                         timeline.cut_by(CutBy::Beats, window, cx)
                     }),
@@ -1400,7 +1403,7 @@ impl TimelineView {
     }
 
     fn hatched(&self, session: &Session, scale: &Scale) -> Vec<(f32, f32)> {
-        let is_shown = session.panel == Some(Panel::Captions);
+        let is_shown = session.panel() == Some(Panel::Captions);
         let ranges = session.hatched.as_deref().filter(|_| is_shown);
 
         ranges
@@ -1700,8 +1703,7 @@ impl TimelineView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |timeline, _, window, cx| {
                 let playback = timeline.session.update(cx, |session, cx| {
-                    session.panel = Some(Panel::Transitions);
-                    cx.notify();
+                    session.show_panel(Some(Panel::Transitions), cx);
                     session.playback.clone()
                 });
                 playback.update(cx, |playback, cx| playback.seek(cut, window, cx));
@@ -1880,7 +1882,7 @@ impl ClipPicture {
                 .gap_1()
                 .overflow_hidden()
                 .rounded(px(4.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .line_height(px(LABEL_HEIGHT))
         };
 
@@ -2012,7 +2014,7 @@ fn unreadable_mark(name: &str, (left, top): (f32, f32), width: f32) -> Div {
         .items_center()
         .gap_2()
         .overflow_hidden()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .child(icon("warning", px(16.0), theme::text()))
         .child(div().min_w_0().truncate().child(label))
 }
@@ -2120,7 +2122,7 @@ fn dragged_overlay(
 
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.width = window_room(window).width.into();
+        self.width = (window_room(window).width - chat_width(cx)).into();
         if !cx.has_active_drag() {
             self.dropping = None;
             self.room = None;
@@ -2632,7 +2634,7 @@ impl Render for PlayheadView {
                     .absolute()
                     .left(px(*label_x))
                     .top(px(RULER_TOP))
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .whitespace_nowrap()
                     .text_color(theme::muted())
@@ -2703,16 +2705,44 @@ fn paint_playhead(bounds: Bounds<Pixels>, x: f32, head_top: f32, window: &mut Wi
 }
 
 struct PlayControls {
+    session: Entity<Session>,
     playback: Entity<Playback>,
-    _playback_changed: Subscription,
+    _changed: [Subscription; 2],
 }
 
 impl PlayControls {
-    fn new(playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
+    fn new(session: Entity<Session>, playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
         Self {
-            _playback_changed: cx.observe(&playback, |_, _, cx| cx.notify()),
+            _changed: [
+                cx.observe(&playback, |_, _, cx| cx.notify()),
+                // The seek line comes and goes with the timeline.
+                cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            ],
+            session,
             playback,
         }
+    }
+
+    fn seek_line(&self, cx: &App) -> Slider {
+        let video = self.session.read(cx).video();
+        let last = (video.duration() - 1).max(1) as f32;
+        let cuts = video.placed_clips().skip(1);
+        let cuts = cuts.map(|placed| placed.start as f32 / last).collect();
+        let second = video.frame_rate.micros_to_frames(MICROS_PER_SECOND) as f32;
+        let value = self.playback.read(cx).frame() as f32 / last;
+        let playback = self.playback.clone();
+
+        Slider::new(
+            "seek",
+            tr("Playback position", "Позиция воспроизведения"),
+            value,
+            move |value, _, window, cx| {
+                playback.update(cx, |playback, cx| {
+                    playback.seek((value * last).round() as i64, window, cx);
+                });
+            },
+        )
+        .seek_line(cuts, second / last)
     }
 }
 
@@ -2725,9 +2755,8 @@ impl Render for PlayControls {
             let time = clock_text(dubbing.since.elapsed().as_secs() as i64);
 
             button("stop-dubbing", label)
-                .absolute()
-                .left(px(8.0))
-                .h(px(32.0))
+                .ml(px(8.0))
+                .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(6.0))
                 .bg(theme::track())
@@ -2760,16 +2789,24 @@ impl Render for PlayControls {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
 
-        div()
-            .size_full()
+        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let time = div()
+            .absolute()
+            .left(px(16.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(now)
+            .child(div().text_color(theme::muted()).child(format!("/ {total}")))
+            .children(recording);
+        let controls = div()
+            .flex_1()
             .relative()
             .flex()
             .justify_center()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(13.0))
-            .child(div().w(px(56.0)).text_right().child(now))
-            .children(recording)
+            .child(time)
             .child(action(
                 "previous-cut",
                 "previous-cut",
@@ -2782,7 +2819,7 @@ impl Render for PlayControls {
                     .rounded_full()
                     .justify_center()
                     .bg(theme::track())
-                    .child(icon(icon_name, px(24.0), theme::text()))
+                    .child(icon(icon_name, px(18.0), theme::text()))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(TogglePlayback), cx)),
             )
             .child(action(
@@ -2791,12 +2828,21 @@ impl Render for PlayControls {
                 tr("Next cut", "К следующему стыку"),
                 Box::new(NextCut),
             ))
-            .child(div().w(px(56.0)).text_color(theme::muted()).child(total))
             .child(div().absolute().right(px(16.0)).child(action(
                 "full-screen",
                 "full-screen",
                 tr("Full screen", "Во весь экран"),
                 Box::new(ToggleFullScreen),
-            )))
+            )));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(11.0))
+            .when(!has_timeline, |lines| {
+                lines.child(div().flex_none().px(px(16.0)).child(self.seek_line(cx)))
+            })
+            .child(controls)
     }
 }

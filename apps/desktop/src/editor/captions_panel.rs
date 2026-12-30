@@ -28,7 +28,7 @@ use super::panel::panel_header;
 use super::speech_job::{
     Heard, Job, audible, fetch_model, installed_model, recognise, replace_captions,
 };
-use super::speech_tab::SpeechTab;
+use super::speech_tab::{SpeechProperties, SpeechTab};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, icon_button, plain_button, primary_button,
@@ -82,6 +82,7 @@ pub struct CaptionsPanel {
     words: Entity<TextareaState>,
     tab: usize,
     speech_tab: Entity<SpeechTab>,
+    speech_properties: Entity<SpeechProperties>,
     /// The work under way is for editing by text: it adds no captions.
     only_listens: bool,
     edited: Option<CaptionId>,
@@ -156,6 +157,7 @@ impl CaptionsPanel {
             session,
             words,
             tab: STYLE_TAB,
+            speech_properties: cx.new(|cx| SpeechProperties::new(speech_tab.clone(), cx)),
             speech_tab,
             only_listens: false,
             edited: None,
@@ -786,7 +788,7 @@ impl CaptionsPanel {
             let seconds = video.frame_rate.frames_to_micros(caption.start) / 1_000_000;
             let caption = caption.clone();
             return div()
-                .px(px(20.0))
+                .px(px(16.0))
                 .child(self.phrase(index - 1, &caption, seconds, window, cx))
                 .into_any_element();
         }
@@ -797,7 +799,7 @@ impl CaptionsPanel {
             "Поставьте бегунок туда, где начинается речь, и добавьте фразу",
         ));
         div()
-            .px(px(20.0))
+            .px(px(16.0))
             .pb(px(20.0))
             .children(hint.map(|hint| div().mt(px(16.0)).text_color(theme::muted()).child(hint)))
             .child(
@@ -818,7 +820,7 @@ impl CaptionsPanel {
         div()
             .flex()
             .flex_wrap()
-            .px(px(20.0))
+            .px(px(16.0))
             .pb(px(8.0))
             .gap(px(8.0))
             .child(
@@ -847,7 +849,8 @@ impl CaptionsPanel {
 
     /// The words of the video, under the recognition controls while a source has none.
     fn speech_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let is_missing = self.speech_tab.read(cx).needs_recognition();
+        let speech_tab = self.speech_tab.read(cx);
+        let (is_missing, has_words) = (speech_tab.needs_recognition(), speech_tab.has_words());
         let has_phrases = !self.session.read(cx).video().captions.is_empty();
 
         div()
@@ -857,12 +860,16 @@ impl CaptionsPanel {
             .when(is_missing, |body| {
                 body.child(
                     div()
-                        .px(px(20.0))
+                        .px(px(16.0))
+                        .pb(px(8.0))
                         .children(self.language_choice(cx))
                         .child(self.speech_box(has_phrases, cx)),
                 )
             })
             .child(div().flex_1().min_h_0().child(self.speech_tab.clone()))
+            .when(!is_missing || has_words, |body| {
+                body.child(self.speech_properties.clone())
+            })
             .into_any_element()
     }
 
@@ -894,7 +901,7 @@ impl CaptionsPanel {
         let speech = has_clips.then(|| {
             div()
                 .flex_none()
-                .px(px(20.0))
+                .px(px(16.0))
                 .pb(px(12.0))
                 .child(self.speech_box(has_phrases, cx))
         });
@@ -910,7 +917,7 @@ impl CaptionsPanel {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.styles_scroll)
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .child(
                         div()
                             .grid()
@@ -971,7 +978,7 @@ impl CaptionsPanel {
             .child(sample)
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(color)
                     .child(name.text()),
             )
@@ -1013,7 +1020,7 @@ impl CaptionsPanel {
                 div()
                     .flex_none()
                     .w(px(28.0))
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(20.0))
                     .text_color(theme::muted())
                     .child(clock_text(seconds)),
@@ -1033,8 +1040,8 @@ impl CaptionsPanel {
                                 .appearance(false)
                                 .with_size(Size::XSmall)
                                 .p_0()
-                                .text_size(px(15.0))
-                                .line_height(px(20.0)),
+                                .text_size(px(12.0))
+                                .line_height(px(17.0)),
                         )
                         .child(field_ring(&self.words, 4.0)),
                 )
@@ -1061,8 +1068,8 @@ impl CaptionsPanel {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(15.0))
-                .line_height(px(20.0))
+                .text_size(px(12.0))
+                .line_height(px(17.0))
                 .child(caption.text.clone()),
         )
         .into_any_element()
@@ -1125,7 +1132,7 @@ fn style_sample(style: CaptionStyle, key: &TextLook) -> Div {
         CaptionStyle::OneWord => line.text_size(px(19.0)).child(second),
         CaptionStyle::Typewriter => line
             .font_family("JetBrains Mono")
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .gap(px(2.0))
             .child(tr("Pour mi", "Льём мол"))
             .child(div().w(px(2.0)).h(px(15.0)).bg(theme::white())),
@@ -1316,7 +1323,7 @@ impl Render for CaptionsPanel {
                 let speech = (!matches!(self.speech, Speech::Idle)).then(|| {
                     div()
                         .flex_none()
-                        .px(px(20.0))
+                        .px(px(16.0))
                         .pb(px(12.0))
                         .child(self.speech_box(has_phrases, cx))
                 });
@@ -1343,7 +1350,7 @@ impl Render for CaptionsPanel {
             .flex()
             .flex_col()
             .child(panel_header(tr("Captions", "Субтитры"), &self.session))
-            .child(div().px(px(20.0)).pt(px(12.0)).pb(px(12.0)).child(tabs))
+            .child(div().px(px(16.0)).pt(px(12.0)).pb(px(12.0)).child(tabs))
             .child(div().flex_1().min_h_0().child(body))
     }
 }

@@ -22,7 +22,7 @@ pub fn tag() -> Div {
         .gap(px(4.0))
         .rounded(px(6.0))
         .whitespace_nowrap()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
 }
 
 pub fn refusal_tag(refused: Refused, reason: String) -> Div {
@@ -85,7 +85,7 @@ impl Render for DragGhost {
             .bg(theme::raised())
             .border_1()
             .border_color(theme::accent())
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .text_color(theme::text())
             .child(self.0.clone())
     }

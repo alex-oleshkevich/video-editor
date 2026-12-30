@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::mem;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use anyhow::{Result, ensure};
@@ -9,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
 use crate::ledger::{Confirmation, Ledger, LedgerError};
-use crate::models::{Catalog, Model, Work, dollars, reads_higher};
+use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
@@ -43,10 +44,19 @@ pub enum Halt {
     TooManySteps,
 }
 
+impl From<ApiError> for Halt {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Budget(error) => Self::Budget(error, None),
+            error => Self::Api(error),
+        }
+    }
+}
+
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
-    ResumeCheaper,
+    ResumeCheaper(Option<Confirmation>),
     Cancel,
 }
 
@@ -62,6 +72,8 @@ struct Task {
 pub struct BuiltinAgent {
     catalog_fetched_at: u64,
     submission: Mutex<Submission>,
+    questions_off: Arc<AtomicBool>,
+    paying: Arc<AtomicUsize>,
     commands: commands::UnboundedSender<Command>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -80,8 +92,12 @@ impl BuiltinAgent {
             .build()?;
 
         let catalog_fetched_at = settings.catalog_fetched_at;
+        let questions_off = Arc::new(AtomicBool::new(false));
+        let paying = Arc::new(AtomicUsize::new(0));
         let session = Session {
             settings,
+            questions_off: questions_off.clone(),
+            paying: paying.clone(),
             events,
             history: VecDeque::new(),
             halted: None,
@@ -101,6 +117,8 @@ impl BuiltinAgent {
 
         let agent = Self {
             catalog_fetched_at,
+            questions_off,
+            paying,
             submission: Mutex::default(),
             commands,
             stop: Some(stop),
@@ -118,6 +136,17 @@ impl BuiltinAgent {
             .send(Command::Prompt(message, submission.clone()));
     }
 
+    /// Whether the person turned questions off for the message the agent works on: from the
+    /// next call on. Only the app says so, from its settings.
+    pub fn set_questions_off(&self, is_off: bool) {
+        self.questions_off.store(is_off, Ordering::Relaxed);
+    }
+
+    /// A chat call is still out: its cost comes with `TaskSpent`, also after the turn ended.
+    pub fn is_paying(&self) -> bool {
+        self.paying.load(Ordering::Acquire) > 0
+    }
+
     pub fn prices_are_fresh(&self) -> bool {
         Catalog::prices_are_fresh(self.catalog_fetched_at)
     }
@@ -129,8 +158,8 @@ impl BuiltinAgent {
     }
 
     /// The same as `resume`, with the cheaper model for the rest of the task.
-    pub fn resume_cheaper(&self) {
-        let _ = self.commands.send(Command::ResumeCheaper);
+    pub fn resume_cheaper(&self, confirmation: Option<Confirmation>) {
+        let _ = self.commands.send(Command::ResumeCheaper(confirmation));
     }
 
     pub fn cancel(&self) {
@@ -153,6 +182,8 @@ impl Drop for BuiltinAgent {
 
 struct Session {
     settings: BuiltinSettings,
+    questions_off: Arc<AtomicBool>,
+    paying: Arc<AtomicUsize>,
     events: Sender<AgentEvent>,
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
@@ -182,19 +213,21 @@ impl Session {
                     Some(task) => (task, confirmation),
                     None => continue,
                 },
-                Command::ResumeCheaper => match (self.halted.take(), &self.settings.cheaper) {
-                    (Some(mut task), Some(cheaper)) => {
-                        task.model = cheaper.clone();
-                        if !takes_images(&task.model) {
-                            drop_pictures(&mut task.turn);
+                Command::ResumeCheaper(confirmation) => {
+                    match (self.halted.take(), &self.settings.cheaper) {
+                        (Some(mut task), Some(cheaper)) => {
+                            task.model = cheaper.clone();
+                            if !takes_images(&task.model) {
+                                drop_pictures(&mut task.turn);
+                            }
+                            (task, confirmation)
                         }
-                        (task, None)
+                        (halted, _) => {
+                            self.halted = halted;
+                            continue;
+                        }
                     }
-                    (halted, _) => {
-                        self.halted = halted;
-                        continue;
-                    }
-                },
+                }
                 // A stopped task that the person cancels can no longer be resumed or paid for.
                 Command::Cancel => {
                     if let Some(halted) = self.halted.take() {
@@ -342,6 +375,12 @@ impl Session {
                 of_model => of_model.min(MAX_OUTPUT_TOKENS),
             },
         };
+        let questions_off = Arc::clone(&self.questions_off);
+        let mut unasked = questions_off.load(Ordering::Relaxed).then(|| {
+            Confirmation::questions_turned_off(&task.task_id, move || {
+                questions_off.load(Ordering::Relaxed)
+            })
+        });
         let reserved = self
             .settings
             .ledger
@@ -350,7 +389,7 @@ impl Session {
                 &self.settings.project_id,
                 model,
                 request(model),
-                confirmation,
+                unasked.as_mut().or(confirmation),
             )
             .map_err(|refusal| {
                 let cheaper = match &refusal {
@@ -372,7 +411,6 @@ impl Session {
             })?;
         task.turn.extend(budget);
         let estimate = reserved.estimate_micro_dollars();
-        let call_id = reserved.call_id().to_owned();
 
         let Ok(runtime) = RUNTIME.as_ref() else {
             reserved.release();
@@ -383,9 +421,10 @@ impl Session {
             reserved.checked(submission.clone(), self.settings.catalog_fetched_at),
         );
         let client = self.settings.client.clone();
-        let ledger = self.settings.ledger.clone();
         let task_id = task.task_id.clone();
         let events = self.events.clone();
+        let paying = self.paying.clone();
+        paying.fetch_add(1, Ordering::Release);
         // A cancelled turn drops the join handle, so the submitted request can still settle.
         let reply = runtime
             .spawn(async move {
@@ -396,20 +435,14 @@ impl Session {
                         }
                     })
                     .await;
-                report_spent(&ledger, &events, &task_id);
+                report_spent(&events, &task_id);
+                // After the report: whoever sees no call out has it already.
+                paying.fetch_sub(1, Ordering::Release);
                 reply
             })
             .await
             .unwrap_or(Err(ApiError::Network));
-        if !task.submission.is_stopped()
-            && let Ok(micro_dollars) = self.settings.ledger.cost_of(&call_id)
-            && reads_higher(micro_dollars, estimate)
-        {
-            let _ = self
-                .events
-                .send(AgentEvent::PriceIncreased { micro_dollars });
-        }
-        let reply = reply.map_err(Halt::Api)?;
+        let reply = reply.map_err(Halt::from)?;
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
         self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);
@@ -499,13 +532,10 @@ impl Session {
     }
 }
 
-fn report_spent(ledger: &Ledger, events: &Sender<AgentEvent>, task_id: &str) {
-    if let Ok(micro_dollars) = ledger.spent_on_task(task_id) {
-        let _ = events.send(AgentEvent::TaskSpent {
-            task_id: task_id.to_owned(),
-            micro_dollars,
-        });
-    }
+fn report_spent(events: &Sender<AgentEvent>, task_id: &str) {
+    let _ = events.send(AgentEvent::TaskSpent {
+        task_id: task_id.to_owned(),
+    });
 }
 
 fn takes_images(model: &Model) -> bool {

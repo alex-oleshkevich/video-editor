@@ -166,7 +166,7 @@ impl SoundPanel {
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .line_height(px(16.0))
                 .text_color(theme::muted())
                 .child(clock_text(length / 1_000_000)),
@@ -303,13 +303,13 @@ impl Render for SoundPanel {
         let content = match (self.tab, &self.voice, &self.create) {
             (Tab::Create, _, Some(create)) => create.clone().into_any_element(),
             (Tab::Voice, Some(voice), _) => {
-                div().px(px(20.0)).child(voice.clone()).into_any_element()
+                div().px(px(16.0)).child(voice.clone()).into_any_element()
             }
             _ => div()
                 .id("sound-music")
                 .size_full()
                 .overflow_y_scroll()
-                .child(div().px(px(20.0)).pb(px(20.0)).child(music_tab))
+                .child(div().px(px(16.0)).pb(px(20.0)).child(music_tab))
                 .into_any_element(),
         };
 
@@ -322,7 +322,7 @@ impl Render for SoundPanel {
                 div()
                     .mt(px(16.0))
                     .mb(px(12.0))
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .flex_none()
                     .child(tabs),
             )
