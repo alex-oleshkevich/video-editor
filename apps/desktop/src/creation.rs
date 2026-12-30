@@ -918,8 +918,8 @@ pub fn version_clip(project: &Project, change: &Change, media: &Media) -> Option
             clip_id: change.clip.clip_id,
             volume_percent: change.clip.volume_percent,
             is_muted: change.clip.is_muted,
-            fade_in: change.clip.fade_in,
-            fade_out: change.clip.fade_out,
+            fade_in: change.clip.fade_in.min(duration),
+            fade_out: change.clip.fade_out.min(duration),
             transition: change.clip.transition,
             ..Clip::new(media.media_id, 0, duration)
         });

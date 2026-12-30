@@ -175,7 +175,8 @@ pub fn blocks(
 fn layer_name(layer: &EffectLayer) -> String {
     let effect = layer.kind.map(effect_name);
     let filter = layer.filter.map(|filter| filter_name(filter.kind));
-    match (effect, filter) {
+    let has_color = layer.color != ColorAdjustment::default();
+    let name = match (effect, filter) {
         (Some(effect), Some(filter)) => match Language::current() {
             Language::English => format!("{effect}, {filter} filter"),
             Language::Russian => format!("{effect}, фильтр «{filter}»"),
@@ -185,8 +186,14 @@ fn layer_name(layer: &EffectLayer) -> String {
             Language::Russian => format!("Фильтр «{filter}»"),
         },
         (Some(effect), None) => effect.to_owned(),
-        (None, None) if layer.color != ColorAdjustment::default() => tr("Color", "Цвет").to_owned(),
+        (None, None) if has_color => return tr("Color", "Цвет").to_owned(),
         (None, None) => tr("Empty block", "Пустой блок").to_owned(),
+    };
+
+    if has_color {
+        format!("{name}, {}", tr("color", "цвет"))
+    } else {
+        name
     }
 }
 

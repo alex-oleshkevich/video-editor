@@ -256,6 +256,7 @@ impl Render for TransitionsPanel {
                 tr("Transitions", "Переходы"),
                 &self.session,
                 &self.scroll,
+                None,
                 hint(tr(
                     "Add a second clip to the timeline: a transition goes on the cut between two clips.",
                     "Добавьте на дорожку второй клип: переход ставится на стык двух клипов.",
@@ -296,6 +297,7 @@ impl Render for TransitionsPanel {
             tr("Transitions", "Переходы"),
             &self.session,
             &self.scroll,
+            None,
             div().flex().flex_wrap().gap(px(TILE_GAP)).children(tiles),
         )
     }

@@ -645,6 +645,21 @@ impl Session {
         one_step(chosen.filter_map(change).collect())
     }
 
+    /// Whether the clips have the same value, so it can show as the current choice.
+    pub fn clips_share<T: PartialEq>(
+        &self,
+        clip_ids: &[ClipId],
+        value: impl Fn(&Clip) -> T,
+    ) -> bool {
+        let clips = self.video().clips.iter();
+        let mut values = clips
+            .filter(|clip| clip_ids.contains(&clip.clip_id))
+            .map(value);
+        let first = values.next();
+
+        values.all(|value| Some(value) == first)
+    }
+
     /// The two clips at the cut that is closest to the playhead.
     pub fn nearest_cut(&self, cx: &App) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
         let frame = self.playback.read(cx).frame();
