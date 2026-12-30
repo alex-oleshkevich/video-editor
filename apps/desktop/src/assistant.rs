@@ -3236,8 +3236,9 @@ impl Assistant {
                     });
                 match raised {
                     Ok(task_limit) => {
+                        let asked = &assistant.exchanges[exchange_index].task_id;
                         let last = assistant.exchanges.last();
-                        if last.is_some_and(|last| last.task_id == offered.task_id) {
+                        if last.is_some_and(|last| last.task_id == *asked) {
                             assistant.task_limit = task_limit;
                         }
                         if let Some(call_id) = accepted_call {
