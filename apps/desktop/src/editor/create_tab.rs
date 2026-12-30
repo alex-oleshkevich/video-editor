@@ -798,6 +798,7 @@ impl CreateTab {
         let folder: PathBuf = self.session.read(cx).folder().to_owned();
         let jobs = self.jobs.clone();
         let jobs = jobs.read(cx);
+        let video_id = self.session.read(cx).video_id();
         let mine = |job: &&Job| job.folder == folder && self.shows(job.order.kind);
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -844,7 +845,7 @@ impl CreateTab {
                     let change = job.order.change.clone();
                     changes.extend(
                         change
-                            .filter(|change| change.is_placed)
+                            .filter(|change| change.is_placed && change.video_id == video_id)
                             .map(|change| (*media_id, change)),
                     );
                 }
@@ -1139,8 +1140,7 @@ impl CreateTab {
         )
     }
 
-    /// Puts a variant on the timeline: a change takes its clip's place, the rest goes after
-    /// the selected clip.
+    /// Puts a variant on the timeline: a change takes its clip's place, the rest is inserted.
     fn insert(
         &mut self,
         media_id: MediaId,
@@ -1157,10 +1157,7 @@ impl CreateTab {
             let Some(media) = session.project().media(media_id).cloned() else {
                 return;
             };
-            let index = session
-                .selected_clip()
-                .map_or(session.video().clips.len(), |placed| placed.index + 1);
-            session.add_to_timeline(&media, index, window, cx);
+            session.insert_media(&media, None, window, cx);
         });
     }
 

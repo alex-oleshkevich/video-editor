@@ -53,7 +53,24 @@ pub struct FrameScene<'a> {
     pub caption: Option<CaptionLayer<'a>>,
     pub titles: Vec<(&'a Title, TextPose)>,
     pub progress_bar: Option<(ProgressBar, u32)>,
-    pub effect_layers: Vec<Effect>,
+    pub effect_layers: Vec<LayerLook>,
+}
+
+/// What one effect layer does to the picture under the texts: color, filter, then effect.
+#[derive(Clone, Copy, Default)]
+pub struct LayerLook {
+    pub color: ColorAdjustment,
+    pub filter: Option<Filter>,
+    pub effect: Option<Effect>,
+}
+
+impl LayerLook {
+    pub(crate) fn has_grade(&self) -> bool {
+        self.color != ColorAdjustment::default()
+            || self
+                .filter
+                .is_some_and(|filter| filter.strength_percent > 0)
+    }
 }
 
 pub struct Picture<'a> {

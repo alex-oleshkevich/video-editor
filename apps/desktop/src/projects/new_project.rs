@@ -6,11 +6,11 @@ use editor_core::{MediaKind, PORTRAIT_FRAME, Platform, SQUARE_FRAME, TALL_FRAME,
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, ObjectFit, ParentElement, RenderImage, ScrollEvent, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Task, Window, div, img, point,
-    prelude::FluentBuilder, px, size,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div,
+    img, point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::FocusTrapElement;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{VirtualListScrollHandle, h_virtual_list};
 
@@ -73,6 +73,7 @@ pub(super) struct NewProject {
     chosen: Option<usize>,
     files: Vec<PickedFile>,
     idea: Entity<InputState>,
+    _idea_entered: Subscription,
     focus: FocusHandle,
     scroll: VirtualListScrollHandle,
     reading: Task<()>,
@@ -200,12 +201,18 @@ impl ProjectsView {
         let idea = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("Describe your idea", "Опишите идею"))
         });
+        let idea_entered = cx.subscribe_in(&idea, window, |view, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                view.create_new_project(window, cx);
+            }
+        });
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         self.new_project = Some(NewProject {
             chosen: None,
             files: Vec::new(),
             idea,
+            _idea_entered: idea_entered,
             focus,
             scroll: VirtualListScrollHandle::new(),
             reading: Task::ready(()),

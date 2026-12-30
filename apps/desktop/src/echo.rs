@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use editor_core::Video;
+use editor_core::{ColorAdjustment, Video};
 use gpui::{Context, Entity, Subscription, Task};
 
 use crate::playback::Playback;
@@ -138,6 +138,16 @@ pub fn differ_only_in_looks(before: &Video, after: &Video) -> bool {
         })
         && alike(effects, &after.effects, |effect, new| {
             effect.strength_percent = new.strength_percent;
+            // A block is named by which filter it has and whether it has a color.
+            if let (Some(filter), Some(moved)) = (&mut effect.filter, new.filter)
+                && filter.kind == moved.kind
+            {
+                *filter = moved;
+            }
+            let plain = ColorAdjustment::default();
+            if (effect.color == plain) == (new.color == plain) {
+                effect.color = new.color;
+            }
         })
         && *tracks == after.tracks
         && *platform == after.platform

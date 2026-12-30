@@ -65,6 +65,7 @@ fn add_media(
         has_audio: false,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
 
     media_id

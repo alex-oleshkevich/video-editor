@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 73] = [
+const TOOL_NAMES: [&str; 83] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -27,6 +27,11 @@ const TOOL_NAMES: [&str; 73] = [
     "get_export_status",
     "set_markers",
     "set_track",
+    "add_track",
+    "delete_track",
+    "add_video",
+    "rename_video",
+    "show",
     "duplicate_clips",
     "get_project",
     "view_frames",
@@ -41,6 +46,7 @@ const TOOL_NAMES: [&str; 73] = [
     "search_memes",
     "add_meme",
     "add_sound",
+    "add_sticker",
     "delete_sound",
     "add_clip",
     "split_clip",
@@ -62,6 +68,7 @@ const TOOL_NAMES: [&str; 73] = [
     "delete_text",
     "set_progress_bar",
     "set_captions",
+    "add_caption",
     "set_caption",
     "delete_captions",
     "set_audio",
@@ -82,6 +89,9 @@ const TOOL_NAMES: [&str; 73] = [
     "make_captions",
     "review",
     "export",
+    "cancel_export",
+    "cancel_creation",
+    "save_to_library",
     "suggest",
     "suggest_shots",
     "set_cover",
@@ -323,6 +333,17 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
         assert!(
             refused.as_str().is_some_and(|text| text.contains(reason)),
             "{name}: {refused}"
+        );
+    }
+    for (refused, reason) in report["export_refusals"].as_array().unwrap().iter().zip([
+        "height is one of",
+        "frame_rate is one of",
+        "quality_percent is from 1 to 100",
+        "unknown variant",
+    ]) {
+        assert!(
+            refused.as_str().is_some_and(|text| text.contains(reason)),
+            "{refused}"
         );
     }
     assert_eq!(report["wrong_token_answer"], "");
@@ -1222,6 +1243,19 @@ fn work(input: &mut Input, client: &Value, session: &Value) {
         }),
     );
 
+    let export_refusals: Vec<Value> = [
+        json!({"platforms": ["reels"], "height": 1000}),
+        json!({"platforms": ["reels"], "frame_rate": 29}),
+        json!({"platforms": ["reels"], "quality_percent": 0}),
+        json!({"platforms": ["reels"], "subtitles": "ass"}),
+    ]
+    .into_iter()
+    .map(|arguments| {
+        let params = json!({"name": "export", "arguments": arguments});
+        tools.request("tools/call", params)["content"][0]["text"].clone()
+    })
+    .collect();
+
     // As long as the real token, so that only the comparison can refuse it.
     let mut intruder = bridge(server, Some("0".repeat(52)));
     // It may be gone already, so the write can fail.
@@ -1234,6 +1268,7 @@ fn work(input: &mut Input, client: &Value, session: &Value) {
         "nine_frames_refused": refused["isError"],
         "invalid_media_id": invalid_media_id["content"][0]["text"],
         "finish_refusals": finish_refusals,
+        "export_refusals": export_refusals,
         "wrong_token_answer": intruder_answer.join(""),
         "options": session["_meta"]["claudeCode"]["options"],
         "client": client,

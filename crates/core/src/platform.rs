@@ -28,7 +28,9 @@ pub const PORTRAIT_FRAME: (u32, u32) = (1080, 1350);
 pub const SQUARE_FRAME: (u32, u32) = (1080, 1080);
 pub const WIDE_FRAME: (u32, u32) = (1920, 1080);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
     Reels,
@@ -121,6 +123,11 @@ pub struct PlatformChanges {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sticker_place: Option<(u32, u32)>,
 }
+
+/// The short sides an export can have, as in "1080p".
+pub const SHORT_SIDES: [u32; 5] = [540, 720, 1080, 1440, 2160];
+/// The frame rates of an export; `None` keeps the rate of the project.
+pub const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
 
 /// Kept in the app settings, because platforms change their rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

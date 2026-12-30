@@ -1,3 +1,4 @@
+mod saved;
 mod ship;
 mod shots;
 
@@ -5,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, ErrorKind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,8 @@ use editor_agent::{
     describe_project, describe_view, read_key,
 };
 use editor_core::{
-    Author, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable, Project,
-    ReplySteps, VideoId,
+    Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
+    Project, ReplySteps, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
@@ -39,7 +40,7 @@ use crate::editor::is_cropping;
 use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer, WatchConsent};
-use crate::session::{CaptionSelection, ExportState, Panel, Session};
+use crate::session::{CaptionSelection, ExportState, LibrarySave, Panel, Session, write_canvas};
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
 pub use shots::ShotCard;
@@ -102,6 +103,10 @@ pub enum StepKind {
     Media,
     Search,
     Memes,
+    AddVideo,
+    Show,
+    Stop,
+    SaveToLibrary,
 }
 
 /// What a look that lacks descriptions does next.
@@ -261,6 +266,8 @@ pub struct Exchange {
     plan_waits: bool,
     /// The person agreed to the plan this message carries out.
     is_agreed: bool,
+    /// Read back from the project: there is nothing of it to send again.
+    pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
     yes: Option<Yes>,
     screen: Screen,
@@ -407,12 +414,16 @@ pub struct Assistant {
     polling: Option<Task<()>>,
     saving_stop: bool,
     stop_reported: bool,
+    /// The turns as the project's chat file has them.
+    saved_turns: Vec<(TurnState, Option<PlanState>)>,
+    chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
     _settings: Subscription,
+    _turns: Subscription,
 }
 
 impl Assistant {
-    pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<Session>, saved: Vec<ChatMessage>, cx: &mut Context<Self>) -> Self {
         let exports = cx.subscribe(
             &session,
             |assistant, _, notice: &crate::session::ExportNotice, cx| {
@@ -428,9 +439,14 @@ impl Assistant {
         );
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
-        Self {
+        let agent = cx.global::<Settings>().agent.kind();
+        let exchanges = saved
+            .into_iter()
+            .map(|message| Exchange::restored(message, agent))
+            .collect();
+        let mut assistant = Self {
             session,
-            exchanges: Vec::new(),
+            exchanges,
             running: None,
             spent_before: 0,
             task_limit: None,
@@ -440,9 +456,15 @@ impl Assistant {
             answered_at: None,
             saving_stop: false,
             stop_reported: false,
+            saved_turns: Vec::new(),
+            chat_revision: Arc::default(),
             _exports: exports,
             _settings: settings,
-        }
+            _turns: cx.observe_self(Self::save_chat),
+        };
+        assistant.saved_turns = assistant.turns();
+
+        assistant
     }
 
     fn tell_about_prices(&self) {
@@ -547,12 +569,13 @@ impl Assistant {
             .iter()
             .rposition(|exchange| exchange.plan.is_some())?;
         let exchange = &self.exchanges[index];
-        plan_is_open_for_video(
+        let is_open = plan_is_open_for_video(
             exchange.plan.as_ref()?.state,
             exchange.video_id,
             self.session.read(cx).video_id(),
-        )
-        .then_some(index)
+        );
+
+        (is_open && !exchange.is_restored).then_some(index)
     }
 
     pub fn send_again(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -639,7 +662,7 @@ impl Assistant {
         };
 
         let settings = cx.global::<Settings>();
-        let (kind, command) = (settings.agent.kind, settings.agent.command());
+        let (kind, command) = (settings.agent.kind(), settings.agent.command());
         if let Some(warning_command) = command.as_ref()
             && warning_command.needs_start_warning()
             && !cx
@@ -722,7 +745,12 @@ impl Assistant {
                 first.video_id == video_id && first.screen.is_selection_in(session.video())
             })
             .map_or_else(|| screen_of(session, cx), |first| first.screen.clone());
-        let playhead = screen.playhead;
+        let shown_frame = screen.shown_frame(session.video());
+        let shown_at = if shown_frame == screen.playhead {
+            "at the playhead"
+        } else {
+            "in the middle of what is selected"
+        };
 
         // A new offer covers what an older one did; clicking both would pay twice.
         for exchange in &mut self.exchanges {
@@ -787,6 +815,7 @@ impl Assistant {
             ),
             plan_waits: false,
             is_agreed: agreed.is_some(),
+            is_restored: false,
             yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
                 .then(|| settings::advice().yes()),
             screen: screen.clone(),
@@ -818,17 +847,17 @@ impl Assistant {
                     folder,
                     project,
                     video_id,
-                    &[playhead],
+                    &[shown_frame],
                     FRAME_EDGE,
                     video_pictures,
                 )
                 .ok()
                 .and_then(|mut frames| frames.pop());
                 if frame_png.is_some() {
-                    view.push_str(
-                        "\nThe attached picture is the app's frame at the playhead. The person \
-                         sent no picture.",
-                    );
+                    view.push_str(&format!(
+                        "\nThe attached picture is the app's frame {shown_at}. The person sent no \
+                         picture.",
+                    ));
                 }
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
@@ -1450,6 +1479,17 @@ impl Assistant {
         })
     }
 
+    /// The message goes on in another video, with no consent carried over.
+    fn follow_video(&mut self, video_id: VideoId, cx: &mut Context<Self>) {
+        let screen = screen_of(self.session.read(cx), cx);
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange.video_id = video_id;
+            exchange.is_agreed = false;
+            exchange.yes = None;
+            exchange.screen = screen;
+        }
+    }
+
     fn run_tool(&mut self, call: ToolCall, window: &mut Window, cx: &mut Context<Self>) {
         let ToolCall { action, reply } = call;
         let Some(exchange) = self.exchange_in(TurnState::Running) else {
@@ -1514,12 +1554,7 @@ impl Assistant {
                 }
                 if chosen != video_id {
                     session.update(cx, |session, cx| session.open_video(chosen, window, cx));
-                    if let Some(exchange) = self.exchanges.last_mut() {
-                        exchange.video_id = chosen;
-                        exchange.is_agreed = false;
-                        exchange.yes = None;
-                        exchange.screen = screen_of(session.read(cx), cx);
-                    }
+                    self.follow_video(chosen, cx);
                 }
                 self.answer(
                     StepKind::Project,
@@ -1528,6 +1563,40 @@ impl Assistant {
                     reply,
                     cx,
                 );
+            }
+            ToolAction::AddVideo { name } => {
+                let added =
+                    session.update(cx, |session, cx| session.add_named_video(name, window, cx));
+                if let Some(exchange) = self.exchanges.last_mut() {
+                    exchange.changes.add_video(added);
+                }
+                self.follow_video(added, cx);
+                let text = format!("Added and opened video {added}");
+                self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
+            }
+            ToolAction::Show(show) => {
+                let open = session.read(cx);
+                if open.video_id() != video_id {
+                    let _ =
+                        reply.send(ToolReply::Refused("The person opened another video".into()));
+                    return;
+                }
+                let playhead = open.playback.read(cx).frame();
+                let placed = project
+                    .video(video_id)
+                    .context("video is not in the project")
+                    .and_then(|video| show.place(video, playhead));
+                let (items, frame) = match placed {
+                    Ok(placed) => placed,
+                    Err(error) => {
+                        let _ = reply.send(ToolReply::Refused(format!("{error:#}")));
+                        return;
+                    }
+                };
+                session.update(cx, |session, cx| {
+                    session.show(items, frame, show.is_playing, window, cx);
+                });
+                self.answer(StepKind::Show, "Shown".into(), Vec::new(), reply, cx);
             }
             ToolAction::GetExportStatus => {
                 let session = session.read(cx);
@@ -1792,7 +1861,7 @@ impl Assistant {
                     exchange.plan_waits = true;
                 }
                 let chosen = cx.global::<Settings>().models.clone();
-                let is_paid = cx.global::<Settings>().agent.kind == AgentKind::BuiltIn;
+                let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -1881,7 +1950,15 @@ impl Assistant {
                         | EditRequest::SetCover(_)
                         | EditRequest::WritePost(_)
                         | EditRequest::SetMarkers(_)
+                        | EditRequest::AddTrack(_)
+                        | EditRequest::RenameVideo(_)
                 );
+                let note = match &request {
+                    EditRequest::AddTrack(add) => project
+                        .video(video_id)
+                        .map(|video| format!("The new track is index {}", add.index_in(video))),
+                    _ => None,
+                };
                 let gate = (!is_agreed && cx.global::<Settings>().plans_first).then_some(changes);
                 let applied = request
                     .operation(&project, video_id)
@@ -1917,7 +1994,7 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.add_clips(video_id, added_clips);
                 }
-                self.edited(&project, &operation, None, shows_frame, reply, cx);
+                self.edited(&project, &operation, note, shows_frame, reply, cx);
             }
             ToolAction::SearchMemes(search) => {
                 self.look(StepKind::Memes, project, reply, cx, move || {
@@ -1962,16 +2039,107 @@ impl Assistant {
                 })
                 .detach();
             }
-            ToolAction::MakeCaptions { media_ids } => {
-                self.make_captions(message_id, video_id, media_ids, reply, window, cx);
+            ToolAction::MakeCaptions {
+                media_ids,
+                language,
+            } => {
+                let speech = (media_ids, language);
+                self.make_captions(message_id, video_id, speech, reply, window, cx);
             }
             ToolAction::Review => self.review(message_id, project, video_id, reply, cx),
             ToolAction::Export {
                 platforms,
                 is_youtube,
+                options,
             } => {
                 let targets = (platforms, is_youtube);
-                self.export(message_id, project, video_id, targets, reply, cx);
+                self.export(message_id, project, video_id, (targets, options), reply, cx);
+            }
+            ToolAction::CancelExport => {
+                let stopped =
+                    session.update(cx, |session, cx| session.cancel_video_exports(video_id, cx));
+                let (step, text) = match stopped {
+                    0 => (
+                        StepKind::Project,
+                        "No export of this video is queued or running".into(),
+                    ),
+                    count => (StepKind::Stop, format!("Stopped exports: {count}")),
+                };
+                self.answer(step, text, Vec::new(), reply, cx);
+            }
+            ToolAction::CancelCreation { job_id } => {
+                let folder = session.read(cx).folder().to_owned();
+                let jobs = creation::jobs(cx);
+                let cancelled = jobs.update(cx, |jobs, cx| jobs.cancel(job_id, &folder, cx));
+                let (is_sent, saved) = match cancelled {
+                    Ok(cancelled) => cancelled,
+                    Err(why) => {
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    }
+                };
+                let text = if is_sent {
+                    "The request was sent already and may be charged. The result will be in the \
+                     media, not in the video"
+                } else {
+                    "Stopped before it was sent: nothing was bought"
+                };
+                cx.spawn(async move |assistant, cx| {
+                    if let Some(saved) = saved
+                        && saved.await.is_err()
+                    {
+                        let why = "The job was stopped, but this could not be saved: after a \
+                                   restart its result may still go into the video";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    }
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        assistant.answer(StepKind::Stop, text.into(), Vec::new(), reply, cx);
+                    });
+                })
+                .detach();
+            }
+            ToolAction::SaveToLibrary { media_id } => {
+                let found = project
+                    .media(media_id)
+                    .filter(|media| !media.is_sticker_canvas())
+                    .context("the project has no such file")
+                    .and_then(|media| {
+                        let path = session.read(cx).media_file(media);
+                        Ok((media, path.context("the file is outside the project")?))
+                    });
+                let (media, path) = match found {
+                    Ok(found) => found,
+                    Err(error) => {
+                        let _ = reply.send(ToolReply::Refused(format!("{error:#}")));
+                        return;
+                    }
+                };
+                let saving =
+                    session.update(cx, |session, cx| session.save_to_library(media, path, cx));
+                let Some(saving) = saving else {
+                    if session.read(cx).library_saves.get(&media_id) == Some(&LibrarySave::Saved) {
+                        let text = "It is in the library already".into();
+                        self.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
+                    } else {
+                        let why = "It is being saved to the library now";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                    }
+                    return;
+                };
+                cx.spawn(async move |assistant, cx| {
+                    if !saving.await {
+                        let why = "Could not save to the library: the file may be missing or the \
+                                   disk full";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    }
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        let text = "Saved to the library".into();
+                        assistant.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
+                    });
+                })
+                .detach();
             }
             ToolAction::SuggestShots { shots } => {
                 self.suggest_shots(project, video_id, shots, reply, cx);
@@ -2021,6 +2189,30 @@ impl Assistant {
                 })
                 .detach();
             }
+            ToolAction::AddSticker(request) => {
+                let folder = session.read(cx).folder().to_owned();
+                let platforms = cx.global::<Settings>().platforms.clone();
+                cx.spawn_in(window, async move |assistant, cx| {
+                    let written = cx
+                        .background_spawn(async move { write_canvas(&folder) })
+                        .await;
+                    let _ = assistant.update_in(cx, |assistant, window, cx| {
+                        let project = assistant.session.read(cx).project().clone();
+                        let prepared = written
+                            .context("cannot write to the project folder")
+                            .and_then(|()| request.operation(&project, video_id, &platforms))
+                            .map(|(operation, overlay_id)| {
+                                (
+                                    operation,
+                                    Some(format!("Added sticker, overlay {overlay_id}")),
+                                )
+                            });
+                        // No frame: at its first moment a sticker is not drawn yet.
+                        assistant.insert(message_id, video_id, prepared, false, reply, window, cx);
+                    });
+                })
+                .detach();
+            }
             ToolAction::Undo => {
                 if !session.read(cx).editor().can_undo(video_id) {
                     let _ = reply.send(ToolReply::Refused("There is nothing to undo".into()));
@@ -2062,9 +2254,19 @@ impl Assistant {
             .filter(|exchange| !exchange.is_agreed && plans_first)
             .map(|exchange| exchange.changes.of(video_id));
         let project = self.session.read(cx).project().clone();
+        let added_clips = prepared
+            .as_ref()
+            .map_or(0, |(operation, _)| u32::from(inserts_clip(operation)));
         let applied = prepared.and_then(|(operation, note)| {
             if let Some(changes) = gate
-                && is_big_edit(&project, video_id, &operation, changes, false, false)
+                && is_big_edit(
+                    &project,
+                    video_id,
+                    &operation,
+                    changes,
+                    added_clips > 0,
+                    false,
+                )
             {
                 bail!(BIG_EDIT);
             }
@@ -2076,6 +2278,9 @@ impl Assistant {
 
         match applied {
             Ok((operation, note)) => {
+                if let Some(exchange) = self.exchanges.last_mut() {
+                    exchange.changes.add_clips(video_id, added_clips);
+                }
                 self.edited(&project, &operation, note, shows_frame, reply, cx)
             }
             Err(error) => {
@@ -2145,8 +2350,10 @@ impl Assistant {
             return;
         };
         let video_id = exchange.video_id;
-        if !exchange.edited.contains(&video_id) {
-            exchange.edited.push(video_id);
+        // A rename may touch a video that is not the open one.
+        let touched = operation.video_id().ok().flatten().unwrap_or(video_id);
+        if !exchange.edited.contains(&touched) {
+            exchange.edited.push(touched);
         }
 
         let edited = self.session.read(cx).project().clone();
@@ -2690,8 +2897,9 @@ impl Assistant {
 }
 
 fn screen_of(session: &Session, cx: &App) -> Screen {
-    let selected = match session.selected_captions() {
-        Some(CaptionSelection::Track) => Selected::CaptionTrack,
+    let selected = match (session.range(), session.selected_captions()) {
+        (Some((start, end)), _) => Selected::Range(start, end),
+        (None, Some(CaptionSelection::Track)) => Selected::CaptionTrack,
         _ => Selected::Items(session.picked()),
     };
     let left_panel = session.panel.map(|panel| match panel {
@@ -2710,11 +2918,25 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
     } else {
         None
     };
+    let previewed = session
+        .source_moment
+        .filter(|_| session.source_picture.is_some())
+        .and_then(|(media_id, ticks)| {
+            let media = session.project().media(media_id)?;
+            let at_ms = media.time_base.ticks_to_micros(ticks) / MICROS_PER_MILLISECOND;
+            Some((media_id, at_ms))
+        });
+    // The card is marked only while the Media panel shows.
+    let chosen_media_id = session
+        .chosen_media_id
+        .filter(|_| matches!(session.panel, Some(Panel::Media)));
 
     Screen {
         selected,
         playhead: session.playback.read(cx).frame(),
         left_panel,
+        chosen_media_id,
+        previewed,
         open,
     }
 }
@@ -3018,6 +3240,14 @@ fn videos_changed<'a>(
         let entries = session.editor().entries(video_id);
         exchange.edited.contains(&video_id) || entries.iter().any(|entry| entry.author == author)
     })
+}
+
+fn inserts_clip(operation: &Operation) -> bool {
+    match operation {
+        Operation::InsertClip { .. } => true,
+        Operation::Batch { operations } => operations.iter().any(inserts_clip),
+        _ => false,
+    }
 }
 
 fn is_big_edit(

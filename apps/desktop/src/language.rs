@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use editor_agent::dollars;
@@ -16,6 +17,14 @@ pub enum Language {
 
 impl Language {
     pub const ALL: [Self; 2] = [Self::English, Self::Russian];
+
+    /// The two-letter code, as speech recognition names it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
 
     /// In the language itself, so a person finds it in any interface.
     pub fn name(self) -> &'static str {
@@ -65,4 +74,9 @@ pub fn spent_dollars(micro_dollars: i64) -> String {
         return "<$0.01".to_owned();
     }
     dollars(micro_dollars)
+}
+
+/// A fraction as this language writes it.
+pub fn decimal(number: impl Display) -> String {
+    number.to_string().replace('.', tr(".", ","))
 }

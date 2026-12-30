@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::operation::MAX_VOLUME_PERCENT;
+use crate::caption::MAX_PAUSE_MICROS;
+use crate::operation::{MAX_VOLUME_PERCENT, Operation};
 use crate::platform::{Platform, PlatformRules, PlatformTable};
 use crate::project::{
-    CaptionId, Clip, ClipId, MusicClip, MusicId, Project, TitleId, TrackKind, Video,
+    Caption, CaptionId, Clip, ClipId, MusicClip, MusicId, Project, TitleId, TrackKind, Video,
 };
+use crate::time::FrameRate;
 
 const SLOW_START_MICROS: i64 = 1_500_000;
 const STILL_START_MICROS: i64 = 5_000_000;
@@ -276,9 +278,7 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
     }
 
     let fast = video.captions.iter().filter_map(|caption| {
-        let characters = caption.text.chars().count() as i64;
-        let micros = rate.frames_to_micros(caption.duration).max(1);
-        let chars_per_second = characters * MICROS_PER_SECOND / micros;
+        let chars_per_second = chars_per_second(rate, &caption.text, caption.duration);
 
         (chars_per_second > MAX_CHARS_PER_SECOND).then_some(Finding {
             at: caption.start,
@@ -360,6 +360,112 @@ pub fn review(video: &Video, measured: &Measured, table: &PlatformTable) -> Vec<
 
     findings.sort_by_key(|finding| finding.at);
     findings
+}
+
+fn chars_per_second(rate: FrameRate, text: &str, duration: i64) -> i64 {
+    let micros = rate.frames_to_micros(duration).max(1);
+
+    text.chars().count() as i64 * MICROS_PER_SECOND / micros
+}
+
+/// Captions that are too fast to read, given more time on screen with their words unchanged: into
+/// the free time after one, else joined with a neighbour. One that neither helps is left alone.
+/// `only` limits it to one caption.
+pub fn slow_fast_captions(video: &Video, only: Option<CaptionId>) -> Vec<Operation> {
+    let (rate, video_id) = (video.frame_rate, video.video_id);
+    let mut captions = video.captions.clone();
+    let mut operations = Vec::new();
+    let mut at = 0;
+    while at < captions.len() {
+        let caption = &captions[at];
+        let is_asked = only.is_none_or(|only| only == caption.caption_id);
+        let is_fast =
+            chars_per_second(rate, &caption.text, caption.duration) > MAX_CHARS_PER_SECOND;
+        if is_asked && is_fast {
+            if let Some(longer) = held_longer(video, &captions, at) {
+                captions[at] = longer.clone();
+                operations.push(Operation::UpdateCaption {
+                    video_id,
+                    caption: longer,
+                });
+            } else if let Some((first, joined)) = joined_with_neighbour(rate, &captions, at) {
+                let caption_id = captions.remove(first + 1).caption_id;
+                captions[first] = joined.clone();
+                operations.push(Operation::DeleteCaption {
+                    video_id,
+                    caption_id,
+                });
+                operations.push(Operation::UpdateCaption {
+                    video_id,
+                    caption: joined,
+                });
+                at = first;
+            }
+        }
+        at += 1;
+    }
+
+    operations
+}
+
+/// The caption held on screen until it can be read, if the time before the next one allows it.
+fn held_longer(video: &Video, captions: &[Caption], at: usize) -> Option<Caption> {
+    let caption = &captions[at];
+    let next = captions
+        .get(at + 1)
+        .map_or(video.duration(), |next| next.start);
+    let is_readable = |duration: &i64| {
+        chars_per_second(video.frame_rate, &caption.text, *duration) <= MAX_CHARS_PER_SECOND
+    };
+
+    let duration = (caption.duration + 1..=next - caption.start).find(is_readable)?;
+    Some(Caption {
+        duration,
+        ..caption.clone()
+    })
+}
+
+/// One readable caption in place of this one and a neighbour, with the index of the first of the
+/// two. The shorter text wins.
+fn joined_with_neighbour(
+    rate: FrameRate,
+    captions: &[Caption],
+    at: usize,
+) -> Option<(usize, Caption)> {
+    let longest_pause = rate.micros_to_frames(MAX_PAUSE_MICROS);
+    let join = |first: usize| {
+        let (one, two) = (captions.get(first)?, captions.get(first + 1)?);
+        let pause = two.start - one.start - one.duration;
+        if pause > longest_pause || one.look != two.look || one.style != two.style {
+            return None;
+        }
+        let shift = two.start - one.start;
+        let text = format!("{} {}", one.text, two.text);
+        let duration = shift + two.duration;
+        // Written by hand, neither has times of its words to keep.
+        let is_timed = !one.words.is_empty() || !two.words.is_empty();
+        let words = is_timed.then(|| {
+            let later = two.timed_words().into_iter().map(|mut word| {
+                word.start += shift;
+                word
+            });
+            one.timed_words().into_iter().chain(later).collect()
+        });
+        let joined = Caption {
+            text,
+            duration,
+            words: words.unwrap_or_default(),
+            ..one.clone()
+        };
+        let is_readable = chars_per_second(rate, &joined.text, duration) <= MAX_CHARS_PER_SECOND;
+
+        is_readable.then_some((first, joined))
+    };
+
+    [at.checked_sub(1).and_then(join), join(at)]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(_, joined)| joined.text.chars().count())
 }
 
 fn is_covered(text: &ShownText, rules: &PlatformRules, video: &Video) -> bool {

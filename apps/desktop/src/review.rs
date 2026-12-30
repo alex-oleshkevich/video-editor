@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context as _, Result, ensure};
 use editor_core::{
     Finding, Measured, Operation, PlatformRules, PlatformTable, Problem, Project, ReviewText,
-    ShownText, TrackKind, Video, VideoId, review, speech_scraps,
+    ShownText, TrackKind, Video, VideoId, review, slow_fast_captions, speech_scraps,
 };
 use editor_engine::{Bounds, TitleRuler, caption_layer, opening_speech, speech};
 use editor_media::{AudioMixer, SAMPLE_RATE, balance, loudness};
@@ -81,7 +81,13 @@ pub fn remarks(
     Ok(findings
         .into_iter()
         .map(|finding| {
-            let fix = clear_of_buttons(video, &finding, &texts);
+            let fix = match finding.problem {
+                Problem::FastCaption { caption_id, .. } => {
+                    let operations = slow_fast_captions(video, Some(caption_id));
+                    (!operations.is_empty()).then_some(Operation::Batch { operations })
+                }
+                _ => clear_of_buttons(video, &finding, &texts),
+            };
             Remark { finding, fix }
         })
         .collect())

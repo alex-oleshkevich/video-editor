@@ -52,7 +52,8 @@ const CLEAR_UNSENT: &str = "DELETE FROM unsent WHERE call_id = ?1";
 const AGENT_COST: &str = "
 INSERT INTO calls (call_id, task_id, project_id, work, model, at, estimate, cost)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-ON CONFLICT (call_id) DO UPDATE SET cost = excluded.cost, estimate = excluded.estimate";
+ON CONFLICT (call_id) DO UPDATE SET cost = MAX(COALESCE(cost, 0), excluded.cost),
+estimate = MAX(estimate, excluded.estimate)";
 
 // The first values of the settings screen: $2 a task, $5 a project, $30 a month, ask over $0.50.
 const SCHEMA: &str = "
@@ -789,7 +790,16 @@ impl Ledger {
             return;
         };
         let mut store = self.store();
-        store.pending.insert((call_id.clone(), sql), values);
+        let key = (call_id.clone(), sql);
+        // A late report of an outside agent must not replace a larger one that still waits.
+        let is_older = sql == AGENT_COST
+            && matches!(
+                (store.pending.get(&key).and_then(|held| held.last()), values.last()),
+                (Some(Value::Integer(held)), Some(Value::Integer(cost))) if held > cost
+            );
+        if !is_older {
+            store.pending.insert(key, values);
+        }
         let Err(error) = store.flush(Duration::ZERO) else {
             return;
         };
@@ -843,8 +853,9 @@ impl Ledger {
         Ok(store.flush(BUSY_TIMEOUT)?)
     }
 
-    /// What an outside agent says one task cost so far. Each call replaces the last one. No
-    /// limit stops it, because the app cannot, but it counts towards all of them.
+    /// What an outside agent says one task cost so far. The largest report counts, as reports can
+    /// land out of order. No limit stops it, because the app cannot, but it counts towards all of
+    /// them.
     pub fn record_agent_cost(
         &self,
         task_id: &str,

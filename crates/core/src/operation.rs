@@ -25,11 +25,11 @@ pub(crate) const MAX_VOLUME_PERCENT: u32 = 200;
 const MAX_STRENGTH_PERCENT: u32 = 100;
 const MAX_TRANSITION_MICROS: i64 = 3_000_000;
 const COLOR_LIMIT: i32 = 100;
-const MAX_MARKERS: usize = 1000;
+pub(crate) const MAX_MARKERS: usize = 1000;
 const MAX_TRACK_NAME_CHARS: usize = 40;
 pub(crate) const MAX_TEXT_CHARS: usize = 500;
-const MAX_POST_CHARS: usize = 2200;
-const MAX_HASHTAGS: usize = 30;
+pub const MAX_POST_CHARS: usize = 2200;
+pub const MAX_HASHTAGS: usize = 30;
 const MAX_HASHTAG_CHARS: usize = 64;
 pub(crate) const MAX_COVER_MS: i64 = 24 * 60 * 60 * 1000;
 const MICROS_PER_MILLI: i64 = 1000;
@@ -59,8 +59,20 @@ pub enum Operation {
     AddMedia {
         media: Media,
     },
+    /// Takes a file out of the media list or brings it back; the file stays in the project folder.
+    SetMediaRemoved {
+        media_id: MediaId,
+        is_removed: bool,
+    },
     AddVideo {
         video: Box<Video>,
+        /// Where it goes; at the end without one.
+        #[serde(default)]
+        after: Option<VideoId>,
+    },
+    /// No undo brings it back: the history of a video goes with it.
+    DeleteVideo {
+        video_id: VideoId,
     },
     RestoreVideo {
         video: Box<Video>,
@@ -244,6 +256,9 @@ pub enum Operation {
     SetLook {
         video_id: VideoId,
         style: VideoStyle,
+        /// Frames of the video, the end left out. The clips are cut at its edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<(i64, i64)>,
     },
     AddTitle {
         video_id: VideoId,
@@ -431,7 +446,9 @@ impl Operation {
                     .find_map(|operation| operation.locked_track(video));
             }
             Self::AddMedia { .. }
+            | Self::SetMediaRemoved { .. }
             | Self::AddVideo { .. }
+            | Self::DeleteVideo { .. }
             | Self::RestoreVideo { .. }
             | Self::RememberVariant { .. }
             | Self::RenameVideo { .. }
@@ -450,7 +467,10 @@ impl Operation {
     /// The video this changes, or `None` when it only adds something to the project.
     pub fn video_id(&self) -> Result<Option<VideoId>, OperationError> {
         match self {
-            Self::AddMedia { .. } | Self::AddVideo { .. } => Ok(None),
+            Self::AddMedia { .. }
+            | Self::SetMediaRemoved { .. }
+            | Self::AddVideo { .. }
+            | Self::DeleteVideo { .. } => Ok(None),
             Self::RestoreVideo { video } => Ok(Some(video.video_id)),
             Self::RenameVideo { video_id, .. }
             | Self::RememberVariant { video_id, .. }
@@ -545,11 +565,15 @@ impl Operation {
                         | Self::DeleteClip { .. }
                         | Self::TrimClip { .. }
                         | Self::SetClipSpeed { .. }
-                ) && [&video.tracks.captions, &video.tracks.overlays]
-                    .into_iter()
-                    .chain(&video.tracks.text)
-                    .chain(&video.tracks.music)
-                    .any(|track| track.is_locked)
+                ) && [
+                    &video.tracks.captions,
+                    &video.tracks.overlays,
+                    &video.tracks.effects,
+                ]
+                .into_iter()
+                .chain(&video.tracks.text)
+                .chain(&video.tracks.music)
+                .any(|track| track.is_locked)
             })
             .cloned();
 
@@ -587,7 +611,31 @@ impl Operation {
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
         match self {
             Self::AddMedia { media } => project.media.push(media.clone()),
-            Self::AddVideo { video } => project.videos.push((**video).clone()),
+            Self::SetMediaRemoved {
+                media_id,
+                is_removed,
+            } => {
+                let media = project
+                    .media
+                    .iter_mut()
+                    .find(|media| media.media_id == *media_id)
+                    .ok_or(OperationError::NotFound("media"))?;
+                media.is_removed = *is_removed;
+            }
+            Self::AddVideo { video, after } => {
+                let after = after.and_then(|after| {
+                    project
+                        .videos
+                        .iter()
+                        .position(|video| video.video_id == after)
+                });
+                let at = after.map_or(project.videos.len(), |at| at + 1);
+                project.videos.insert(at, (**video).clone());
+            }
+            Self::DeleteVideo { video_id } => {
+                video_mut(project, *video_id)?;
+                project.videos.retain(|video| video.video_id != *video_id);
+            }
             Self::RememberVariant { video_id, variant } => {
                 let variants = &mut video_mut(project, *video_id)?.generated_variants;
                 if variants
@@ -621,8 +669,7 @@ impl Operation {
                         if track.is_locked
                             && (track != video.tracks.get(kind, index)
                                 || current.frame_rate != video.frame_rate
-                                || kind == TrackKind::Main && current.clips != video.clips
-                                || kind == TrackKind::Effects && current.effects != video.effects)
+                                || kind == TrackKind::Main && current.clips != video.clips)
                         {
                             return Err(OperationError::LockedTrack(kind, index));
                         }
@@ -954,13 +1001,35 @@ impl Operation {
                 }
                 video_mut(project, *video_id)?.progress_bar = *bar;
             }
-            Self::SetLook { video_id, style } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: None,
+            } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: Some((from, to)),
+            } => {
+                let current = video(project, *video_id)?;
+                if *from < 0 || from >= to || *to > current.duration() {
+                    return Err(OperationError::OutOfRange("range"));
+                }
+                if let Some(cuts) = current.split_at_edges(*from, *to) {
+                    cuts.apply_edit(project)?;
+                }
+                style.apply_to_range(video_mut(project, *video_id)?, *from, *to);
+            }
             Self::AddEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let index = effects.partition_point(|other| other.start <= layer.start);
                 effects.insert(index, layer.clone());
             }
             Self::SetEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let existing = effects
                     .iter_mut()
@@ -1183,6 +1252,9 @@ fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32
     if before.tracks.overlays.is_locked && before.overlays != after.overlays {
         return Some((TrackKind::Overlays, 0));
     }
+    if before.tracks.effects.is_locked && before.effects != after.effects {
+        return Some((TrackKind::Effects, 0));
+    }
     for index in 0..MAX_TRACKS {
         let title_at = |title: &&Title| title.track == index;
         if before.tracks.get(TrackKind::Text, index).is_locked
@@ -1277,6 +1349,7 @@ fn split_clip(
         source_start: clip.source_ticks_at(at, video.frame_rate, time_base),
         duration: clip.duration - at,
         fade_in: 0,
+        fade_out: clip.fade_out.min(clip.duration - at),
         camera: camera.clone(),
         ..clip.clone()
     };
@@ -1287,6 +1360,8 @@ fn split_clip(
 
     video.clips[index].camera = camera;
     video.clips[index].duration = at;
+    // A fade ends at the cut at the latest, so the volume does not jump there.
+    video.clips[index].fade_in = clip.fade_in.min(at);
     video.clips[index].fade_out = 0;
     video.clips[index].transition = None;
     if let Some(custom) = video.style_overrides.get(&clip_id).copied() {
@@ -1302,6 +1377,9 @@ fn split_clip(
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
         if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+            if video.tracks.get(TrackKind::Music, music.track).is_locked {
+                return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
+            }
             let mut second =
                 sound_piece(music, (head, music.duration), time_base, video.frame_rate);
             second.music_id = MusicId::new();
@@ -1581,8 +1659,8 @@ fn edit_clips(video: &mut Video, edit: impl FnOnce(&mut Vec<Clip>)) {
     edit_clips_with_head_trim(video, None, edit);
 }
 
-/// Captions, titles and overlays stay on the picture they were put on: they move with their clip and go
-/// away with it.
+/// Captions, titles, overlays and effects stay on the picture they were put on: they move with their
+/// clip and go away with it.
 fn edit_clips_with_head_trim(
     video: &mut Video,
     head_trim: Option<(ClipId, i64)>,
@@ -1646,7 +1724,74 @@ fn edit_clips_with_head_trim(
         move_keyframes(&mut overlay.keyframes, (numerator, denominator), cut);
         true
     });
+    move_effects(video, &before, &after, head_trim);
     move_anchored(video, &before, &after, head_trim);
+}
+
+/// An effect can lie on several clips. It keeps all their pictures that are left, so when the clips
+/// are moved apart it covers what is between them too.
+fn move_effects(
+    video: &mut Video,
+    before: &[ClipSpan],
+    after: &[ClipSpan],
+    head_trim: Option<(ClipId, i64)>,
+) {
+    let landed = |old: &ClipSpan, new: &ClipSpan, frame: i64| {
+        let mut offset = frame - old.start;
+        if old.speed_percent != new.speed_percent {
+            offset = offset * new.duration / old.duration;
+        }
+        if let Some((_, by)) = head_trim.filter(|(clip_id, _)| *clip_id == old.clip_id) {
+            offset -= by;
+        }
+
+        new.start + offset.clamp(0, new.duration)
+    };
+
+    video.effects.retain_mut(|layer| {
+        let under: Vec<(&ClipSpan, &ClipSpan)> = before
+            .iter()
+            .filter(|old| layer.start < old.end() && old.start < layer.end())
+            .filter_map(|old| {
+                let new = after.iter().find(|new| new.clip_id == old.clip_id)?;
+                Some((old, new))
+            })
+            .collect();
+        let spans = under.iter().map(|(old, new)| {
+            let start = landed(old, new, layer.start);
+            let end = landed(old, new, layer.end());
+            let shortest = i64::from(old.speed_percent != new.speed_percent);
+            (start, end.max(start + shortest))
+        });
+        let Some((start, end)) = spans
+            .filter(|(start, end)| start < end)
+            .reduce(|all, span| (all.0.min(span.0), all.1.max(span.1)))
+        else {
+            return false;
+        };
+
+        let duration = end - start;
+        for point in &mut layer.keyframes {
+            // A split leaves keys before and after the layer, and they shape its strength too.
+            if point.at < 0 {
+                continue;
+            }
+            if point.at > layer.duration {
+                point.at += duration - layer.duration;
+                continue;
+            }
+
+            let frame = layer.start + point.at;
+            let clip = under.iter().find(|(old, _)| frame < old.end());
+            if let Some((old, new)) = clip.or(under.last()) {
+                point.at = landed(old, new, frame) - start;
+            }
+        }
+        layer.start = start;
+        layer.duration = duration;
+        true
+    });
+    video.effects.sort_by_key(|layer| layer.start);
 }
 
 /// An anchored sound keeps its length and its distance from the start of its clip.
@@ -1838,8 +1983,12 @@ struct ClipSpan {
 }
 
 impl ClipSpan {
+    fn end(&self) -> i64 {
+        self.start + self.duration
+    }
+
     fn contains(&self, frame: i64) -> bool {
-        (self.start..self.start + self.duration).contains(&frame)
+        (self.start..self.end()).contains(&frame)
     }
 }
 
@@ -1974,7 +2123,7 @@ fn checked_volume(volume_percent: u32) -> Result<u32, OperationError> {
     Ok(volume_percent)
 }
 
-fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
+pub(crate) fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
     let values = [
         color.brightness,
         color.contrast,
@@ -1989,13 +2138,17 @@ fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationErr
         color.vibrance,
         color.fade,
     ];
-    if values.iter().any(|value| value.abs() > COLOR_LIMIT) {
+    // Not `abs`: a project file can hold `i32::MIN`.
+    if values
+        .iter()
+        .any(|value| value.unsigned_abs() > COLOR_LIMIT.unsigned_abs())
+    {
         return Err(OperationError::OutOfRange("color"));
     }
     Ok(color)
 }
 
-fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
+pub(crate) fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
     if filter.is_some_and(|filter| filter.strength_percent > MAX_STRENGTH_PERCENT) {
         return Err(OperationError::OutOfRange("filter strength"));
     }
@@ -2020,7 +2173,7 @@ fn checked_transition(
     Ok(())
 }
 
-fn checked_text(text: &str) -> Result<String, OperationError> {
+pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err(OperationError::OutOfRange("text"));

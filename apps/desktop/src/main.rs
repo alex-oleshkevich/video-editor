@@ -96,6 +96,7 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     let settings = Settings::load();
     settings.language.use_everywhere();
     cx.set_global(settings);
+    settings::find_installed_agent(cx);
     assets::load_fonts(cx)?;
     gpui_component::init(cx);
     theme::init(cx);
@@ -105,6 +106,7 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     editor::bind_keys(cx);
     creation::init(cx);
     media_library::init(cx);
+    projects::init(cx);
     // Its own handler: the time GPUI gives to quit must not run out on a large project first.
     cx.on_app_quit(|cx| cx.background_spawn(async { settings::flush() }))
         .detach();
