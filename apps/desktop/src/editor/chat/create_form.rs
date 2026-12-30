@@ -314,6 +314,10 @@ impl CreateForm {
         self.prompt.read(cx).value().trim().to_owned()
     }
 
+    fn is_too_long(&self, cx: &Context<Self>) -> bool {
+        self.typed(cx).chars().count() > MAX_PROMPT_CHARS
+    }
+
     fn video_seconds(&self, cx: &Context<Self>) -> i64 {
         let video = self.session.read(cx).video();
         video.frame_rate.frames_to_micros(video.duration()) / MICROS_PER_SECOND
@@ -401,12 +405,8 @@ impl CreateForm {
             return;
         }
         // Never cut: an order without its end would be bought.
-        if self.typed(cx).chars().count() > MAX_PROMPT_CHARS {
-            let text = tr(
-                "The description is longer than 2000 characters",
-                "Описание длиннее 2000 символов",
-            );
-            self.say(text, cx);
+        if self.is_too_long(cx) {
+            cx.notify();
             return;
         }
         // The clip, the kind or the number of videos can change between the draw and the press.
@@ -483,16 +483,11 @@ impl CreateForm {
 
     fn fail_frame(&mut self, slot: FrameSlot, cx: &mut Context<Self>) {
         self.frames[slot as usize] = Shot::Failed;
-        self.say(tr("The frame was not taken", "Кадр не получился"), cx);
-        cx.notify();
-    }
-
-    /// The message of the project.
-    fn say(&self, text: &'static str, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
-            session.message = Some(text.into());
+            session.message = Some(tr("The frame was not taken", "Кадр не получился").into());
             cx.notify();
         });
+        cx.notify();
     }
 
     /// Takes the frame under the playhead, as the person sees it.
@@ -894,6 +889,13 @@ impl CreateForm {
     }
 
     fn price_button(&self, making: Making, cx: &Context<Self>) -> AnyElement {
+        if self.is_too_long(cx) {
+            let text = tr(
+                "The description is longer than 2000 characters",
+                "Описание длиннее 2000 символов",
+            );
+            return muted(text).into_any_element();
+        }
         let order = self.order(making, cx);
         let model = match &self.jobs.read(cx).access {
             Access::Ready(catalog) => {

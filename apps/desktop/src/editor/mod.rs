@@ -118,6 +118,8 @@ const LEAP_FRAMES: i64 = 10;
 
 const KEY_CONTEXT: &str = "Editor";
 const EDITING_KEYS: &str = "Editor && !Input && !Dialog && !ColorPick";
+/// The agent's panel: with the focus on a button there, letters are the start of a message.
+const CHAT_CONTEXT: &str = "Chat";
 const STEP_KEYS: &str = "Editor && !Input && !Dialog && !Slider && !ColorPick";
 const DIALOG_KEY_CONTEXT: &str = "Dialog";
 
