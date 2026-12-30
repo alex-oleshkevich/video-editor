@@ -81,6 +81,7 @@ pub struct Tile<'a> {
     pub source_start: i64,
     pub name: &'a str,
     pub file: &'a Path,
+    pub kind: MediaKind,
     pub size: (u32, u32),
     pub thumbnail: Option<&'a Arc<RenderImage>>,
 }
@@ -101,6 +102,7 @@ impl Dragged {
                     source_start,
                     name: &media.name,
                     file: &media.file,
+                    kind: media.kind,
                     size: (media.width, media.height),
                     thumbnail: thumbnail.as_ref(),
                 })
@@ -113,6 +115,7 @@ impl Dragged {
                     source_start: 0,
                     name: &file.name,
                     file: &file.path,
+                    kind: file.kind,
                     size: file.size,
                     thumbnail: file.thumbnail.as_ref(),
                 })

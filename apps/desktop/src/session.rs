@@ -1928,16 +1928,22 @@ impl Session {
         }
 
         let (source_start, dropped) = Self::dropped(&media, video.frame_rate, None);
+        let dropped = dropped.with_green_screen(self.green_screen(&media.file));
         let pointed = Pointed {
             frame: self.playback.read(cx).frame(),
             over: Over::Picture { center: None },
             is_following: false,
         };
-        let shown = Shown {
-            dropped,
-            sort: (TrackKind::Overlays, false),
-        };
-        self.add_overlay_at(media, (shown, pointed), source_start, false, window, cx);
+        match self.project().landing(video, dropped, pointed) {
+            Ok(landing) => {
+                let shown = self.shown(dropped, landing, pointed);
+                self.add_overlay_at(media, (shown, pointed), source_start, false, window, cx);
+            }
+            Err(refused) => {
+                self.message = Some(self.refused_drop(refused));
+                cx.notify();
+            }
+        }
     }
 
     /// `is_dropped`: the person dragged it here. Without that it comes in as a meme does, with its
@@ -1952,9 +1958,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.media_file(&media) else {
-            return;
-        };
+        let (folder, file) = (self.folder.clone(), media.file.clone());
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
         let known_screen = self.green_screen(&media.file);
@@ -1963,6 +1967,8 @@ impl Session {
         cx.spawn_in(window, async move |session, cx| {
             let measured = cx
                 .background_spawn(async move {
+                    let path =
+                        media_path(&folder, &file).context("the source is outside the project")?;
                     let volume = meme_sound
                         .map(|micros| meme_volume(&path, micros))
                         .transpose()?;
@@ -1974,12 +1980,13 @@ impl Session {
                 Ok(measured) => {
                     let found = session.aimed_at(aim).map(|frame| {
                         let at = Pointed { frame, ..pointed };
-                        session
-                            .project()
-                            .landing(session.video(), shown.dropped, at)
+                        let project = session.project();
+                        (frame, project.landing(session.video(), shown.dropped, at))
                     });
                     match found {
-                        Some(Ok(landing)) if (landing.kind, landing.is_cover) == shown.sort => {
+                        Some((frame, Ok(landing)))
+                            if shown.is_still(landing, frame, session.video()) =>
+                        {
                             session.insert_overlay(
                                 &media,
                                 landing,
@@ -1993,7 +2000,7 @@ impl Session {
                             // A meme of the library is not among the sources yet.
                             session.add_source(&media, window, cx);
                             session.message = Some(match found {
-                                Some(Err(refused)) => session.refused_drop(refused),
+                                Some((_, Err(refused))) => session.refused_drop(refused),
                                 _ => place_changed(),
                             });
                             cx.notify();

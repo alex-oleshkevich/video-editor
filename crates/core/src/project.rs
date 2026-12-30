@@ -956,14 +956,19 @@ pub(crate) fn is_footage_file(kind: MediaKind, file: &Path) -> bool {
 
 impl Media {
     pub(crate) fn frame(&self) -> (u32, u32) {
-        let longer = self.width.max(self.height).max(1);
-        let capped = longer.min(MAX_FRAME_SIDE);
-        let fit = |side: u32| {
-            let scaled = u64::from(side) * u64::from(capped) / u64::from(longer);
-            (scaled as u32 & !1).max(MIN_FRAME_SIDE)
-        };
-        (fit(self.width), fit(self.height))
+        frame_of((self.width, self.height))
     }
+}
+
+/// The frame of a video made from a source of this size.
+fn frame_of((width, height): (u32, u32)) -> (u32, u32) {
+    let longer = width.max(height).max(1);
+    let capped = longer.min(MAX_FRAME_SIDE);
+    let fit = |side: u32| {
+        let scaled = u64::from(side) * u64::from(capped) / u64::from(longer);
+        (scaled as u32 & !1).max(MIN_FRAME_SIDE)
+    };
+    (fit(width), fit(height))
 }
 
 impl Overlay {
@@ -1004,6 +1009,22 @@ impl Project {
             })
             .map(|(_, after)| after.start)
             .collect()
+    }
+
+    /// `None`: `video` keeps its frame when a source of this kind and size joins it.
+    pub fn first_video_frame(
+        &self,
+        video: &Video,
+        kind: MediaKind,
+        size: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let is_first_video = kind == MediaKind::Video
+            && video.has_default_frame()
+            // A platform is a format somebody chose.
+            && video.platform.is_none()
+            && self.source_frame(video).is_none();
+
+        is_first_video.then(|| frame_of(size))
     }
 
     pub fn source_frame(&self, video: &Video) -> Option<(u32, u32)> {

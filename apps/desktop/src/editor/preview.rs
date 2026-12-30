@@ -34,7 +34,7 @@ use crate::language::{Language, tr};
 use crate::parts::{icon, raised_button};
 use crate::playback::Playback;
 use crate::session::{
-    CaptionSelection, FileDropped, HeldOverVideo, Session, Shown, new_title, place_overlay,
+    CaptionSelection, FileDropped, HeldOverVideo, Session, new_title, place_overlay,
 };
 use crate::settings::Settings;
 use crate::theme;
@@ -268,6 +268,8 @@ struct HeldPicture {
     pointed: Pointed,
     landing: Landing,
     bounds: Bounds<Pixels>,
+    /// The frame that cuts it: of the video as the drop leaves it.
+    frame: Bounds<Pixels>,
     name: SharedString,
     thumbnail: Option<Arc<RenderImage>>,
 }
@@ -289,6 +291,7 @@ pub struct PreviewView {
     place: Bounds<Pixels>,
     /// Where the preview itself starts.
     origin: Point<Pixels>,
+    area_size: Size<Pixels>,
     drag: Option<Drag>,
     aim: Option<Aim>,
     bar_drag: Option<(ProgressBar, Pixels, bool)>,
@@ -322,6 +325,7 @@ impl PreviewView {
             ruler: TitleRuler::default(),
             place: Bounds::default(),
             origin: Point::default(),
+            area_size: Size::default(),
             drag: None,
             aim: None,
             bar_drag: None,
@@ -435,14 +439,35 @@ impl PreviewView {
         let pointed = session.pointed_over_picture(self.picture_point(position), cx);
         let landing = session.project().landing(video, dropped, pointed);
 
-        Some(landing.map(|landing| HeldPicture {
-            video_id: video.video_id,
-            dropped,
-            pointed,
-            landing,
-            bounds: self.held_bounds(video, landing, tile.size, cx),
-            name: tile.name.to_owned().into(),
-            thumbnail: tile.thumbnail.cloned(),
+        Some(landing.map(|landing| {
+            // The first video can give the frame another shape, which the picture then fills.
+            let new_frame = session
+                .project()
+                .first_video_frame(video, tile.kind, tile.size)
+                .filter(|&(width, height)| {
+                    landing.kind == TrackKind::Main
+                        && u64::from(width) * u64::from(video.height)
+                            != u64::from(height) * u64::from(video.width)
+                });
+            let (bounds, frame) = match new_frame {
+                Some((width, height)) => {
+                    let area = Bounds::new(self.origin, self.area_size);
+                    let frame = fit(area, size(px(width as f32), px(height as f32)));
+                    (frame, frame)
+                }
+                None => (self.held_bounds(video, landing, tile.size, cx), self.place),
+            };
+
+            HeldPicture {
+                video_id: video.video_id,
+                dropped,
+                pointed,
+                landing,
+                bounds,
+                frame,
+                name: tile.name.to_owned().into(),
+                thumbnail: tile.thumbnail.cloned(),
+            }
         }))
     }
 
@@ -638,10 +663,7 @@ impl PreviewView {
                 session.drop_media(media, range, now.landing, now.pointed, window, cx);
             }
             Dragged::File(file) => {
-                let shown = Shown {
-                    dropped: now.dropped,
-                    sort: (now.landing.kind, now.landing.is_cover),
-                };
+                let shown = session.shown(now.dropped, now.landing, now.pointed);
                 let files = vec![FileDropped::from_library(file, shown)];
                 session.drop_files(files, now.pointed, window, cx);
             }
@@ -1328,8 +1350,10 @@ impl Render for PreviewView {
         let is_empty = video.clips.is_empty();
         let is_cropping = crop::is_cropping(session, cx);
         let is_held_over = is_held || self.held_picture.is_some();
+        // A held first video of another shape has other buttons, or none.
+        let is_reshaped = (self.held_picture.as_ref()).is_some_and(|held| held.frame != self.place);
         let interface = platform_view::shown_rules(video.active_platform(), is_held_over, cx)
-            .filter(|_| !is_cropping && video.has_platform_buttons());
+            .filter(|_| !is_cropping && !is_reshaped && video.has_platform_buttons());
 
         let sticker_place = interface
             .and_then(|rules| platform_view::sticker_place(self.place, rules))
@@ -1493,6 +1517,7 @@ impl Render for PreviewView {
                         window.defer(cx, move |window, cx| {
                             let _ = measured.update(cx, |preview, cx| {
                                 preview.origin = bounds.origin;
+                                preview.area_size = bounds.size;
                                 if preview.place != place {
                                     preview.place = place;
                                     cx.notify();
@@ -1537,11 +1562,12 @@ impl Render for PreviewView {
                             paint_before(place, window);
                         }
                         // Cut at the frame, as the export cuts it.
-                        let in_frame = Some(gpui::ContentMask { bounds: place });
+                        let cut =
+                            |held: &HeldPicture| Some(gpui::ContentMask { bounds: held.frame });
                         if let Some(held) = &held_picture
                             && let Some(thumbnail) = held.thumbnail.clone()
                         {
-                            window.with_content_mask(in_frame, |window| {
+                            window.with_content_mask(cut(held), |window| {
                                 let at = held.bounds;
                                 let square = Corners::default();
                                 if let Err(error) =
@@ -1573,7 +1599,7 @@ impl Render for PreviewView {
                             window.paint_quad(gpui::outline(frame, theme::white(), border));
                         }
                         if let Some(held) = &held_picture {
-                            window.with_content_mask(in_frame, |window| {
+                            window.with_content_mask(cut(held), |window| {
                                 let border = gpui::BorderStyle::Solid;
                                 window.paint_quad(gpui::outline(
                                     held.bounds,

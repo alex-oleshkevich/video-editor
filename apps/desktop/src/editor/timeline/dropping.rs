@@ -17,7 +17,7 @@ use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
 use crate::parts::clock_text;
-use crate::session::{FileDropped, HeldOverVideo, Session, Shown};
+use crate::session::{FileDropped, HeldOverVideo, Session};
 use crate::theme;
 
 /// How close to a side of the timeline something held makes it scroll.
@@ -293,11 +293,9 @@ impl TimelineView {
                 });
             }
             (Dragged::File(file), Held::Source { dropped, .. }, Some(landing)) => {
-                let has_screen = self.session.read(cx).green_screen(&file.path);
-                let shown = Shown {
-                    dropped: dropped.with_green_screen(has_screen),
-                    sort: (landing.kind, landing.is_cover),
-                };
+                let session = self.session.read(cx);
+                let dropped = dropped.with_green_screen(session.green_screen(&file.path));
+                let shown = session.shown(dropped, landing, pointed);
                 let files = vec![FileDropped::from_library(file, shown)];
                 self.session.update(cx, |session, cx| {
                     session.drop_files(files, pointed, window, cx)

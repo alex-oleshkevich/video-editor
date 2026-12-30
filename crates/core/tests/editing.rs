@@ -4017,6 +4017,40 @@ fn a_caption_typed_and_erased_again_keeps_its_words() {
     assert_eq!(editor.project().videos[0].captions[0].words, spoken);
 }
 
+// A copy that ends while a text is typed keeps what it added.
+// GIVEN a caption with one edit of its text
+// WHEN an overlay is added and the typing goes on
+// THEN the overlay stays
+// AND one undo takes back the later text and keeps the overlay
+#[test]
+fn an_overlay_added_while_text_is_typed_stays() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    add_caption(&mut editor, video_id, 5);
+    let typed = |editor: &Editor, text: &str| Operation::UpdateCaption {
+        video_id,
+        caption: Caption {
+            text: text.into(),
+            ..editor.project().videos[0].captions[0].clone()
+        },
+    };
+    editor.apply(typed(&editor, "gr")).unwrap();
+    let media_id = editor.project().media[0].media_id;
+    let overlay = Overlay::new(media_id, 0, 10, false);
+    editor
+        .apply(Operation::AddOverlay { video_id, overlay })
+        .unwrap();
+
+    editor.replace_last(typed(&editor, "grind")).unwrap();
+
+    assert_eq!(editor.project().videos[0].overlays.len(), 1);
+    editor.undo(video_id);
+    let video = &editor.project().videos[0];
+    assert_eq!(
+        (video.captions[0].text.as_str(), video.overlays.len()),
+        ("gr", 1)
+    );
+}
+
 // Muted speech never leaves the computer with the range.
 // GIVEN a clip
 // WHEN it or the main track is muted

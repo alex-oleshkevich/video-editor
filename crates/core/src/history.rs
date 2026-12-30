@@ -221,6 +221,20 @@ pub struct Editor {
     histories: Arc<HashMap<VideoId, History>>,
 }
 
+/// A drag of several items is a `Batch`, and so are some inserts.
+fn is_same_kind(open: &Operation, next: &Operation) -> bool {
+    match (open, next) {
+        (Operation::Batch { operations: open }, Operation::Batch { operations: next }) => {
+            open.len() == next.len()
+                && open
+                    .iter()
+                    .zip(next)
+                    .all(|(open, next)| is_same_kind(open, next))
+        }
+        _ => std::mem::discriminant(open) == std::mem::discriminant(next),
+    }
+}
+
 impl Editor {
     pub fn new(project: Project) -> Self {
         Self {
@@ -649,7 +663,6 @@ impl Editor {
         let Some(entry) = open_step else {
             return self.apply(operation).map(|()| true);
         };
-        let entry = Arc::make_mut(entry);
         // A drag that made a layer goes on changing it, and its step stays the one that adds it.
         let operation = match (&entry.operation, operation) {
             (
@@ -660,6 +673,11 @@ impl Editor {
             }
             (_, operation) => operation,
         };
+        // A copy can end between two moves, and its step is not the drag's.
+        if !is_same_kind(&entry.operation, &operation) {
+            return self.apply(operation).map(|()| true);
+        }
+        let entry = Arc::make_mut(entry);
         if entry.operation == operation {
             return Ok(false);
         }

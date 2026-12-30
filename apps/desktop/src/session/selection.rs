@@ -2,11 +2,12 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+use anyhow::Context as _;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
-    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Over, Pointed,
-    Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, media_path,
-    split_screen,
+    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Over, Platform,
+    Pointed, Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId,
+    media_path, split_screen,
 };
 use editor_media::meme_volume;
 use gpui::{App, AppContext, Context, Window};
@@ -116,9 +117,42 @@ type Measured = (Option<bool>, Option<u32>);
 /// What the release showed of a file. Only to compare with: the place is asked again.
 #[derive(Clone, Copy)]
 pub struct Shown {
-    pub dropped: Dropped,
-    /// The kind of track, and whether it covers a jump.
-    pub sort: (TrackKind, bool),
+    pub(super) dropped: Dropped,
+    landing: Landing,
+    /// Where the aim of the drop was.
+    frame: i64,
+    format: Format,
+}
+
+type Format = (u32, u32, Option<Platform>);
+
+fn format_of(video: &Video) -> Format {
+    (video.width, video.height, video.platform)
+}
+
+impl Shown {
+    /// Whether `landing`, with the aim now at `aimed`, is what was shown. The app chose the track.
+    pub(super) fn is_still(&self, landing: Landing, aimed: i64, video: &Video) -> bool {
+        let moved_back = Landing {
+            start: landing.start - (aimed - self.frame),
+            track: self.landing.track,
+            ..landing
+        };
+
+        moved_back == self.landing && format_of(video) == self.format
+    }
+}
+
+/// A row of the video track joins at a cut, everything else at a moment.
+fn is_on_video_row(over: Over, is_sound: bool) -> bool {
+    !is_sound
+        && matches!(
+            over,
+            Over::Timeline {
+                is_above_main: false,
+                ..
+            }
+        )
 }
 
 /// Where a drop was aimed, kept over a wait as a clip: an edit moves frames.
@@ -214,6 +248,22 @@ impl Session {
                 .map(|placed| placed.start + offset),
             AimedAt::Empty => (video.duration() == 0).then_some(0),
             AimedAt::End => Some(video.duration()),
+        }
+    }
+
+    pub fn shown(&self, dropped: Dropped, landing: Landing, pointed: Pointed) -> Shown {
+        let is_sound = matches!(dropped, Dropped::Sound { .. });
+        let aim = if is_on_video_row(pointed.over, is_sound) {
+            self.aim_before(pointed.frame)
+        } else {
+            self.aim_at(pointed.frame)
+        };
+
+        Shown {
+            dropped,
+            landing,
+            frame: self.aimed_at(aim).unwrap_or(pointed.frame),
+            format: format_of(self.video()),
         }
     }
 
@@ -588,10 +638,8 @@ impl Session {
                 self.apply(Operation::AddMusic { video_id, music }, window, cx);
             }
             TrackKind::Overlays => {
-                let shown = Shown {
-                    dropped: dropped.with_green_screen(self.green_screen(&media.file)),
-                    sort: (landing.kind, landing.is_cover),
-                };
+                let dropped = dropped.with_green_screen(self.green_screen(&media.file));
+                let shown = self.shown(dropped, landing, place);
                 self.add_overlay_at(media, (shown, place), source_start, true, window, cx);
             }
             _ => {
@@ -615,7 +663,6 @@ impl Session {
         let folder = self.folder.clone();
         self.message = None;
         let stop = self.start_import(cx);
-        // A row of the video track joins at a cut, everything else at a moment.
         let aims = (self.aim_before(place.frame), self.aim_at(place.frame));
         // Only what goes over the video is keyed.
         let is_over_the_video = !matches!(
@@ -666,19 +713,24 @@ impl Session {
                                 .green_screen(&original)
                                 .or_else(|| session.green_screen(&media.file))
                         });
-                        let meme_sound =
-                            (is_meme && media.has_audio && media.kind != MediaKind::Audio)
-                                .then(|| media.time_base.ticks_to_micros(media.duration));
-                        let volume_percent = match meme_sound.zip(media_path(&folder, &media.file))
-                        {
-                            Some((micros, path)) => cx
-                                .background_spawn(async move { meme_volume(&path, micros) })
+                        // On the video row a meme is a scene, which keeps its volume.
+                        let meme_sound = (is_meme && is_keyed && media.has_audio)
+                            .then(|| media.time_base.ticks_to_micros(media.duration));
+                        let volume_percent = match meme_sound {
+                            Some(micros) => {
+                                let (folder, file) = (folder.clone(), media.file.clone());
+                                cx.background_spawn(async move {
+                                    let path = media_path(&folder, &file)
+                                        .context("the source is outside the project")?;
+                                    meme_volume(&path, micros)
+                                })
                                 .await
                                 .inspect_err(|error| {
                                     let error = format!("{error:#}");
                                     tracing::info!(error, "no volume for a meme");
                                 })
-                                .ok(),
+                                .ok()
+                            }
                             None => None,
                         };
                         let has_screen = match known.ok().flatten() {
@@ -747,15 +799,11 @@ impl Session {
             } else {
                 (picture_over, &mut picture_end)
             };
-            let is_on_video_row = !is_sound
-                && matches!(
-                    over,
-                    Over::Timeline {
-                        is_above_main: false,
-                        ..
-                    }
-                );
-            let aimed = if is_on_video_row { cut } else { moment };
+            let aimed = if is_on_video_row(over, is_sound) {
+                cut
+            } else {
+                moment
+            };
             let Some(frame) = end.or(aimed) else {
                 reasons.push(place_changed());
                 continue;
@@ -783,7 +831,7 @@ impl Session {
                     continue;
                 }
             };
-            if shown.is_some_and(|shown| shown.sort != (landing.kind, landing.is_cover)) {
+            if shown.is_some_and(|shown| !shown.is_still(landing, frame, self.video())) {
                 reasons.push(place_changed());
                 continue;
             }
