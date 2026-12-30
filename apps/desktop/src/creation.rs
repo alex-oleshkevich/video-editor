@@ -348,7 +348,7 @@ impl From<ApiError> for Problem {
     fn from(error: ApiError) -> Self {
         match error {
             ApiError::KeyRefused => Self::KeyRefused,
-            ApiError::Network => Self::Offline,
+            ApiError::Network | ApiError::BrokenStream => Self::Offline,
             ApiError::Timeout => Self::Timeout,
             ApiError::RateLimit => Self::RateLimit,
             ApiError::NoMoney => Self::NoMoney,

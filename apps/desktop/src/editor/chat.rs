@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_agent::{
-    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, Shortfall, dollars,
 };
 use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
@@ -30,6 +30,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Icon, Sizable, Size};
 
@@ -54,6 +55,8 @@ use crate::theme;
 
 const INPUT_LINES: usize = 6;
 const STEP_HEIGHT: f32 = 32.0;
+// The list follows new text only this close to its end; a larger gap takes back small scrolls.
+const FOLLOW_SLACK: f32 = 1.0;
 const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
@@ -1581,6 +1584,9 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
             | Problem::Timeout
             | Problem::RateLimit
             | Problem::NoModels
+            | Problem::Unfinished(Shortfall::Silent | Shortfall::Failed)
+            | Problem::BrokenStream
+            | Problem::ServerError
     );
     if asks_to_send
         && crate::creation::jobs(cx).read(cx).unanswered.is_some()
@@ -1662,6 +1668,46 @@ fn problem_text(problem: &Problem) -> String {
         Problem::Model => tr(
             "The model did not answer. Send again",
             "Модель не ответила. Отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::Silent) => tr(
+            "The answer came back empty. Send again",
+            "Пришёл пустой ответ. Отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::CutOff) => tr(
+            "The answer was cut off at the length limit. Ask to go on, or send again",
+            "Ответ обрезан по лимиту длины. Попросите продолжить или отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::Filtered) => tr(
+            "A content filter stopped the answer. Try other words",
+            "Ответ остановил фильтр содержимого. Попробуйте другими словами",
+        ),
+        Problem::Unfinished(Shortfall::Refused) => tr(
+            "The model refused to answer. Try other words or another model",
+            "Модель отказалась отвечать. Попробуйте другими словами или другую модель",
+        ),
+        Problem::Unfinished(Shortfall::Failed) => tr(
+            "The answer stopped with an error. Send again",
+            "Ответ прервался из-за ошибки. Отправьте ещё раз",
+        ),
+        Problem::BrokenStream => tr(
+            "The answer broke off before the end. Send again",
+            "Ответ оборвался на середине. Отправьте ещё раз",
+        ),
+        Problem::BadRequest => tr(
+            "The model did not accept the request. Send again or choose another model",
+            "Модель не приняла запрос. Отправьте ещё раз или выберите другую модель",
+        ),
+        Problem::Blocked => tr(
+            "OpenRouter blocked the request. Try other words or another model",
+            "OpenRouter заблокировал запрос. Попробуйте другими словами или другую модель",
+        ),
+        Problem::TooLarge => tr(
+            "The request is too large for the model. Select less and send again",
+            "Запрос слишком большой для модели. Выделите меньше и отправьте ещё раз",
+        ),
+        Problem::ServerError => tr(
+            "OpenRouter or the model has a fault now. Send again in a minute",
+            "Сейчас сбой у OpenRouter или у модели. Отправьте ещё раз через минуту",
         ),
         Problem::NoProvider => tr(
             "No provider offers this model at its usual price now. Choose another model",
@@ -1899,6 +1945,14 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
+        TurnState::Stopped(AgentFailure::SlowStart) => tr(
+            "The agent did not answer while it started. Send the request again",
+            "Агент не ответил при запуске. Отправьте запрос ещё раз",
+        ),
+        TurnState::Stopped(AgentFailure::Quiet) => tr(
+            "The agent stopped answering. Send the request again",
+            "Агент перестал отвечать. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::Crashed) => tr(
             "The assistant stopped. Send the request again",
             "Помощник остановился. Отправьте запрос ещё раз",
@@ -1948,7 +2002,7 @@ impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.look_for_key(cx);
         // Follows new text, unless the person scrolled up to read.
-        if self.scroll.offset().y + self.scroll.max_offset().y <= px(STEP_HEIGHT) {
+        if self.scroll.offset().y + self.scroll.max_offset().y <= px(FOLLOW_SLACK) {
             self.scroll.scroll_to_bottom();
         }
 
@@ -1979,10 +2033,11 @@ impl Render for ChatView {
             .line_height(px(18.0))
             // In the text field Escape comes as the field's own action, elsewhere as `CloseTop`.
             .on_action(cx.listener(|chat, _: &Escape, window, cx| chat.escape(window, cx)))
-            .child(
-                div()
+            .child({
+                let list = div()
                     .id("chat")
                     .min_h_0()
+                    .px(px(16.0))
                     .pt(px(8.0))
                     .flex()
                     .flex_col()
@@ -2014,8 +2069,19 @@ impl Render for ChatView {
                             )
                     }))
                     .children(super::created::unanswered_payment(cx))
-                    .children(unread_settings_warning(cx)),
-            )
+                    .children(unread_settings_warning(cx));
+                let bar = Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always);
+
+                // Out to the edges of the panel, so the bar does not cover the messages.
+                div()
+                    .relative()
+                    .min_h_0()
+                    .mx(px(-16.0))
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(div().absolute().inset_0().child(bar))
+            })
             .children(self.docked(cx))
             .child(self.input(can_send, cx))
     }

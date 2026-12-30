@@ -331,6 +331,11 @@ fn kept_clips(
 fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
     let start = cuts.map(caption.start);
     let duration = cuts.map(caption.start + caption.duration) - start;
+    // A cut elsewhere only moves the caption: a word left with no frame must not be dropped.
+    if duration == caption.duration {
+        caption.start = start;
+        return duration > 0;
+    }
     let had_words = caption.words.len();
 
     caption.words.retain_mut(|word| {

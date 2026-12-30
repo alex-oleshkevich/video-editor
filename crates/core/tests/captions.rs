@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use editor_core::{
-    Caption, CaptionId, Clip, Editor, Media, MediaId, MediaKind, Operation, Project, SpokenWord,
-    TimeBase, captions_from_speech, find_key_words, slow_fast_captions,
+    Caption, CaptionId, CaptionWord, Clip, Edge, Editor, FrameRate, Media, MediaId, MediaKind,
+    Operation, Project, SpokenWord, TimeBase, captions_from_speech, find_key_words,
+    slow_fast_captions,
 };
 
 fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
@@ -224,6 +225,129 @@ fn an_edited_text_keeps_the_times_of_unchanged_words() {
 
     editor.undo(video_id);
     assert_eq!(editor.project().videos[0].captions[0], caption);
+}
+
+fn word(start: i64, duration: i64, text: &str) -> CaptionWord {
+    CaptionWord {
+        start,
+        duration,
+        text: text.into(),
+        is_key: false,
+    }
+}
+
+// The words of a phrase follow its length.
+// GIVEN a phrase of 60 frames at frame 30 with words at 0 and 30, each 30 frames long
+// WHEN it is moved to frame 60 as it is
+// THEN the words keep their times
+// AND cut to 40 frames, the words are at 0 and 20, each 20 frames long
+// AND with its start alone moved 10 frames on, the second word stays on its sound
+#[test]
+fn words_follow_the_length_of_their_phrase() {
+    let (project, _) = project_with_clips(&[(0, 150, 100)]);
+    let video_id = project.videos[0].video_id;
+    let caption = Caption {
+        words: vec![word(0, 30, "Мелем"), word(30, 30, "кофе")],
+        ..phrase(30, 60, "Мелем кофе")
+    };
+    let mut editor = Editor::new(project);
+    editor
+        .apply(Operation::AddCaption {
+            video_id,
+            caption: caption.clone(),
+        })
+        .unwrap();
+    let mut changed = |start, duration| {
+        let now = editor.project().videos[0].captions[0].clone();
+        let caption = Caption {
+            start,
+            duration,
+            ..now
+        };
+        editor
+            .apply(Operation::UpdateCaption { video_id, caption })
+            .unwrap();
+        editor.project().videos[0].captions[0].words.clone()
+    };
+
+    assert_eq!(changed(60, 60), caption.words);
+    assert_eq!(
+        changed(60, 40),
+        [word(0, 20, "Мелем"), word(20, 20, "кофе")]
+    );
+    assert_eq!(
+        changed(70, 30),
+        [word(0, 10, "Мелем"), word(10, 20, "кофе")]
+    );
+}
+
+// A trim that shortens a phrase loses none of its words.
+// GIVEN clips of 30 and 60 frames and a phrase over the second with words at 0, 20 and 40
+// WHEN the end of the second clip is trimmed by 30 frames
+// THEN the second word ends with the phrase and the third has no frame
+// AND a later cut before the phrase moves it and keeps its text and words
+#[test]
+fn a_trim_keeps_the_words_past_the_end_of_their_phrase() {
+    let (project, _) = project_with_clips(&[(0, 30, 100), (0, 60, 100)]);
+    let video_id = project.videos[0].video_id;
+    let clip_id = project.videos[0].clips[1].clip_id;
+    let caption = Caption {
+        words: vec![word(0, 20, "раз"), word(20, 20, "два"), word(40, 20, "три")],
+        ..phrase(30, 60, "раз два три")
+    };
+    let mut editor = Editor::new(project);
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    let trimmed = [word(0, 20, "раз"), word(20, 10, "два"), word(30, 0, "три")];
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::End,
+            by: -30,
+        })
+        .unwrap();
+    assert_eq!(editor.project().videos[0].captions[0].words, trimmed);
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(0, 10)],
+        })
+        .unwrap();
+    let moved = &editor.project().videos[0].captions[0];
+    assert_eq!((moved.start, moved.text.as_str()), (20, "раз два три"));
+    assert_eq!(moved.words, trimmed);
+}
+
+// Another frame rate keeps every word inside its phrase.
+// GIVEN a phrase at frame 2, 7 frames long at 30 frames per second, with words of 4 and 3 frames
+// WHEN the video is put on 24 frames per second
+// THEN the phrase is 5 frames long and its words take 3 and 2 of them
+#[test]
+fn another_frame_rate_keeps_the_words_inside_their_phrase() {
+    let (project, _) = project_with_clips(&[(0, 30, 100)]);
+    let video_id = project.videos[0].video_id;
+    let caption = Caption {
+        words: vec![word(0, 4, "раз"), word(4, 3, "два")],
+        ..phrase(2, 7, "раз два")
+    };
+    let mut editor = Editor::new(project);
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    let rate = FrameRate {
+        numerator: 24,
+        denominator: 1,
+    };
+
+    let project = editor.project().with_frame_rate(video_id, rate);
+
+    let made = &project.videos[0].captions[0];
+    assert_eq!(made.duration, 5);
+    assert_eq!(made.words, [word(0, 3, "раз"), word(3, 2, "два")]);
 }
 
 // Word times stay on the sound when the clip under them changes.

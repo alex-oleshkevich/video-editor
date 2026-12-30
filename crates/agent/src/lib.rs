@@ -150,11 +150,23 @@ pub enum AgentEvent {
     OnSubscription,
     /// The models the agent lets the person choose from; empty when it offers none.
     Models(Vec<AgentModel>),
-    /// The built-in agent says why it stops, right before `TurnEnded(Failed)`.
+    /// The agent says why it stops, right before `TurnEnded(Failed)`.
     Halted(Halt),
     TurnEnded(TurnEnd),
     /// The process is gone. The app starts a new one for the next message.
     Stopped(AgentFailure),
+}
+
+/// Why a turn that ended has no whole answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortfall {
+    /// It has no words. The chat may still show what it did.
+    Silent,
+    /// It reached the length limit.
+    CutOff,
+    Filtered,
+    Refused,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +185,10 @@ pub enum AgentFailure {
     SlowConfiguration,
     /// It is not in the mode in which it asks before it acts, or left it.
     NotAsking,
+    /// It did not answer while its session was set up.
+    SlowStart,
+    /// It sent nothing for too long during a turn or a model change.
+    Quiet,
     Crashed,
 }
 

@@ -14,10 +14,10 @@ use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
-use crate::{AgentEvent, AgentFailure, Message, ToolCall, ToolReply, TurnEnd};
+use crate::{AgentEvent, AgentFailure, Message, Shortfall, ToolCall, ToolReply, TurnEnd};
 
 const MAX_STEPS: u32 = 40;
-const MAX_OUTPUT_TOKENS: u64 = 4096;
+const MAX_OUTPUT_TOKENS: u64 = 16_000;
 const MAX_HISTORY_BYTES: usize = 400_000;
 const REFUSED: &str = "Refused: ";
 const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
@@ -42,6 +42,8 @@ pub enum Halt {
     Budget(LedgerError, Option<i64>),
     Api(ApiError),
     TooManySteps,
+    /// The turn ended without a whole answer.
+    Unfinished(Shortfall),
 }
 
 impl From<ApiError> for Halt {
@@ -66,6 +68,7 @@ struct Task {
     task_id: String,
     model: Model,
     turn: Vec<Value>,
+    has_words: bool,
 }
 
 /// The same commands and events as `Agent`; the model is called from the app itself.
@@ -298,6 +301,7 @@ impl Session {
             task_id: message.task_id,
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
+            has_words: false,
         }
     }
 
@@ -331,6 +335,18 @@ impl Session {
                     return Ok(TurnEnd::Failed);
                 }
             };
+            task.has_words |= !reply.text.trim().is_empty();
+            let is_silent = reply.tool_uses.is_empty() && !task.has_words;
+            if let Some(shortfall) = reply.shortfall.or(is_silent.then_some(Shortfall::Silent)) {
+                // A cut answer may hold half a tool call, so none of its calls runs.
+                if !reply.text.is_empty() {
+                    let text = json!({ "role": "assistant", "content": reply.text });
+                    task.turn.push(text);
+                }
+                let halt = Halt::Unfinished(shortfall);
+                let _ = self.events.send(AgentEvent::Halted(halt));
+                return Ok(TurnEnd::Failed);
+            }
             if reply.tool_uses.is_empty() {
                 let text = json!({ "role": "assistant", "content": reply.text });
                 task.turn.push(text);
@@ -429,7 +445,7 @@ impl Session {
         let reply = runtime
             .spawn(async move {
                 let reply = client
-                    .chat_paid(body, reservation, |text| {
+                    .chat_paid(body, reservation, None, |text| {
                         if !submission.is_stopped() {
                             let _ = events.send(AgentEvent::Text(text.to_owned()));
                         }
