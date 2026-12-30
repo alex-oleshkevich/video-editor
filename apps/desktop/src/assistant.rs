@@ -39,12 +39,13 @@ use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
 use crate::editor::is_cropping;
 use crate::insert;
 use crate::language::tr;
-use crate::see::{self, Offer};
+use crate::see::{self, Offer, WatchConsent};
 use crate::session::{CaptionSelection, ExportState, LibrarySave, Panel, Session, write_canvas};
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
 pub use shots::ShotCard;
 
+const MAX_SHOWN_REFUSALS: usize = 50;
 const BIG_EDIT: &str = "This is a big edit and nothing was changed. Call propose_plan \
                         with the steps, then stop.";
 const STOPPED: &str = "The person stopped the turn";
@@ -55,6 +56,12 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
                            with suggest, with its time and the reason.";
+const ACTS_AT_ONCE_NOTE: &str = "\nPlans are off: apply the edits, and call propose_plan only if \
+                                 the person asks for a plan.";
+const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
+                                   creation only when they asked in this request to create \
+                                   something. Put your own idea in suggest, with its price in \
+                                   the text.";
 const OTHER_VIDEO: &str = "The person opened another video: nothing was changed. Stop now.";
 const PLAN_WAITS: &str = "The plan waits for the person: nothing was changed. Stop now.";
 const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. Call undo, then \
@@ -102,6 +109,19 @@ pub enum StepKind {
     SaveToLibrary,
 }
 
+/// What a look that lacks descriptions does next.
+enum NextWatch {
+    Stopped,
+    /// What was waited for may have described these files: look once more.
+    LookAgain,
+    Start,
+    Wait,
+    /// It was watched and some files are still not described: one watch does not take them all.
+    Watched,
+    /// Why there are no descriptions.
+    Missing(&'static str),
+}
+
 /// What the agent wants to do before a big edit.
 pub struct Plan {
     pub steps: Vec<PlanStep>,
@@ -134,11 +154,12 @@ pub const THOROUGHNESS: [Thoroughness; 3] = [
 
 /// The paid description of source files that the agent's look asked for.
 pub enum Watching {
+    /// The files are read for their price; nothing is sent.
+    Preparing,
+    /// The limits or "advice only" want the person's yes.
     Offered(Arc<Offer>),
     Looking(Submission),
-    Seen {
-        spent_micro_dollars: i64,
-    },
+    Seen,
     Declined,
     /// Over a limit: the person raises it, takes the cheaper model or leaves it.
     Short {
@@ -176,6 +197,7 @@ pub enum Problem {
     Timeout,
     RateLimit,
     Model,
+    NoProvider,
     ModelGone,
     TooManySteps,
     NoBudget,
@@ -185,6 +207,7 @@ pub enum Problem {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     OverLimit {
         scope: Scope,
@@ -196,7 +219,6 @@ pub enum Problem {
     Ask {
         task_id: String,
         estimate_micro_dollars: i64,
-        threshold_micro_dollars: i64,
     },
 }
 
@@ -218,10 +240,15 @@ pub struct Exchange {
     pub permissions: Vec<PermissionRequest>,
     /// Why the app said no to a request of the agent by itself.
     pub refused: Option<Refused>,
+    /// The switch when the message was sent; turned on since, it asks again for good.
+    skips_questions: Option<u64>,
+    /// The first of the requests refused without a question, and how many there were.
+    pub turned_down: Vec<PermissionRequest>,
+    pub turned_down_count: u64,
     pub state: TurnState,
     pub problem: Option<Problem>,
     pub spent_micro_dollars: i64,
-    pub price_increased: Option<i64>,
+    spent_read: Option<Task<()>>,
     /// What an outside agent had spent before this turn.
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
@@ -320,6 +347,8 @@ enum Consent {
     Unasked,
     Suggestion,
     Plan(Thoroughness),
+    /// "Repeat with questions": no consent, and this message asks whatever the switch says.
+    AsksQuestions,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -390,6 +419,8 @@ pub struct Assistant {
     saved_turns: Vec<(TurnState, Option<PlanState>)>,
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
+    _settings: Subscription,
+    _spending: Subscription,
     _turns: Subscription,
 }
 
@@ -405,6 +436,18 @@ impl Assistant {
                 {
                     exchange.export_notices.push(notice.text.clone());
                     cx.notify();
+                }
+            },
+        );
+        // The built-in agent hears of the switch at once, also in the middle of a reply.
+        let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
+        // A job can be charged, and a limit can rise, after the turn is over.
+        let spending = cx.subscribe(
+            &creation::jobs(cx),
+            |assistant, _, changed: &creation::SpendingChanged, cx| {
+                let last = || assistant.exchanges.last().map(Exchange::task_id);
+                if let Some(task_id) = changed.0.clone().or_else(last) {
+                    assistant.read_task_spent(&task_id, cx);
                 }
             },
         );
@@ -428,11 +471,26 @@ impl Assistant {
             saved_turns: Vec::new(),
             chat_revision: Arc::default(),
             _exports: exports,
+            _settings: settings,
+            _spending: spending,
             _turns: cx.observe_self(Self::save_chat),
         };
         assistant.saved_turns = assistant.turns();
 
         assistant
+    }
+
+    fn tell_about_prices(&self) {
+        if let Some(Running {
+            backend: Backend::BuiltIn { agent, .. },
+            ..
+        }) = &self.running
+        {
+            let exchange = self.exchanges.last();
+            agent.set_questions_off(
+                exchange.is_some_and(|exchange| settings::is_unasked(exchange.skips_questions)),
+            );
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -533,8 +591,27 @@ impl Assistant {
         (is_open && !exchange.is_restored).then_some(index)
     }
 
-    /// The same request once more, on the budget it already has.
     pub fn send_again(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_once_more(index, Consent::Unasked, window, cx);
+    }
+
+    pub fn repeat_with_questions(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_once_more(index, Consent::AsksQuestions, window, cx);
+    }
+
+    /// The same request once more, on the budget it already has.
+    fn send_once_more(
+        &mut self,
+        index: usize,
+        consent: Consent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(exchange) = self.exchanges.get(index) else {
             return;
         };
@@ -564,7 +641,7 @@ impl Assistant {
                             assistant.send_as(
                                 question.clone(),
                                 text.clone(),
-                                Consent::Unasked,
+                                consent,
                                 Some(index),
                                 window,
                                 cx,
@@ -575,7 +652,7 @@ impl Assistant {
             });
             return;
         }
-        self.send_as(question, text, Consent::Unasked, Some(index), window, cx);
+        self.send_as(question, text, consent, Some(index), window, cx);
     }
 
     /// `consent` is what the person pressed, and `same_request` the exchange this one goes on with.
@@ -594,7 +671,7 @@ impl Assistant {
         self.handle_events(window, cx);
         let agreed = match consent {
             Consent::Plan(thoroughness) => Some(thoroughness),
-            Consent::Unasked | Consent::Suggestion => None,
+            Consent::Unasked | Consent::Suggestion | Consent::AsksQuestions => None,
         };
 
         let settings = cx.global::<Settings>();
@@ -693,7 +770,7 @@ impl Assistant {
             exchange.review = None;
             if matches!(
                 exchange.watching,
-                Some(Watching::Offered(_) | Watching::Short { .. })
+                Some(Watching::Preparing | Watching::Offered(_) | Watching::Short { .. })
             ) {
                 exchange.watching = Some(Watching::Declined);
             }
@@ -725,10 +802,14 @@ impl Assistant {
             steps: Vec::new(),
             permissions: Vec::new(),
             refused: None,
+            skips_questions: settings::questions_off_now()
+                .filter(|_| !matches!(consent, Consent::AsksQuestions)),
+            turned_down: Vec::new(),
+            turned_down_count: 0,
             state: TurnState::Running,
             problem: None,
             spent_micro_dollars: 0,
-            price_increased: None,
+            spent_read: None,
             // The row of the task holds its whole cost, so what it had counts on.
             cost_before: cost_now - outside_cost,
             edited: Vec::new(),
@@ -749,7 +830,8 @@ impl Assistant {
             plan_waits: false,
             is_agreed: agreed.is_some(),
             is_restored: false,
-            yes: (!matches!(consent, Consent::Unasked)).then(|| settings::advice().yes()),
+            yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
+                .then(|| settings::advice().yes()),
             screen: screen.clone(),
         });
         self.heard_at = Instant::now();
@@ -757,6 +839,11 @@ impl Assistant {
 
         let needs_start = self.running.is_none();
         let advises_only = self.is_advice_only();
+        let plans_first = cx.global::<Settings>().plans_first;
+        let spends_unasked = self
+            .exchanges
+            .last()
+            .is_some_and(|exchange| settings::is_unasked(exchange.skips_questions));
         let platforms = cx.global::<Settings>().platforms.clone();
         self.preparing = Some(cx.spawn_in(window, async move |assistant, cx| {
             let prepared = cx.background_spawn(async move {
@@ -789,6 +876,11 @@ impl Assistant {
                 });
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
+                } else if !plans_first {
+                    view.push_str(ACTS_AT_ONCE_NOTE);
+                }
+                if spends_unasked {
+                    view.push_str(SPENDS_UNASKED_NOTE);
                 }
                 let task_limit = matches!(config, Config::BuiltIn { .. })
                     .then(|| account::ledger().ok()?.task_limit(&task_id).ok()?)
@@ -818,6 +910,7 @@ impl Assistant {
                         agent.choose_model(models.and_then(|models| models.chosen.clone()));
                         agent.work_on(assistant.session.read(cx).folder().to_owned());
                     }
+                    assistant.tell_about_prices();
                     running.backend.send(message);
                 }
             });
@@ -834,6 +927,17 @@ impl Assistant {
         for exchange in &mut self.exchanges {
             if let Some(Watching::Looking(submission)) = &exchange.watching {
                 submission.stop();
+            }
+            // Also a card at a limit: its button may still be on the way to the budget.
+            if matches!(
+                exchange.watching,
+                Some(
+                    Watching::Preparing
+                        | Watching::Offered(_)
+                        | Watching::Looking(_)
+                        | Watching::Short { .. }
+                )
+            ) {
                 exchange.watching = Some(Watching::Declined);
             }
         }
@@ -844,6 +948,16 @@ impl Assistant {
             let _ = request.reply.send(false);
         }
         let task_id = exchange.task_id();
+        // A shot that is still being prepared has no job yet for the line below to stop.
+        for ordering in self
+            .exchanges
+            .iter()
+            .filter(|exchange| exchange.task_id == task_id)
+            .flat_map(|exchange| &exchange.shots)
+            .filter_map(|card| card.ordering.as_ref())
+        {
+            ordering.stop();
+        }
         if let Some(saved) =
             creation::jobs(cx).update(cx, |jobs, cx| jobs.stop_request(&task_id, cx))
         {
@@ -984,9 +1098,20 @@ impl Assistant {
     }
 
     pub fn use_cheaper_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.take_question().is_some() {
-            self.resume(window, cx, BuiltinAgent::resume_cheaper);
-        }
+        let Some(Problem::OverLimit {
+            cheaper_micro_dollars: Some(price),
+            ..
+        }) = self.take_question()
+        else {
+            return;
+        };
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        // A press on a price: the switch says nothing more about this request.
+        exchange.skips_questions = None;
+        let yes = Confirmation::given_by_the_person(&exchange.task_id, price);
+        self.resume(window, cx, |agent| agent.resume_cheaper(Some(yes)));
     }
 
     pub fn allow_price(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1035,6 +1160,7 @@ impl Assistant {
         cx: &mut Context<Self>,
         resume: impl FnOnce(&BuiltinAgent),
     ) {
+        self.tell_about_prices();
         if let Some(Running {
             backend: Backend::BuiltIn { agent, .. },
             ..
@@ -1065,6 +1191,19 @@ impl Assistant {
             self.answered_at = Some(Instant::now());
             cx.notify();
         }
+    }
+
+    /// "Do not ask again" on a card: for the next messages. No waiting card is answered by it.
+    pub fn stop_asking(&mut self, cx: &mut Context<Self>) {
+        // A second click of a pair can land here when the card above goes away.
+        if self
+            .answered_at
+            .is_some_and(|answered| answered.elapsed() < ANSWER_PAUSE)
+        {
+            return;
+        }
+        Settings::change(|settings| settings.skips_questions = true, cx);
+        cx.notify();
     }
 
     /// What became of the edits of a message, in all the videos it changed.
@@ -1154,16 +1293,28 @@ impl Assistant {
                 cx.background_executor()
                     .timer(Duration::from_millis(POLL_MILLIS))
                     .await;
-                let is_busy = assistant.update_in(cx, |assistant, window, cx| {
+                let goes_on = assistant.update_in(cx, |assistant, window, cx| {
+                    // Read before the events: a call that ends in between is heard next time.
+                    let is_paying = assistant.is_paying();
                     assistant.handle_events(window, cx);
                     assistant.watch_silence(cx);
-                    assistant.is_busy()
+                    is_paying || assistant.is_busy()
                 });
-                if !matches!(is_busy, Ok(true)) {
+                if !matches!(goes_on, Ok(true)) {
                     return;
                 }
             }
         }));
+    }
+
+    fn is_paying(&self) -> bool {
+        matches!(
+            &self.running,
+            Some(Running {
+                backend: Backend::BuiltIn { agent, .. },
+                ..
+            }) if agent.is_paying()
+        )
     }
 
     fn watch_silence(&mut self, cx: &mut Context<Self>) {
@@ -1204,26 +1355,9 @@ impl Assistant {
                 self.drop_agent();
             }
             AgentEvent::Stopped(failure) => self.stop(failure, cx),
-            AgentEvent::TaskSpent {
-                task_id,
-                micro_dollars,
-            } => {
+            AgentEvent::TaskSpent { task_id } => {
                 creation::jobs(cx).update(cx, Jobs::refresh_payment);
-                if let Some(exchange) = self
-                    .exchanges
-                    .iter_mut()
-                    .rev()
-                    .find(|exchange| exchange.task_id == task_id)
-                {
-                    exchange.spent_micro_dollars = micro_dollars;
-                    cx.notify();
-                }
-            }
-            AgentEvent::PriceIncreased { micro_dollars } => {
-                if let Some(exchange) = self.exchanges.last_mut() {
-                    exchange.price_increased = Some(micro_dollars);
-                    cx.notify();
-                }
+                self.read_task_spent(&task_id, cx);
             }
             AgentEvent::Cost { micro_dollars } => {
                 if let Some(running) = &mut self.running {
@@ -1267,7 +1401,19 @@ impl Assistant {
             }
             AgentEvent::Permission(request) => {
                 if let Some(exchange) = self.exchange_in(TurnState::Running) {
-                    exchange.permissions.push(request);
+                    // The question whether to use an agent that never asks is always the person's.
+                    if settings::is_unasked(exchange.skips_questions)
+                        && request.kind != PermissionKind::StartWithoutAsking
+                    {
+                        if let Some(refused) = request.answer_unasked() {
+                            exchange.turned_down_count += 1;
+                            if exchange.turned_down.len() < MAX_SHOWN_REFUSALS {
+                                exchange.turned_down.push(refused);
+                            }
+                        }
+                    } else {
+                        exchange.permissions.push(request);
+                    }
                     cx.notify();
                 }
             }
@@ -1322,6 +1468,36 @@ impl Assistant {
                 }
             }
         }
+    }
+
+    /// The sum and the limit of a task as the ledger has them now. A newer read replaces one
+    /// that still runs, so an older sum never lands last.
+    fn read_task_spent(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.exchanges.iter().rposition(|it| it.task_id == task_id) else {
+            return;
+        };
+        let task_id = task_id.to_owned();
+        self.exchanges[index].spent_read = Some(cx.spawn(async move |assistant, cx| {
+            let sums = cx
+                .background_spawn(async move {
+                    let ledger = account::ledger().ok()?;
+                    let spent = ledger.spent_on_task(&task_id).ok()?;
+                    Some((spent, ledger.task_limit(&task_id).ok()?))
+                })
+                .await;
+            let Some((spent, limit)) = sums else {
+                return;
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                if index + 1 == assistant.exchanges.len() {
+                    assistant.task_limit = limit;
+                }
+                if let Some(exchange) = assistant.exchanges.get_mut(index) {
+                    exchange.spent_micro_dollars = spent;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// The built-in agent writes its own calls; an outside agent only says what it spent.
@@ -1641,6 +1817,7 @@ impl Assistant {
                             let asked_by = assistant.exchanges.last().map(|exchange| AskedBy {
                                 message_id,
                                 yes: exchange.yes,
+                                skips_questions: exchange.skips_questions,
                             });
                             let (job_id, submission) = creation::jobs(cx).update(cx, |jobs, cx| {
                                 let job_id = jobs.start_for_task(
@@ -1651,6 +1828,7 @@ impl Assistant {
                                     task_id,
                                     variants,
                                     asked_by,
+                                    Submission::default(),
                                     cx,
                                 );
                                 (job_id, jobs.submission(job_id))
@@ -1849,7 +2027,7 @@ impl Assistant {
                         .map(|video| format!("The new track is index {}", add.index_in(video))),
                     _ => None,
                 };
-                let gate = (!is_agreed && !cx.global::<Settings>().skips_plans).then_some(changes);
+                let gate = (!is_agreed && cx.global::<Settings>().plans_first).then_some(changes);
                 let applied = request
                     .operation(&project, video_id)
                     .map_err(|error| format!("{error:#}"))
@@ -2137,11 +2315,11 @@ impl Assistant {
             let _ = reply.send(ToolReply::Refused(refusal.into()));
             return;
         }
-        let skips_plans = cx.global::<Settings>().skips_plans;
+        let plans_first = cx.global::<Settings>().plans_first;
         let gate = self
             .exchanges
             .last()
-            .filter(|exchange| !exchange.is_agreed && !skips_plans)
+            .filter(|exchange| !exchange.is_agreed && plans_first)
             .map(|exchange| exchange.changes.of(video_id));
         let project = self.session.read(cx).project().clone();
         let added_clips = prepared
@@ -2286,70 +2464,170 @@ impl Assistant {
     }
 
     /// Runs a look at the source files in the background. When it finds files that nobody has
-    /// described, the person gets the price of a description, once for each message.
+    /// described, they are watched and the reply waits for that.
     fn look(
         &mut self,
         kind: StepKind,
         project: Arc<Project>,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
-        run: impl FnOnce() -> Result<(String, Vec<Vec<u8>>, Vec<MediaId>)> + Send + 'static,
+        run: impl Fn() -> Result<(String, Vec<Vec<u8>>, Vec<MediaId>)> + Send + Sync + 'static,
     ) {
         let Some((exchange_index, step_index)) = self.step(kind, cx) else {
             return;
         };
         self.exchanges[exchange_index].steps[step_index].running += 1;
-        let may_offer = self.exchanges[exchange_index].watching.is_none();
+        let message_id = self.exchanges[exchange_index].message_id;
         let folder = self.session.read(cx).folder().to_owned();
         let chosen = cx.global::<Settings>().models.clone();
+        let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
+        let run = Arc::new(run);
 
         cx.spawn(async move |assistant, cx| {
-            let found = cx.background_spawn(async move { run() }).await;
-            let undescribed = assistant
-                .update(cx, |assistant, cx| {
-                    assistant.exchanges[exchange_index].steps[step_index].running -= 1;
-                    cx.notify();
-                    let (answer, undescribed) = match found {
-                        Ok((mut text, frames_png, undescribed)) => {
-                            if may_offer && !undescribed.is_empty() {
-                                text.push_str(
-                                    "\nScenes not described yet cost money to describe; the person \
-                                     is asked. Do not wait for it.",
-                                );
-                            }
-                            (ToolReply::Done { text, frames_png }, undescribed)
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = format!("{error:#}"),
-                                "cannot look for the agent"
-                            );
-                            (ToolReply::Refused(format!("{error:#}")), Vec::new())
-                        }
-                    };
-                    let _ = reply.send(answer);
-                    undescribed
-                })
-                .unwrap_or_default();
-            if !may_offer || undescribed.is_empty() {
-                return;
-            }
-
-            // After the reply: making the offer reads every file, and the agent does not wait.
-            let offer = cx
-                .background_spawn(
-                    async move { see::offer(&folder, &project, &undescribed, &chosen) },
-                )
-                .await;
+            let first_run = Arc::clone(&run);
+            let mut found = cx.background_spawn(async move { first_run() }).await;
             let _ = assistant.update(cx, |assistant, cx| {
-                let exchange = &mut assistant.exchanges[exchange_index];
-                if let Some(offer) = offer.filter(|_| exchange.watching.is_none()) {
-                    exchange.watching = Some(Watching::Offered(Arc::new(offer)));
-                    cx.notify();
+                assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                cx.notify();
+            });
+
+            let mut has_watched = false;
+            let mut has_waited = false;
+            let missing = loop {
+                let undescribed = match &found {
+                    Ok((_, _, undescribed)) if !undescribed.is_empty() => undescribed.clone(),
+                    _ => break None,
+                };
+                let next = assistant.update(cx, |assistant, cx| {
+                    assistant.next_watch(exchange_index, message_id, has_watched, has_waited, cx)
+                });
+                match next.unwrap_or(NextWatch::Stopped) {
+                    NextWatch::Stopped => {
+                        let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                        return;
+                    }
+                    NextWatch::Wait if Instant::now() >= deadline => {
+                        break Some("they were not ready in time");
+                    }
+                    NextWatch::Wait => {
+                        has_waited = true;
+                        cx.background_executor().timer(CREATION_POLL).await;
+                    }
+                    NextWatch::LookAgain => {
+                        has_waited = false;
+                        let run = Arc::clone(&run);
+                        found = cx.background_spawn(async move { run() }).await;
+                    }
+                    NextWatch::Start => {
+                        has_watched = true;
+                        let (folder, project) = (folder.clone(), Arc::clone(&project));
+                        let chosen = chosen.clone();
+                        let offer = cx
+                            .background_spawn(async move {
+                                see::offer(&folder, &project, &undescribed, &chosen)
+                            })
+                            .await;
+                        let _ = assistant.update(cx, |assistant, cx| {
+                            assistant.watch_prepared(exchange_index, message_id, offer, cx);
+                        });
+                    }
+                    NextWatch::Watched => break None,
+                    NextWatch::Missing(why) => break Some(why),
+                }
+            };
+
+            let _ = reply.send(match found {
+                Ok((mut text, frames_png, _)) => {
+                    if let Some(why) = missing {
+                        text.push_str(&format!(
+                            "\nScene descriptions are missing because {why}; go on with the frames \
+                             and measurements."
+                        ));
+                    }
+                    ToolReply::Done { text, frames_png }
+                }
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "cannot look for the agent");
+                    ToolReply::Refused(format!("{error:#}"))
                 }
             });
         })
         .detach();
+    }
+
+    /// One watch at a time for a message: a second call that needs one waits for it.
+    fn next_watch(
+        &mut self,
+        exchange_index: usize,
+        message_id: MessageId,
+        has_watched: bool,
+        has_waited: bool,
+        cx: &mut Context<Self>,
+    ) -> NextWatch {
+        if !self.is_running(message_id) {
+            return NextWatch::Stopped;
+        }
+        let watching = &mut self.exchanges[exchange_index].watching;
+        let is_under_way = matches!(
+            watching,
+            Some(
+                Watching::Preparing
+                    | Watching::Offered(_)
+                    | Watching::Looking(_)
+                    | Watching::Short { .. }
+            )
+        );
+        if has_waited && !is_under_way {
+            return NextWatch::LookAgain;
+        }
+        match watching {
+            None | Some(Watching::Seen) if !has_watched => {
+                *watching = Some(Watching::Preparing);
+                cx.notify();
+                NextWatch::Start
+            }
+            Some(Watching::Seen) => NextWatch::Watched,
+            None => NextWatch::Missing("the app cannot make them now"),
+            Some(
+                Watching::Preparing
+                | Watching::Offered(_)
+                | Watching::Looking(_)
+                | Watching::Short { .. },
+            ) => NextWatch::Wait,
+            Some(Watching::Declined) => NextWatch::Missing("the person said no"),
+            Some(Watching::Failed(problem)) => NextWatch::Missing(match problem {
+                Problem::NoKey | Problem::NoKeychain | Problem::KeyRefused => {
+                    "there is no working OpenRouter key"
+                }
+                Problem::NoMoney => "there is no money on the OpenRouter key",
+                Problem::NoBudget | Problem::UnconfirmedPayment => {
+                    "the budget could not be checked or spending is paused"
+                }
+                _ => "the model that watches them did not answer",
+            }),
+        }
+    }
+
+    fn watch_prepared(
+        &mut self,
+        exchange_index: usize,
+        message_id: MessageId,
+        offer: Option<Offer>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_running = self.is_running(message_id);
+        let watching = &mut self.exchanges[exchange_index].watching;
+        // Stop or a new message can come while the files are read.
+        if !matches!(watching, Some(Watching::Preparing)) {
+            return;
+        }
+        match offer.filter(|_| is_running) {
+            Some(offer) => self.start_watching(exchange_index, Arc::new(offer), None, cx),
+            None => {
+                *watching = None;
+                cx.notify();
+            }
+        }
     }
 
     pub fn set_thoroughness(&mut self, index: usize, choice: usize, cx: &mut Context<Self>) {
@@ -2415,41 +2693,84 @@ impl Assistant {
 
     /// Only the click on the card with the price gets here.
     pub fn allow_watching(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
-        let project_id = self.session.read(cx).project().project_id.to_string();
-        let folder = self.session.read(cx).folder().to_owned();
-        let Some(exchange) = self.exchanges.get_mut(exchange_index) else {
+        self.watch_offered(exchange_index, settings::advice().yes(), cx);
+    }
+
+    // `yes` is from the moment of the press: "advice only" turned on since holds it back.
+    fn watch_offered(&mut self, exchange_index: usize, yes: Yes, cx: &mut Context<Self>) {
+        // A turn that ended has no call left to get the descriptions.
+        let is_over = self
+            .exchanges
+            .get(exchange_index)
+            .is_none_or(|exchange| exchange.state != TurnState::Running);
+        if is_over {
             return;
-        };
-        let Some(Watching::Offered(offer) | Watching::Short { offer, .. }) = &exchange.watching
-        else {
+        }
+
+        let watching = self
+            .exchanges
+            .get(exchange_index)
+            .and_then(|exchange| exchange.watching.as_ref());
+        let Some(Watching::Offered(offer) | Watching::Short { offer, .. }) = watching else {
             return;
         };
         let offer = offer.clone();
+        self.start_watching(exchange_index, offer, Some(yes), cx);
+    }
+
+    /// Without the person's yes the limits and "advice only" decide whether it asks first.
+    fn start_watching(
+        &mut self,
+        exchange_index: usize,
+        offer: Arc<Offer>,
+        pressed: Option<Yes>,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = self.session.read(cx).project().project_id.to_string();
+        let folder = self.session.read(cx).folder().to_owned();
+        let exchange = &mut self.exchanges[exchange_index];
         let task_id = exchange.task_id();
+        let consent = WatchConsent {
+            is_confirmed: pressed.is_some(),
+            yes: pressed.or(exchange.yes),
+            questions_off: exchange.skips_questions,
+        };
         let submission = Submission::default();
         exchange.watching = Some(Watching::Looking(submission.clone()));
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
-            let (spent, increased, looked) =
-                see::watch(offer.clone(), folder, project_id, task_id, submission).await;
+            let (spent, looked) = see::watch(
+                offer.clone(),
+                folder,
+                project_id,
+                task_id,
+                submission,
+                consent,
+            )
+            .await;
             let _ = assistant.update(cx, |assistant, cx| {
                 assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
                     // The line under the input counts the whole task, so the look too.
-                    exchange.spent_micro_dollars =
-                        exchange.spent_micro_dollars.saturating_add(spent);
-                    if let Some(cost) = increased {
-                        exchange.price_increased = Some(cost);
-                    }
+                    let task_id = exchange.task_id();
+                    assistant.read_task_spent(&task_id, cx);
+                    let exchange = &mut assistant.exchanges[exchange_index];
                     if !matches!(exchange.watching, Some(Watching::Looking(_))) {
                         cx.notify();
                         return;
                     }
                     exchange.watching = Some(match looked {
-                        Ok(()) => Watching::Seen {
-                            spent_micro_dollars: spent,
-                        },
+                        Ok(()) => Watching::Seen,
+                        Err(Problem::Ask {
+                            estimate_micro_dollars,
+                            ..
+                        }) => {
+                            // The card names what is left, not what was first offered.
+                            let mut left = Offer::clone(&offer);
+                            left.estimate_micro_dollars = estimate_micro_dollars;
+                            Watching::Offered(Arc::new(left))
+                        }
                         Err(
                             problem @ (Problem::OverLimit { .. } | Problem::CostIncreased { .. }),
                         ) => Watching::Short { offer, problem },
@@ -2463,6 +2784,7 @@ impl Assistant {
     }
 
     pub fn raise_for_watching(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
+        let yes = settings::advice().yes();
         let Some(Watching::Short { problem, .. }) = self
             .exchanges
             .get(exchange_index)
@@ -2497,7 +2819,7 @@ impl Assistant {
                     if let Some(call_id) = accepted_call {
                         creation::jobs(cx).update(cx, |jobs, cx| jobs.cost_accepted(&call_id, cx));
                     }
-                    assistant.allow_watching(exchange_index, cx);
+                    assistant.watch_offered(exchange_index, yes, cx);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "cannot raise the limit");
@@ -2512,6 +2834,7 @@ impl Assistant {
     }
 
     pub fn watch_cheaper(&mut self, exchange_index: usize, cx: &mut Context<Self>) {
+        let yes = settings::advice().yes();
         let Some(exchange) = self.exchanges.get_mut(exchange_index) else {
             return;
         };
@@ -2520,7 +2843,7 @@ impl Assistant {
         };
         if let Some(cheaper) = offer.with_cheaper() {
             exchange.watching = Some(Watching::Offered(Arc::new(cheaper)));
-            self.allow_watching(exchange_index, cx);
+            self.watch_offered(exchange_index, yes, cx);
         }
     }
 
@@ -2556,6 +2879,14 @@ impl Assistant {
                     let text = describe(jobs.read(cx).order_price(job_id));
                     if !assistant.is_running(message_id) {
                         let _ = reply.send(ToolReply::Refused(STOPPED.into()));
+                        return true;
+                    }
+                    if let Some(why) = jobs.read(cx).stopped_unasked(job_id) {
+                        let text = format!(
+                            "Not made: {why}. Go on without it and do not start it again. The \
+                             person sees the card."
+                        );
+                        let _ = reply.send(ToolReply::Refused(text));
                         return true;
                     }
                     let text = match outcome {
@@ -2804,12 +3135,14 @@ pub(crate) fn problem(halt: Halt) -> Problem {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             },
             _,
         ) => Problem::CostIncreased {
             call_id,
             cost,
             estimate,
+            is_sum,
         },
         Halt::Budget(
             LedgerError::OverLimit {
@@ -2830,13 +3163,12 @@ pub(crate) fn problem(halt: Halt) -> Problem {
             LedgerError::NeedsConfirmation {
                 task_id,
                 estimate_micro_dollars,
-                threshold_micro_dollars,
+                ..
             },
             _,
         ) => Problem::Ask {
             task_id,
             estimate_micro_dollars,
-            threshold_micro_dollars,
         },
         Halt::Budget(LedgerError::UnconfirmedPayment, _) => Problem::UnconfirmedPayment,
         Halt::Budget(..) => Problem::NoBudget,
@@ -2846,6 +3178,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::Network) => Problem::Network,
         Halt::Api(ApiError::Timeout) => Problem::Timeout,
         Halt::Api(ApiError::RateLimit) => Problem::RateLimit,
+        Halt::Api(ApiError::NoProvider) => Problem::NoProvider,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
         Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
         Halt::Api(_) => Problem::Model,

@@ -58,8 +58,8 @@ pub use login_path::login_path;
 pub use models::{Catalog, Model, Price, Thoroughness, Usage, Work, dollars, reads_higher};
 pub use openrouter::{ApiError, Client, Reply, ToolUse, in_background};
 pub use permission::{
-    FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, PermissionFile, PermissionKind, PermissionRequest,
-    Refused,
+    FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, Naming, PermissionFile, PermissionKind,
+    PermissionRequest, Refused,
 };
 pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
 pub use requests::{
@@ -92,6 +92,8 @@ pub enum AgentCommand {
     Outside {
         program: String,
         arguments: Vec<String>,
+        /// Set by the app for its own entry of an agent whose names of tools are proven.
+        naming: Option<Naming>,
     },
 }
 
@@ -136,13 +138,9 @@ pub enum AgentEvent {
     Cost {
         micro_dollars: i64,
     },
-    /// All that the built-in agent's current task has cost, by the ledger.
+    /// The ledger has a new sum for this task of the built-in agent.
     TaskSpent {
         task_id: String,
-        micro_dollars: i64,
-    },
-    PriceIncreased {
-        micro_dollars: i64,
     },
     /// The app said no to a question of the agent by itself.
     Refused(Refused),
