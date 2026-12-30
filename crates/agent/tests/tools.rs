@@ -13,8 +13,8 @@ use editor_agent::{
     save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
-    Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
-    ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
+    Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
+    ClipId, ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
     MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
     Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
 };
@@ -568,6 +568,64 @@ fn an_unclear_or_unknown_target_is_refused() {
         }),
     );
     assert!(nothing.unwrap_err().to_string().contains("at least one"));
+}
+
+// The agent cannot lay one phrase over another, and the words stay inside a shortened one.
+// GIVEN "Grind first" from 1000 to 2000 ms, each word 15 frames, and a phrase from 2000 to 3000 ms
+// WHEN set_caption gives the first to_ms 2500
+// THEN it is refused with a reason
+// AND to_ms 1500 with the text "Grind last" keeps both words inside its 15 frames
+#[test]
+fn a_changed_phrase_overlaps_nothing_and_keeps_its_words_inside() {
+    let mut sample = sample();
+    let captions = &mut sample.project.videos[0].captions;
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 15,
+        text: text.into(),
+        is_key: false,
+    };
+    captions[0].words = vec![word(0, "Grind"), word(15, "first")];
+    let next = Caption {
+        caption_id: CaptionId::new(),
+        start: 60,
+        words: Vec::new(),
+        text: "Pour".into(),
+        ..captions[0].clone()
+    };
+    captions.push(next);
+    let caption_id = sample.caption_id;
+    let set_caption = |mut change: serde_json::Value| {
+        change["caption_id"] = caption_id.to_string().into();
+        edited(&sample, EditRequest::SetCaption(arguments(change)))
+    };
+
+    let over = set_caption(json!({"to_ms": 2500}));
+    assert!(over.unwrap_err().to_string().contains("at that time"));
+
+    let video = set_caption(json!({"to_ms": 1500, "text": "Grind last"})).unwrap();
+    let words = &video.captions[0].words;
+    assert_eq!(words.len(), 2);
+    assert!(words.iter().all(|word| word.start + word.duration <= 15));
+}
+
+// A volume that points override is refused, not reported as done.
+// GIVEN music with a volume point
+// WHEN set_audio gives volume_percent 0
+// THEN it is refused with a reason that names the points
+#[test]
+fn a_volume_that_points_override_is_refused() {
+    let mut sample = sample();
+    sample.project.videos[0].music[0].keyframes = vec![Keyframe {
+        at: 0,
+        property: Property::VolumePercent,
+        value: 80,
+    }];
+    let change = json!({"music_id": sample.music_id.to_string(), "volume_percent": 0});
+
+    let silenced = edited(&sample, EditRequest::SetAudio(arguments(change)));
+
+    assert!(silenced.unwrap_err().to_string().contains("volume points"));
 }
 
 // The agent sets how text looks with plain parameters of the text tools.

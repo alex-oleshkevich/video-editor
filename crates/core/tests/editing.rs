@@ -2053,6 +2053,74 @@ fn a_swapped_clip_keeps_its_detached_sound_and_stays_muted() {
     assert_eq!(*editor.project(), before);
 }
 
+// A detached sound has no speed, so its clip keeps the normal one.
+// GIVEN a clip of 30 frames with its sound detached
+// WHEN its speed is set to 200 percent
+// THEN the edit is refused and the project is unchanged
+#[test]
+fn a_clip_with_a_detached_sound_refuses_another_speed() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    let before = editor.project().clone();
+
+    let faster = editor.apply(Operation::SetClipSpeed {
+        video_id,
+        clip_id,
+        speed_percent: 200,
+    });
+
+    assert_eq!(faster, Err(OperationError::DetachedSound));
+    assert_eq!(*editor.project(), before);
+}
+
+// A fade is never longer than its clip.
+// GIVEN a clip of 90 frames that fades in and out over 40 frames
+// WHEN its end is trimmed to 30 frames
+// THEN both fades are 30 frames
+// AND at 300 percent speed the clip and both fades are 10 frames
+#[test]
+fn a_shorter_clip_has_shorter_fades() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::SetFade {
+            video_id,
+            item: SoundItem::ClipId(clip_id),
+            fade_in: 40,
+            fade_out: 40,
+        })
+        .unwrap();
+    let fades = |editor: &Editor| {
+        let clip = &editor.project().videos[0].clips[0];
+        (clip.duration, clip.fade_in, clip.fade_out)
+    };
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::End,
+            by: -60,
+        })
+        .unwrap();
+    assert_eq!(fades(&editor), (30, 30, 30));
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 300,
+        })
+        .unwrap();
+    assert_eq!(fades(&editor), (10, 10, 10));
+}
+
 // The detached sound is cut with its clip also after the clip got another source.
 // GIVEN the second of three clips with its sound detached, and another sound that travels with it
 // WHEN its source is swapped for a file with another time base and it is split at frame 15
