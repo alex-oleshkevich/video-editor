@@ -59,7 +59,9 @@ pub use project::{
     TitleStyle, Track, TrackKind, Tracks, Transition, TransitionKind, TransitionSound, Video,
     VideoId,
 };
-pub use review::{Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions};
+pub use review::{
+    Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions, speech_scraps,
+};
 pub use sent::{SentRange, sent_range};
 pub use split::{Split, split_screen};
 pub use sticker::{

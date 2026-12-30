@@ -31,7 +31,9 @@ use image::{ImageFormat, RgbaImage};
 
 use crate::account;
 use crate::color_match;
-use crate::creation::{self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started};
+use crate::creation::{
+    self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started, total_price,
+};
 use crate::cut;
 use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
 use crate::editor::is_cropping;
@@ -94,6 +96,10 @@ pub enum StepKind {
     Media,
     Search,
     Memes,
+    AddVideo,
+    Show,
+    Stop,
+    SaveToLibrary,
 }
 
 /// What the agent wants to do before a big edit.
@@ -170,6 +176,7 @@ pub enum Problem {
     Timeout,
     RateLimit,
     Model,
+    ModelGone,
     TooManySteps,
     NoBudget,
     UnconfirmedPayment,
@@ -517,12 +524,13 @@ impl Assistant {
             .iter()
             .rposition(|exchange| exchange.plan.is_some())?;
         let exchange = &self.exchanges[index];
-        plan_is_open_for_video(
+        let is_open = plan_is_open_for_video(
             exchange.plan.as_ref()?.state,
             exchange.video_id,
             self.session.read(cx).video_id(),
-        )
-        .then_some(index)
+        );
+
+        (is_open && !exchange.is_restored).then_some(index)
     }
 
     /// The same request once more, on the budget it already has.
@@ -1454,7 +1462,7 @@ impl Assistant {
                 }
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
-                self.answer(StepKind::Project, text, Vec::new(), reply, cx);
+                self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
             }
             ToolAction::Show(show) => {
                 let open = session.read(cx);
@@ -1478,7 +1486,7 @@ impl Assistant {
                 session.update(cx, |session, cx| {
                     session.show(items, frame, show.is_playing, window, cx);
                 });
-                self.answer(StepKind::Project, "Shown".into(), Vec::new(), reply, cx);
+                self.answer(StepKind::Show, "Shown".into(), Vec::new(), reply, cx);
             }
             ToolAction::GetExportStatus => {
                 let session = session.read(cx);
@@ -1601,7 +1609,7 @@ impl Assistant {
                         Ok((_, quote)) if is_estimate => {
                             let text = format!(
                                 "About {} with {}. Nothing was started.",
-                                editor_agent::dollars(quote.estimate * i64::from(variants)),
+                                editor_agent::dollars(total_price(quote.estimate, variants)),
                                 quote.model_name,
                             );
                             if let Some(exchange) = assistant.exchanges.last_mut() {
@@ -1628,7 +1636,7 @@ impl Assistant {
                                 .filter(|exchange| exchange.task_id == task_id)
                                 .flat_map(|exchange| &exchange.creation_quotes)
                                 .find_map(|(key, quote)| (key == &quote_key).then_some(quote));
-                            let estimate = quote.estimate;
+                            let ordered = total_price(quote.estimate, variants);
                             let asked_by = assistant.exchanges.last().map(|exchange| AskedBy {
                                 message_id,
                                 yes: exchange.yes,
@@ -1651,11 +1659,14 @@ impl Assistant {
                             {
                                 exchange.creations.push(submission);
                             }
-                            let mut text = started(job_id, estimate, variants);
-                            if is_effect {
-                                text.push_str(SOUND_PLACED_BY_ITSELF);
-                            }
-                            assistant.report_creation(job_id, message_id, text, reply, cx);
+                            let describe = move |price: Option<i64>| {
+                                let mut text = started(job_id, price.unwrap_or(ordered), variants);
+                                if is_effect {
+                                    text.push_str(SOUND_PLACED_BY_ITSELF);
+                                }
+                                text
+                            };
+                            assistant.report_creation(job_id, message_id, describe, reply, cx);
                         }
                         Err(why) => {
                             let _ = reply.send(ToolReply::Refused(why));
@@ -1936,11 +1947,14 @@ impl Assistant {
             ToolAction::CancelExport => {
                 let stopped =
                     session.update(cx, |session, cx| session.cancel_video_exports(video_id, cx));
-                let text = match stopped {
-                    0 => "No export of this video is queued or running".into(),
-                    count => format!("Stopped exports: {count}"),
+                let (step, text) = match stopped {
+                    0 => (
+                        StepKind::Project,
+                        "No export of this video is queued or running".into(),
+                    ),
+                    count => (StepKind::Stop, format!("Stopped exports: {count}")),
                 };
-                self.answer(StepKind::Project, text, Vec::new(), reply, cx);
+                self.answer(step, text, Vec::new(), reply, cx);
             }
             ToolAction::CancelCreation { job_id } => {
                 let folder = session.read(cx).folder().to_owned();
@@ -1969,7 +1983,7 @@ impl Assistant {
                         return;
                     }
                     let _ = assistant.update(cx, |assistant, cx| {
-                        assistant.answer(StepKind::Create, text.into(), Vec::new(), reply, cx);
+                        assistant.answer(StepKind::Stop, text.into(), Vec::new(), reply, cx);
                     });
                 })
                 .detach();
@@ -1995,7 +2009,7 @@ impl Assistant {
                 let Some(saving) = saving else {
                     if session.read(cx).library_saves.get(&media_id) == Some(&LibrarySave::Saved) {
                         let text = "It is in the library already".into();
-                        self.answer(StepKind::Media, text, Vec::new(), reply, cx);
+                        self.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
                     } else {
                         let why = "It is being saved to the library now";
                         let _ = reply.send(ToolReply::Refused(why.into()));
@@ -2011,7 +2025,7 @@ impl Assistant {
                     }
                     let _ = assistant.update(cx, |assistant, cx| {
                         let text = "Saved to the library".into();
-                        assistant.answer(StepKind::Media, text, Vec::new(), reply, cx);
+                        assistant.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
                     });
                 })
                 .detach();
@@ -2527,7 +2541,7 @@ impl Assistant {
         &mut self,
         job_id: u64,
         message_id: MessageId,
-        text: String,
+        describe: impl Fn(Option<i64>) -> String + 'static,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
@@ -2538,6 +2552,7 @@ impl Assistant {
                 let told = assistant.update(cx, |assistant, cx| {
                     let jobs = creation::jobs(cx);
                     let outcome = jobs.read(cx).outcome(job_id);
+                    let text = describe(jobs.read(cx).order_price(job_id));
                     if !assistant.is_running(message_id) {
                         let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         return true;
@@ -2831,6 +2846,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::Timeout) => Problem::Timeout,
         Halt::Api(ApiError::RateLimit) => Problem::RateLimit,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
+        Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,
     }

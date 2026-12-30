@@ -29,8 +29,8 @@ pub use catalog::{CatalogKind, describe_catalog};
 pub use client::Agent;
 pub use create::{CreateRequest, Creation};
 pub use cut::{
-    CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut, shake_times,
-    silence_cut, sounded, word_cut, word_id,
+    AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
+    shake_times, silence_cut, sounded, word_cut, word_id,
 };
 pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
 pub use edit::{

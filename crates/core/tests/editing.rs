@@ -1125,6 +1125,372 @@ fn a_swapped_clip_keeps_its_caption() {
     assert_eq!(*editor.project(), before);
 }
 
+// A new version of a clip keeps the effect layer that lies on it.
+// GIVEN an effect layer on frames 40 to 60, wholly on the second of three clips
+// WHEN that clip is swapped for another of the same length
+// THEN the layer is where it was, and one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_its_effect_layer() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let layer = EffectLayer {
+        effect_id: EffectId::new(),
+        start: 40,
+        duration: 20,
+        kind: Some(EffectKind::Blur),
+        strength_percent: 50,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    };
+    editor
+        .apply(Operation::AddEffectLayer { video_id, layer })
+        .unwrap();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].effects, before.videos[0].effects);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// A new version of a clip keeps its detached sound, and the voice is not heard twice.
+// GIVEN the second of three clips with its sound detached to a music track
+// WHEN that clip is swapped for one that is not muted
+// THEN the sound is where it was and the new clip is muted
+// AND one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_its_detached_sound_and_stays_muted() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let old = editor.project().videos[0].clips[1].clone();
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id: old.clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    let before = editor.project().clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].music, before.videos[0].music);
+    assert!(editor.project().videos[0].clips[1].is_muted);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// A shorter new version of the last clip takes what lay up to the end of the video.
+// GIVEN a caption, a title and an effect layer that end with the last of three clips
+// WHEN that clip is swapped for one that is 5 frames shorter
+// THEN the swap applies and each of them ends with the video
+// AND one undo gives the project back
+#[test]
+fn a_shorter_swapped_clip_shortens_what_lay_up_to_the_end() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    add_caption(&mut editor, video_id, 170);
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 150,
+        duration: 30,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let layer = EffectLayer {
+        effect_id: EffectId::new(),
+        start: 150,
+        duration: 30,
+        kind: Some(EffectKind::Blur),
+        strength_percent: 50,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    };
+    for operation in [
+        Operation::AddTitle { video_id, title },
+        Operation::AddEffectLayer { video_id, layer },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[2].clone();
+    let new = Clip {
+        duration: 85,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    let caption = &video.captions[0];
+    let title = &video.titles[0];
+    let layer = &video.effects[0];
+    assert_eq!((caption.start, caption.duration), (170, 5));
+    assert_eq!((title.start, title.duration), (150, 25));
+    assert_eq!((layer.start, layer.duration), (150, 25));
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// What lies on a later clip moves with it when a shorter version takes the place of a clip.
+// GIVEN a caption at frame 100 and a title at frame 120, both on the third of three clips
+// WHEN the second clip is swapped for one that is 5 frames shorter
+// THEN they start at frames 95 and 115, on the same pictures of the third clip
+// AND one undo gives the project back
+#[test]
+fn what_is_on_a_later_clip_moves_with_it_when_a_swap_shortens() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    add_caption(&mut editor, video_id, 100);
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 120,
+        duration: 30,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    editor
+        .apply(Operation::AddTitle { video_id, title })
+        .unwrap();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        duration: 55,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!(video.captions[0].start, 95);
+    assert_eq!(video.titles[0].start, 115);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// A new version of the same length leaves the background music as it was.
+// GIVEN two clips of 90 frames, and music from 0 to 60 and from 60 to 180 on one track
+// WHEN the first clip is swapped for another of the same length
+// THEN both pieces are as before, and one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_the_background_music() {
+    let (mut editor, video_id) = project_with_two_pieces_of_music();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].music, before.videos[0].music);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// With a shorter new version the background music ends with the video.
+// GIVEN two clips of 90 frames, and music from 0 to 60 and from 60 to 180 on one track
+// WHEN the first clip is swapped for one that is 5 frames shorter
+// THEN the music runs from 0 to 60 and from 60 to 175
+// AND one undo gives the project back
+#[test]
+fn a_shorter_swapped_clip_keeps_the_background_music_to_the_end() {
+    let (mut editor, video_id) = project_with_two_pieces_of_music();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 85,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let spans: Vec<_> = editor.project().videos[0]
+        .music
+        .iter()
+        .map(|music| (music.start, music.duration))
+        .collect();
+    assert_eq!(spans, [(0, 60), (60, 115)]);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+fn project_with_two_pieces_of_music() -> (Editor, VideoId) {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let media_id = editor.project().media[0].media_id;
+    for (start, duration) in [(0, 60), (60, 120)] {
+        let music = MusicClip {
+            music_id: MusicId::new(),
+            media_id,
+            start,
+            duration,
+            source_start: 0,
+            volume_percent: 80,
+            fade_in: 0,
+            fade_out: 0,
+            track: 0,
+            is_ducked: false,
+            is_voice: false,
+            is_denoised: false,
+            keyframes: Vec::new(),
+            anchor_clip_id: None,
+        };
+        editor
+            .apply(Operation::AddMusic { video_id, music })
+            .unwrap();
+    }
+
+    (editor, video_id)
+}
+
+// What runs over the cut gives way to the picture of the next clip.
+// GIVEN two clips of 90 frames, a caption from 80 to 90 and another from 90 to 100
+// WHEN the first clip is swapped for one that is 5 frames shorter
+// THEN the first caption runs from 80 to 85 and the second starts at 85
+#[test]
+fn a_shorter_swapped_clip_ends_its_caption_at_its_new_end() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    add_caption(&mut editor, video_id, 80);
+    add_caption(&mut editor, video_id, 90);
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 85,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let spans: Vec<_> = editor.project().videos[0]
+        .captions
+        .iter()
+        .map(|caption| (caption.start, caption.duration))
+        .collect();
+    assert_eq!(spans, [(80, 5), (85, 10)]);
+}
+
+// What lay on the lost end of a shorter clip moves back to its new end, words and all.
+// GIVEN two clips of 90 frames, a title from 85 to 100 and a caption from 60 to 105 with words
+//       at frames 60 and 90
+// WHEN the first clip is swapped for one of 75 frames
+// THEN the title runs from 75 to 85 and the caption from 60 to 90, its second word at offset 15
+// AND one undo gives the project back
+#[test]
+fn a_shorter_swapped_clip_pulls_back_what_lay_on_its_lost_end() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 10,
+        text: text.into(),
+        is_key: false,
+    };
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 60,
+        duration: 45,
+        text: "Fresh coffee".into(),
+        look: None,
+        style: None,
+        words: vec![word(0, "Fresh"), word(30, "coffee")],
+    };
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 85,
+        duration: 15,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    for operation in [
+        Operation::AddCaption { video_id, caption },
+        Operation::AddTitle { video_id, title },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 75,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    let (title, caption) = (&video.titles[0], &video.captions[0]);
+    assert_eq!((title.start, title.duration), (75, 10));
+    assert_eq!((caption.start, caption.duration), (60, 30));
+    assert_eq!(caption.words[1].start, 15);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// What lay above a picture of a swapped clip stays above it.
+// GIVEN a picture on the second of three clips, and above it one over the whole video
+// WHEN that clip is swapped for another of the same length
+// THEN both are placed and stacked as before, and one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_what_lay_above_its_picture_on_top() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let media_id = editor.project().media[0].media_id;
+    for (start, duration) in [(40, 20), (0, 180)] {
+        let overlay = Overlay::new(media_id, start, duration, false);
+        editor
+            .apply(Operation::AddOverlay { video_id, overlay })
+            .unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(
+        editor.project().videos[0].overlays,
+        before.videos[0].overlays
+    );
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast
@@ -1436,6 +1802,69 @@ fn a_paste_near_the_end_keeps_the_group_together() {
     assert_eq!(pasted, [(180, 90), (360, 90)]);
     editor.undo(video_id);
     assert_eq!(editor.project().videos[0], before);
+}
+
+// A paste never covers what is already on the track.
+// GIVEN a 300 frame video with 90 frames of music and a title over the same frames
+// WHEN both are copied and pasted at frame 30
+// THEN each copy is on track 1 AND the first ones stay on track 0
+#[test]
+fn a_paste_over_the_same_frames_goes_to_a_free_track() {
+    let (mut editor, video_id) = project_with_clips(&[300]);
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: editor.project().media[0].media_id,
+        start: 0,
+        duration: 90,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 90,
+        text: "Помол".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let items = [Item::Music(music.music_id), Item::Title(title.title_id)];
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    editor
+        .apply(Operation::AddTitle { video_id, title })
+        .unwrap();
+
+    let video = &editor.project().videos[0];
+    let (paste, _) = video.paste(&video.copy(&items), 30);
+    editor.apply(paste).unwrap();
+
+    let video = &editor.project().videos[0];
+    let music: Vec<(i64, u32)> = video
+        .music
+        .iter()
+        .map(|one| (one.start, one.track))
+        .collect();
+    let titles: Vec<(i64, u32)> = video
+        .titles
+        .iter()
+        .map(|one| (one.start, one.track))
+        .collect();
+    assert_eq!(music, [(0, 0), (30, 1)]);
+    assert_eq!(titles, [(0, 0), (30, 1)]);
 }
 
 // Clips moved together keep their order.
@@ -2090,6 +2519,93 @@ fn a_locked_track_holds_a_sound_and_its_clip() {
     let refused = editor.apply(Operation::DeleteClip { video_id, clip_id });
 
     assert!(matches!(refused, Err(OperationError::LockedTrack(..))));
+    assert_eq!(editor.project(), &before);
+}
+
+// A cut inside a fade does not make the volume jump.
+// GIVEN a clip of 90 frames and its detached sound with a fade in of 30 frames and one out of 40
+// WHEN the clip is split at frame 60 and then at frame 10
+// THEN the fade in ends at the first cut, the fade out starts at the last one, and the middle
+// piece has none, for the clip and for the sound
+#[test]
+fn a_cut_inside_a_fade_does_not_make_the_volume_jump() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let split = |at| Operation::SplitClip {
+        video_id,
+        clip_id,
+        at,
+    };
+    let steps = [
+        Operation::SetFade {
+            video_id,
+            item: SoundItem::ClipId(clip_id),
+            fade_in: 30,
+            fade_out: 40,
+        },
+        Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        },
+        split(60),
+        split(10),
+    ];
+    for step in steps {
+        editor.apply(step).unwrap();
+    }
+
+    let video = &editor.project().videos[0];
+    let clips = video.clips.iter();
+    let clip_fades: Vec<_> = clips.map(|clip| (clip.fade_in, clip.fade_out)).collect();
+    let mut sounds: Vec<_> = video.music.iter().collect();
+    sounds.sort_by_key(|sound| sound.start);
+    let sounds = sounds.into_iter();
+    let sound_fades: Vec<_> = sounds
+        .map(|sound| (sound.fade_in, sound.fade_out))
+        .collect();
+    assert_eq!(clip_fades, [(10, 0), (0, 0), (0, 30)]);
+    assert_eq!(sound_fades, clip_fades);
+}
+
+// A cut through a sound on a locked track is refused.
+// GIVEN detached sound on a track that is then locked
+// WHEN its clip is split
+// THEN the split is refused and nothing changes
+#[test]
+fn a_split_through_a_sound_on_a_locked_track_is_refused() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Music,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    let before = editor.project().clone();
+
+    let refused = editor.apply(Operation::SplitClip {
+        video_id,
+        clip_id,
+        at: 30,
+    });
+
+    assert_eq!(
+        refused,
+        Err(OperationError::LockedTrack(TrackKind::Music, 0))
+    );
     assert_eq!(editor.project(), &before);
 }
 

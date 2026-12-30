@@ -41,6 +41,28 @@ fn a_saved_chat_comes_back_without_keys_and_paths() {
         ..said
     };
     assert_eq!(read_chat(&folder), [expected]);
+
+    for (said, saved) in [
+        ("AIzaFAKE0000000000000000.", "[key]."),
+        ("token=ghp_FAKE0000000000000000", "token=[key]"),
+        ("github_pat_FAKE0000000000000000", "[key]"),
+        ("'r8_FAKE0000000000000000'", "'[key]'"),
+        ("fake0123456789fake0123456789fake", "[key]"),
+        ("path=/home/anna/x.mp4", "path=~/x.mp4"),
+        ("in /home/anna\nat 9:16", "in ~\nat 9:16"),
+        (r#""/home/anna/My Videos/a.mp4""#, r#""My Videos/a.mp4""#),
+        ("/Users/anna/My Videos/a.mp4", "My Videos/a.mp4"),
+        (r"C:\Users\Anna Petrova\Videos\a.mp4", r"~\Videos\a.mp4"),
+        (r#"{"at":"C:\\Users\\anna\\a.mp4"}"#, r#"{"at":"~\\a.mp4"}"#),
+        (
+            "и/или 24/7, https://example.com/home/anna/a.mp4",
+            "и/или 24/7, https://example.com/home/anna/a.mp4",
+        ),
+    ] {
+        let said = message(said);
+        write_chat(&folder, std::slice::from_ref(&said)).unwrap();
+        assert_eq!(read_chat(&folder)[0].question, saved, "{}", said.question);
+    }
     fs::remove_dir_all(folder).unwrap();
 }
 

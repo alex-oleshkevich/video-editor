@@ -1,15 +1,18 @@
+use std::collections::BTreeMap;
+
 use crate::animation::Property;
 use crate::project::{
     Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Overlay, Project, Video,
 };
+use crate::style::StyleOverride;
 use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
-struct Cuts(Vec<(i64, i64)>);
+pub(crate) struct Cuts(Vec<(i64, i64)>);
 
 impl Cuts {
     /// Where the frame lands once the ranges are gone.
-    fn map(&self, frame: i64) -> i64 {
+    pub(crate) fn map(&self, frame: i64) -> i64 {
         let removed: i64 = self
             .0
             .iter()
@@ -25,7 +28,7 @@ impl Cuts {
 }
 
 /// `None` when a range is empty or outside the video.
-fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
+pub(crate) fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::new();
@@ -139,7 +142,9 @@ pub(crate) fn cut_ranges(
     };
 
     cut_own_sounds(project, video, &cuts);
-    video.clips = kept_clips(project, video, &cuts, move_keyframes);
+    let mut style_overrides = BTreeMap::new();
+    video.clips = kept_clips(project, video, &cuts, &mut style_overrides, move_keyframes);
+    video.style_overrides = style_overrides;
     let end = video.duration();
 
     video
@@ -210,7 +215,7 @@ pub(crate) fn cut_ranges(
 }
 
 /// Its start stays for the caller to move.
-fn cut_silent_overlay(
+pub(crate) fn cut_silent_overlay(
     overlay: &mut Overlay,
     source: Option<&Media>,
     cuts: &Cuts,
@@ -251,6 +256,7 @@ fn kept_clips(
     project: &Project,
     video: &Video,
     cuts: &Cuts,
+    style_overrides: &mut BTreeMap<ClipId, StyleOverride>,
     move_keyframes: impl Fn(&mut Clip, i64),
 ) -> Vec<Clip> {
     let mut clips = Vec::new();
@@ -283,6 +289,9 @@ fn kept_clips(
             if index > 0 {
                 piece.clip_id = ClipId::new();
             }
+            if let Some(custom) = video.style_overrides.get(&clip.clip_id) {
+                style_overrides.insert(piece.clip_id, *custom);
+            }
             if let Some(time_base) = time_base {
                 piece.source_start = clip.source_ticks_at(offset, video.frame_rate, time_base);
             }
@@ -312,7 +321,7 @@ fn kept_clips(
 }
 
 /// `false` when nothing of the caption is left.
-fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
+pub(crate) fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
     let start = cuts.map(caption.start);
     let duration = cuts.map(caption.start + caption.duration) - start;
     let had_words = caption.words.len();

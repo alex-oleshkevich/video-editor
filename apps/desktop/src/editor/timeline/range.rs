@@ -1,5 +1,3 @@
-//! The range of the video: drawn with the mouse, dragged by its edges, shown over the rows.
-
 use gpui::{App, Bounds, Context, CursorStyle, Div, Pixels, Window, div, fill, prelude::*, px};
 
 use super::{DRAG_START, Drag, HEADS_WIDTH, ROWS_TOP, RULER_TOP, Scale, TimelineView, area};

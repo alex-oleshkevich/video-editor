@@ -7,6 +7,8 @@ use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec};
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
+use crate::session::part_name;
+
 /// `None` lets the quality decide.
 pub const VIDEO_MEGABITS: [Option<u32>; 8] = [
     None,
@@ -120,7 +122,8 @@ pub fn platform_files(
         let name = platform.name();
         if platform == Platform::Stories && !stories.is_empty() {
             files.extend(stories.iter().enumerate().map(|(index, frames)| {
-                (format!("{name} {}", index + 1).into(), Some(frames.clone()))
+                let part = part_name(name, index + 1, stories.len());
+                (part, Some(frames.clone()))
             }));
         } else {
             files.push((name.into(), None));

@@ -426,8 +426,11 @@ impl ColorPanel {
         targets: &Rc<[ClipId]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let session = self.session.read(cx);
+        let is_shared = session.selected_effect().is_some()
+            || session.clips_share(targets, |clip| clip.filter.map(|filter| filter.kind));
         let tiles = (0..).zip(FILTERS).map(|(index, (kind, name))| {
-            let is_current = current.is_some_and(|filter| filter.kind == kind);
+            let is_current = is_shared && current.is_some_and(|filter| filter.kind == kind);
             let filter = (!is_current).then_some(Filter {
                 kind,
                 strength_percent: current
@@ -681,7 +684,6 @@ impl ColorPanel {
     fn controls(&self, clip: &Clip, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let targets: Rc<[ClipId]> = session.look_targets(cx).into();
-        let target = look_target_line(session);
         let (color, filter, is_on_clips) = match session.selected_effect() {
             Some(layer) => (layer.color, layer.filter, false),
             None if session.range().is_some() => (ColorAdjustment::default(), None, false),
@@ -693,7 +695,6 @@ impl ColorPanel {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(target)
             .children(is_on_clips.then(|| self.automatic(&targets, cx)))
             .children(self.note.filter(|_| is_on_clips).map(|note| {
                 div()
@@ -721,6 +722,7 @@ impl Render for ColorPanel {
 
         let session = self.session.read(cx);
         let clip = session.current_clip(cx).map(|placed| placed.clip.clone());
+        let target = clip.is_some().then(|| look_target_line(session));
         let content = match clip {
             Some(clip) => self.controls(&clip, cx),
             None => div()
@@ -732,6 +734,12 @@ impl Render for ColorPanel {
                 .into_any_element(),
         };
 
-        panel_shell(tr("Color", "Цвет"), &self.session, &self.scroll, content)
+        panel_shell(
+            tr("Color", "Цвет"),
+            &self.session,
+            &self.scroll,
+            target,
+            content,
+        )
     }
 }
