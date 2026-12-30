@@ -24,6 +24,7 @@ use crate::editor::speech_job::{
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
 use crate::files;
 use crate::review;
+use crate::session::ExportFiles;
 use crate::settings::Settings;
 
 const SPEECH_POLL: Duration = Duration::from_millis(100);
@@ -262,10 +263,12 @@ impl Assistant {
                 if is_youtube {
                     files.push((YOUTUBE.into(), None));
                 }
+                let names: Vec<_> = files.iter().map(|(name, _)| name.as_ref()).collect();
+                let names = names.join(", ");
                 assistant.session.update(cx, |session, cx| {
                     session.start_exports(
                         (&project, video_id),
-                        &files,
+                        ExportFiles::Platforms(files),
                         None,
                         &settings,
                         Some(turn.message_id),
@@ -281,11 +284,9 @@ impl Assistant {
                 } else {
                     ""
                 };
-                let names: Vec<_> = files.iter().map(|(name, _)| name.as_ref()).collect();
                 let _ = reply.send(ToolReply::Done {
                     text: format!(
-                        "Queued {}. The chat will show the result.{held}{subtitled}",
-                        names.join(", ")
+                        "Queued {names}. The chat will show the result.{held}{subtitled}"
                     ),
                     frames_png: Vec::new(),
                 });

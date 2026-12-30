@@ -55,6 +55,7 @@ pub struct Settings {
     pub export: ExportChoice,
     /// The platforms the person ticked at the last export of a project.
     pub export_platforms: BTreeMap<ProjectId, Vec<Platform>>,
+    pub export_folders: BTreeMap<ProjectId, PathBuf>,
     /// Safe zones and length limits, editable here because platforms change them.
     pub platforms: PlatformTable,
     /// Projects opened from outside the usual folder, the newest first.
@@ -85,6 +86,17 @@ impl Settings {
         // Ids grow with time, so the first one is the oldest project.
         while self.export_platforms.len() > MAX_REMEMBERED_PROJECTS {
             self.export_platforms.pop_first();
+        }
+    }
+
+    pub fn remember_export_folder(&mut self, project_id: ProjectId, folder: Option<PathBuf>) {
+        if let Some(folder) = folder {
+            self.export_folders.insert(project_id, folder);
+            while self.export_folders.len() > MAX_REMEMBERED_PROJECTS {
+                self.export_folders.pop_first();
+            }
+        } else {
+            self.export_folders.remove(&project_id);
         }
     }
 }
@@ -714,9 +726,31 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use editor_core::ProjectId;
     use serde_json::json;
 
-    use super::apply_changes;
+    use super::{Settings, apply_changes};
+
+    #[test]
+    fn export_folders_are_saved_per_project() {
+        let mut settings: Settings =
+            serde_json::from_value(json!({"export": {"folder": "/old-global-folder"}})).unwrap();
+        let project_id = ProjectId::new();
+        let other_id = ProjectId::new();
+        let folder = PathBuf::from("chosen-folder");
+
+        assert!(settings.export_folders.is_empty());
+        settings.remember_export_folder(project_id, Some(folder.clone()));
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved["export"].get("folder").is_none());
+        let mut settings: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(settings.export_folders.get(&project_id), Some(&folder));
+        assert!(!settings.export_folders.contains_key(&other_id));
+        settings.remember_export_folder(project_id, None);
+        assert!(settings.export_folders.is_empty());
+    }
 
     // A second copy of the app keeps what the first one turned on.
     // GIVEN a file where another copy turned "advice only" and plans on since this one read it

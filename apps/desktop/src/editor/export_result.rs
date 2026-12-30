@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use editor_core::{
@@ -15,6 +16,7 @@ use gpui_component::input::{
     IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
 };
 
+use super::export_dialog::path_label;
 use super::{
     DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, export_choice, move_dialog_focus,
 };
@@ -540,6 +542,21 @@ impl Render for ExportResult {
                         });
                     }
                 })),
+            )
+            .children(
+                self.files
+                    .iter()
+                    .filter_map(|path| path.parent())
+                    .collect::<BTreeSet<&Path>>()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, folder)| {
+                        path_label(
+                            ("result-destination", index),
+                            folder.display().to_string(),
+                            folder,
+                        )
+                    }),
             )
             .child(
                 div()
