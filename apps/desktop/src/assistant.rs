@@ -831,12 +831,7 @@ impl Assistant {
             shots: Vec::new(),
             export_notices: Vec::new(),
             review: None,
-            changes: ChangesByVideo::new(
-                project
-                    .videos
-                    .iter()
-                    .map(|video| (video.video_id, video.duration())),
-            ),
+            changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: agreed.is_some(),
             is_restored: false,
@@ -1259,7 +1254,7 @@ impl Assistant {
             cx.notify();
             return;
         }
-        let returns: Vec<(VideoId, usize)> = videos_changed(exchange, session)
+        let returns: Vec<(VideoId, u64)> = videos_changed(exchange, session)
             .filter_map(|video_id| {
                 let steps = session
                     .editor()
@@ -1269,7 +1264,7 @@ impl Assistant {
             .collect();
         for (video_id, before) in returns {
             self.session.update(cx, |session, cx| {
-                session.go_to_video(video_id, before, window, cx)
+                let _ = session.return_to(Author::Person, video_id, before, window, cx);
             });
         }
         cx.notify();
@@ -1663,9 +1658,6 @@ impl Assistant {
             ToolAction::AddVideo { name } => {
                 let added =
                     session.update(cx, |session, cx| session.add_named_video(name, window, cx));
-                if let Some(exchange) = self.exchanges.last_mut() {
-                    exchange.changes.add_video(added);
-                }
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
                 self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
@@ -1756,6 +1748,43 @@ impl Assistant {
                     let text = describe_project(&looked, video_id)
                         + &jobs
                         + &see::clip_notes(&folder, &looked, video_id);
+                    Ok((text, Vec::new(), Vec::new()))
+                });
+            }
+            ToolAction::GetHistory => {
+                let editor = session.read(cx).editor().clone();
+                self.look(StepKind::Project, project, reply, cx, move || {
+                    let entries = editor.entries(video_id);
+                    let applied = editor.applied(video_id);
+                    let mut text = String::from(if entries.is_empty() {
+                        "There are no history steps."
+                    } else {
+                        "History, newest first:"
+                    });
+                    for (index, entry) in entries.iter().enumerate().rev() {
+                        let author = match entry.author {
+                            Author::Person => "Person",
+                            Author::Agent(_) => "Agent",
+                        };
+                        let status = if index + 1 == applied {
+                            "current, in effect"
+                        } else if editor.is_in_effect(video_id, index) {
+                            "in effect"
+                        } else {
+                            "not in effect"
+                        };
+                        let what: String = edit_label(&entry.operation)
+                            .chars()
+                            .take(MAX_EDIT_LABEL_CHARS)
+                            .collect();
+                        let step_id = entry.step_id;
+                        let age = age_text(entry.at);
+                        text.push_str(&format!(
+                            "\n{step_id} | {author}, {age}, {status}: {what:?}"
+                        ));
+                    }
+                    let current = if applied == 0 { " (current)" } else { "" };
+                    text.push_str(&format!("\nstart{current} | before any kept steps"));
                     Ok((text, Vec::new(), Vec::new()))
                 });
             }
@@ -2068,6 +2097,10 @@ impl Assistant {
                                     video_id,
                                     &operation,
                                     changes,
+                                    session
+                                        .read(cx)
+                                        .editor()
+                                        .length_before_reply(video_id, message_id),
                                     added_clips > 0,
                                     moves_clip,
                                 ))
@@ -2319,12 +2352,50 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(PERSONS_STEP.into()));
                     return;
                 }
-                session.update(cx, |session, cx| session.undo_video(video_id, window, cx));
+                let result = session.update(cx, |session, cx| {
+                    session.undo_agent_step(message_id, video_id, window, cx)
+                });
+                if let Err(error) = result {
+                    let _ = reply.send(ToolReply::Refused(error.to_string()));
+                    return;
+                }
                 let text = format!(
                     "Undone. {}",
                     length_text(session.read(cx).project(), video_id)
                 );
                 self.answer(StepKind::Undo, text, Vec::new(), reply, cx);
+            }
+            ToolAction::ReturnToStep(request) => {
+                let editor = session.read(cx).editor();
+                let step_id = match request.step_id.as_str() {
+                    "start" => Some(0),
+                    digits => digits.parse::<u64>().ok().filter(|&id| id > 0),
+                };
+                let Some((step_id, video)) = step_id
+                    .and_then(|id| editor.video_at_step(video_id, id).map(|video| (id, video)))
+                else {
+                    let _ = reply.send(ToolReply::Refused(
+                        "Unknown history step. Call get_history for valid IDs.".into(),
+                    ));
+                    return;
+                };
+                if project.video(video_id) == Some(video) {
+                    let _ = reply.send(ToolReply::Refused(
+                        "The video is already in that state.".into(),
+                    ));
+                    return;
+                }
+                let operation = Operation::RestoreVideo {
+                    video: Box::new(video.clone()),
+                };
+                let applied = session.update(cx, |session, cx| {
+                    session.return_to(Author::Agent(message_id), video_id, step_id, window, cx)
+                });
+                if let Err(error) = applied {
+                    let _ = reply.send(ToolReply::Refused(error.to_string()));
+                    return;
+                }
+                self.edited(&project, &operation, None, false, reply, cx);
             }
         }
     }
@@ -2361,6 +2432,10 @@ impl Assistant {
                     video_id,
                     &operation,
                     changes,
+                    self.session
+                        .read(cx)
+                        .editor()
+                        .length_before_reply(video_id, message_id),
                     added_clips > 0,
                     false,
                 )
@@ -3354,15 +3429,16 @@ fn is_big_edit(
     video_id: VideoId,
     operation: &Operation,
     changes: Changes,
+    length_before: i64,
     adds_clip: bool,
     moves_clip: bool,
 ) -> bool {
     let mut after = project.clone();
 
     operation.apply(&mut after).is_ok()
-        && after
-            .video(video_id)
-            .is_some_and(|video| changes.needs_plan(video.duration(), adds_clip, moves_clip))
+        && after.video(video_id).is_some_and(|video| {
+            changes.needs_plan(length_before, video.duration(), adds_clip, moves_clip)
+        })
 }
 
 pub(crate) fn raise(ledger: &Ledger, offer: &AllowanceOffer) -> Result<Option<i64>, LedgerError> {

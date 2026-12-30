@@ -78,19 +78,21 @@ pub fn add_to_closed(
     project_id: &str,
     media: Media,
     change: Option<&Change>,
+    asked_by: Option<MessageId>,
 ) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
         change.is_placed = false;
     }
+    let author = asked_by.map_or(Author::Person, Author::Agent);
     let mut is_new = false;
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
             is_new = true;
             let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
-            if editor.apply(operation).is_err() {
+            if editor.apply_arrival(author, operation).is_err() {
                 editor
-                    .apply(Operation::AddMedia { media })
+                    .apply_arrival(author, Operation::AddMedia { media })
                     .map_err(|error| StorageError::Damaged(error.to_string()))?;
             }
         }
@@ -944,14 +946,22 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.editor
-            .apply_as(Author::Agent(message_id), operation)
-            .map_err(|error| match error {
-                OperationError::LockedTrack(kind, index) => {
-                    anyhow::Error::msg(self.locked_message(kind, index))
-                }
-                error => error.into(),
-            })?;
+        let result = self.editor.apply_as(Author::Agent(message_id), operation);
+        self.finish_agent_edit(result, window, cx)
+    }
+
+    fn finish_agent_edit(
+        &mut self,
+        result: Result<(), OperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        result.map_err(|error| match error {
+            OperationError::LockedTrack(kind, index) => {
+                anyhow::Error::msg(self.locked_message(kind, index))
+            }
+            error => error.into(),
+        })?;
         self.finish_edit(Ok(()), window, cx);
 
         Ok(())
@@ -967,7 +977,8 @@ impl Session {
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((media_id, _)) = self.removed_media.take() else {
-            return self.undo_video(self.video_id, window, cx);
+            self.editor.undo(self.video_id);
+            return self.finish_edit(Ok(()), window, cx);
         };
         let brought_back = Operation::SetMediaRemoved {
             media_id,
@@ -976,9 +987,15 @@ impl Session {
         self.apply(brought_back, window, cx);
     }
 
-    pub fn undo_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.undo(video_id);
-        self.finish_edit(Ok(()), window, cx);
+    pub fn undo_agent_step(
+        &mut self,
+        message_id: MessageId,
+        video_id: VideoId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let result = self.editor.undo_as(Author::Agent(message_id), video_id);
+        self.finish_agent_edit(result, window, cx)
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -986,19 +1003,24 @@ impl Session {
         self.finish_edit(Ok(()), window, cx);
     }
 
-    pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.go_to_video(self.video_id, applied, window, cx);
-    }
-
-    pub fn go_to_video(
+    pub fn return_to(
         &mut self,
+        author: Author,
         video_id: VideoId,
-        applied: usize,
+        step_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.editor.go_to(video_id, applied);
-        self.finish_edit(Ok(()), window, cx);
+    ) -> Result<()> {
+        let result = self.editor.return_to(author, video_id, step_id);
+        if result.is_ok() {
+            self.removed_media = None;
+        }
+
+        if author != Author::Person {
+            return self.finish_agent_edit(result, window, cx);
+        }
+        self.finish_operation(result, window, cx);
+        Ok(())
     }
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1701,7 +1723,7 @@ impl Session {
         let place = place.filter(|place| place.video_id == self.video_id);
         let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
-        let result = match self.editor.apply_as(author, operation) {
+        let result = match self.editor.apply_arrival(author, operation) {
             Err(error) => {
                 let mut change = change.cloned();
                 if let Some(change) = &mut change {
@@ -1712,9 +1734,10 @@ impl Session {
                 }
                 let (keep, _) =
                     arrival(self.editor.project(), change.as_ref(), None, media.clone());
-                self.editor
-                    .apply_as(author, keep)
-                    .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
+                self.editor.apply_arrival(author, keep).or_else(|_| {
+                    self.editor
+                        .apply_arrival(author, Operation::AddMedia { media })
+                })
             }
             result => result,
         };
