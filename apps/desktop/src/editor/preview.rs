@@ -640,14 +640,12 @@ impl PreviewView {
     fn drop_picture(&mut self, dragged: &Dragged, window: &mut Window, cx: &mut Context<Self>) {
         let position = self.held.take().map(|(_, position)| position);
         let shown = self.held_picture.clone();
+        let can_take = position.is_some_and(|position| self.can_take_drop(position, cx));
         self.show_picture(None, cx);
         self.refuse(false, None, window, cx);
-        let Some((shown, position)) = shown.zip(position) else {
+        let Some((shown, position)) = shown.zip(position).filter(|_| can_take) else {
             return;
         };
-        if !self.can_take_drop(position, cx) {
-            return;
-        }
         let Some(Ok(now)) = self.picture_at(dragged, position, cx) else {
             return;
         };
@@ -696,7 +694,9 @@ impl PreviewView {
     }
 
     pub(super) fn is_over_picture(&self, position: Point<Pixels>) -> bool {
-        self.place.contains(&position)
+        let held = self.held_picture.as_ref();
+
+        self.place.contains(&position) || held.is_some_and(|held| held.frame.contains(&position))
     }
 
     /// What a drop at `position` points at. `None` where the video cannot take it.

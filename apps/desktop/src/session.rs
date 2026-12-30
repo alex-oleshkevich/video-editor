@@ -1664,16 +1664,13 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_source(&media, window, cx);
         if self.video_id != video_id {
-            self.add_source(&media, window, cx);
             self.message = Some(place_changed());
             cx.notify();
             return;
         }
         if is_meme && media.kind != MediaKind::Audio && self.video().duration() > 0 {
-            if self.project().media(media.media_id).is_none() {
-                self.analyse(&media, cx);
-            }
             self.add_overlay(media, window, cx);
         } else {
             self.insert_media(&media, None, window, cx);
@@ -1997,8 +1994,6 @@ impl Session {
                             );
                         }
                         found => {
-                            // A meme of the library is not among the sources yet.
-                            session.add_source(&media, window, cx);
                             session.message = Some(match found {
                                 Some((_, Err(refused))) => session.refused_drop(refused),
                                 _ => place_changed(),
@@ -2042,21 +2037,7 @@ impl Session {
         let overlay_id = overlay.overlay_id;
 
         let video_id = self.video_id;
-        let added = Operation::AddOverlay { video_id, overlay };
-        let operation = if self.project().media(media.media_id).is_some() {
-            added
-        } else {
-            // A meme from the library joins the sources in the same step of the history.
-            Operation::Batch {
-                operations: vec![
-                    Operation::AddMedia {
-                        media: media.clone(),
-                    },
-                    added,
-                ],
-            }
-        };
-        self.apply(operation, window, cx);
+        self.apply(Operation::AddOverlay { video_id, overlay }, window, cx);
         self.select_overlay(overlay_id, cx);
     }
 

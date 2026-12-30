@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use editor_core::{
     ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation,
-    Overlay, Target, TimeBase, TrackKind, Video, VideoId,
+    Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
@@ -178,7 +178,8 @@ enum Drag {
         from_x: f32,
         /// Where the cut after the clip was when it was grabbed.
         cut: i64,
-        has_started: bool,
+        /// The project as the last step left it. `None`: no step yet.
+        base: Option<Arc<Project>>,
     },
     Clip {
         clip_id: ClipId,
@@ -656,7 +657,7 @@ impl TimelineView {
                 edge,
                 from_x: x,
                 cut,
-                has_started: false,
+                base: None,
             });
             return;
         }
@@ -825,12 +826,18 @@ impl TimelineView {
                 edge,
                 from_x,
                 cut,
-                has_started,
+                base,
             }) => {
                 let cut = *cut;
                 let (clip_id, edge, moved) = (*clip_id, *edge, new_x - *from_x);
-                let is_first = !*has_started;
+                let is_first = base.is_none();
                 let session = self.session.read(cx);
+                // A trim is measured from the press: over somebody's edit it would count twice.
+                if (base.as_ref()).is_some_and(|base| !Arc::ptr_eq(base, session.project())) {
+                    self.drag = None;
+                    cx.notify();
+                    return;
+                }
                 let scale = self.scale(session.video());
                 let by = scale.frames_in(moved);
                 // Snapping waits for a real move, or a click would nudge the cut.
@@ -858,8 +865,9 @@ impl TimelineView {
                         session.apply_drag(operation, window, cx);
                     }
                 });
-                if let Some(Drag::Trim { has_started, .. }) = &mut self.drag {
-                    *has_started = true;
+                let project = self.session.read(cx).project().clone();
+                if let Some(Drag::Trim { base, .. }) = &mut self.drag {
+                    *base = Some(project);
                 }
             }
         }
