@@ -1049,6 +1049,7 @@ impl MediaLibrary {
         let view = cx.weak_entity();
 
         Some(dialog_shade(
+            "library-in",
             move |_, window, cx| {
                 let _ = view.update(cx, |view, cx| view.escape(window, cx));
             },

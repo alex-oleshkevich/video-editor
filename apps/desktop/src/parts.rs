@@ -679,8 +679,10 @@ impl RenderOnce for TitleShade {
     }
 }
 
-/// Covers the window behind a dialog. A click on it closes the dialog.
+/// Covers the window behind a dialog. A click on it closes the dialog. The names differ, or
+/// a dialog that takes the place of another one would appear with no motion.
 pub fn dialog_shade(
+    name: &'static str,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     dialog: AnyElement,
 ) -> Stateful<Div> {
@@ -703,7 +705,7 @@ pub fn dialog_shade(
         ))
         .child(TitleShade)
         .child(slide_in(
-            "dialog-in",
+            name,
             px(0.0),
             TRAVEL,
             div()

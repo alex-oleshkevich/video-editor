@@ -291,8 +291,8 @@ pub struct EditorView {
     /// The row the keys come back to after a rename or a question.
     listed_row: Option<(VideoId, FocusHandle)>,
     videos_scroll: ScrollHandle,
-    /// What the left, the agent and the timeline show, and since when if that changed here.
-    areas: Option<[(Option<usize>, Option<Instant>); 3]>,
+    /// What the rail, the left panel, the agent and the timeline show, and since when.
+    areas: Option<[(Option<usize>, Option<Instant>); 4]>,
     /// Run from the palette in this session, the last one first.
     recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
@@ -778,6 +778,7 @@ impl EditorView {
 
                 Some(
                     crate::parts::dialog_shade(
+                        "export-in",
                         cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                         dialog.clone().into_any_element(),
                     )
@@ -788,6 +789,7 @@ impl EditorView {
             }
             Overlay::Result(dialog) => Some(
                 crate::parts::dialog_shade(
+                    "result-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     dialog.clone().into_any_element(),
                 )
@@ -796,6 +798,7 @@ impl EditorView {
             Overlay::Videos(focus) => Some(self.video_list(focus, cx)),
             Overlay::Palette { palette, .. } => Some(
                 crate::parts::dialog_shade(
+                    "palette-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     palette.clone().into_any_element(),
                 )
@@ -807,6 +810,7 @@ impl EditorView {
             ),
             Overlay::Shortcuts(focus) => Some(
                 crate::parts::dialog_shade(
+                    "shortcuts-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     shortcuts::list(focus, cx),
                 )
@@ -908,10 +912,15 @@ impl EditorView {
                 .items_center()
                 .gap(px(12.0))
                 .child(icon(mark, px(20.0), theme::text()))
-                .child(div().w(px(360.0)).whitespace_normal().child(message))
+                .child(
+                    div()
+                        .w(px(360.0))
+                        .whitespace_normal()
+                        .child(message.clone()),
+                )
                 .child(button.mx_0().px(px(8.0)));
 
-            fade_in("message-in", notice)
+            fade_in(message, notice)
         });
 
         (copying.is_some() || message.is_some()).then(|| {
@@ -1060,6 +1069,7 @@ impl Render for EditorView {
             left.panel().map(|panel| panel as usize + 1)
         };
         let shown = [
+            left.is_shown().then_some(0),
             left_content,
             has_agent.then_some(0),
             has_timeline.then_some(0),
@@ -1072,11 +1082,16 @@ impl Render for EditorView {
                 *area = (content, Some(Instant::now()));
             }
         }
-        let [left_veil, agent_veil, timeline_veil] =
-            [("left-veil", 0), ("agent-veil", 1), ("timeline-veil", 2)].map(|(name, index)| {
-                let (content, since) = areas[index];
-                veil((name, content.unwrap_or_default()), since?)
-            });
+        let [rail_veil, left_veil, agent_veil, timeline_veil] = [
+            ("rail-veil", 0),
+            ("left-veil", 1),
+            ("agent-veil", 2),
+            ("timeline-veil", 3),
+        ]
+        .map(|(name, index)| {
+            let (content, since) = areas[index];
+            veil((name, content.unwrap_or_default()), since?)
+        });
         let overlay = self.overlay(window, cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
@@ -1378,6 +1393,7 @@ impl Render for EditorView {
                         .left_0()
                         .w(RAIL_WIDTH)
                         .child(self.rail.clone().cached(fill.clone()))
+                        .children(rail_veil)
                 }))
                 .children(panel.map(|panel| {
                     div()

@@ -10,10 +10,10 @@ use editor_agent::{
 };
 use editor_core::{MediaId, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnimationElement, AnyElement, App, AppContext, Context, Div, ElementId, Entity,
+    FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -37,7 +37,7 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, fade_in, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::session::{Panel, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
@@ -311,12 +311,12 @@ impl ChatView {
     }
 
     /// The questions about a price that the jobs of this message wait on.
-    fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
+    fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<AnimationElement<Div>> {
         let folder = self.session.read(cx).folder();
 
         task_questions(folder, &exchange.task_id(), cx)
             .into_iter()
-            .map(|card| card.mt(px(20.0)))
+            .map(|(job_id, card)| fade_in(("question-in", job_id), card.mt(px(20.0))))
             .collect()
     }
 

@@ -517,6 +517,7 @@ impl ProjectsView {
 
         Some(
             dialog_shade(
+                "new-project-in",
                 cx.listener(|view, _, window, cx| view.close_new_project(window, cx)),
                 dialog.into_any_element(),
             )
