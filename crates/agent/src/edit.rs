@@ -1482,20 +1482,19 @@ impl EditRequest {
                     .find(|caption| caption.caption_id == request.caption_id)
                     .context("caption is not in the project")?
                     .clone();
-                let (start, duration) = retimed(
+                (caption.start, caption.duration) = retimed(
                     caption.start,
                     caption.duration,
                     request.from_ms,
                     request.to_ms,
                 )?;
                 if request.from_ms.is_some() || request.to_ms.is_some() {
-                    ensure_no_phrase(video, (start, duration), Some(caption.caption_id))?;
+                    let span = (caption.start, caption.duration);
+                    ensure_no_phrase(video, span, Some(caption.caption_id))?;
                 }
                 if let Some(text) = &request.text {
                     caption = caption.with_text(text);
                 }
-                // After the new words: they are timed for the old span.
-                caption = caption.with_span(start, duration);
                 if let Some(style) = request.style {
                     caption.style = (style != video.caption_style).then_some(style);
                     caption.look = None;

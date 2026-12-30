@@ -44,35 +44,8 @@ impl Caption {
         let texts: Vec<&str> = self.text.split_whitespace().collect();
         let mut words = Vec::with_capacity(texts.len());
         shared(&[whole], &texts, &mut words);
-        keep_every_word(&mut words, self.duration);
 
         words
-    }
-
-    /// The phrase over other frames, its words with it.
-    pub fn with_span(&self, start: i64, duration: i64) -> Self {
-        let mut words = self.words.clone();
-        self.follow_span(&mut words, start, duration);
-
-        Self {
-            start,
-            duration,
-            words,
-            ..self.clone()
-        }
-    }
-
-    /// Fits `words`, timed for this phrase, to `start..start + duration`.
-    pub(crate) fn follow_span(&self, words: &mut [CaptionWord], start: i64, duration: i64) {
-        if duration == self.duration {
-            return;
-        }
-        // A start moved alone leaves the sound where it was.
-        if start + duration == self.start + self.duration {
-            move_words(words, 1, 1, start - self.start);
-        }
-        // Words that still fit stay on their sound: a phrase may be held longer to be read.
-        fit_words(words, duration);
     }
 
     /// The numbers of the key words, counted as the words of `text` are.
@@ -440,32 +413,6 @@ fn shared(old: &[CaptionWord], new: &[&str], words: &mut Vec<CaptionWord>) {
             text: (*text).to_owned(),
             is_key: old.len() == new.len() && old[index].is_key,
         });
-    }
-}
-
-/// Words that run past their caption are squeezed into it, each keeping its share.
-pub(crate) fn fit_words(words: &mut [CaptionWord], duration: i64) {
-    let end = words.iter().map(|word| word.start + word.duration).max();
-    if let Some(end) = end.filter(|&end| end > duration) {
-        move_words(words, duration, end, 0);
-    }
-}
-
-/// Rounding and a cut start can leave a word no frame, and then it is never shown. While the
-/// caption has a frame for every word, each one gets at least one.
-pub(crate) fn keep_every_word(words: &mut [CaptionWord], duration: i64) {
-    let count = words.len() as i64;
-    if duration < count || words.iter().all(|word| word.duration > 0) {
-        return;
-    }
-    let mut next = 0;
-    for (index, word) in words.iter_mut().enumerate() {
-        let after = count - 1 - index as i64;
-        let start = word.start.clamp(next, duration - after - 1);
-        let end = (word.start + word.duration).clamp(start + 1, duration - after);
-        word.start = start;
-        word.duration = end - start;
-        next = end;
     }
 }
 

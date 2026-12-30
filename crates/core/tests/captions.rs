@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use editor_core::{
-    Caption, CaptionId, CaptionWord, Clip, Editor, Media, MediaId, MediaKind, Operation, Project,
-    SpokenWord, TimeBase, captions_from_speech, find_key_words, slow_fast_captions,
+    Caption, CaptionId, Clip, Editor, Media, MediaId, MediaKind, Operation, Project, SpokenWord,
+    TimeBase, captions_from_speech, find_key_words, slow_fast_captions,
 };
 
 fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
@@ -224,107 +224,6 @@ fn an_edited_text_keeps_the_times_of_unchanged_words() {
 
     editor.undo(video_id);
     assert_eq!(editor.project().videos[0].captions[0], caption);
-}
-
-// The words of a phrase follow its length.
-// GIVEN a phrase of 60 frames at frame 30 with words at 0 and 30, each 30 frames long
-// WHEN it is moved to frame 60 as it is
-// THEN the words keep their times
-// AND cut to 40 frames, the words are at 0 and 20, each 20 frames long
-// AND with its start alone moved 10 frames on, the second word stays on its sound
-#[test]
-fn words_follow_the_length_of_their_phrase() {
-    let (project, _) = project_with_clips(&[(0, 150, 100)]);
-    let video_id = project.videos[0].video_id;
-    let word = |start, text: &str| CaptionWord {
-        start,
-        duration: 30,
-        text: text.into(),
-        is_key: false,
-    };
-    let caption = Caption {
-        words: vec![word(0, "Мелем"), word(30, "кофе")],
-        ..phrase(30, 60, "Мелем кофе")
-    };
-    let mut editor = Editor::new(project);
-    editor
-        .apply(Operation::AddCaption {
-            video_id,
-            caption: caption.clone(),
-        })
-        .unwrap();
-    let mut changed = |start, duration| {
-        let now = editor.project().videos[0].captions[0].clone();
-        let caption = Caption {
-            start,
-            duration,
-            ..now
-        };
-        editor
-            .apply(Operation::UpdateCaption { video_id, caption })
-            .unwrap();
-        let words = &editor.project().videos[0].captions[0].words;
-        words
-            .iter()
-            .map(|word| (word.start, word.duration))
-            .collect::<Vec<_>>()
-    };
-
-    assert_eq!(changed(60, 60), [(0, 30), (30, 30)]);
-    assert_eq!(changed(60, 40), [(0, 20), (20, 20)]);
-    assert_eq!(changed(70, 30), [(0, 10), (10, 20)]);
-}
-
-// A retimed phrase keeps a frame for every word.
-// GIVEN a phrase over a clip of 30 frames with words of 2 and 28 frames
-// WHEN its start alone is moved 3 frames on
-// THEN the first word takes 1 frame and the second 26
-// AND with the clip at 210 percent instead, they take 1 frame and 13
-#[test]
-fn a_retimed_phrase_keeps_a_frame_for_every_word() {
-    let (project, _) = project_with_clips(&[(0, 30, 100)]);
-    let video_id = project.videos[0].video_id;
-    let clip_id = project.videos[0].clips[0].clip_id;
-    let word = |start, duration, text: &str| CaptionWord {
-        start,
-        duration,
-        text: text.into(),
-        is_key: false,
-    };
-    let caption = Caption {
-        words: vec![word(0, 2, "я"), word(2, 28, "кофе")],
-        ..phrase(0, 30, "я кофе")
-    };
-    let mut editor = Editor::new(project);
-    editor
-        .apply(Operation::AddCaption {
-            video_id,
-            caption: caption.clone(),
-        })
-        .unwrap();
-    let words = |editor: &Editor| editor.project().videos[0].captions[0].words.clone();
-
-    editor
-        .apply(Operation::UpdateCaption {
-            video_id,
-            caption: Caption {
-                start: 3,
-                duration: 27,
-                ..caption
-            },
-        })
-        .unwrap();
-    assert_eq!(words(&editor), [word(0, 1, "я"), word(1, 26, "кофе")]);
-
-    editor.undo(video_id);
-    editor
-        .apply(Operation::SetClipSpeed {
-            video_id,
-            clip_id,
-            speed_percent: 210,
-        })
-        .unwrap();
-    assert_eq!(words(&editor), [word(0, 1, "я"), word(1, 13, "кофе")]);
 }
 
 // Word times stay on the sound when the clip under them changes.
