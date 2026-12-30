@@ -150,7 +150,7 @@ impl ProjectFiles {
                 div()
                     .max_w(px(NAME_WIDTH))
                     .truncate()
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .child(name),
             )
@@ -284,7 +284,7 @@ fn empty_state(text: &'static str) -> gpui::Div {
         .items_center()
         .justify_center()
         .gap(px(16.0))
-        .text_size(px(15.0))
+        .text_size(px(12.0))
         .text_color(theme::muted())
         .child(text)
 }
@@ -321,7 +321,7 @@ fn source_tile(media: &Media, session: &Session) -> impl IntoElement {
                 div()
                     .mt(px(4.0))
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(theme::muted())
                     .child(media.name.clone()),
@@ -364,7 +364,7 @@ fn render_row(index: usize, render: &RenderedFile, is_last: bool) -> gpui::Div {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(15.0))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .child(render.name.clone()),
                 )

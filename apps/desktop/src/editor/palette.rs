@@ -170,7 +170,7 @@ impl Render for Palette {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             // The field takes the arrows for its cursor before they get here.
             .capture_action(cx.listener(|palette, _: &MoveUp, _, cx| {
                 cx.stop_propagation();

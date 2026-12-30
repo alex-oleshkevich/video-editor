@@ -6,7 +6,7 @@ use editor_core::{
 };
 use editor_engine::clip_corners;
 use gpui::{
-    App, Bounds, Context, DispatchPhase, Div, Entity, EntityId, FocusHandle, FontWeight, Global,
+    App, Bounds, Context, DispatchPhase, Div, Entity, EntityId, FocusHandle, Global,
     HitboxBehavior, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px, size,
@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::language::tr;
 use crate::parts::{SlidePhase, Slider, icon, plain_button, primary_button};
-use crate::session::{RightTab, Session};
+use crate::session::Session;
 use crate::theme;
 
 const THOUSAND: f32 = 1000.0;
@@ -205,7 +205,7 @@ pub fn start(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
             playback.seek(start, window, cx);
         }
     });
-    session.update(cx, |session, _| session.tab = RightTab::Properties);
+    session.update(cx, Session::open_properties);
     let cropping = Cropping {
         clip_id,
         draft,
@@ -594,7 +594,7 @@ impl CropPanel {
                 theme::raised()
             })
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .text_color(if is_chosen {
                 theme::text()
             } else {
@@ -632,12 +632,12 @@ impl CropPanel {
         plain_button(id, label)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .flex_1()
-            .h(px(36.0))
+            .h(px(28.0))
             .justify_center()
             .gap(px(8.0))
             .bg(theme::raised())
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .children(icon_name.map(|name| icon(name, px(16.0), theme::text())))
             .child(label)
     }
@@ -699,14 +699,8 @@ impl Render for CropPanel {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .px(px(24.0))
+                    .px(px(16.0))
                     .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr("Crop the picture", "Обрезать кадр")),
-                    )
                     .children(RATIOS.map(|row| {
                         div()
                             .flex()
@@ -719,7 +713,7 @@ impl Render for CropPanel {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .text_size(px(13.0))
+                            .text_size(px(12.0))
                             .child(tr("Straighten", "Выровнять"))
                             .child(div().text_color(theme::muted()).child(format!("{tilt}°")))
                             .child(div().flex_1().child(straighten)),
@@ -741,8 +735,8 @@ impl Render for CropPanel {
             .child(
                 div()
                     .flex_none()
-                    .px(px(24.0))
-                    .pt(px(32.0))
+                    .px(px(16.0))
+                    .pt(px(20.0))
                     .pb(px(12.0))
                     .flex()
                     .gap(px(12.0))
@@ -756,7 +750,7 @@ impl Render for CropPanel {
                                 window.prevent_default();
                             })
                             .flex_1()
-                            .h(px(36.0))
+                            .h(px(28.0))
                             .on_click(act(finish)),
                     ),
             )

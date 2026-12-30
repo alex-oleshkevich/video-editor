@@ -419,9 +419,9 @@ pub struct Assistant {
     saved_turns: Vec<(TurnState, Option<PlanState>)>,
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
-    _settings: Subscription,
     _spending: Subscription,
     _turns: Subscription,
+    _settings: Subscription,
 }
 
 impl Assistant {
@@ -2971,7 +2971,7 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
         (None, Some(CaptionSelection::Track)) => Selected::CaptionTrack,
         _ => Selected::Items(session.picked()),
     };
-    let left_panel = session.panel.map(|panel| match panel {
+    let panel = session.panel().map(|panel| match panel {
         Panel::Media => "media",
         Panel::Text => "text",
         Panel::Captions => "captions",
@@ -2980,6 +2980,7 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
         Panel::Transitions => "transitions",
         Panel::Color => "color",
     });
+    let left_panel = panel.or(session.left().has_properties().then_some("properties"));
     let open = if is_cropping(session, cx) {
         Some("cropping the selected clip")
     } else if session.source_picture.is_some() {
@@ -2998,7 +2999,7 @@ fn screen_of(session: &Session, cx: &App) -> Screen {
     // The card is marked only while the Media panel shows.
     let chosen_media_id = session
         .chosen_media_id
-        .filter(|_| matches!(session.panel, Some(Panel::Media)));
+        .filter(|_| matches!(session.panel(), Some(Panel::Media)));
 
     Screen {
         selected,

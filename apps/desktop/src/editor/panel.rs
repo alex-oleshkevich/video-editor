@@ -17,34 +17,36 @@ use crate::theme;
 
 const TARGET_ICON: f32 = 16.0;
 
+pub fn close_button() -> Stateful<Div> {
+    let label = tr("Close the panel", "Закрыть панель");
+
+    icon_button("close-panel", "close", label, theme::muted())
+}
+
 /// The title and the close button of a left panel.
 pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
     let session = session.clone();
-    let close = icon_button(
-        "close-panel",
-        "close",
-        tr("Close the panel", "Закрыть панель"),
-        theme::muted(),
-    )
-    .on_click(move |_, _, cx| {
-        session.update(cx, |session, cx| {
-            session.panel = None;
-            cx.notify();
-        });
+    let close = close_button().on_click(move |_, _, cx| {
+        session.update(cx, |session, cx| session.show_panel(None, cx));
     });
 
+    titled(title, close)
+}
+
+/// The top line of an area of the window.
+pub fn titled(title: &'static str, close: impl IntoElement) -> Div {
     div()
-        .mt(px(28.0))
-        .pl(px(20.0))
+        .mt(px(4.0))
+        .pl(px(16.0))
         .pr(px(8.0))
-        .h(px(32.0))
+        .h(px(36.0))
         .flex_none()
         .flex()
         .items_center()
         .justify_between()
         .child(
             div()
-                .text_size(px(15.0))
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -64,17 +66,17 @@ pub fn panel_shell(
         .flex()
         .flex_col()
         .child(panel_header(title, session))
-        .children(pinned.map(|pinned| pinned.flex_none().px(px(20.0)).pt(px(16.0))))
+        .children(pinned.map(|pinned| pinned.flex_none().px(px(16.0)).pt(px(8.0))))
         .child(div().flex_1().min_h_0().child(scrolled(
             title,
             scroll,
-            div().px(px(20.0)).pt(px(16.0)).pb(px(20.0)).child(content),
+            div().px(px(16.0)).pt(px(8.0)).pb(px(16.0)).child(content),
         )))
 }
 
 /// What stays in sight under the scrolled content.
 pub fn panel_footer(content: impl IntoElement) -> Div {
-    div().flex_none().px(px(20.0)).py(px(12.0)).child(content)
+    div().flex_none().px(px(16.0)).py(px(12.0)).child(content)
 }
 
 pub fn scrolled(id: &'static str, scroll: &ScrollHandle, content: impl IntoElement) -> Div {
@@ -186,7 +188,7 @@ pub fn sample_tile(
         .flex_col()
         .items_start()
         .gap(px(4.0))
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .hover(|style| style.opacity(0.9))
         .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
         .child(picture)
@@ -212,7 +214,7 @@ pub fn labelled_slider(label: &'static str, value: String, slider: Slider) -> Di
                 .child(label)
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(theme::muted())
                         .child(value),
                 ),

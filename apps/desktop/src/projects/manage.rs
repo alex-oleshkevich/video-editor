@@ -155,7 +155,7 @@ pub(super) fn copy_bar(cx: &App) -> Option<Div> {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .child(text),
         ),
     )

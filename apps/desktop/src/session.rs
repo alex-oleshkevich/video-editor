@@ -23,6 +23,7 @@ use gpui::{
     App, AppContext, AsyncWindowContext, Context, Entity, EventEmitter, RenderImage, SharedString,
     Task, WeakEntity, Window,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
@@ -33,11 +34,13 @@ use crate::language::{Language, tr};
 use crate::playback::Playback;
 use crate::settings::Settings;
 
+mod left_area;
 mod range;
 mod selection;
 mod sticker;
 pub use sticker::write_canvas;
 
+pub use left_area::LeftArea;
 pub use range::range_within;
 pub use selection::DropPlace;
 
@@ -106,7 +109,8 @@ pub fn write_waiting() -> Vec<(PathBuf, StorageError)> {
     failed
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Panel {
     Media,
     Text,
@@ -205,12 +209,6 @@ pub enum ExportSummary {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RightTab {
-    Properties,
-    Agent,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CaptionSelection {
     Phrase(CaptionId),
     Track,
@@ -244,10 +242,9 @@ pub struct Session {
     range: Option<(i64, i64)>,
     /// The project before an AI change, while the preview shows it beside the current one.
     pub compare: Option<Arc<Project>>,
-    pub panel: Option<Panel>,
+    left: LeftArea,
     /// What the open speech tab would cut, as frame ranges of the video, for the timeline to show.
     pub hatched: Option<Arc<[(i64, i64)]>>,
-    pub tab: RightTab,
     /// Set for a title that was just added: its words wait to be typed over.
     pub is_typing_requested: bool,
     /// Set when files have just been added to the media: the panel shows them.
@@ -337,9 +334,8 @@ impl Session {
                 selected_effect: None,
                 range: None,
                 compare: None,
-                panel: None,
+                left: cx.global::<Settings>().left,
                 hatched: None,
-                tab: RightTab::Agent,
                 is_typing_requested: false,
                 is_media_revealed: false,
                 is_typed: false,
@@ -427,19 +423,19 @@ impl Session {
             || self.selected_captions.is_some()
             || self.selected_music.is_some()
             || self.selected_effect.is_some();
-        let tab = if clip_id.is_some() {
-            RightTab::Properties
-        } else {
-            RightTab::Agent
+        let left = match clip_id {
+            Some(_) => self.left.selected(),
+            None if self.has_selection() => self.left.deselected(),
+            None => self.left,
         };
-        if self.selected_clip != clip_id || self.tab != tab || has_other {
+        if self.selected_clip != clip_id || self.left != left || has_other {
             self.selected_clip = clip_id;
             self.selected_title = None;
             self.selected_captions = None;
             self.selected_music = None;
             self.selected_effect = None;
             self.selected_overlay = None;
-            self.tab = tab;
+            self.left = left;
             cx.notify();
         }
     }
@@ -494,7 +490,7 @@ impl Session {
     pub fn select_music(&mut self, music_id: MusicId, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_music = Some(music_id);
-        self.tab = RightTab::Properties;
+        self.left = self.left.selected();
         cx.notify();
     }
 
@@ -510,16 +506,17 @@ impl Session {
         self.select(None, cx);
         self.selected_effect = Some(effect_id);
         // The color panel edits a layer too.
-        if self.panel != Some(Panel::Color) {
-            self.panel = Some(Panel::Effects);
-        }
-        cx.notify();
+        let panel = match self.panel() {
+            Some(Panel::Color) => Panel::Color,
+            _ => Panel::Effects,
+        };
+        self.show_panel(Some(panel), cx);
     }
 
     pub fn select_captions(&mut self, captions: CaptionSelection, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_captions = Some(captions);
-        self.tab = RightTab::Properties;
+        self.left = self.left.selected();
         cx.notify();
     }
 
@@ -541,7 +538,7 @@ impl Session {
         self.selected_captions = None;
         self.selected_music = None;
         self.selected_effect = None;
-        self.tab = RightTab::Properties;
+        self.left = self.left.selected();
         cx.notify();
     }
 
@@ -563,8 +560,36 @@ impl Session {
         self.selected_captions = None;
         self.selected_music = None;
         self.selected_effect = None;
-        self.tab = RightTab::Properties;
+        self.left = self.left.selected();
         cx.notify();
+    }
+
+    pub fn left(&self) -> LeftArea {
+        self.left
+    }
+
+    /// The panel on screen.
+    pub fn panel(&self) -> Option<Panel> {
+        self.left.panel()
+    }
+
+    pub fn show_panel(&mut self, panel: Option<Panel>, cx: &mut Context<Self>) {
+        self.arrange_left(LeftArea::with_panel(panel), cx);
+    }
+
+    /// The person's own choice, kept for the next start.
+    pub fn arrange_left(&mut self, left: LeftArea, cx: &mut Context<Self>) {
+        self.left = left;
+        Settings::change(|settings| settings.left = left, cx);
+        cx.notify();
+    }
+
+    /// For what has its controls among the properties.
+    pub fn open_properties(&mut self, cx: &mut Context<Self>) {
+        if !self.left.has_properties() {
+            self.left = self.left.toggled_properties();
+            cx.notify();
+        }
     }
 
     pub fn folder(&self) -> &Path {
@@ -947,10 +972,7 @@ impl Session {
     ) {
         self.close_source_preview(cx);
         if !items.is_empty() {
-            // A pick opens the properties; the person asked in the chat and stays there.
-            let tab = self.tab;
             self.pick(items, cx);
-            self.tab = tab;
         }
         self.playback.update(cx, |playback, cx| {
             if let Some(frame) = frame {
@@ -1009,6 +1031,9 @@ impl Session {
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
         self.video_id = video_id;
+        if self.has_selection() {
+            self.left = self.left.deselected();
+        }
         Settings::remember_video(self.project().project_id, video_id, cx);
         self.selected_clip = None;
         self.selected_title = None;
@@ -1018,7 +1043,6 @@ impl Session {
         self.selected_effect = None;
         self.also.clear();
         self.range = None;
-        self.tab = RightTab::Agent;
 
         let project = self.project().clone();
         self.playback.update(cx, |playback, cx| {
@@ -1179,7 +1203,7 @@ impl Session {
         self.apply(Operation::Batch { operations }, window, cx);
     }
 
-    fn has_selection(&self) -> bool {
+    pub fn has_selection(&self) -> bool {
         self.selected_clip.is_some()
             || self.selected_title.is_some()
             || self.selected_overlay.is_some()
@@ -1239,7 +1263,7 @@ impl Session {
             }
         }
         if had_selection && !self.has_selection() {
-            self.tab = RightTab::Agent;
+            self.left = self.left.deselected();
         }
         let duration = self.video().duration();
         self.range = self.range.and_then(|(from, to)| {
@@ -1444,7 +1468,7 @@ impl Session {
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
                 if has_added_media {
-                    session.panel = Some(Panel::Media);
+                    session.show_panel(Some(Panel::Media), cx);
                     session.is_media_revealed = true;
                 }
                 if has_source_folder_error {

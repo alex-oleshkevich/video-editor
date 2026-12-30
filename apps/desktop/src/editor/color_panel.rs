@@ -145,7 +145,7 @@ impl ColorPanel {
                     cx.notify();
                 }),
                 cx.observe(&playback, |panel, playback, cx| {
-                    if panel.session.read(cx).panel == Some(Panel::Color)
+                    if panel.session.read(cx).panel() == Some(Panel::Color)
                         && !playback.read(cx).is_playing()
                         && panel.subject_now(cx) != panel.subject
                     {
@@ -172,7 +172,7 @@ impl ColorPanel {
     /// The frame on the screen, or the first one of a selected clip that is not on it.
     fn subject_now(&self, cx: &App) -> Option<ClipPicture> {
         let session = self.session.read(cx);
-        if session.panel != Some(Panel::Color) {
+        if session.panel() != Some(Panel::Color) {
             return None;
         }
 
@@ -257,7 +257,7 @@ impl ColorPanel {
     fn take_picked_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         // A layer and a range take the choices, so no clip waits to be picked.
-        if session.panel != Some(Panel::Color)
+        if session.panel() != Some(Panel::Color)
             || session.selected_effect().is_some()
             || session.range().is_some()
         {
@@ -358,7 +358,7 @@ impl ColorPanel {
                 .w_full()
                 .h(px(BUTTON_HEIGHT))
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .text_color(theme::muted())
                 .child(text)
                 .track_focus(&self.waiting_focus)
@@ -572,7 +572,7 @@ impl ColorPanel {
         let header = plain_button("color-fine", name)
             .aria_expanded(is_open)
             .justify_between()
-            .h(px(32.0))
+            .h(px(28.0))
             .on_click(cx.listener(move |_, _, _, cx| {
                 IS_FINE_TUNING_OPEN.store(!is_open, Ordering::Relaxed);
                 cx.notify();
@@ -698,7 +698,7 @@ impl ColorPanel {
             .children(is_on_clips.then(|| self.automatic(&targets, cx)))
             .children(self.note.filter(|_| is_on_clips).map(|note| {
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(theme::muted())
                     .child(note.text())
             }))

@@ -13,7 +13,7 @@ const GRIP_WIDTH: f32 = 2.0;
 const GRIP_HEIGHT: f32 = 10.0;
 const GRIP_INSET: f32 = 4.0;
 /// The room one character of the times takes, and what the grips take beside them.
-const TEXT_CHAR: f32 = 7.0;
+const TEXT_CHAR: f32 = 6.5;
 const TEXT_ROOM: f32 = 24.0;
 const DIMMED: f32 = 0.6;
 
@@ -202,7 +202,7 @@ pub(super) fn range_bar(scale: &Scale, (from, to): (i64, i64)) -> Div {
             bar.flex()
                 .items_center()
                 .pl(px(TEXT_ROOM / 2.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::white())
                 .whitespace_nowrap()
