@@ -572,7 +572,7 @@ impl Operation {
             return Err(OperationError::LockedTrack(kind, index));
         }
         let before = before
-            .filter(|video| {
+            .filter(|_| {
                 matches!(
                     self,
                     Self::CutRanges { .. }
@@ -581,15 +581,7 @@ impl Operation {
                         | Self::DeleteClip { .. }
                         | Self::TrimClip { .. }
                         | Self::SetClipSpeed { .. }
-                ) && [
-                    &video.tracks.captions,
-                    &video.tracks.overlays,
-                    &video.tracks.effects,
-                ]
-                .into_iter()
-                .chain(&video.tracks.text)
-                .chain(&video.tracks.music)
-                .any(|track| track.is_locked)
+                )
             })
             .cloned();
 
@@ -616,7 +608,8 @@ impl Operation {
             end_with_video(project, video_id, end, &ending_ids)?;
         }
         if let Some(before) = before {
-            let after = video(project, before.video_id)?;
+            let after = video_mut(project, before.video_id)?;
+            keep_captions_with_voice(&before, after);
             if let Some((kind, index)) = changed_locked_track(&before, after) {
                 return Err(OperationError::LockedTrack(kind, index));
             }
@@ -1760,12 +1753,57 @@ fn update_music(
     Ok(())
 }
 
+/// The voiceover a caption is read from: a voice tied to no clip that plays under its middle.
+fn voiceover_of<'a>(video: &'a Video, caption: &Caption) -> Option<&'a MusicClip> {
+    let middle = caption.start + caption.duration / 2;
+    video.music.iter().find(|music| {
+        music.is_voice
+            && music.anchor_clip_id.is_none()
+            && (music.start..music.start + music.duration).contains(&middle)
+    })
+}
+
+/// Puts the captions of a voiceover where its sound is after an edit of the picture.
+pub(crate) fn keep_captions_with_voice(before: &Video, after: &mut Video) {
+    let end = after.duration();
+    for caption in &before.captions {
+        let Some(voice) = voiceover_of(before, caption) else {
+            continue;
+        };
+        // A cut that takes the whole sound leaves its captions to the cut.
+        let Some(now) = after
+            .music
+            .iter()
+            .find(|music| music.music_id == voice.music_id)
+        else {
+            continue;
+        };
+        let start = (now.start + caption.start - voice.start).max(0);
+
+        after
+            .captions
+            .retain(|other| other.caption_id != caption.caption_id);
+        if start < end {
+            let mut kept = Caption {
+                start,
+                duration: caption.duration.min(end - start),
+                ..caption.clone()
+            };
+            if kept.duration < caption.duration {
+                clamp_words(&mut kept.words, kept.duration);
+            }
+            after.captions.push(kept);
+        }
+    }
+    after.captions.sort_by_key(|caption| caption.start);
+}
+
 fn edit_clips(video: &mut Video, edit: impl FnOnce(&mut Vec<Clip>)) {
     edit_clips_with_head_trim(video, None, edit);
 }
 
 /// Captions, titles, overlays and effects stay on the picture they were put on: they move with their
-/// clip and go away with it.
+/// clip and go away with it. Captions of a voiceover are put back after.
 fn edit_clips_with_head_trim(
     video: &mut Video,
     head_trim: Option<(ClipId, i64)>,

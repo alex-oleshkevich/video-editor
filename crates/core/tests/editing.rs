@@ -669,6 +669,124 @@ fn captions_follow_their_clip_and_go_away_with_it() {
     assert_eq!(starts, [5, 40]);
 }
 
+/// A voiceover from frame 0 with a caption at frame 5, and speech of the third clip at frame 100.
+fn narrated_clips() -> (Editor, VideoId) {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let media_id = editor.project().media[0].media_id;
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start: 0,
+        duration: 60,
+        source_start: 0,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: true,
+        is_denoised: false,
+        anchor_clip_id: None,
+        keyframes: Vec::new(),
+    };
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    add_caption(&mut editor, video_id, 5);
+    add_caption(&mut editor, video_id, 100);
+
+    (editor, video_id)
+}
+
+fn caption_starts(editor: &Editor) -> Vec<i64> {
+    let captions = &editor.project().videos[0].captions;
+    captions.iter().map(|caption| caption.start).collect()
+}
+
+// Moving a clip takes its speech caption along and leaves the voiceover caption.
+// GIVEN a voiceover caption at frame 5 and a speech caption at frame 100 on the third clip
+// WHEN the third clip is moved to the start
+// THEN the speech caption is at frame 10
+// AND the voiceover caption is still at frame 5
+#[test]
+fn a_moved_clip_leaves_the_voiceover_caption_with_its_voice() {
+    let (mut editor, video_id) = narrated_clips();
+    let clip_id = editor.project().videos[0].clips[2].clip_id;
+
+    editor
+        .apply(Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 0,
+        })
+        .unwrap();
+
+    assert_eq!(caption_starts(&editor), [5, 10]);
+}
+
+// An inserted clip pushes the speech caption and not the voiceover caption.
+// GIVEN a voiceover caption at frame 5 and a speech caption at frame 100
+// WHEN a clip of 30 frames is inserted at the start
+// THEN the captions are at frames 5 and 130
+#[test]
+fn an_inserted_clip_leaves_the_voiceover_caption_with_its_voice() {
+    let (mut editor, video_id) = narrated_clips();
+    let media_id = editor.project().media[0].media_id;
+    let clip = Clip::new(media_id, 1_000_000, 30);
+
+    editor
+        .apply(Operation::InsertClip {
+            video_id,
+            index: 0,
+            clip,
+        })
+        .unwrap();
+
+    assert_eq!(caption_starts(&editor), [5, 130]);
+}
+
+// Deleting the clip under a voiceover caption keeps the caption.
+// GIVEN a voiceover caption at frame 5 and a speech caption at frame 100
+// WHEN the first clip, of 30 frames, is deleted
+// THEN the captions are at frames 5 and 70
+#[test]
+fn a_deleted_clip_leaves_the_voiceover_caption_with_its_voice() {
+    let (mut editor, video_id) = narrated_clips();
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+
+    assert_eq!(caption_starts(&editor), [5, 70]);
+}
+
+// A shorter swapped clip leaves a later voiceover caption with its voice.
+// GIVEN a voiceover from frame 40 with a caption at frame 45
+// WHEN the first clip, of 30 frames, is swapped for one of 20 frames
+// THEN the voiceover caption is still at frame 45
+// AND the speech caption of the third clip moves from frame 100 to 90
+#[test]
+fn a_shorter_swapped_clip_leaves_the_voiceover_caption_with_its_voice() {
+    let (mut editor, video_id) = narrated_clips();
+    let mut music = editor.project().videos[0].music[0].clone();
+    music.start = 40;
+    editor
+        .apply(Operation::UpdateMusic { video_id, music })
+        .unwrap();
+    add_caption(&mut editor, video_id, 45);
+    let old = editor.project().videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 20,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(editor.project(), video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(caption_starts(&editor), [5, 45, 90]);
+}
+
 // A caption that gets a new time takes its new place in the list.
 // GIVEN captions at frames 5 and 40
 // WHEN the first one is moved to frame 60

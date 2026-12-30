@@ -1,5 +1,5 @@
 use crate::cut::{cut_ranges, is_own_sound};
-use crate::operation::{fits_source, media};
+use crate::operation::{fits_source, keep_captions_with_voice, media};
 use crate::{
     Clip, ClipId, ClipLayers, Edge, GeneratedVariant, Item, MusicClip, Operation, OperationError,
     Overlay, Project, TrackKind, Video, VideoId,
@@ -160,6 +160,7 @@ fn swap(
 
     if longer < 0 {
         steps.extend(kept_music(project, video, left, video_id, old, start));
+        steps.extend(kept_voice_captions(project, video, video_id, &steps)?);
     } else if longer > 0
         && let Some(variant) = saved_variant(video, old_id)
         && new.duration <= variant.original.duration
@@ -264,6 +265,46 @@ fn kept_music(
     }
 
     steps
+}
+
+/// The cut takes a voiceover and its captions along, and `steps` put only the sound back.
+fn kept_voice_captions(
+    project: &Project,
+    video: &Video,
+    video_id: VideoId,
+    steps: &[Operation],
+) -> Result<Vec<Operation>, OperationError> {
+    let mut after = project.clone();
+    Operation::Batch {
+        operations: steps.to_vec(),
+    }
+    .apply(&mut after)?;
+    let left = after
+        .video(video_id)
+        .ok_or(OperationError::NotFound("video"))?;
+    let mut wanted = left.clone();
+    keep_captions_with_voice(video, &mut wanted);
+
+    let moved = wanted
+        .captions
+        .into_iter()
+        .filter(|caption| !left.captions.contains(caption));
+    Ok(moved
+        .flat_map(|caption| {
+            // An update would move the words along with the start.
+            let delete = left
+                .captions
+                .iter()
+                .any(|other| other.caption_id == caption.caption_id)
+                .then_some(Operation::DeleteCaption {
+                    video_id,
+                    caption_id: caption.caption_id,
+                });
+            delete
+                .into_iter()
+                .chain([Operation::AddCaption { video_id, caption }])
+        })
+        .collect())
 }
 
 /// What a shorter result cut from the saved layers comes back as far as the new length lets it,
