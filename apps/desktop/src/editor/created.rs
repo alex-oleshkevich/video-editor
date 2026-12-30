@@ -299,6 +299,10 @@ pub fn show_version(
     cx: &mut App,
 ) {
     session.update(cx, |session, cx| {
+        // A copy of a video has the same clip ids, and the change is of the video it was made in.
+        if session.video_id() != change.video_id {
+            return;
+        }
         let clips = &session.video().clips;
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;

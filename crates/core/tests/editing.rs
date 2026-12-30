@@ -1125,6 +1125,72 @@ fn a_swapped_clip_keeps_its_caption() {
     assert_eq!(*editor.project(), before);
 }
 
+// A new version of a clip keeps the effect layer that lies on it.
+// GIVEN an effect layer on frames 40 to 60, wholly on the second of three clips
+// WHEN that clip is swapped for another of the same length
+// THEN the layer is where it was, and one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_its_effect_layer() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let layer = EffectLayer {
+        effect_id: EffectId::new(),
+        start: 40,
+        duration: 20,
+        kind: Some(EffectKind::Blur),
+        strength_percent: 50,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    };
+    editor
+        .apply(Operation::AddEffectLayer { video_id, layer })
+        .unwrap();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].effects, before.videos[0].effects);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// A new version of a clip keeps its detached sound, and the voice is not heard twice.
+// GIVEN the second of three clips with its sound detached to a music track
+// WHEN that clip is swapped for one that is not muted
+// THEN the sound is where it was and the new clip is muted
+// AND one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_its_detached_sound_and_stays_muted() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let old = editor.project().videos[0].clips[1].clone();
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id: old.clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    let before = editor.project().clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].music, before.videos[0].music);
+    assert!(editor.project().videos[0].clips[1].is_muted);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast
