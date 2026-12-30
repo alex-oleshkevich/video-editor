@@ -158,7 +158,20 @@ impl Render for StatusBar {
         };
         // With the chat open its own bar says this.
         let work = (!has_agent).then(|| self.chat.read(cx).work(cx)).flatten();
+        // An order of the person that asks has no other sign while the chat is hidden.
+        let project_id = self.session.read(cx).project().project_id.to_string();
+        let asks_unseen = !has_agent
+            && creation::jobs(cx).read(cx).list.iter().any(|job| {
+                job.folder == folder
+                    && job.belongs_to(&project_id)
+                    && !job.is_asked_by_agent()
+                    && job.asks()
+            });
         let (agent_mark, agent_name) = match agent_activity {
+            _ if asks_unseen => (
+                mark("warning", true),
+                tr("Waiting for your answer", "Жду вашего ответа"),
+            ),
             Some(Activity::Working) if work.is_none() => (
                 spinner("agent-works").into_any_element(),
                 tr("Agent", "Агент"),

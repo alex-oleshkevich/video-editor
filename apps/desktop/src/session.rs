@@ -1172,6 +1172,10 @@ impl Session {
     }
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        // Before and after belongs to the video it was started on.
+        if self.video_id != video_id {
+            self.compare = None;
+        }
         self.video_id = video_id;
         if self.has_selection() {
             self.left = self.left.deselected();
@@ -2225,6 +2229,15 @@ impl Session {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    /// Before and after is drawn on the video, so a source preview over it closes.
+    pub fn set_compare(&mut self, before: Option<Arc<Project>>, cx: &mut Context<Self>) {
+        if before.is_some() {
+            self.close_source_preview(cx);
+        }
+        self.compare = before;
         cx.notify();
     }
 

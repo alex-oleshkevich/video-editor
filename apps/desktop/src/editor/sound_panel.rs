@@ -6,8 +6,8 @@ use gpui::{
 };
 
 use super::EditorView;
+use super::chat::Making;
 use super::clip_properties::MAX_MUSIC_VOLUME;
-use super::create_tab::{CreateTab, Section};
 use super::dragged::{DragGhost, DraggedMedia};
 use super::panel::panel_header;
 use super::property_parts::{points_set_volume, row, switch_row};
@@ -55,15 +55,13 @@ pub(super) fn wave(session: &Session, media_id: MediaId, length: i64) -> impl In
 enum Tab {
     Music,
     Voice,
-    Create,
 }
 
-const TABS: [Tab; 3] = [Tab::Music, Tab::Voice, Tab::Create];
+const TABS: [Tab; 2] = [Tab::Music, Tab::Voice];
 
 pub struct SoundPanel {
     session: Entity<Session>,
     editor: WeakEntity<EditorView>,
-    create: Option<Entity<CreateTab>>,
     voice: Option<Entity<VoiceTab>>,
     tab: Tab,
     _session_changed: Subscription,
@@ -79,30 +77,18 @@ impl SoundPanel {
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
             session,
             editor,
-            create: None,
             voice: None,
             tab: Tab::Music,
         }
     }
 
-    fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         if tab == Tab::Voice && self.voice.is_none() {
             let session = self.session.clone();
             let voice = cx.new(|cx| VoiceTab::new(session, cx));
             cx.observe(&voice, |_, _, cx| cx.notify()).detach();
             self.voice = Some(voice);
-        }
-        if tab == Tab::Create {
-            let create = self.create.get_or_insert_with(|| {
-                let (session, editor) = (self.session.clone(), self.editor.clone());
-                let create =
-                    cx.new(|cx| CreateTab::new(Section::Sound, session, editor, window, cx));
-                // The panel is drawn from its cache, so a change in the tab has to reach it.
-                cx.observe(&create, |_, _, cx| cx.notify()).detach();
-                create
-            });
-            create.update(cx, |create, cx| create.shown(cx));
         }
         cx.notify();
     }
@@ -278,6 +264,17 @@ impl Render for SoundPanel {
                 }))
         });
 
+        let label = tr("Create music or effect", "Создать музыку или эффект");
+        let create = wide_button("create-sound", label)
+            .mt(px(12.0))
+            .on_click(cx.listener(|panel, _, window, cx| {
+                let _ = panel
+                    .editor
+                    .update(cx, |editor, cx| editor.create(Making::Music, window, cx));
+            }))
+            .child(icon("plus", px(16.0), theme::text()))
+            .child(label);
+
         let music_tab = div()
             .flex()
             .flex_col()
@@ -286,25 +283,19 @@ impl Render for SoundPanel {
             .children(tracks)
             .children(hint.map(|hint| div().text_color(theme::muted()).child(hint)))
             .children(mix)
-            .children(remove.map(|remove| div().flex().child(remove)));
+            .children(remove.map(|remove| div().flex().child(remove)))
+            .child(create);
         let panel = cx.weak_entity();
         let tabs = Segmented::new(
             "sound-tabs",
-            [
-                tr("Music", "Музыка"),
-                tr("Voice", "Голос"),
-                tr("Create", "Создать"),
-            ],
+            [tr("Music", "Музыка"), tr("Voice", "Голос")],
             TABS.iter().position(|tab| *tab == self.tab).unwrap_or(0),
-            move |index, window, cx| {
-                let _ = panel.update(cx, |panel, cx| panel.show_tab(TABS[index], window, cx));
+            move |index, _, cx| {
+                let _ = panel.update(cx, |panel, cx| panel.show_tab(TABS[index], cx));
             },
         );
-        let content = match (self.tab, &self.voice, &self.create) {
-            (Tab::Create, _, Some(create)) => create.clone().into_any_element(),
-            (Tab::Voice, Some(voice), _) => {
-                div().px(px(16.0)).child(voice.clone()).into_any_element()
-            }
+        let content = match (self.tab, &self.voice) {
+            (Tab::Voice, Some(voice)) => div().px(px(16.0)).child(voice.clone()).into_any_element(),
             _ => div()
                 .id("sound-music")
                 .size_full()
