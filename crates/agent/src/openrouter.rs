@@ -51,7 +51,6 @@ const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
 const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
-const MAX_CODE_BYTES: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -104,6 +103,12 @@ impl From<reqwest::Error> for ApiError {
             Self::Network
         }
     }
+}
+
+// An error goes to the log with its code, and a provider can put any number there: 0 is any other.
+fn http_code(code: u64) -> u16 {
+    let code = u16::try_from(code).ok();
+    code.filter(|code| (300..600).contains(code)).unwrap_or(0)
 }
 
 fn status_error(code: u16, is_key_limit: bool) -> ApiError {
@@ -177,6 +182,8 @@ pub struct ToolUse {
 pub struct Reply {
     pub text: String,
     pub tool_uses: Vec<ToolUse>,
+    /// Sent back unchanged with the results of the tools, or the model loses its train of thought.
+    pub reasoning_details: Vec<Value>,
     /// Set when the provider says the answer is not a whole one.
     pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
@@ -387,7 +394,7 @@ impl Client {
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
-                    Span::current().record("http_status", status.as_u16());
+                    Span::current().record("http_status", http_code(status.as_u16().into()));
                     // https://openrouter.ai/docs/api_reference/errors-and-debugging
                     let (error, generation_id, is_unrouted) = refusal(response).await;
                     let is_free = is_unrouted
@@ -461,9 +468,12 @@ impl Client {
             }
         }
         // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
-        if request.is_watching {
-            body["reasoning"] = json!({ "effort": "minimal" });
-        }
+        let effort = if request.is_watching {
+            "minimal"
+        } else {
+            "low"
+        };
+        body["reasoning"] = json!({ "effort": effort });
         // OpenRouter routes to any provider, also to one far above the listed price.
         if let Some((input, output)) = reservation.token_prices {
             let per_million = |pico: u64| pico as f64 / PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION;
@@ -487,6 +497,7 @@ impl Client {
         deadline: Option<Duration>,
         mut on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
+        let started = Instant::now();
         let (response, reservation) = self
             .submit("chat/completions", &body, deadline, reservation)
             .await?;
@@ -502,15 +513,21 @@ impl Client {
         )
         .await?;
         tracing::info!(
+            model = body["model"].as_str(),
             finish_reason = reply.finish_reason,
             prompt_tokens = reply.prompt_tokens,
+            cached_tokens = reply.cached_tokens,
             completion_tokens = reply.completion_tokens,
+            text_bytes = reply.text.len(),
+            tool_call_count = reply.tool_uses.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
             "chat answered"
         );
 
         Ok(Reply {
             text: reply.text,
             tool_uses: reply.tool_uses.into_values().filter(is_call).collect(),
+            reasoning_details: reply.reasoning_details,
             shortfall: reply.shortfall,
             cost_micro_dollars: reply.cost,
         })
@@ -840,12 +857,14 @@ impl Client {
 struct Streamed {
     text: String,
     tool_uses: BTreeMap<usize, ToolUse>,
+    reasoning_details: Vec<Value>,
     audio: Vec<u8>,
     cost: Option<i64>,
     generation_saved: bool,
     shortfall: Option<Shortfall>,
-    finish_reason: Option<String>,
+    finish_reason: Option<&'static str>,
     prompt_tokens: Option<i64>,
+    cached_tokens: Option<i64>,
     completion_tokens: Option<i64>,
 }
 
@@ -858,9 +877,44 @@ fn is_call(tool_use: &ToolUse) -> bool {
     !tool_use.name.is_empty()
 }
 
-fn is_code_word(text: &str) -> bool {
-    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-    !text.is_empty() && text.len() <= MAX_CODE_BYTES && text.bytes().all(is_part)
+// The index and the id of a block are optional. Without them a signature ends the block.
+fn is_same_thought(last: &Value, piece: &Value) -> bool {
+    let is_same = |name: &str| last[name] == piece[name];
+    let has_other_id = !last["id"].is_null() && !piece["id"].is_null() && !is_same("id");
+    if piece["type"] == "reasoning.encrypted"
+        || !is_same("type")
+        || !is_same("index")
+        || has_other_id
+    {
+        return false;
+    }
+
+    let is_named = !piece["index"].is_null() || (!piece["id"].is_null() && is_same("id"));
+    is_named || last["signature"].as_str().is_none_or(str::is_empty)
+}
+
+// A stream brings one block of thought in pieces.
+fn add_reasoning(details: &mut Vec<Value>, piece: Value) {
+    let last = details
+        .last_mut()
+        .filter(|last| is_same_thought(last, &piece));
+    let (Some(Value::Object(last)), Value::Object(fields)) = (last, &piece) else {
+        details.push(piece);
+        return;
+    };
+    for (name, value) in fields {
+        match (last.get_mut(name), value) {
+            (_, Value::Null) => {}
+            (Some(Value::String(text)), Value::String(more))
+                if matches!(name.as_str(), "text" | "summary") =>
+            {
+                text.push_str(more);
+            }
+            _ => {
+                last.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -884,6 +938,7 @@ struct Delta {
     content: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<Vec<ToolDelta>>,
+    reasoning_details: Option<Vec<Value>>,
     audio: Option<AudioDelta>,
 }
 
@@ -910,7 +965,13 @@ struct UsageBlock {
     cost: Option<Box<RawValue>>,
     total_tokens: Option<i64>,
     prompt_tokens: Option<i64>,
+    prompt_tokens_details: Option<PromptTokens>,
     completion_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokens {
+    cached_tokens: Option<i64>,
 }
 
 impl UsageBlock {
@@ -936,6 +997,8 @@ impl Streamed {
         if let Some(usage) = chunk.usage {
             self.prompt_tokens = usage.prompt_tokens;
             self.completion_tokens = usage.completion_tokens;
+            let details = usage.prompt_tokens_details.as_ref();
+            self.cached_tokens = details.and_then(|details| details.cached_tokens);
             if let Some(cost) = usage.cost() {
                 self.cost = Some(cost);
                 if cost > 0 && record_cost {
@@ -946,14 +1009,9 @@ impl Streamed {
             }
         }
         if let Some(error) = chunk.error {
-            let named = error.get("code").and_then(Value::as_str);
-            let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
-            // A number or a short code word only: the provider's words can quote the prompt.
-            match named.filter(|named| is_code_word(named)) {
-                Some(named) => Span::current().record("stream_code", named),
-                None => Span::current().record("stream_code", code),
-            };
-            return Err(status_error(code.try_into().unwrap_or(0), false));
+            let code = http_code(error.get("code").and_then(Value::as_u64).unwrap_or(0));
+            Span::current().record("stream_code", code);
+            return Err(status_error(code, false));
         }
         for Choice {
             delta,
@@ -963,12 +1021,15 @@ impl Streamed {
             if delta.refusal.is_some_and(|refusal| !refusal.is_empty()) {
                 self.shortfall = Some(Shortfall::Refused);
             }
-            if let Some(reason) = finish_reason.filter(|reason| is_code_word(reason)) {
-                let shortfall = match reason.as_str() {
-                    "length" => Some(Shortfall::CutOff),
-                    "content_filter" => Some(Shortfall::Filtered),
-                    "error" => Some(Shortfall::Failed),
-                    _ => None,
+            if let Some(reason) = finish_reason {
+                // The name goes to the log, so it is one of ours and not the provider's text.
+                let (reason, shortfall) = match reason.as_str() {
+                    "stop" => ("stop", None),
+                    "tool_calls" => ("tool_calls", None),
+                    "length" => ("length", Some(Shortfall::CutOff)),
+                    "content_filter" => ("content_filter", Some(Shortfall::Filtered)),
+                    "error" => ("error", Some(Shortfall::Failed)),
+                    _ => ("other", None),
                 };
                 self.shortfall = self.shortfall.or(shortfall);
                 self.finish_reason = Some(reason);
@@ -981,6 +1042,9 @@ impl Streamed {
             if let Some(data) = delta.audio.and_then(|audio| audio.data) {
                 self.audio
                     .extend(unbase64(&data).ok_or(ApiError::Unreadable)?);
+            }
+            for piece in delta.reasoning_details.into_iter().flatten() {
+                add_reasoning(&mut self.reasoning_details, piece);
             }
             for call in delta.tool_calls.into_iter().flatten() {
                 if call.index >= MAX_TOOL_CALLS {
@@ -1173,7 +1237,7 @@ fn retry_after(response: &Response) -> Duration {
 }
 
 async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
-    let code = response.status().as_u16();
+    let code = http_code(response.status().as_u16().into());
     let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();

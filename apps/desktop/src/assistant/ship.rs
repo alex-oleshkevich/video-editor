@@ -357,7 +357,10 @@ impl Assistant {
             .iter()
             .find(|media_id| !sources.iter().any(|(heard, _)| heard == *media_id));
         if let Some(media_id) = unheard {
-            let why = format!("{media_id} is not a file with sound on the timeline of this video");
+            let why = format!(
+                "{media_id} is not heard in this video: it must be on a clip of the main track or \
+                 on a sound with is_voice"
+            );
             let _ = reply.send(ToolReply::Refused(why));
             return;
         }
@@ -372,7 +375,9 @@ impl Assistant {
             let prepared = cx
                 .background_spawn(async move {
                     let model = installed_model().ok_or(
-                        "There is no speech model on this computer. Open Captions, then Download.",
+                        "There is no speech model on this computer, so captions cannot be synced \
+                         with the speech. Ask the person to open Captions, then Download. Do not \
+                         call captions placed by hand synced.",
                     )?;
                     let sources = sources
                         .into_iter()
@@ -435,8 +440,9 @@ impl Assistant {
                             let captions = captions_from_speech(project, video, &heard);
                             ensure!(!captions.is_empty(), "No speech was heard in these files");
                             let note = format!(
-                                "{} captions are on the video. Mark their key words with set_caption key_word_indices",
-                                captions.len()
+                                "{} captions are on the video; they replaced {}. Mark their key words with set_caption key_word_indices",
+                                captions.len(),
+                                video.captions.len()
                             );
                             let operation = video.replace_captions(captions);
                             Ok((operation, Some(note)))

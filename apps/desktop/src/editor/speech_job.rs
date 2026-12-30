@@ -138,19 +138,21 @@ pub fn fetch_model(model: &'static Model) -> Job<PathBuf> {
 
 /// The media on the timeline that can be heard, each once.
 pub fn audible(project: &Project, video_id: VideoId) -> Vec<&Media> {
+    let Some(video) = project.video(video_id) else {
+        return Vec::new();
+    };
+    let clips = video
+        .clips
+        .iter()
+        .filter(|clip| video.is_clip_audible(clip))
+        .map(|clip| clip.media_id);
+    let voices = video.heard_voices().map(|music| music.media_id);
     let mut seen = HashSet::new();
 
-    project
-        .video(video_id)
-        .into_iter()
-        .flat_map(|video| {
-            video
-                .clips
-                .iter()
-                .filter(|clip| video.is_clip_audible(clip))
-        })
-        .filter(|clip| seen.insert(clip.media_id))
-        .filter_map(|clip| project.media(clip.media_id))
+    clips
+        .chain(voices)
+        .filter(|&media_id| seen.insert(media_id))
+        .filter_map(|media_id| project.media(media_id))
         .filter(|media| media.has_audio)
         .collect()
 }
