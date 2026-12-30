@@ -655,7 +655,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         single_result(
             "generate_sound",
-            "Starts making a sound effect with a paid model; duration_ms is its length.",
+            "Starts making a voiceover or a sound with a paid model; duration_ms is its length. It \
+             lands at the playhead: to start it elsewhere, call show with at_ms first.",
         ),
         tool::<SetFormat>(
             "set_format",

@@ -16,7 +16,7 @@ use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
 use gpui::{AppContext, Context, Window};
 
-use super::{Assistant, STOPPED, StepKind, TurnId};
+use super::{Assistant, STOPPED, StepKind, TurnId, is_plain_yes};
 use crate::cut;
 use crate::editor::speech_job::{
     audible, installed_model, recognise, recognise_with, replace_captions,
@@ -30,6 +30,12 @@ const SPEECH_POLL: Duration = Duration::from_millis(100);
 const SPEECH_WAIT: Duration = CREATION_TIMEOUT.saturating_sub(Duration::from_secs(60));
 const MAX_SPEECH_PERCENT_RUNNING: u32 = 99;
 const MICROS_PER_SECOND: i64 = 1_000_000;
+const NEGATION_REACH: usize = 2;
+const EXPORT_STEMS: [&str; 6] = ["export", "render", "экспорт", "рендер", "выгруз", "выгруж"];
+const NEGATIONS: [&str; 7] = ["no", "not", "don't", "dont", "without", "не", "без"];
+const NOT_ASKED: &str = "Nothing was queued: the person did not ask for an export in this \
+    message. Do not export. If it helps, end your reply by asking whether to export the video, or \
+    offer it with suggest";
 
 impl Assistant {
     pub(super) fn get_transcript(
@@ -168,6 +174,10 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
+        if !self.exchanges.last().is_some_and(|last| last.may_export) {
+            let _ = reply.send(ToolReply::Refused(NOT_ASKED.into()));
+            return;
+        }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
             let _ = reply.send(ToolReply::Refused("The video is empty".into()));
             return;
@@ -466,6 +476,33 @@ impl Assistant {
     }
 }
 
+/// Whether the person asked for an export, or said yes to the question that ended the last reply.
+/// The app decides it from the person's words, not the model.
+pub(super) fn export_consent(words: &str, last_reply: Option<&str>) -> bool {
+    let question = last_reply
+        .and_then(|reply| reply.trim_end().strip_suffix('?'))
+        .and_then(|reply| reply.rsplit(['.', '!', '?', '\n']).next());
+
+    asks_to_export(words) || question.is_some_and(asks_to_export) && is_plain_yes(words)
+}
+
+fn asks_to_export(words: &str) -> bool {
+    let words = words.to_lowercase().replace('’', "'");
+    // A "no" reaches only inside its own clause: "no music, export it" asks for the export.
+    words.split(['.', ',', ';', '!', '?', '\n']).any(|clause| {
+        let clause: Vec<&str> = clause
+            .split(|letter: char| !letter.is_alphanumeric() && letter != '\'')
+            .filter(|word| !word.is_empty())
+            .collect();
+
+        clause.iter().enumerate().any(|(index, word)| {
+            let before = &clause[index.saturating_sub(NEGATION_REACH)..index];
+            EXPORT_STEMS.iter().any(|stem| word.contains(stem))
+                && !before.iter().any(|word| NEGATIONS.contains(word))
+        })
+    })
+}
+
 fn speech_time(micros: i64) -> String {
     let seconds = micros / MICROS_PER_SECOND;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -488,6 +525,37 @@ fn export_refusal(video: &Video, platforms: &[Platform], limits: &PlatformTable)
 mod tests {
     use super::*;
     use editor_core::{Clip, PlatformChanges};
+
+    // The agent may export only when the person asked for it.
+    // GIVEN a message of the person and the reply before it
+    // WHEN the words ask for an export, or say yes to a question about it
+    // THEN the export is allowed
+    // AND it is not for other words, a "don't", or a yes to something else
+    #[test]
+    fn only_the_person_allows_an_export() {
+        let asked = Some("Captions are done. Should I export it for Reels?");
+        for (words, last_reply) in [
+            ("Fix the captions and export for TikTok", None),
+            ("no music, export it", None),
+            ("Выгрузи ролик", None),
+            ("Yes", asked),
+            ("да", Some("Готово. Экспортировать?")),
+        ] {
+            assert!(export_consent(words, last_reply), "{words}");
+        }
+        for (words, last_reply) in [
+            ("Add a voiceover", asked),
+            ("Fix the captions, but don't export yet", None),
+            ("Не экспортируй", None),
+            (
+                "yes",
+                Some("I did not export. Should the captions be bigger?"),
+            ),
+            ("yes", None),
+        ] {
+            assert!(!export_consent(words, last_reply), "{words}");
+        }
+    }
 
     #[test]
     fn a_long_video_is_refused_for_reels_but_may_be_split_as_stories() {

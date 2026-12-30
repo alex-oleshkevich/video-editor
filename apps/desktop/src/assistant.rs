@@ -29,6 +29,7 @@ use gpui::{App, AppContext, Context, Entity, Global, SharedString, Subscription,
 use gpui_component::WindowExt;
 use image::{ImageFormat, RgbaImage};
 
+use self::ship::export_consent;
 use crate::account;
 use crate::color_match;
 use crate::creation::{
@@ -51,8 +52,8 @@ const MAX_SHOWN_REFUSALS: usize = 50;
 const BIG_EDIT: &str = "This is a big edit and nothing was changed. Call propose_plan \
                         with the steps, then stop.";
 const STOPPED: &str = "The person stopped the turn";
-const SOUND_PLACED_BY_ITSELF: &str =
-    " When ready, the sound effect goes to the timeline at the playhead by itself: do not add it.";
+const SOUND_PLACED_BY_ITSELF: &str = " When ready, it goes to the timeline as voice at the playhead by itself: do not add it. If it \
+     is longer than the video has left there, it stays in the media and get_project says so.";
 const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do not try another \
                            way. Name each edit, its time and the reason, and offer it with \
                            suggest.";
@@ -307,6 +308,8 @@ pub struct Exchange {
     plan_waits: bool,
     /// The person agreed to the plan this message carries out.
     is_agreed: bool,
+    /// The person asked for an export with this message.
+    may_export: bool,
     /// Read back from the project: there is nothing of it to send again.
     pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
@@ -608,7 +611,7 @@ impl Assistant {
     }
 
     pub fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if confirms_plan(&text)
+        if is_plain_yes(&text)
             && let Some(index) = self.shown_plan(cx)
             && is_last_finished_exchange(index, self.exchanges.len(), self.exchanges[index].state)
         {
@@ -874,6 +877,17 @@ impl Assistant {
             }
         }
 
+        // A plan is judged by its steps, anything else by the words the person typed or pressed.
+        let seen = if agreed.is_some() { &text } else { &question };
+        let last_reply = self
+            .exchanges
+            .last()
+            .filter(|last| last.video_id == video_id)
+            .map(|last| last.reply.as_str());
+        let may_export = export_consent(seen, last_reply)
+            || same_request
+                .and_then(|index| self.exchanges.get(index))
+                .is_some_and(|first| first.may_export);
         let message_id = MessageId::new();
         let (task_id, outside_cost) = same_request
             .and_then(|index| self.exchanges.get(index))
@@ -924,6 +938,7 @@ impl Assistant {
             changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: agreed.is_some(),
+            may_export,
             is_restored: false,
             yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
                 .then(|| settings::advice().yes()),
@@ -3364,6 +3379,7 @@ impl Assistant {
         let folder = session.folder().to_owned();
         let project = session.project().clone();
         let video_id = self.exchanges[exchange_index].video_id;
+        let is_edit = matches!(kind, StepKind::Edit(_));
 
         cx.spawn(async move |assistant, cx| {
             let drawn = cx
@@ -3378,13 +3394,7 @@ impl Assistant {
                     )
                 })
                 .await;
-            let _ = reply.send(match drawn {
-                Ok(frames_png) => ToolReply::Done { text, frames_png },
-                Err(error) => {
-                    tracing::warn!(error = format!("{error:#}"), "cannot draw for the agent");
-                    ToolReply::Refused(format!("{text}. The frames could not be drawn"))
-                }
-            });
+            let _ = reply.send(drawn_reply(is_edit, text, drawn));
 
             let _ = assistant.update(cx, |assistant, cx| {
                 assistant.exchanges[exchange_index].steps[step_index].running -= 1;
@@ -3392,6 +3402,25 @@ impl Assistant {
             });
         })
         .detach();
+    }
+}
+
+/// An edit is in the video by now: refused, the agent would make it a second time.
+fn drawn_reply(is_edit: bool, text: String, drawn: Result<Vec<Vec<u8>>>) -> ToolReply {
+    let error = match drawn {
+        Ok(frames_png) => return ToolReply::Done { text, frames_png },
+        Err(error) => format!("{error:#}"),
+    };
+    tracing::warn!(error, "cannot draw for the agent");
+    let text = format!("{text}. The frames could not be drawn");
+
+    if is_edit {
+        ToolReply::Done {
+            text,
+            frames_png: Vec::new(),
+        }
+    } else {
+        ToolReply::Refused(text)
     }
 }
 
@@ -3624,7 +3653,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
     }
 }
 
-fn confirms_plan(text: &str) -> bool {
+fn is_plain_yes(text: &str) -> bool {
     let text = text.trim();
     let phrase = text
         .strip_suffix(['.', '!'])
@@ -3709,6 +3738,22 @@ fn plan_consent_requires_a_shown_plan_in_the_open_video() {
 // GIVEN a shown plan for the open video
 // WHEN the person types an affirmative statement, question, or quotation
 // THEN only an unqualified statement or exclamation counts as consent
+// An edit that is in the video is never answered as refused.
+// GIVEN frames that could not be drawn
+// WHEN the reply is for an edit
+// THEN it is a success that says so
+// AND a reply that was only a look is refused
+#[test]
+fn a_failed_preview_does_not_refuse_an_applied_edit() {
+    let failed = |is_edit| drawn_reply(is_edit, "Cut".into(), Err(anyhow::anyhow!("no GPU")));
+
+    assert!(matches!(
+        failed(true),
+        ToolReply::Done { text, .. } if text == "Cut. The frames could not be drawn"
+    ));
+    assert!(matches!(failed(false), ToolReply::Refused(_)));
+}
+
 #[test]
 fn plan_confirmation_requires_an_unqualified_yes() {
     for text in [
@@ -3718,7 +3763,7 @@ fn plan_confirmation_requires_an_unqualified_yes() {
         "Go ahead.",
         "Sounds good!",
     ] {
-        assert!(confirms_plan(text), "{text}");
+        assert!(is_plain_yes(text), "{text}");
     }
     for text in [
         "да, но без музыки",
@@ -3731,7 +3776,7 @@ fn plan_confirmation_requires_an_unqualified_yes() {
         "Do it later",
         "",
     ] {
-        assert!(!confirms_plan(text), "{text}");
+        assert!(!is_plain_yes(text), "{text}");
     }
 }
 
