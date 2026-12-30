@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use editor_core::{
-    Clip, Dropped, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Pointed, Project,
-    Refused, TimeBase, Track, TrackKind,
+    Clip, Dropped, Landing, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Pointed,
+    Project, Refused, TimeBase, Track, TrackKind,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -16,22 +16,7 @@ const SOURCE_TICKS: i64 = 10_000_000;
 fn a_dropped_sound_lands_where_there_is_room() {
     let mut project = project_with_clips(&[300]);
     let media_id = project.media[0].media_id;
-    project.videos[0].music.push(MusicClip {
-        music_id: MusicId::new(),
-        media_id,
-        start: 0,
-        duration: 90,
-        source_start: 0,
-        volume_percent: 80,
-        fade_in: 0,
-        fade_out: 0,
-        track: 0,
-        is_ducked: false,
-        is_voice: false,
-        is_denoised: false,
-        keyframes: Vec::new(),
-        anchor_clip_id: None,
-    });
+    project.videos[0].music.push(music_on(media_id, 0, 90));
     let sound = Dropped::Sound { length: 60 };
     let on_first = |frame| Pointed {
         frame,
@@ -98,28 +83,106 @@ fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
     );
 }
 
-// A title starts where it is dropped and keeps its three seconds near the end.
+// A title on the timeline keeps the time it is dropped at; over the video it keeps its length.
 // GIVEN a video of 300 frames at 30 frames a second
-// WHEN a text style is dropped at frames 60 and 290
-// THEN the titles start at frames 60 and 210 and last 90 frames
+// WHEN a text style is dropped on the timeline at frames 60, 240 and 290
+// THEN the titles are 90 frames at 60, 60 frames at 240 and 30 frames at 270
+// AND over the video at frame 290 it is 90 frames at 210
 // AND with no clips at all it is refused
 #[test]
-fn a_dropped_title_keeps_its_length() {
+fn a_dropped_title_starts_and_lasts_by_where_it_is_dropped() {
     let mut project = project_with_clips(&[300]);
-    let landed = |project: &Project, frame| {
+    let landed = |project: &Project, frame, is_on_timeline| {
         let pointed = Pointed {
             frame,
             track: None,
             is_over_the_video: false,
         };
-        let landing = project.landing(&project.videos[0], Dropped::Title, pointed);
+        let title = Dropped::Title { is_on_timeline };
+        let landing = project.landing(&project.videos[0], title, pointed);
         landing.map(|landing| (landing.start, landing.duration))
     };
-    assert_eq!(landed(&project, 60), Ok((60, 90)));
-    assert_eq!(landed(&project, 290), Ok((210, 90)));
+    assert_eq!(landed(&project, 60, true), Ok((60, 90)));
+    assert_eq!(landed(&project, 240, true), Ok((240, 60)));
+    assert_eq!(landed(&project, 290, true), Ok((270, 30)));
+    assert_eq!(landed(&project, 290, false), Ok((210, 90)));
 
     project.videos[0].clips.clear();
-    assert_eq!(landed(&project, 0), Err(Refused::NoVideo));
+    assert_eq!(landed(&project, 0, true), Err(Refused::NoVideo));
+}
+
+// Footage with a green screen never covers a jump.
+// GIVEN a video with a jump at frame 100
+// WHEN footage of 600 frames with a green screen is dropped above the video at frame 90
+// THEN it lies from frame 90 to the end and is not a cover
+#[test]
+fn green_screen_footage_is_not_a_cover() {
+    let project = project_with_clips(&[100, 100]);
+    let footage = Dropped::Picture {
+        length: 600,
+        is_loop: false,
+        is_footage: true,
+    };
+    let pointed = Pointed {
+        frame: 90,
+        track: None,
+        is_over_the_video: true,
+    };
+    let landed = |dropped| {
+        let landing = project.landing(&project.videos[0], dropped, pointed);
+        landing.map(|landing| (landing.start, landing.duration, landing.is_cover))
+    };
+
+    assert_eq!(landed(footage), Ok((70, 60, true)));
+    assert_eq!(
+        landed(footage.with_green_screen(true)),
+        Ok((90, 110, false))
+    );
+}
+
+// A sound has nowhere to go when every music track is taken at that time.
+// GIVEN 32 music tracks that all play at frames 0 to 90
+// WHEN a sound is dropped at frame 30
+// THEN it is refused, and at frame 100 it lands
+#[test]
+fn a_drop_with_every_track_taken_is_refused() {
+    let mut project = project_with_clips(&[300]);
+    let media_id = project.media[0].media_id;
+    project.videos[0].music = (0..MAX_TRACKS)
+        .map(|track| music_on(media_id, track, 90))
+        .collect();
+    let landed = |frame| {
+        let pointed = Pointed {
+            frame,
+            track: None,
+            is_over_the_video: false,
+        };
+        let sound = Dropped::Sound { length: 60 };
+        let landing = project.landing(&project.videos[0], sound, pointed);
+        landing.map(|landing| landing.start)
+    };
+
+    assert_eq!(landed(30), Err(Refused::NoFreeTrack));
+    assert_eq!(landed(100), Ok(100));
+}
+
+fn music_on(media_id: MediaId, track: u32, duration: i64) -> MusicClip {
+    MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start: 0,
+        duration,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 0,
+        fade_out: 0,
+        track,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    }
 }
 
 fn project_with_clips(durations: &[i64]) -> Project {

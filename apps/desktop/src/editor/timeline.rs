@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation, Overlay, Target, TimeBase,
-    TrackKind, Video, VideoId,
+    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation,
+    Overlay, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
@@ -256,6 +256,9 @@ pub struct TimelineView {
     pressed: Option<(Item, f32)>,
     /// What is held over the timeline, and where it would land.
     dropping: Option<Dropping>,
+    /// The kind of what is held, for which the rows make room until the drag ends.
+    room: Option<TrackKind>,
+    is_room_new: bool,
     edge_scrolled_at: Option<Instant>,
     is_snapping: bool,
     beats: BeatMarks,
@@ -308,6 +311,8 @@ impl TimelineView {
             selected_keyframe: None,
             pressed: None,
             dropping: None,
+            room: None,
+            is_room_new: false,
             edge_scrolled_at: None,
             is_snapping: true,
             beats: BeatMarks::default(),
@@ -1554,19 +1559,49 @@ impl TimelineView {
                 },
                 peaks,
             };
-            // The bars keep their places while the timeline scrolls.
-            let first = ((left.max(START) - START + self.scroll) / BAR_STEP).ceil() as i64;
-            for index in first.. {
-                let x = START + index as f32 * BAR_STEP + 1.0 - self.scroll;
-                if x + 2.0 > right.min(self.width) {
-                    break;
-                }
-                let level = sound.level(scale.micros(x), scale.micros(x + BAR_STEP));
-                bars.push((x, level.min(1.0), (top + 4.0, row.height - 8.0)));
-            }
+            let room = (top + 4.0, row.height - 8.0);
+            self.push_bars(&mut bars, &sound, (left, right), room, scale);
+        }
+
+        if let Some((landing, media_id, source_start)) = self.held_sound()
+            && let Some(row) = rows.get(TrackKind::Music, landing.track)
+            && let Some(peaks) = session.peaks(media_id)
+            && let Some(media) = session.project().media(media_id)
+        {
+            let sound = Sound {
+                start: rate.frames_to_micros(landing.start),
+                source_start: media.time_base.ticks_to_micros(source_start),
+                volume: DEFAULT_MUSIC_VOLUME,
+                peaks,
+            };
+            let end = scale.x(landing.start + landing.duration) - 1.0;
+            let across = (scale.x(landing.start) + 1.0, end);
+            let room = (self.screen_y(row) + 4.0, row.height - 8.0);
+            self.push_bars(&mut bars, &sound, across, room, scale);
         }
 
         (grounds, bars, beats)
+    }
+
+    /// The bars of one sound, where it is in sight.
+    fn push_bars(
+        &self,
+        bars: &mut Vec<Bar>,
+        sound: &Sound,
+        (left, right): (f32, f32),
+        room: (f32, f32),
+        scale: &Scale,
+    ) {
+        // The bars keep their places while the timeline scrolls.
+        let first = ((left.max(START) - START + self.scroll) / BAR_STEP).ceil() as i64;
+        for index in first.. {
+            let x = START + index as f32 * BAR_STEP + 1.0 - self.scroll;
+            if x + 2.0 > right.min(self.width) {
+                break;
+            }
+            let level = sound.level(scale.micros(x), scale.micros(x + BAR_STEP));
+            bars.push((x, level.min(1.0), room));
+        }
     }
 
     /// A mark over a cut: its transition, or a plus to choose one. It opens the transitions.
@@ -2020,11 +2055,10 @@ impl Render for TimelineView {
         self.width = window_room(window).width.into();
         if !cx.has_active_drag() {
             self.dropping = None;
-            self.session.update(cx, |session, _| {
-                session.title_held_over_video = None;
-            });
+            self.room = None;
         }
         self.scroll_held(window, cx);
+        self.point_again(cx);
         let session = self.session.read(cx);
         let video = session.video();
         let (clips, frames) = (video.clips.len(), video.duration());
@@ -2052,8 +2086,19 @@ impl Render for TimelineView {
             }
             self.rows_shown = rows.list.len();
         }
+        let shown = Rows::of(video);
+        // A track that is not there yet, which only a drag adds to the rows.
+        let new_row = (rows.list.iter())
+            .find(|row| shown.get(row.kind, row.track).is_none())
+            .copied();
         let mut scroll_y = self.rows_scroll.offset.get();
-        if let Some(row) = self.coming_row(&rows, session) {
+        // The room is brought into view once, when the drag starts: then only the wheel scrolls.
+        let lane_row = (self.room == Some(TrackKind::Overlays))
+            .then(|| rows.get(TrackKind::Overlays, 0))
+            .flatten();
+        if std::mem::take(&mut self.is_room_new)
+            && let Some(row) = new_row.or(lane_row)
+        {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
             scroll_y = scroll_y.max(lowest).min(row.top);
         }
@@ -2139,8 +2184,8 @@ impl Render for TimelineView {
                 .collect()
         };
         let session = self.session.read(cx);
-        let drop_block = self.drop_block(session, &scale, &rows);
-        let drop_head = self.drop_head(&rows, session);
+        let drop_block = self.drop_block(session, &scale, &rows, new_row);
+        let drop_head = self.drop_head(new_row);
         let drop_label = self.drop_label(session, &scale, &rows);
         let fade_dots: Vec<_> = self
             .fade_handles(session)
@@ -2164,11 +2209,10 @@ impl Render for TimelineView {
             (session.project().clone(), session.video_id())
         };
         // A track that is not there yet has no head of its own, only its name.
-        let coming = self.coming_row(&rows, self.session.read(cx));
         let heads: Vec<_> = rows
             .list
             .iter()
-            .filter(|row| coming.is_none_or(|new| (new.kind, new.track) != (row.kind, row.track)))
+            .filter(|row| new_row.is_none_or(|new| new != **row))
             .filter_map(|row| {
                 let top = row.top - scroll_y;
                 if top + row.height < 0.0 || top > self.height {
@@ -2205,8 +2249,7 @@ impl Render for TimelineView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::point_menu))
             .on_drag_move(cx.listener(
                 |timeline, event: &DragMoveEvent<DraggedMedia>, window, cx| {
-                    let rate = timeline.session.read(cx).video().frame_rate;
-                    let held = Held::media(event.drag(cx), rate);
+                    let held = Held::media(event.drag(cx), timeline.session.read(cx));
                     timeline.point_drop(event.event.position, event.bounds, held, window, cx);
                 },
             ))

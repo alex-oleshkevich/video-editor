@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use editor_core::{Item, Landing, Overlay, Track, TrackKind, Video};
+use editor_core::{Item, Landing, MAX_TRACKS, Overlay, Track, TrackKind, Video};
 use gpui::{Bounds, Pixels, Point, Size, point, px, size};
 use gpui_component::scroll::ScrollbarHandle;
 
@@ -77,27 +77,33 @@ pub struct Rows {
 
 impl Rows {
     pub fn of(video: &Video) -> Self {
-        Self::with(video, None)
+        Self::with(video, None, None)
     }
 
     /// The rows with room for what is being dragged in, also on a track that is not there yet.
-    pub fn with(video: &Video, coming: Option<&Landing>) -> Self {
+    /// `room` is the kind of what is held: its room is there wherever the pointer is, so that no
+    /// row moves under it. `coming` is where it would land now.
+    pub fn with(video: &Video, room: Option<TrackKind>, coming: Option<&Landing>) -> Self {
         let tracks = &video.tracks;
         let coming_on = |kind| coming.filter(|landing| landing.kind == kind);
-        let count = |kind| {
+        let is_held = |kind| room == Some(kind) || coming_on(kind).is_some();
+        let has_text_row = !video.titles.is_empty() || !tracks.text.is_empty();
+        let has_music_row = !video.music.is_empty() || !tracks.music.is_empty();
+        let count = |kind, has_row: bool| {
+            let count = video.track_count(kind);
+            // One more, unless an empty track that is already there takes any landing.
+            let is_full =
+                !(0..count).any(|track| video.is_free_track(kind, track, (0, i64::MAX), &[]));
+            let more = u32::from(room == Some(kind) && has_row && is_full);
             let coming = coming_on(kind).map_or(0, |landing| landing.track + 1);
-            video.track_count(kind).max(coming)
+            (count + more).min(MAX_TRACKS).max(coming)
         };
-        let has_text = !video.titles.is_empty()
-            || !tracks.text.is_empty()
-            || coming_on(TrackKind::Text).is_some();
+        let has_text = has_text_row || is_held(TrackKind::Text);
         let has_captions = !video.captions.is_empty() || tracks.captions != Track::default();
         let has_overlays = !video.overlays.is_empty()
             || tracks.overlays != Track::default()
-            || coming_on(TrackKind::Overlays).is_some();
-        let has_music = !video.music.is_empty()
-            || !tracks.music.is_empty()
-            || coming_on(TrackKind::Music).is_some();
+            || is_held(TrackKind::Overlays);
+        let has_music = has_music_row || is_held(TrackKind::Music);
         let lanes = lanes(&video.overlays);
         let coming_lane = coming_on(TrackKind::Overlays).map_or(0, |landing| {
             let end = landing.start + landing.duration;
@@ -110,7 +116,7 @@ impl Rows {
         };
 
         if has_text {
-            for track in (0..count(TrackKind::Text)).rev() {
+            for track in (0..count(TrackKind::Text, has_text_row)).rev() {
                 rows.push(TrackKind::Text, track, TEXT_HEIGHT);
             }
         }
@@ -121,14 +127,15 @@ impl Rows {
             rows.push(TrackKind::Effects, 0, TEXT_HEIGHT);
         }
         if has_overlays {
-            let above = rows.lanes.iter().copied().max().unwrap_or(0);
-            let above = above.max(rows.coming_lane);
+            let held_lane = u32::from(room == Some(TrackKind::Overlays));
+            let above = rows.lanes.iter().map(|lane| lane + held_lane).max();
+            let above = above.unwrap_or(0).max(rows.coming_lane);
             let height = OVERLAY_HEIGHT + above as f32 * (OVERLAY_HEIGHT + LANE_GAP);
             rows.push(TrackKind::Overlays, 0, height);
         }
         rows.push(TrackKind::Main, 0, FILM_HEIGHT);
         if has_music {
-            for track in 0..count(TrackKind::Music) {
+            for track in 0..count(TrackKind::Music, has_music_row) {
                 rows.push(TrackKind::Music, track, SOUND_HEIGHT);
             }
         }

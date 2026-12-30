@@ -29,7 +29,7 @@ pub fn tag() -> Div {
 pub fn refusal_tag(refused: Refused, reason: String) -> Div {
     let icon_name = match refused {
         Refused::Locked(..) => "lock",
-        Refused::NoVideo | Refused::NoPhrase | Refused::NoPhraseInFrame => "warning",
+        _ => "warning",
     };
 
     tag()

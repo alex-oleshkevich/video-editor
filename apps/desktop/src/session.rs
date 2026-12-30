@@ -8,12 +8,11 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
-    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
-    DEFAULT_PICTURE_MICROS, Dropped, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe,
-    Landing, MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject,
-    Operation, OperationError, Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold,
-    Refused, SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
-    load_project, media_path,
+    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
+    Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
+    MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay,
+    OverlayId, PlacedClip, Pointed, Project, ProjectHold, Refused, SaveQueue, StorageError, Target,
+    TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -37,7 +36,7 @@ use crate::settings::Settings;
 mod selection;
 mod sticker;
 
-pub use selection::{TITLE_CENTER, new_title, phrase_in_style};
+pub use selection::{TITLE_CENTER, new_music, new_title, phrase_in_style};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
@@ -188,6 +187,12 @@ pub enum ExportSummary {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum HeldOverVideo {
+    Title(Landing),
+    Phrase(CaptionId),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
     Properties,
@@ -232,10 +237,9 @@ pub struct Session {
     pub tab: RightTab,
     /// Set for a title that was just added: its words wait to be typed over.
     pub is_typing_requested: bool,
-    /// Where a text style held over the video would go, for the timeline to show it too.
-    pub title_held_over_video: Option<Landing>,
-    /// The phrase a caption style held over the video would change, for the timeline to frame it.
-    pub phrase_held_over_video: Option<CaptionId>,
+    /// What the timeline shows of a style held over the video.
+    pub held_over_video: Option<HeldOverVideo>,
+    green_screens: HashMap<PathBuf, bool>,
     /// Set when files have just been added to the media: the panel shows them.
     pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
@@ -317,8 +321,8 @@ impl Session {
                 hatched: None,
                 tab: RightTab::Agent,
                 is_typing_requested: false,
-                title_held_over_video: None,
-                phrase_held_over_video: None,
+                held_over_video: None,
+                green_screens: HashMap::new(),
                 is_media_revealed: false,
                 is_typed: false,
                 is_look_only: false,
@@ -535,6 +539,31 @@ impl Session {
         media_path(&self.folder, &media.file)
     }
 
+    /// Reads off the UI thread whether a dragged file has a green screen, once for each file.
+    pub fn read_green_screen(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if self.green_screens.contains_key(file) {
+            return;
+        }
+        let file = file.to_owned();
+        self.green_screens.insert(file.clone(), false);
+        cx.spawn(async move |session, cx| {
+            let path = file.clone();
+            let found = cx
+                .background_spawn(async move { has_green_screen(&path) })
+                .await;
+            let _ = session.update(cx, |session, cx| {
+                session.green_screens.insert(file, found.unwrap_or(false));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `false` also while the file is still being read.
+    pub fn is_green_screen(&self, file: &Path) -> bool {
+        self.green_screens.get(file) == Some(&true)
+    }
+
     /// The file to read before this source goes over the video at `place`, when it would.
     fn overlay_file(&self, media: &Media, place: Pointed) -> Option<PathBuf> {
         let video = self.video();
@@ -655,6 +684,14 @@ impl Session {
             .to_owned(),
             Refused::NoPhraseInFrame => {
                 tr("No phrase in the frame now", "В кадре сейчас нет фразы").to_owned()
+            }
+            Refused::NoFreeTrack => tr(
+                "No free track at this time",
+                "В это время нет свободной дорожки",
+            )
+            .to_owned(),
+            Refused::SoundOnVideo => {
+                tr("Drop a sound on the timeline", "Звук бросают на таймлайн").to_owned()
             }
         }
     }
@@ -1576,25 +1613,10 @@ impl Session {
         let (source_start, length) = Self::source_range(media, video.frame_rate, range);
 
         if media.kind == MediaKind::Audio {
-            let (start, duration, track) = video.place_for_music(playhead, length);
+            let span = video.place_for_music(playhead, length);
             Operation::AddMusic {
                 video_id,
-                music: MusicClip {
-                    music_id: MusicId::new(),
-                    media_id: media.media_id,
-                    start,
-                    duration,
-                    source_start,
-                    volume_percent: DEFAULT_MUSIC_VOLUME,
-                    fade_in: 0,
-                    fade_out: 0,
-                    track,
-                    is_ducked: true,
-                    is_voice: false,
-                    is_denoised: false,
-                    keyframes: Vec::new(),
-                    anchor_clip_id: None,
-                },
+                music: new_music(media.media_id, source_start, span),
             }
         } else {
             Operation::InsertClip {
@@ -1689,6 +1711,7 @@ impl Session {
                 is_over_the_video: true,
             };
             let (_, dropped) = Self::dropped(media, video.frame_rate, None);
+            let dropped = dropped.with_green_screen(has_screen);
             match self.project().landing(video, dropped, pointed) {
                 Ok(landing) => (landing.start, landing.duration, landing.is_cover),
                 Err(refused) => {
@@ -1704,7 +1727,7 @@ impl Session {
         };
         let mut overlay = Overlay::new(media.media_id, start, duration, has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
-        if is_cover && !has_screen {
+        if is_cover {
             overlay.make_cover(video, media);
         } else {
             let size = (media.width, media.height);

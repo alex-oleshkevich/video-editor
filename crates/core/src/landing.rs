@@ -6,6 +6,7 @@ use crate::{DEFAULT_PICTURE_MICROS, MediaKind, Project, TrackKind, Video};
 // A shot dropped over a jump lasts this long around it.
 const COVER_MICROS: i64 = 2_000_000;
 const TITLE_MICROS: i64 = 3_000_000;
+const SHORTEST_TITLE_MICROS: i64 = 1_000_000;
 
 /// What is dragged to the timeline, as far as its place there depends on it. Lengths are frames.
 #[derive(Clone, Copy)]
@@ -22,10 +23,20 @@ pub enum Dropped {
     Moment {
         length: i64,
     },
-    Title,
+    Title {
+        is_on_timeline: bool,
+    },
 }
 
 impl Dropped {
+    /// Footage with a green screen is laid over the video, so it never covers a jump.
+    pub fn with_green_screen(mut self, has_screen: bool) -> Self {
+        if let Self::Picture { is_footage, .. } = &mut self {
+            *is_footage &= !has_screen;
+        }
+        self
+    }
+
     /// A whole file of this kind.
     pub fn file(kind: MediaKind, file: &Path, length: i64) -> Self {
         match kind {
@@ -66,6 +77,10 @@ pub enum Refused {
     NoPhrase,
     /// A caption style let go on a frame that shows no phrase.
     NoPhraseInFrame,
+    /// Every track of its kind is taken in these frames.
+    NoFreeTrack,
+    /// A sound let go on the video.
+    SoundOnVideo,
 }
 
 impl Project {
@@ -132,11 +147,20 @@ impl Project {
                     is_cover: false,
                 }
             }
-            Dropped::Sound { .. } | Dropped::Title if end == 0 => return Err(Refused::NoVideo),
-            Dropped::Title => {
-                let duration = rate.micros_to_frames(TITLE_MICROS).min(end);
-                // Near the end the title starts earlier and keeps its length.
-                let start = pointed.frame.clamp(0, end - duration);
+            Dropped::Sound { .. } | Dropped::Title { .. } if end == 0 => {
+                return Err(Refused::NoVideo);
+            }
+            Dropped::Title { is_on_timeline } => {
+                let full = rate.micros_to_frames(TITLE_MICROS).min(end);
+                // Near the end a title gives up length on the timeline, and moves earlier over
+                // the video.
+                let kept = if is_on_timeline {
+                    rate.micros_to_frames(SHORTEST_TITLE_MICROS).min(end)
+                } else {
+                    full
+                };
+                let start = pointed.frame.clamp(0, end - kept);
+                let duration = full.min(end - start);
                 let wanted = wanted(TrackKind::Text).unwrap_or(0);
                 Landing {
                     kind: TrackKind::Text,
@@ -163,12 +187,17 @@ impl Project {
 
         // A locked track under the pointer refuses, though a free one could be found.
         let pointed_at = wanted(landing.kind).unwrap_or(landing.track);
-        match [pointed_at, landing.track]
+        if let Some(track) = [pointed_at, landing.track]
             .into_iter()
             .find(|track| video.tracks.get(landing.kind, *track).is_locked)
         {
-            Some(track) => Err(Refused::Locked(landing.kind, track)),
-            None => Ok(landing),
+            return Err(Refused::Locked(landing.kind, track));
         }
+        let span = (landing.start, landing.duration);
+        if !video.is_free_track(landing.kind, landing.track, span, &[]) {
+            return Err(Refused::NoFreeTrack);
+        }
+
+        Ok(landing)
     }
 }

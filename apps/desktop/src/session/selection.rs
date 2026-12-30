@@ -5,8 +5,8 @@ use std::time::SystemTime;
 
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
-    Edge, Item, Landing, Media, MediaKind, MusicClip, MusicId, Operation, Pointed, Split, TextLook,
-    Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
+    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Pointed, Split,
+    TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
 };
 use editor_engine::has_green_screen;
 use gpui::{AppContext, Context, Window};
@@ -26,6 +26,30 @@ pub fn phrase_in_style(video: &Video, caption: Caption, style: CaptionStyle) -> 
             look: None,
             ..caption
         },
+    }
+}
+
+/// A sound on the timeline as a hand puts it there.
+pub fn new_music(
+    media_id: MediaId,
+    source_start: i64,
+    (start, duration, track): (i64, i64, u32),
+) -> MusicClip {
+    MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start,
+        duration,
+        source_start,
+        volume_percent: DEFAULT_MUSIC_VOLUME,
+        fade_in: 0,
+        fade_out: 0,
+        track,
+        is_ducked: true,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
     }
 }
 
@@ -59,14 +83,13 @@ impl Session {
         style: TitleStyle,
         pointed: Pointed,
         center: (i32, i32),
+        is_on_timeline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Landing> {
         let video = self.video();
-        let landing = self
-            .project()
-            .landing(video, Dropped::Title, pointed)
-            .ok()?;
+        let title = Dropped::Title { is_on_timeline };
+        let landing = self.project().landing(video, title, pointed).ok()?;
         let title = new_title(style, landing, center);
         let title_id = title.title_id;
         let video_id = video.video_id;
@@ -123,7 +146,7 @@ impl Session {
             track: None,
             is_over_the_video: true,
         };
-        let Some(landing) = self.add_title(style, pointed, center, window, cx) else {
+        let Some(landing) = self.add_title(style, pointed, center, false, window, cx) else {
             return;
         };
         // The person types on the picture, so the playhead has to rest on the title.
@@ -406,22 +429,8 @@ impl Session {
 
         match landing.kind {
             TrackKind::Music => {
-                let music = MusicClip {
-                    music_id: MusicId::new(),
-                    media_id: media.media_id,
-                    start: landing.start,
-                    duration: landing.duration,
-                    source_start,
-                    volume_percent: DEFAULT_MUSIC_VOLUME,
-                    fade_in: 0,
-                    fade_out: 0,
-                    track: landing.track,
-                    is_ducked: true,
-                    is_voice: false,
-                    is_denoised: false,
-                    keyframes: Vec::new(),
-                    anchor_clip_id: None,
-                };
+                let span = (landing.start, landing.duration, landing.track);
+                let music = new_music(media.media_id, source_start, span);
                 self.apply(Operation::AddMusic { video_id, music }, window, cx);
             }
             TrackKind::Overlays => self.add_overlay_at(media, place.frame, true, window, cx),
