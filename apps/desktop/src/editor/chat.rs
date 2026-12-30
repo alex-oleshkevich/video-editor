@@ -996,6 +996,7 @@ impl ChatView {
                     | Problem::CostIncreased { .. }
                     | Problem::Ask { .. }
                     | Problem::TooManySteps
+                    | Problem::CostAccepted
             )
         );
         // While spending is paused only the pause card has a way forward.
@@ -1084,7 +1085,7 @@ impl ChatView {
             Problem::NoProvider | Problem::ModelGone => {
                 vec![(Answer::Models, open_models_label().to_owned())]
             }
-            Problem::TooManySteps => {
+            Problem::TooManySteps | Problem::CostAccepted => {
                 vec![(Answer::Continue, tr("Continue", "Продолжить").to_owned())]
             }
             _ => Vec::new(),
@@ -1470,6 +1471,10 @@ fn problem_text(problem: &Problem) -> String {
         Problem::NoProvider => tr(
             "No provider offers this model at its usual price now. Choose another model",
             "Сейчас никто не даёт эту модель по обычной цене. Выберите другую",
+        ),
+        Problem::CostAccepted => tr(
+            "You accepted that charge. The request waits for you",
+            "Вы приняли это списание. Запрос ждёт вас",
         ),
         Problem::TooManySteps => tr(
             "The agent made 40 steps and stopped. Go on?",
