@@ -1447,11 +1447,14 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
     let calls = AtomicUsize::new(0);
     let server = Server::start(move |_, _| {
         let call = calls.fetch_add(1, Ordering::SeqCst);
-        let delta = if call < 2 {
-            json!({ "tool_calls": [{ "index": 0, "id": format!("call_{call}"),
-                "function": { "name": "open_skill", "arguments": r#"{"skill":"viral-hooks"}"# } }] })
-        } else {
-            json!({ "content": "Done." })
+        let open = json!({ "index": 0, "id": format!("call_{call}"),
+            "function": { "name": "open_skill", "arguments": r#"{"skill":"viral-hooks"}"# } });
+        let look = json!({ "index": 1, "id": format!("call_{call}"),
+            "function": { "name": "get_project", "arguments": "{}" } });
+        let delta = match call {
+            0 => json!({ "tool_calls": [open, look] }),
+            1 => json!({ "tool_calls": [open] }),
+            _ => json!({ "content": "Done." }),
         };
         Answer::Events(vec![
             json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
@@ -1461,10 +1464,19 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
 
     for text in ["write hooks", "one more"] {
         agent.send(message(text));
-        while !matches!(
-            events.recv_timeout(WAIT).unwrap(),
-            AgentEvent::TurnEnded(TurnEnd::Done)
-        ) {}
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Tool(call) => {
+                    let done = ToolReply::Done {
+                        text: "three clips".to_owned(),
+                        frames_png: Vec::new(),
+                    };
+                    call.reply.send(done).unwrap();
+                }
+                AgentEvent::TurnEnded(TurnEnd::Done) => break,
+                _ => {}
+            }
+        }
     }
 
     let requests = server.requests();
@@ -1480,15 +1492,16 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
             .contains("# Viral hooks")
     );
     assert!(
-        !in_turn[1]["content"]
+        !in_turn[2]["content"]
             .as_str()
             .unwrap()
             .contains("# Viral hooks")
     );
 
     let history = sent(3, "tool");
-    assert_eq!(history.len(), 2);
-    for (result, call_id) in history.iter().zip(["call_0", "call_1"]) {
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[1]["content"], "three clips");
+    for (result, call_id) in history.iter().zip(["call_0", "call_0", "call_1"]) {
         assert_eq!(result["tool_call_id"], call_id);
         assert!(
             !result["content"]

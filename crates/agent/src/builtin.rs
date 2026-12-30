@@ -510,21 +510,23 @@ fn drop_pictures(turn: &mut [Value]) {
 }
 
 // A guide is long and built in, so a later turn opens it again when it needs it.
+// Results are matched by their order, because a provider may repeat or omit call ids.
 fn drop_guides(turn: &mut [Value]) {
-    let mut guide_calls = Vec::new();
+    let mut opens_guide = VecDeque::new();
     for message in turn {
         if let Some(calls) = message["tool_calls"].as_array() {
-            guide_calls = calls
+            opens_guide = calls
                 .iter()
-                .filter(|call| call["function"]["name"] == OPEN_SKILL)
-                .map(|call| call["id"].clone())
+                .map(|call| call["function"]["name"] == OPEN_SKILL)
                 .collect();
-        } else if guide_calls.contains(&message["tool_call_id"])
-            && !message["content"]
+        } else if message["role"] == "tool" {
+            let is_guide = opens_guide.pop_front() == Some(true);
+            let is_refused = message["content"]
                 .as_str()
-                .is_some_and(|text| text.starts_with(REFUSED))
-        {
-            message["content"] = "This guide was read. Open it again if you need it.".into();
+                .is_some_and(|text| text.starts_with(REFUSED));
+            if is_guide && !is_refused {
+                message["content"] = "This guide was read. Open it again if you need it.".into();
+            }
         }
     }
 }
