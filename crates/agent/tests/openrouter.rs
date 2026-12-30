@@ -102,7 +102,7 @@ fn message(text: &str) -> Message {
         task_id: text.into(),
         text: text.into(),
         view: "Video: \"Coffee\"".into(),
-        frame_png: None,
+        frame: None,
     }
 }
 

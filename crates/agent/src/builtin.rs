@@ -253,8 +253,9 @@ impl Session {
             json!({ "type": "text", "text": message.text }),
         ];
         let settings = &self.settings;
-        if let Some(png) = message.frame_png.filter(|_| takes_images(&settings.model)) {
-            content.push(image_part(&png));
+        if let Some(frame) = message.frame.filter(|_| takes_images(&settings.model)) {
+            content.push(json!({ "type": "text", "text": frame.line }));
+            content.push(image_part(&frame.png));
         }
 
         Task {
