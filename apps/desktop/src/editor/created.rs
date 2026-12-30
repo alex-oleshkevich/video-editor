@@ -64,15 +64,13 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
             estimate_micro_dollars,
             new_model,
         } => {
-            let price = price_up(*estimate_micro_dollars);
             let create = create_label(job.variants, *estimate_micro_dollars);
-            let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
-            if let Some(model) = new_model {
-                text = format!(
-                    "{} {model}\n{text}",
+            let text = new_model.as_ref().map_or_else(String::new, |model| {
+                format!(
+                    "{} {model}",
                     tr("Another model now:", "Теперь другая модель:")
-                );
-            }
+                )
+            });
             let allowed = jobs.clone();
             let allow = primary_button(("job-allow", job_id as usize), create)
                 .whitespace_nowrap()
@@ -149,12 +147,12 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
 
-    Some(card(
-        "warning",
-        job.order.prompt.clone(),
-        format!("{}. {waits}", text.trim_end_matches('.')),
-        actions,
-    ))
+    let body = match text.trim_end_matches('.') {
+        "" => waits.to_owned(),
+        text => format!("{text}. {waits}"),
+    };
+
+    Some(card("warning", job.order.prompt.clone(), body, actions))
 }
 
 /// The cards of one request: what its jobs ask the person.
@@ -162,9 +160,7 @@ pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<Div> {
     let jobs = creation::jobs(cx);
 
     jobs.read(cx)
-        .list
-        .iter()
-        .filter(|job| job.folder == folder && job.task_id == task_id)
+        .of_task(folder, task_id)
         .filter_map(|job| question(job, &jobs, cx))
         .collect()
 }

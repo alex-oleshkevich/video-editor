@@ -172,7 +172,16 @@ pub struct Confirmation {
 enum Allows {
     UpTo(i64),
     /// Asked when the money is held: the switch can go on while the budget file is busy.
-    WhileOff(Box<dyn Fn() -> bool + Send + Sync>),
+    WhileOff(IsStillOff),
+}
+
+type IsStillOff = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The question that a held call was spared, asked again if the switch is on before it is sent.
+#[derive(Clone)]
+struct Spared {
+    is_still_off: IsStillOff,
+    asked: i64,
 }
 
 impl Confirmation {
@@ -190,7 +199,7 @@ impl Confirmation {
     ) -> Self {
         Self {
             task_id: task_id.to_owned(),
-            allows: Allows::WhileOff(Box::new(is_still_off)),
+            allows: Allows::WhileOff(Arc::new(is_still_off)),
         }
     }
 }
@@ -249,6 +258,7 @@ pub struct Reservation {
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
+    spared: Option<Spared>,
     /// Pico-dollars per input and output token that the estimate used.
     pub(crate) token_prices: Option<(u64, u64)>,
     pub(crate) submission: Option<Submission>,
@@ -258,19 +268,42 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    pub(crate) fn check_cost_hold(&self) -> Result<(), LedgerError> {
+    /// What `reserve` refuses can have come true since the money was held.
+    pub(crate) fn check_before_sending(&self) -> Result<(), LedgerError> {
         let mut store = self.ledger.store();
         if !store.pending_receipts.is_empty() {
             return Err(LedgerError::Receipt);
         }
         store.replay(Duration::ZERO)?;
         self.ledger.check_unanswered(&store)?;
-        let task_id: String = store.connection.query_row(
-            "SELECT task_id FROM calls WHERE call_id = ?1",
+        let (task_id, project_id, month): (String, String, String) = store.connection.query_row(
+            &format!("SELECT task_id, project_id, {THIS_MONTH} FROM calls WHERE call_id = ?1"),
             [&self.call_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        check_cost_hold(&store.connection, &task_id)
+        check_cost_hold(&store.connection, &task_id)?;
+        let limits = read_limits(&store.connection)?;
+        let offer = AllowanceOffer {
+            allowance_id: self.call_id.clone(),
+            scope: Scope::Task,
+            task_id: task_id.clone(),
+            project_id,
+            month,
+            estimate: self.estimate_micro_dollars,
+        };
+        // Its own hold is in the sums already.
+        check_limits(
+            &store.connection,
+            limits,
+            offer,
+            self.estimate_micro_dollars,
+        )?;
+        match &self.spared {
+            Some(spared) if !(spared.is_still_off)() && limits.is_dear(spared.asked) => {
+                Err(limits.question(task_id, self.estimate_micro_dollars))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn prepare_receipt(&mut self) -> Result<(), LedgerError> {
@@ -1110,6 +1143,7 @@ impl Ledger {
                             call_id: call_id.to_owned(),
                             model,
                             estimate_micro_dollars: row.get(3)?,
+                            spared: None,
                             token_prices: None,
                             submission: None,
                             catalog_fetched_at: None,
@@ -1209,7 +1243,7 @@ impl Ledger {
             .clamp(0, MAX_CALL_MICRO_DOLLARS)
             .saturating_mul(call_ids.len() as i64);
         let first = call_ids.first().ok_or(LedgerError::NoPrice)?;
-        let used = self.write_limits(
+        let (used, spared) = self.write_limits(
             |store| {
                 if !store.pending_receipts.is_empty() {
                     return Err(LedgerError::Receipt);
@@ -1232,39 +1266,33 @@ impl Ledger {
                         && matches!(&yes.allows, Allows::WhileOff(is_still_off) if is_still_off())
                 });
                 let accepted_cost = is_unasked.then_some(UNASKED_COST);
-                if let Some((scope, left)) = strictest(
-                    &change,
-                    "calls",
-                    limits,
-                    &charge.task_id,
-                    &charge.project_id,
-                    &month,
-                )? && total > left
-                {
-                    return Err(LedgerError::OverLimit {
-                        scope,
-                        left_micro_dollars: left.max(0),
-                        estimate_micro_dollars: total,
-                        offer: Box::new(AllowanceOffer {
-                            allowance_id: first.clone(),
-                            scope,
-                            task_id: charge.task_id,
-                            project_id: charge.project_id,
-                            month,
-                            estimate: total,
-                        }),
-                    });
-                }
+                let offer = AllowanceOffer {
+                    allowance_id: first.clone(),
+                    scope: Scope::Task,
+                    task_id: charge.task_id.clone(),
+                    project_id: charge.project_id.clone(),
+                    month,
+                    estimate: total,
+                };
+                check_limits(&change, limits, offer, 0)?;
+                let spared =
+                    confirmation
+                        .as_ref()
+                        .filter(|_| is_unasked)
+                        .and_then(|yes| match &yes.allows {
+                            Allows::WhileOff(is_still_off) => Some(Spared {
+                                is_still_off: is_still_off.clone(),
+                                asked,
+                            }),
+                            Allows::UpTo(_) => None,
+                        });
                 // Made with questions off and no longer so: it asks, whatever the price.
                 let is_withdrawn = !is_unasked
                     && confirmation.as_ref().is_some_and(|yes| {
                         yes.task_id == charge.task_id && matches!(yes.allows, Allows::WhileOff(_))
                     });
                 let mut used = None;
-                let is_dear = limits
-                    .confirm_above
-                    .is_some_and(|threshold| asked > threshold);
-                if is_withdrawn || is_dear {
+                if is_withdrawn || limits.is_dear(asked) {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id
                             && match yes.allows {
@@ -1273,12 +1301,7 @@ impl Ledger {
                             }
                     });
                     let Some(yes) = covering else {
-                        return Err(LedgerError::NeedsConfirmation {
-                            task_id: charge.task_id,
-                            estimate_micro_dollars: total,
-                            // Never below the price when there is no threshold to name.
-                            threshold_micro_dollars: limits.confirm_above.unwrap_or(total),
-                        });
+                        return Err(limits.question(charge.task_id, total));
                     };
                     used = Some(yes);
                 }
@@ -1300,7 +1323,7 @@ impl Ledger {
                     )?;
                 }
                 change.commit()?;
-                Ok(used)
+                Ok((used, spared))
             },
         )?;
         if let Some(Allows::UpTo(left)) = used.map(|yes| &mut yes.allows) {
@@ -1317,6 +1340,7 @@ impl Ledger {
                 call_id: call_id.clone(),
                 model: charge.model.clone(),
                 estimate_micro_dollars: each,
+                spared: spared.clone(),
                 token_prices: None,
                 submission: None,
                 catalog_fetched_at: None,
@@ -1704,6 +1728,54 @@ fn check_cost_hold(connection: &Connection, task_id: &str) -> Result<(), LedgerE
         });
     }
     Ok(())
+}
+
+impl Limits {
+    fn is_dear(&self, asked: i64) -> bool {
+        self.confirm_above
+            .is_some_and(|threshold| asked > threshold)
+    }
+
+    fn question(&self, task_id: String, estimate: i64) -> LedgerError {
+        LedgerError::NeedsConfirmation {
+            task_id,
+            estimate_micro_dollars: estimate,
+            // Never below the price when there is no threshold to name.
+            threshold_micro_dollars: self.confirm_above.unwrap_or(estimate),
+        }
+    }
+}
+
+/// `held` is what the sums already count for the calls that are checked.
+fn check_limits(
+    connection: &Connection,
+    limits: Limits,
+    mut offer: AllowanceOffer,
+    held: i64,
+) -> Result<(), LedgerError> {
+    let strictest = strictest(
+        connection,
+        "calls",
+        limits,
+        &offer.task_id,
+        &offer.project_id,
+        &offer.month,
+    )?;
+    let Some((scope, left)) = strictest else {
+        return Ok(());
+    };
+    let left = left.saturating_add(held);
+    if offer.estimate <= left {
+        return Ok(());
+    }
+    offer.scope = scope;
+
+    Err(LedgerError::OverLimit {
+        scope,
+        left_micro_dollars: left.max(0),
+        estimate_micro_dollars: offer.estimate,
+        offer: Box::new(offer),
+    })
 }
 
 fn strictest(

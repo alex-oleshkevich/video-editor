@@ -8,13 +8,12 @@ use gpui::{
 
 use super::chat::ChatView;
 use super::clip_properties::ClipProperties;
-use super::created::task_questions;
 use super::crop::{self, CropPanel};
 use super::speech_tab::{SpeechProperties, SpeechTab};
 use super::text_properties::TextProperties;
 use super::transition_properties::TransitionProperties;
 use crate::assistant::{Assistant, Problem, Watching};
-use crate::creation;
+use crate::creation::{self, Job};
 use crate::language::tr;
 use crate::parts::{icon, is_news, plain_button};
 use crate::session::{Panel, RightTab, Session};
@@ -146,7 +145,10 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
         );
         asks_money
             || !exchange.permissions.is_empty()
-            || !task_questions(folder, &exchange.task_id(), cx).is_empty()
+            || creation::jobs(cx)
+                .read(cx)
+                .of_task(folder, &exchange.task_id())
+                .any(Job::asks)
             || (exchange.is_busy()
                 && matches!(
                     exchange.watching,

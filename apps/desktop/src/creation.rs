@@ -448,6 +448,23 @@ impl Job {
 }
 
 impl Job {
+    /// A press on a price: only that pays, and the switch says nothing more about this job.
+    fn agree_to(&mut self, price_micro_dollars: Option<i64>) -> Option<Confirmation> {
+        self.say_yes();
+        if let Some(asked) = &mut self.asked_by {
+            asked.skips_questions = None;
+        }
+
+        price_micro_dollars.map(|price| Confirmation::given_by_the_person(&self.task_id, price))
+    }
+
+    pub fn asks(&self) -> bool {
+        matches!(
+            self.state,
+            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. }
+        )
+    }
+
     /// The name of the model a new purchase would go to, when it is not the one agreed to.
     pub fn other_model<'a>(&self, quote: &'a Quote) -> Option<&'a str> {
         let agreed = self.quote.as_ref()?;
@@ -1176,6 +1193,17 @@ impl Jobs {
         }
     }
 
+    /// The jobs of one request.
+    pub fn of_task<'a>(
+        &'a self,
+        folder: &'a Path,
+        task_id: &'a str,
+    ) -> impl Iterator<Item = &'a Job> {
+        self.list
+            .iter()
+            .filter(move |job| job.folder == folder && job.task_id == task_id)
+    }
+
     /// What was agreed to for all the variants of one order, which a new model can change.
     pub fn order_price(&self, job_id: u64) -> Option<i64> {
         let jobs = self.list.iter().filter(|job| job.group == job_id);
@@ -1525,7 +1553,10 @@ impl Jobs {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
             // Nothing was sent: a job that remembers its call is never bought again.
-            if matches!(stop, Stop::CostIncreased { .. }) {
+            if matches!(
+                stop,
+                Stop::CostIncreased { .. } | Stop::OverLimit { .. } | Stop::Ask(_)
+            ) {
                 job.call_id = Arc::default();
             }
             job.state = match stop {
@@ -1708,13 +1739,8 @@ impl Jobs {
             ..
         } = job.state
         {
-            let yes = Confirmation::given_by_the_person(&job.task_id, estimate_micro_dollars);
-            job.say_yes();
-            // The person answered a price: the switch says nothing more about this job.
-            if let Some(asked) = &mut job.asked_by {
-                asked.skips_questions = None;
-            }
-            self.run(job_id, Some(yes), cx);
+            let yes = job.agree_to(Some(estimate_micro_dollars));
+            self.run(job_id, yes, cx);
         }
     }
 
@@ -1728,7 +1754,8 @@ impl Jobs {
             _ => return,
         };
         let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
-        job.say_yes();
+        // The card named a price: another model or price asks again.
+        let yes = job.agree_to(job.agreed_price());
         job.state = State::Running;
         cx.notify();
 
@@ -1749,7 +1776,7 @@ impl Jobs {
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
                 Ok(()) => {
-                    jobs.run(job_id, None, cx);
+                    jobs.run(job_id, yes, cx);
                     if let Some(call_id) = accepted_call {
                         jobs.cost_accepted(&call_id, cx);
                     }
@@ -2297,7 +2324,7 @@ fn finished(
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(Stop::Gone);
     }
-    if let Err(ApiError::Overrun(error)) = sent {
+    if let Err(ApiError::Budget(error)) = sent {
         off_runtime(|| remove_record(&call_id))
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(error.into());

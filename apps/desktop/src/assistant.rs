@@ -214,7 +214,6 @@ pub enum Problem {
     Ask {
         task_id: String,
         estimate_micro_dollars: i64,
-        threshold_micro_dollars: i64,
     },
 }
 
@@ -2873,13 +2872,12 @@ pub(crate) fn problem(halt: Halt) -> Problem {
             LedgerError::NeedsConfirmation {
                 task_id,
                 estimate_micro_dollars,
-                threshold_micro_dollars,
+                ..
             },
             _,
         ) => Problem::Ask {
             task_id,
             estimate_micro_dollars,
-            threshold_micro_dollars,
         },
         Halt::Budget(LedgerError::UnconfirmedPayment, _) => Problem::UnconfirmedPayment,
         Halt::Budget(..) => Problem::NoBudget,

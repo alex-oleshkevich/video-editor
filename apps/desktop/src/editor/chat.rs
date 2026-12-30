@@ -5,7 +5,7 @@ mod shot_card;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
+use editor_agent::{AgentCommand, AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::{MediaId, VideoId};
 use gpui::{
     Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, ImageSource,
@@ -59,6 +59,18 @@ enum Answer {
     Continue,
 }
 
+/// Sent when the turn ends well, if the video and the agent are still those it was typed for.
+struct Waiting {
+    video_id: VideoId,
+    agent: (AgentKind, Option<AgentCommand>),
+    text: String,
+}
+
+fn chosen_agent(cx: &App) -> (AgentKind, Option<AgentCommand>) {
+    let agent = &cx.global::<Settings>().agent;
+    (agent.kind, agent.command())
+}
+
 pub struct ChatView {
     session: Entity<Session>,
     workspace: WeakEntity<Workspace>,
@@ -66,8 +78,7 @@ pub struct ChatView {
     message: Entity<TextareaState>,
     scroll: ScrollHandle,
     jobs: Entity<Jobs>,
-    /// Sent when the turn ends well, and the video it was typed for.
-    waiting: Option<(VideoId, String)>,
+    waiting: Option<Waiting>,
     /// The variant the person marked in the row under a reply.
     chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
@@ -410,11 +421,16 @@ impl ChatView {
         self.scroll.scroll_to_bottom();
         if is_busy {
             let video_id = self.session.read(cx).video_id();
-            let waiting = self.waiting.get_or_insert((video_id, String::new()));
-            if !waiting.1.is_empty() {
-                waiting.1.push('\n');
+            let agent = chosen_agent(cx);
+            let waiting = self.waiting.get_or_insert_with(|| Waiting {
+                video_id,
+                agent,
+                text: String::new(),
+            });
+            if !waiting.text.is_empty() {
+                waiting.text.push('\n');
             }
-            waiting.1.push_str(&text);
+            waiting.text.push_str(&text);
             cx.notify();
         } else {
             self.assistant
@@ -424,18 +440,19 @@ impl ChatView {
 
     /// Sends the waiting message after a turn that ended well, or gives it back.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(&(video_id, _)) = self.waiting.as_ref() else {
+        let Some(waiting) = self.waiting.as_ref() else {
             return;
         };
         let session = self.session.read(cx);
         let assistant = self.assistant.read(cx);
-        let is_same_video = video_id == session.video_id();
+        let is_same_video = waiting.video_id == session.video_id();
         if is_same_video && assistant.is_busy() {
             return;
         }
-        let agent = cx.global::<Settings>().agent.kind;
+        let chosen = chosen_agent(cx);
         // A shown plan is a question too: words typed before it must not agree to it.
         let is_sent = is_same_video
+            && waiting.agent == chosen
             && !matches!(
                 activity(assistant, session.folder(), cx),
                 Some(Activity::Waiting)
@@ -443,7 +460,8 @@ impl ChatView {
             && assistant.exchanges.last().is_some_and(|last| {
                 last.state == TurnState::Done
                     && last.problem.is_none()
-                    && last.agent == agent
+                    && last.agent == chosen.0
+                    && last.turned_down_count == 0
                     && last
                         .plan
                         .as_ref()
@@ -451,7 +469,7 @@ impl ChatView {
             });
         if !is_sent {
             self.give_back(window, cx);
-        } else if let Some((_, text)) = self.waiting.take() {
+        } else if let Some(Waiting { text, .. }) = self.waiting.take() {
             self.scroll.scroll_to_bottom();
             self.assistant
                 .update(cx, |assistant, cx| assistant.send(text, window, cx));
@@ -460,7 +478,7 @@ impl ChatView {
 
     /// Puts the waiting message back into the input, before what is typed there.
     fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, mut text)) = self.waiting.take() else {
+        let Some(Waiting { mut text, .. }) = self.waiting.take() else {
             return;
         };
         let typed = self.message.read(cx).value();
@@ -1012,9 +1030,19 @@ impl ChatView {
                     tr("Finish without this", "Закончить без этого").to_owned(),
                 ),
             ],
-            Problem::Ask { .. } => vec![
-                (Answer::Allow, tr("Allow", "Разрешить").to_owned()),
-                (Answer::Refuse, tr("Do not", "Не разрешать").to_owned()),
+            Problem::Ask {
+                estimate_micro_dollars,
+                ..
+            } => vec![
+                (
+                    Answer::Allow,
+                    format!(
+                        "{} {}",
+                        tr("Continue for", "Продолжить за"),
+                        price_up(*estimate_micro_dollars)
+                    ),
+                ),
+                (Answer::Refuse, tr("Not now", "Не сейчас").to_owned()),
             ],
             Problem::NoKey | Problem::NoKeychain | Problem::KeyRefused => {
                 let label = tr("Open settings", "Открыть настройки").to_owned();
@@ -1293,26 +1321,7 @@ fn problem_text(problem: &Problem) -> String {
                 )
             };
         }
-        Problem::Ask {
-            estimate_micro_dollars,
-            threshold_micro_dollars,
-            ..
-        } => {
-            let price = price_up(*estimate_micro_dollars);
-            let threshold = dollars(*threshold_micro_dollars);
-            // Asked because the switch went on: nothing was above what the person set.
-            let is_above = estimate_micro_dollars > threshold_micro_dollars;
-            return match (is_russian, is_above) {
-                (true, true) => format!(
-                    "Следующий шаг стоит до {price}. Вы просили спрашивать, если дороже {threshold}."
-                ),
-                (false, true) => format!(
-                    "The next step costs up to {price}. You asked to be asked above {threshold}."
-                ),
-                (true, false) => format!("Следующий шаг стоит до {price}."),
-                (false, false) => format!("The next step costs up to {price}."),
-            };
-        }
+        Problem::Ask { .. } => tr("Go on with the next step?", "Сделать следующий шаг?"),
         Problem::NoKey => tr(
             "The built-in agent needs your OpenRouter key. Add it in Settings",
             "Встроенному агенту нужен ваш ключ OpenRouter. Добавьте его в настройках",
@@ -1687,8 +1696,9 @@ impl Render for ChatView {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(exchanges)
-                    .children(self.waiting.as_ref().map(|(_, text)| {
-                        bubble("waiting-message", text.clone().into()).text_color(theme::muted())
+                    .children(self.waiting.as_ref().map(|waiting| {
+                        bubble("waiting-message", waiting.text.clone().into())
+                            .text_color(theme::muted())
                     }))
                     .children(super::created::unanswered_payment(cx)),
             )
