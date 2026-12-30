@@ -29,6 +29,7 @@ pub enum Dropped {
     Title,
     Sticker,
     Effect,
+    Transition,
 }
 
 impl Dropped {
@@ -82,6 +83,8 @@ pub struct Pointed {
 pub enum LandsOn {
     Track(TrackKind, u32),
     Clip(ClipId),
+    /// The cut after this clip.
+    CutAfter(ClipId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +103,7 @@ impl Landing {
     pub fn row(&self) -> (TrackKind, u32) {
         match self.on {
             LandsOn::Track(kind, track) => (kind, track),
-            LandsOn::Clip(_) => (TrackKind::Main, 0),
+            LandsOn::Clip(_) | LandsOn::CutAfter(_) => (TrackKind::Main, 0),
         }
     }
 
@@ -133,6 +136,8 @@ pub enum Refused {
     /// An effect let go where it names neither a clip nor the space above the clips.
     NoClip,
     TooManyLayers,
+    /// A transition let go where there is no cut between two clips.
+    NoCut,
 }
 
 impl Project {
@@ -159,6 +164,7 @@ impl Project {
 
         let landing = match dropped {
             Dropped::Sound { .. } if is_on_picture => return Err(Refused::SoundOnVideo),
+            Dropped::Transition => return transition_landing(video, pointed),
             Dropped::Picture { length, .. } | Dropped::Moment { length }
                 if is_on_picture && end > 0 =>
             {
@@ -382,6 +388,27 @@ fn effect_landing(video: &Video, pointed: Pointed) -> Result<Landing, Refused> {
         on: LandsOn::Clip(placed.clip.clip_id),
         start: placed.start,
         duration: placed.clip.duration,
+        is_cover: false,
+        center: None,
+    })
+}
+
+/// A transition goes on the cut nearest to the pointer, whatever the row.
+fn transition_landing(video: &Video, pointed: Pointed) -> Result<Landing, Refused> {
+    // Not over the picture, and not on the head of a track.
+    let is_at_a_moment = matches!(pointed.over, Over::Timeline { .. }) && pointed.frame >= 0;
+    let (from, to) = video
+        .nearest_cut(pointed.frame)
+        .filter(|_| is_at_a_moment)
+        .ok_or(Refused::NoCut)?;
+    if video.tracks.main.is_locked {
+        return Err(Refused::Locked(TrackKind::Main, 0));
+    }
+
+    Ok(Landing {
+        on: LandsOn::CutAfter(from.clip.clip_id),
+        start: to.start,
+        duration: 0,
         is_cover: false,
         center: None,
     })

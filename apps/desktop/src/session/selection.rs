@@ -7,7 +7,8 @@ use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
     Edge, Effect, EffectId, EffectKind, EffectLayer, Item, Landing, LandsOn, Media, MediaId,
     MediaKind, MusicClip, MusicId, Operation, Over, Platform, Pointed, Refused, Split, TextLook,
-    Title, TitleId, TitleStyle, TrackKind, Video, VideoId, media_path, split_screen,
+    Title, TitleId, TitleStyle, TrackKind, Transition, TransitionKind, Video, VideoId, media_path,
+    split_screen,
 };
 use editor_media::meme_volume;
 use gpui::{App, AppContext, Context, Window};
@@ -56,6 +57,7 @@ pub fn new_music(
 }
 
 pub const DEFAULT_STRENGTH: u32 = 70;
+const DEFAULT_TRANSITION_MILLIS: i64 = 400;
 
 pub fn new_layer((start, end): (i64, i64), kind: Option<EffectKind>) -> EffectLayer {
     EffectLayer {
@@ -323,7 +325,8 @@ impl Session {
                 | TrackKind::Text
                 | TrackKind::Captions,
                 _,
-            ) => None,
+            )
+            | LandsOn::CutAfter(_) => None,
         }
     }
 
@@ -363,6 +366,42 @@ impl Session {
         {
             self.select_effect(effect_id, cx);
         }
+    }
+
+    /// Sets the kind on the cut after the clip and shows it. Length and sound of one that is
+    /// there stay.
+    pub fn set_transition(
+        &mut self,
+        clip_id: ClipId,
+        kind: TransitionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let video = self.video();
+        let Some(placed) = video.placed_clip(clip_id) else {
+            return;
+        };
+        let cut = placed.end();
+        let transition = match placed.clip.transition {
+            Some(transition) => Transition { kind, ..transition },
+            None => Transition {
+                kind,
+                duration: video
+                    .frame_rate
+                    .nearest_frame(DEFAULT_TRANSITION_MILLIS * 1000)
+                    .max(1),
+                sound: None,
+            },
+        };
+        let operation = Operation::SetClipTransition {
+            video_id: video.video_id,
+            clip_id,
+            transition: Some(transition),
+        };
+        self.apply(operation, window, cx);
+        cx.notify();
+        self.playback
+            .update(cx, |playback, cx| playback.seek(cut, window, cx));
     }
 
     /// Adds a title where `landing` says and selects it. `false` when the edit was refused.
@@ -753,7 +792,8 @@ impl Session {
             }
             // No file lands on these.
             LandsOn::Track(TrackKind::Effects | TrackKind::Text | TrackKind::Captions, _)
-            | LandsOn::Clip(_) => {}
+            | LandsOn::Clip(_)
+            | LandsOn::CutAfter(_) => {}
         }
     }
 

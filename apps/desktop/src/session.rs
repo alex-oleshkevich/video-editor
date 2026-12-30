@@ -755,12 +755,8 @@ impl Session {
     /// The two clips at the cut that is closest to the playhead.
     pub fn nearest_cut(&self, cx: &App) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
         let frame = self.playback.read(cx).frame();
-        let video = self.video();
 
-        video
-            .placed_clips()
-            .zip(video.placed_clips().skip(1))
-            .min_by_key(|(_, to)| (to.start - frame).abs())
+        self.video().nearest_cut(frame)
     }
 
     pub fn filmstrip(&self, media_id: MediaId) -> Option<&Filmstrip> {
@@ -891,6 +887,11 @@ impl Session {
             )
             .to_owned(),
             Refused::TooManyLayers => too_many_layers().to_owned(),
+            Refused::NoCut => tr(
+                "Drop a transition on a cut between two clips",
+                "Переход бросают на стык двух клипов",
+            )
+            .to_owned(),
             Refused::Hidden(kind) => format!(
                 "{} «{}» {}",
                 tr("The track", "Дорожка"),

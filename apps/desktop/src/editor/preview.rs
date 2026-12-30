@@ -257,7 +257,10 @@ fn held_as(dragged: &Dragged) -> Option<Dropped> {
         Dragged::Title(_) => Some(Dropped::Title),
         Dragged::Sticker(_) => Some(Dropped::Sticker),
         Dragged::Effect(_) => Some(Dropped::Effect),
-        Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => None,
+        Dragged::Media { .. }
+        | Dragged::File(_)
+        | Dragged::CaptionStyle(_)
+        | Dragged::Transition(_) => None,
     }
 }
 
@@ -427,6 +430,9 @@ impl PreviewView {
         match dragged {
             Dragged::Title(_) | Dragged::Sticker(_) | Dragged::Effect(_) => {
                 self.draw_edit(&dragged, position, window, cx);
+            }
+            Dragged::Transition(_) => {
+                self.refuse(true, Some((position, Refused::NoCut)), window, cx);
             }
             Dragged::CaptionStyle(_) => {
                 let target = self.visible_phrase(cx);
@@ -650,7 +656,10 @@ impl PreviewView {
                 }
                 (effect_name(*kind).into(), None)
             }
-            Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => return None,
+            Dragged::Media { .. }
+            | Dragged::File(_)
+            | Dragged::CaptionStyle(_)
+            | Dragged::Transition(_) => return None,
         };
 
         Some((words, item, editor.project().clone()))
@@ -712,6 +721,8 @@ impl PreviewView {
             }
             Dragged::CaptionStyle(style) => self.drop_caption_style(*style, window, cx),
             Dragged::Media { .. } | Dragged::File(_) => self.drop_picture(dragged, window, cx),
+            // Refused over the picture, as was shown.
+            Dragged::Transition(_) => {}
         }
     }
 
@@ -747,7 +758,8 @@ impl PreviewView {
             Dragged::Title(_)
             | Dragged::CaptionStyle(_)
             | Dragged::Sticker(_)
-            | Dragged::Effect(_) => {}
+            | Dragged::Effect(_)
+            | Dragged::Transition(_) => {}
         });
     }
 
@@ -779,7 +791,10 @@ impl PreviewView {
                 session.drop_sticker(*kind, now, place, window, cx);
             }
             Dragged::Effect(kind) => session.drop_effect(*kind, now, window, cx),
-            Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => {}
+            Dragged::Media { .. }
+            | Dragged::File(_)
+            | Dragged::CaptionStyle(_)
+            | Dragged::Transition(_) => {}
         });
     }
 

@@ -15,10 +15,10 @@ use super::super::dragged::TAG_HEIGHT;
 use super::super::dragged::{Dragged, REASON_ROOM, refusal_tag, show_refused, tag};
 use super::super::effects_panel::effect_name;
 use super::super::text_panel::sticker_name;
-use super::rows::{Row, Rows};
-use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
+use super::rows::{FILM_HEIGHT, Row, Rows};
+use super::{GUTTER, HEADS_WIDTH, MARK_SIZE, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
-use crate::parts::clock_text;
+use crate::parts::{clock_text, icon};
 use crate::session::{FileDropped, HeldOverVideo, Session};
 use crate::theme;
 
@@ -31,6 +31,7 @@ const EDGE_LONGEST_STEP: f32 = 0.05;
 const LABEL_ROOM: f32 = 120.0;
 const BLOCK_FILL: f32 = 0.18;
 const HEAD_NAME_LEFT: f32 = 12.0;
+const LIT_CUT_WIDTH: f32 = 4.0;
 
 #[derive(Clone)]
 pub(super) enum Held {
@@ -70,6 +71,7 @@ impl Held {
             Dragged::CaptionStyle(_) => return Self::CaptionStyle,
             Dragged::Sticker(kind) => (Dropped::Sticker, sticker_name(*kind).into()),
             Dragged::Effect(kind) => (Dropped::Effect, effect_name(*kind).into()),
+            Dragged::Transition(_) => (Dropped::Transition, tr("Transition", "Переход").into()),
             // A picture or a sound has a tile and is answered above.
             Dragged::Title(_) | Dragged::Media { .. } | Dragged::File(_) => {
                 (Dropped::Title, tr("Text", "Текст").into())
@@ -94,7 +96,7 @@ impl Held {
                 Dropped::Title => Some(TrackKind::Text),
                 Dropped::Sticker => Some(TrackKind::Overlays),
                 Dropped::Effect => Some(TrackKind::Effects),
-                Dropped::Moment { .. } => None,
+                Dropped::Moment { .. } | Dropped::Transition => None,
             },
             Self::Files | Self::Subtitles | Self::CaptionStyle => None,
         }
@@ -191,16 +193,16 @@ impl TimelineView {
             .then(|| rows.at(self.content_y(y)))
             .flatten();
         let track = row.map(|row| (row.kind, row.track));
-        // An effect takes the clip under the pointer, so the head of a track is no frame of it. The
-        // others go to the nearest one.
-        let is_effect = matches!(
+        // An effect and a transition take what is under the pointer, so the head of a track is no
+        // frame of them. The others go to the nearest one.
+        let takes_what_is_there = matches!(
             held,
             Held::Source {
-                dropped: Dropped::Effect,
+                dropped: Dropped::Effect | Dropped::Transition,
                 ..
             }
         );
-        let frame = if !is_effect {
+        let frame = if !takes_what_is_there {
             scale.frame(x).clamp(0, video.duration())
         } else if x < HEADS_WIDTH {
             -1
@@ -357,11 +359,30 @@ impl TimelineView {
                 });
             }
             (
+                Dragged::Transition(kind),
+                _,
+                Some(Landing {
+                    on: LandsOn::CutAfter(clip_id),
+                    ..
+                }),
+            ) => {
+                let kind = *kind;
+                self.session.update(cx, |session, cx| {
+                    let placed = session.video().placed_clip(clip_id);
+                    let there = placed.and_then(|placed| placed.clip.transition);
+                    // Set again, it would count as chosen by hand and make a step.
+                    if there.is_none_or(|there| there.kind != kind) {
+                        session.set_transition(clip_id, kind, window, cx);
+                    }
+                });
+            }
+            (
                 Dragged::Media { .. }
                 | Dragged::File(_)
                 | Dragged::Title(_)
                 | Dragged::Sticker(_)
-                | Dragged::Effect(_),
+                | Dragged::Effect(_)
+                | Dragged::Transition(_),
                 ..,
             ) => {}
         }
@@ -502,6 +523,10 @@ impl TimelineView {
         let Some((name, landing)) = name.zip(self.coming(session)) else {
             return drawn;
         };
+        // A cut has no length: it is lit instead.
+        if matches!(landing.on, LandsOn::CutAfter(_)) {
+            return drawn;
+        }
         let Some(row) = rows.of_landing(&landing) else {
             return drawn;
         };
@@ -538,6 +563,55 @@ impl TimelineView {
         drawn.push(block.into_any_element());
 
         drawn
+    }
+
+    /// Every cut in view while a transition is held, and the one it would take standing out.
+    pub(super) fn lit_cuts(&self, video: &Video, scale: &Scale, rows: &Rows) -> Vec<AnyElement> {
+        let Some(dropping) = self.dropping.as_ref().filter(|dropping| {
+            matches!(
+                dropping.held,
+                Held::Source {
+                    dropped: Dropped::Transition,
+                    ..
+                }
+            )
+        }) else {
+            return Vec::new();
+        };
+        let nearest = dropping.landed().map(|landing| landing.start);
+        let top = rows.main_top() - self.rows_scroll.offset.get();
+
+        video
+            .placed_clips()
+            .skip(1)
+            .map(|placed| (placed.start, scale.x(placed.start)))
+            .filter(|(_, x)| (START..self.width).contains(x))
+            .map(|(cut, x)| {
+                if nearest == Some(cut) {
+                    div()
+                        .absolute()
+                        .left(px(x - MARK_SIZE / 2.0))
+                        .top(px(top + (FILM_HEIGHT - MARK_SIZE) / 2.0))
+                        .size(px(MARK_SIZE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(theme::accent())
+                        .child(icon("transition", px(12.0), theme::white()))
+                } else {
+                    div()
+                        .absolute()
+                        .left(px(x - LIT_CUT_WIDTH / 2.0))
+                        .top(px(top))
+                        .w(px(LIT_CUT_WIDTH))
+                        .h(px(FILM_HEIGHT))
+                        .rounded(px(2.0))
+                        .bg(theme::white())
+                }
+                .into_any_element()
+            })
+            .collect()
     }
 
     /// A frame around each phrase that a held caption style would change.
@@ -614,6 +688,20 @@ impl TimelineView {
         let above = |row_top: f32| (row_top - TAG_HEIGHT - 2.0).max(ROWS_TOP - TAG_HEIGHT);
 
         let label = match dropping.landing {
+            Some(Ok(landing)) if matches!(landing.on, LandsOn::CutAfter(_)) => {
+                let row = rows.of_landing(&landing)?;
+                let left = scale.x(landing.start).min(self.width - LABEL_ROOM);
+                // The cut can lie beyond an edge and its row below: the tag stays in view.
+                let top = above(self.screen_y(row)).min(self.height - TAG_HEIGHT);
+                tag()
+                    .left(px(left.max(START)))
+                    .top(px(top))
+                    .bg(theme::accent())
+                    .text_color(theme::white())
+                    .child(moment_text(
+                        video.frame_rate.frames_to_micros(landing.start),
+                    ))
+            }
             Some(Ok(landing)) => {
                 let row = rows.of_landing(&landing)?;
                 let rate = video.frame_rate;
@@ -676,20 +764,29 @@ fn restyled_at(
         .ok_or(Refused::NoPhrase)
 }
 
+fn tenths(micros: i64) -> i64 {
+    (micros + 50_000) / 100_000
+}
+
+/// "0:09.5".
+fn moment_text(micros: i64) -> String {
+    let tenths = tenths(micros);
+
+    format!("{}{}{}", clock_text(tenths / 10), tr(".", ","), tenths % 10)
+}
+
 /// "0:09.5 · 6 s".
 fn landing_text(start: i64, duration: i64) -> String {
     let point = tr(".", ",");
-    let tenths = |micros: i64| (micros + 50_000) / 100_000;
-    let (start, duration) = (tenths(start), tenths(duration));
+    let duration = tenths(duration);
     let fraction = match duration % 10 {
         0 => String::new(),
         tenth => format!("{point}{tenth}"),
     };
 
     format!(
-        "{}{point}{} · {}{fraction} {}",
-        clock_text(start / 10),
-        start % 10,
+        "{} · {}{fraction} {}",
+        moment_text(start),
         duration / 10,
         tr("s", "с")
     )

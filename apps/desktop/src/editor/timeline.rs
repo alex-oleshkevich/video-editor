@@ -2274,6 +2274,7 @@ impl Render for TimelineView {
         let session = self.session.read(cx);
         let drop_block = self.drop_block(session, &scale, &rows, new_row);
         let drop_head = self.drop_head(new_row);
+        let lit_cuts = self.lit_cuts(session.video(), &scale, &rows);
         let drop_label = self.drop_label(session, &scale, &rows);
         let fade_dots: Vec<_> = self
             .fade_handles(session)
@@ -2422,6 +2423,7 @@ impl Render for TimelineView {
                     .children(drop_block)
                     .children(fade_dots)
                     .children(marks)
+                    .children(lit_cuts)
                     .children(keyframe_marks)
                     // Over what is scrolled to the left, under nothing.
                     .child(

@@ -1434,6 +1434,13 @@ impl Video {
         check_layer_count(spans).is_ok()
     }
 
+    /// The two clips at the cut that is closest to `frame`. Of two as close, the earlier one.
+    pub fn nearest_cut(&self, frame: i64) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
+        self.placed_clips()
+            .zip(self.placed_clips().skip(1))
+            .min_by_key(|(_, to)| (to.start - frame).abs())
+    }
+
     pub fn clip_at(&self, frame: i64) -> Option<PlacedClip<'_>> {
         self.placed_clips()
             .find(|placed| (placed.start..placed.end()).contains(&frame))

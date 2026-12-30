@@ -617,6 +617,73 @@ fn a_layer_over_the_limits_is_refused() {
     assert_eq!(landed(&project, 20_000), Err(Refused::TooManyLayers));
 }
 
+// A transition goes on the nearest cut, whatever the row of the timeline.
+// GIVEN a video of three clips of 100 frames
+// WHEN a transition is let go at frames 130, 160 and 299, on any row
+// THEN it goes after the first, the second and the second clip
+// AND at frame 150, between two cuts, after the first one
+#[test]
+fn a_transition_goes_on_the_nearest_cut() {
+    let project = project_with_clips(&[100, 100, 100]);
+    let clips = &project.videos[0].clips;
+    let rows = [
+        on_row(Some((TrackKind::Main, 0))),
+        on_row(Some((TrackKind::Music, 0))),
+        ABOVE_THE_CLIPS,
+    ];
+    let first = Landing {
+        on: LandsOn::CutAfter(clips[0].clip_id),
+        start: 100,
+        duration: 0,
+        is_cover: false,
+        center: None,
+    };
+    let second = Landing {
+        on: LandsOn::CutAfter(clips[1].clip_id),
+        start: 200,
+        ..first
+    };
+
+    for over in rows {
+        let landed =
+            |frame| project.landing(&project.videos[0], Dropped::Transition, at(frame, over));
+
+        assert_eq!(landed(130), Ok(first));
+        assert_eq!(landed(160), Ok(second));
+        assert_eq!(landed(299), Ok(second));
+        assert_eq!(landed(150), Ok(first));
+    }
+}
+
+// A transition needs a cut under a timeline pointer, on a track that takes edits.
+// GIVEN videos of two clips, of one and of none
+// WHEN a transition is let go over the video, on the head of a row, or with one or no clip
+// THEN it is refused
+// AND once the video's track is locked, the cut refuses it
+#[test]
+fn a_transition_without_a_cut_is_refused() {
+    let mut project = project_with_clips(&[100, 100]);
+    let landed = |project: &Project, frame, over| {
+        let pointed = at(frame, over);
+        let landing = project.landing(&project.videos[0], Dropped::Transition, pointed);
+        landing.map(|landing| landing.start)
+    };
+    let on_video = on_row(Some((TrackKind::Main, 0)));
+
+    assert_eq!(landed(&project, 100, ON_PICTURE), Err(Refused::NoCut));
+    assert_eq!(landed(&project, -1, on_video), Err(Refused::NoCut));
+    for clips in [&[100][..], &[]] {
+        let short = project_with_clips(clips);
+        assert_eq!(landed(&short, 0, on_video), Err(Refused::NoCut));
+    }
+
+    project.videos[0].tracks.main.is_locked = true;
+    assert_eq!(
+        landed(&project, 100, on_video),
+        Err(Refused::Locked(TrackKind::Main, 0))
+    );
+}
+
 fn layer_on(start: i64, duration: i64) -> EffectLayer {
     EffectLayer {
         effect_id: EffectId::new(),
