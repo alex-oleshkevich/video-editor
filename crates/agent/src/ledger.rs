@@ -999,6 +999,8 @@ impl Ledger {
     ) -> Result<Reserved<R>, LedgerError> {
         let usage = request.usage();
         let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
+        // The question is about the listed price; the limits and the hold take the ceiling.
+        let asked = model.price_of(usage).ok_or(LedgerError::NoPrice)?;
         let token_prices = match usage {
             Usage::Tokens { input, .. } => model.token_ceiling(input),
             _ => None,
@@ -1010,7 +1012,7 @@ impl Ledger {
             model: model.model_id.clone(),
             estimate_micro_dollars: estimate,
         };
-        let mut reservation = self.reserve(charge, confirmation)?;
+        let mut reservation = self.reserve_asking(charge, asked, confirmation)?;
         reservation.token_prices = token_prices;
 
         Ok(Reserved {
@@ -1116,7 +1118,7 @@ impl Ledger {
                 })?;
             }
         }
-        let reservations = self.reserve_calls(charge, &call_ids, confirmation)?;
+        let reservations = self.reserve_calls(charge, &call_ids, estimate, confirmation)?;
 
         Ok(reservations
             .into_iter()
@@ -1133,8 +1135,18 @@ impl Ledger {
         charge: Charge,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reservation, LedgerError> {
+        let asked = charge.estimate_micro_dollars;
+        self.reserve_asking(charge, asked, confirmation)
+    }
+
+    fn reserve_asking(
+        &self,
+        charge: Charge,
+        asked: i64,
+        confirmation: Option<&mut Confirmation>,
+    ) -> Result<Reservation, LedgerError> {
         let call_id = Ulid::generate().to_string();
-        let mut reservations = self.reserve_calls(charge, &[call_id], confirmation)?;
+        let mut reservations = self.reserve_calls(charge, &[call_id], asked, confirmation)?;
 
         reservations.pop().ok_or(LedgerError::NoPrice)
     }
@@ -1143,12 +1155,16 @@ impl Ledger {
         &self,
         charge: Charge,
         call_ids: &[String],
+        asked_each: i64,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Vec<Reservation>, LedgerError> {
         let each = charge
             .estimate_micro_dollars
             .clamp(0, MAX_CALL_MICRO_DOLLARS);
         let total = each.saturating_mul(call_ids.len() as i64);
+        let asked = asked_each
+            .clamp(0, MAX_CALL_MICRO_DOLLARS)
+            .saturating_mul(call_ids.len() as i64);
         let first = call_ids.first().ok_or(LedgerError::NoPrice)?;
 
         let used = self.write_limits(
@@ -1194,7 +1210,7 @@ impl Ledger {
                 }
                 let mut used = None;
                 if let Some(threshold) = limits.confirm_above
-                    && total > threshold
+                    && asked > threshold
                 {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id && total <= yes.left_micro_dollars
