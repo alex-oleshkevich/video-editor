@@ -3,11 +3,12 @@ use std::sync::{Arc, LazyLock};
 use editor_core::{Sticker, StickerKind};
 use editor_engine::sticker_sample;
 use gpui::{
-    AnyElement, Context, Image, ImageFormat, IntoElement, ParentElement, Styled, StyledImage, div,
-    img, prelude::*, px,
+    AnyElement, AppContext, Context, Image, ImageFormat, IntoElement, ParentElement, Styled,
+    StyledImage, div, img, prelude::*, px,
 };
 
 use super::{PADDING, TextPanel};
+use crate::editor::{DragGhost, Dragged};
 use crate::language::Label;
 use crate::parts::{plain_button, revealed};
 use crate::theme;
@@ -85,6 +86,9 @@ impl TextPanel {
                             .bg(theme::raised())
                             .hover(|tile| tile.bg(theme::track()))
                             .when(!has_clips, |tile| tile.opacity(0.4))
+                            .on_drag(Dragged::Sticker(kind), move |_, _, _, cx| {
+                                cx.new(|_| DragGhost(name.text().into()))
+                            })
                             .on_click(cx.listener(move |panel, _, window, cx| {
                                 panel.session.update(cx, |session, cx| {
                                     session.add_sticker(kind, window, cx);

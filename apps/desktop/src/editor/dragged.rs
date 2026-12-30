@@ -2,7 +2,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use editor_core::{CaptionStyle, Dropped, FrameRate, Media, MediaKind, Refused, TitleStyle};
+use editor_core::{
+    CaptionStyle, Dropped, FrameRate, Media, MediaKind, Refused, StickerKind, TitleStyle,
+};
 use gpui::{
     App, Context, CursorStyle, Div, IntoElement, ParentElement, Render, RenderImage, SharedString,
     Styled, Window, div, px,
@@ -58,6 +60,7 @@ pub enum Dragged {
     File(LibraryFile),
     Title(TitleStyle),
     CaptionStyle(CaptionStyle),
+    Sticker(StickerKind),
 }
 
 /// A file of the library.
@@ -87,7 +90,7 @@ pub struct Tile<'a> {
 }
 
 impl Dragged {
-    /// `None` for a style.
+    /// `None` for what is not a file.
     pub fn tile(&self, rate: FrameRate) -> Option<Tile<'_>> {
         match self {
             Self::Media {
@@ -120,7 +123,7 @@ impl Dragged {
                     thumbnail: file.thumbnail.as_ref(),
                 })
             }
-            Self::Title(_) | Self::CaptionStyle(_) => None,
+            Self::Title(_) | Self::CaptionStyle(_) | Self::Sticker(_) => None,
         }
     }
 }

@@ -7,8 +7,7 @@ use std::time::Duration;
 use editor_core::{
     CameraKind, CaptionId, CaptionStyle, Clip, Dropped, Editor, FrameRate, GreenScreen, Keyframe,
     Landing, LandsOn, MediaId, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar,
-    Project, Property, Refused, Target, Title, TitleStyle, TrackKind, Video, VideoId, media_path,
-    value_at,
+    Project, Property, Refused, Target, Title, TrackKind, Video, VideoId, media_path, value_at,
 };
 use editor_engine::{
     PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_bounds, overlay_corners,
@@ -29,6 +28,7 @@ use super::crop;
 use super::dragged::{Dragged, REASON_ROOM, TAG_HEIGHT, refusal_tag, show_refused};
 use super::menus;
 use super::platform_view;
+use super::text_panel::sticker_name;
 use super::{TogglePlayback, toggle_playback};
 use crate::files;
 use crate::language::{Language, tr};
@@ -250,6 +250,27 @@ struct Aim {
     back: Option<FocusHandle>,
 }
 
+/// `None` for what is not drawn into a project.
+fn held_as(dragged: &Dragged) -> Option<Dropped> {
+    match dragged {
+        Dragged::Title(_) => Some(Dropped::Title),
+        Dragged::Sticker(_) => Some(Dropped::Sticker),
+        Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => None,
+    }
+}
+
+fn appear_at_once(operation: &mut Operation) {
+    match operation {
+        Operation::AddOverlay { overlay, .. } => {
+            if let Some(sticker) = &mut overlay.sticker {
+                sticker.appear_frames = 0;
+            }
+        }
+        Operation::Batch { operations } => operations.iter_mut().for_each(appear_at_once),
+        _ => {}
+    }
+}
+
 /// The block on the timeline of something held over the video.
 fn block(landing: Landing, words: SharedString) -> HeldOverVideo {
     // Without the place in the frame, a move of the pointer alone does not draw the timeline again.
@@ -275,10 +296,11 @@ struct HeldPicture {
     thumbnail: Option<Arc<RenderImage>>,
 }
 
-/// The title drawn under the pointer, and the project it was drawn into.
+/// What is held over the video, drawn into a project that only the player gets.
 #[derive(Clone)]
-struct HeldTitle {
-    title: Title,
+struct HeldEdit {
+    /// What gets a frame around it. `None` has none, and hides that of the selected item.
+    item: Option<Item>,
     landing: Landing,
     base: Arc<Project>,
     video_id: VideoId,
@@ -305,8 +327,7 @@ pub struct PreviewView {
     is_refusing: bool,
     /// What is dragged over this view, kept to work out again when the video moves on under it.
     held: Option<(Dragged, Point<Pixels>)>,
-    /// The title drawn under the pointer while a style of text is held. It is in no project.
-    held_title: Option<HeldTitle>,
+    held_edit: Option<HeldEdit>,
     held_picture: Option<HeldPicture>,
     held_refusal: Option<(Point<Pixels>, Refused)>,
     _changed: [Subscription; 2],
@@ -337,7 +358,7 @@ impl PreviewView {
             show_loading: false,
             is_refusing: false,
             held: None,
-            held_title: None,
+            held_edit: None,
             held_picture: None,
             held_refusal: None,
         }
@@ -402,7 +423,9 @@ impl PreviewView {
             return;
         }
         match dragged {
-            Dragged::Title(style) => self.draw_title(style, position, window, cx),
+            Dragged::Title(_) | Dragged::Sticker(_) => {
+                self.draw_edit(&dragged, position, window, cx);
+            }
             Dragged::CaptionStyle(_) => {
                 let target = self.visible_phrase(cx);
                 let reason = target.err().map(|refused| (position, refused));
@@ -526,19 +549,22 @@ impl PreviewView {
         cx.notify();
     }
 
-    /// Draws the title under the pointer. Only the player gets a project with it: the project of
-    /// the session, which is saved, exported and read by the agent, stays as it is.
-    fn draw_title(
+    /// Draws what is held under the pointer. Only the player gets a project with it: the project
+    /// of the session, which is saved, exported and read by the agent, stays as it is.
+    fn draw_edit(
         &mut self,
-        style: TitleStyle,
+        dragged: &Dragged,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(dropped) = held_as(dragged) else {
+            return;
+        };
         let session = self.session.read(cx);
         let video_id = session.video_id();
         let center = self.picture_point(position);
-        let landing = match session.title_over_picture(center, cx) {
+        let landing = match session.landing_over_picture(dropped, center, cx) {
             Ok(landing) => landing,
             Err(refused) => {
                 self.put_back(window, cx);
@@ -549,36 +575,76 @@ impl PreviewView {
         let base = session.project().clone();
         self.refuse(false, None, window, cx);
 
-        let is_shown = self.held_title.as_ref().is_some_and(|held| {
+        let is_shown = self.held_edit.as_ref().is_some_and(|held| {
             Arc::ptr_eq(&held.base, &base) && held.video_id == video_id && held.landing == landing
         });
         if is_shown {
             return;
         }
 
-        let title = new_title(style, landing);
-
-        let mut editor = Editor::new((*base).clone());
-        let operation = Operation::AddTitle {
-            video_id,
-            title: title.clone(),
-        };
-        if editor.apply(operation).is_err() {
+        let Some((words, item, project)) = self.with_held(dragged, landing, &base, cx) else {
+            // The one before must not stay on the screen.
+            self.put_back(window, cx);
             return;
-        }
-        self.held_title = Some(HeldTitle {
-            title,
+        };
+        self.held_edit = Some(HeldEdit {
+            item,
             landing,
             base,
             video_id,
         });
-        let words = tr("Text", "Текст").into();
         self.set_held_over(Some(block(landing, words)), cx);
-        let project = editor.project().clone();
         self.playback.update(cx, |playback, cx| {
             playback.draw_project(project, video_id, window, cx);
         });
         cx.notify();
+    }
+
+    /// The words on the block, the frame and the project of what is held.
+    fn with_held(
+        &self,
+        dragged: &Dragged,
+        landing: Landing,
+        base: &Project,
+        cx: &App,
+    ) -> Option<(SharedString, Option<Item>, Project)> {
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
+        let mut editor = Editor::new(base.clone());
+
+        let (words, item) = match dragged {
+            Dragged::Title(style) => {
+                let title = new_title(*style, landing);
+                let operation = Operation::AddTitle {
+                    video_id,
+                    title: title.clone(),
+                };
+                editor.apply(operation).ok()?;
+                (tr("Text", "Текст").into(), Some(Item::Title(title)))
+            }
+            Dragged::Sticker(kind) => {
+                let platforms = &cx.global::<Settings>().platforms;
+                let span = (landing.start, landing.duration);
+                let center = landing.center.unzip();
+                let (mut operation, mut overlay) =
+                    base.add_sticker(video_id, *kind, span, center, platforms)?;
+                // Held, it is seen whole: at its first frame it is not there yet.
+                appear_at_once(&mut operation);
+                if let Some(sticker) = &mut overlay.sticker {
+                    sticker.appear_frames = 0;
+                }
+                editor.apply(operation).ok()?;
+                let media = editor.project().media(overlay.media_id)?;
+                let size = (media.width, media.height);
+                (
+                    sticker_name(*kind).into(),
+                    Some(Item::Overlay(overlay, size, 0)),
+                )
+            }
+            Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => return None,
+        };
+
+        Some((words, item, editor.project().clone()))
     }
 
     /// Where in the frame `position` is, in thousandths of it.
@@ -600,7 +666,7 @@ impl PreviewView {
         self.held_picture = None;
         self.is_refusing = false;
         self.held_refusal = None;
-        if self.held_title.is_some() {
+        if self.held_edit.is_some() {
             cx.defer_in(window, Self::put_back);
         } else if self.session.read(cx).held_over_video.is_some() {
             cx.defer_in(window, |preview, _, cx| preview.set_held_over(None, cx));
@@ -609,7 +675,7 @@ impl PreviewView {
 
     /// Gives the player the project of the session again.
     fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.held_title.take().is_none() {
+        if self.held_edit.take().is_none() {
             return;
         }
         self.set_held_over(None, cx);
@@ -632,7 +698,7 @@ impl PreviewView {
 
     fn drop_dragged(&mut self, dragged: &Dragged, window: &mut Window, cx: &mut Context<Self>) {
         match dragged {
-            Dragged::Title(style) => self.drop_title(*style, window, cx),
+            Dragged::Title(_) | Dragged::Sticker(_) => self.drop_edit(dragged, window, cx),
             Dragged::CaptionStyle(style) => self.drop_caption_style(*style, window, cx),
             Dragged::Media { .. } | Dragged::File(_) => self.drop_picture(dragged, window, cx),
         }
@@ -667,31 +733,38 @@ impl PreviewView {
                 let files = vec![FileDropped::from_library(file, shown)];
                 session.drop_files(files, now.pointed, window, cx);
             }
-            Dragged::Title(_) | Dragged::CaptionStyle(_) => {}
+            Dragged::Title(_) | Dragged::CaptionStyle(_) | Dragged::Sticker(_) => {}
         });
     }
 
-    fn drop_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_edit(&mut self, dragged: &Dragged, window: &mut Window, cx: &mut Context<Self>) {
         let position = self.held.take().map(|(_, position)| position);
-        let Some((held, position)) = self.held_title.clone().zip(position) else {
+        let Some((held, position)) = self.held_edit.clone().zip(position) else {
             return;
         };
-        // Asked again: an edit since the last frame leaves the held title worked out for what is
+        // Asked again: an edit since the last frame leaves what is held worked out for what is
         // gone.
         let center = self.picture_point(position);
         let session = self.session.read(cx);
-        let is_as_shown = self.can_take_drop(position, cx)
-            && Arc::ptr_eq(&held.base, session.project())
-            && held.video_id == session.video_id()
-            && session
-                .title_over_picture(center, cx)
-                .is_ok_and(|now| now.is_same_place(&held.landing));
+        let now = held_as(dragged)
+            .and_then(|dropped| session.landing_over_picture(dropped, center, cx).ok())
+            .filter(|now| {
+                self.can_take_drop(position, cx)
+                    && Arc::ptr_eq(&held.base, session.project())
+                    && held.video_id == session.video_id()
+                    && now.is_same_place(&held.landing)
+            });
         self.put_back(window, cx);
-        if !is_as_shown {
+        let Some(now) = now else {
             return;
-        }
-        self.session.update(cx, |session, cx| {
-            session.add_title_to_type(style, center, window, cx);
+        };
+        self.session.update(cx, |session, cx| match dragged {
+            Dragged::Title(style) => session.add_title_to_type(*style, center, window, cx),
+            Dragged::Sticker(kind) => {
+                let place = session.pointed_over_picture(center, cx);
+                session.drop_sticker(*kind, now, place, window, cx);
+            }
+            Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => {}
         });
     }
 
@@ -1299,8 +1372,11 @@ impl Render for PreviewView {
                 .into_iter()
                 .find(|item| item.is_same(&selected))
         });
-        let held = self.held_title.clone().map(|held| Item::Title(held.title));
-        let is_held = held.is_some();
+        let is_held = self.held_edit.is_some();
+        let framed = match &self.held_edit {
+            Some(held) => held.item.clone(),
+            None => selected,
+        };
         let is_clip_unframed = self.is_clip_held(cx)
             || self
                 .session
@@ -1309,8 +1385,7 @@ impl Render for PreviewView {
                 .tracks
                 .get(TrackKind::Main, 0)
                 .is_locked;
-        let item_frame = held
-            .or(selected)
+        let item_frame = framed
             .filter(|_| marks.is_none())
             .filter(|item| !matches!(item, Item::Clip(..)) || !is_clip_unframed)
             .map(|item| {
@@ -1351,7 +1426,9 @@ impl Render for PreviewView {
         let video_size = size(px(video.width as f32), px(video.height as f32));
         let is_empty = video.clips.is_empty();
         let is_cropping = crop::is_cropping(session, cx);
-        let is_held_over = is_held || self.held_picture.is_some();
+        // What has a frame of its own is in the picture, under the platform's interface.
+        let is_held_over = (self.held_edit.as_ref()).is_some_and(|held| held.item.is_some())
+            || self.held_picture.is_some();
         // A held first video of another shape has other buttons, or none.
         let is_reshaped = (self.held_picture.as_ref()).is_some_and(|held| held.frame != self.place);
         let interface = platform_view::shown_rules(video.active_platform(), is_held_over, cx)

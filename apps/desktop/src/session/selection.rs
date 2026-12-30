@@ -256,8 +256,8 @@ impl Session {
     }
 
     pub fn shown(&self, dropped: Dropped, landing: Landing, pointed: Pointed) -> Shown {
-        let is_sound = matches!(dropped, Dropped::Sound { .. });
-        let aim = if is_on_video_row(pointed.over, is_sound) {
+        // A sticker let go on the video's row is at a moment, not at a cut.
+        let aim = if matches!(landing.on, LandsOn::Track(TrackKind::Main, _)) {
             self.aim_before(pointed.frame)
         } else {
             self.aim_at(pointed.frame)
@@ -339,12 +339,16 @@ impl Session {
         }
     }
 
-    /// Where a title over the picture goes.
-    pub fn title_over_picture(&self, center: (i32, i32), cx: &App) -> Result<Landing, Refused> {
+    /// Where what is held over the picture goes.
+    pub fn landing_over_picture(
+        &self,
+        dropped: Dropped,
+        center: (i32, i32),
+        cx: &App,
+    ) -> Result<Landing, Refused> {
         let pointed = self.pointed_over_picture(center, cx);
 
-        self.project()
-            .landing(self.video(), Dropped::Title, pointed)
+        self.project().landing(self.video(), dropped, pointed)
     }
 
     /// A title that the person types right away, over the picture.
@@ -355,7 +359,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(landing) = self.title_over_picture(center, cx) else {
+        let Ok(landing) = self.landing_over_picture(Dropped::Title, center, cx) else {
             return;
         };
         let playhead = self.playback.read(cx).frame();

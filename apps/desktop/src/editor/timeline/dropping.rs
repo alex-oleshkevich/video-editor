@@ -13,6 +13,7 @@ use gpui::{
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
 use super::super::dragged::TAG_HEIGHT;
 use super::super::dragged::{Dragged, REASON_ROOM, refusal_tag, show_refused, tag};
+use super::super::text_panel::sticker_name;
 use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
@@ -38,7 +39,7 @@ pub(super) enum Held {
         media_id: Option<MediaId>,
         /// Where in the source it starts, in its own ticks.
         source_start: i64,
-        /// A source of the project or a file of the library. `None` for a title.
+        /// A source of the project or a file of the library. `None` for what is not a file.
         file: Option<PathBuf>,
     },
     /// Files from outside: their length is known once they are read.
@@ -50,9 +51,10 @@ pub(super) enum Held {
 impl Held {
     pub(super) fn of(dragged: &Dragged, rate: FrameRate) -> Self {
         if let Some(tile) = dragged.tile(rate) {
-            let media_id = match dragged {
-                Dragged::Media { media, .. } => Some(media.media_id),
-                _ => None,
+            let media_id = if let Dragged::Media { media, .. } = dragged {
+                Some(media.media_id)
+            } else {
+                None
             };
 
             return Self::Source {
@@ -63,15 +65,21 @@ impl Held {
                 file: Some(tile.file.to_owned()),
             };
         }
-        match dragged {
-            Dragged::CaptionStyle(_) => Self::CaptionStyle,
-            _ => Self::Source {
-                dropped: Dropped::Title,
-                name: tr("Text", "Текст").into(),
-                media_id: None,
-                source_start: 0,
-                file: None,
-            },
+        let (dropped, name) = match dragged {
+            Dragged::CaptionStyle(_) => return Self::CaptionStyle,
+            Dragged::Sticker(kind) => (Dropped::Sticker, sticker_name(*kind).into()),
+            // A picture or a sound has a tile and is answered above.
+            Dragged::Title(_) | Dragged::Media { .. } | Dragged::File(_) => {
+                (Dropped::Title, tr("Text", "Текст").into())
+            }
+        };
+
+        Self::Source {
+            dropped,
+            name,
+            media_id: None,
+            source_start: 0,
+            file: None,
         }
     }
 
@@ -318,7 +326,16 @@ impl TimelineView {
                     session.set_caption_style(style, phrase, window, cx);
                 });
             }
-            _ => {}
+            (Dragged::Sticker(kind), _, Some(landing)) => {
+                let kind = *kind;
+                self.session.update(cx, |session, cx| {
+                    session.drop_sticker(kind, landing, pointed, window, cx);
+                });
+            }
+            (
+                Dragged::Media { .. } | Dragged::File(_) | Dragged::Title(_) | Dragged::Sticker(_),
+                ..,
+            ) => {}
         }
     }
 
