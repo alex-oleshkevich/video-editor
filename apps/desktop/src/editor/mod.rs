@@ -118,7 +118,7 @@ const LEAP_FRAMES: i64 = 10;
 
 const KEY_CONTEXT: &str = "Editor";
 const EDITING_KEYS: &str = "Editor && !Input && !Dialog && !ColorPick";
-/// The agent's panel: with the focus on a button there, letters are the start of a message.
+/// The agent's panel: with the focus there, letters are the start of a message.
 const CHAT_CONTEXT: &str = "Chat";
 const STEP_KEYS: &str = "Editor && !Input && !Dialog && !Slider && !ColorPick";
 const DIALOG_KEY_CONTEXT: &str = "Dialog";
@@ -269,6 +269,8 @@ pub struct EditorView {
     workspace: WeakEntity<Workspace>,
     session: Entity<Session>,
     focus: FocusHandle,
+    /// Takes a press beside the buttons of the agent's panel, so the panel keeps the keys.
+    chat_focus: FocusHandle,
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
     title_bar: Entity<TitleBarView>,
@@ -302,6 +304,7 @@ pub struct EditorView {
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
     _focus_lost: Subscription,
+    _focus_moved: Subscription,
     _window_back: Subscription,
 }
 
@@ -400,6 +403,7 @@ impl EditorView {
         Self {
             workspace: workspace.clone(),
             focus,
+            chat_focus: cx.focus_handle(),
             clicked_focus: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
@@ -439,6 +443,11 @@ impl EditorView {
             _focus_lost: cx.on_focus_lost(window, |editor, window, cx| {
                 if editor.files.is_none() {
                     window.focus(&editor.focus, cx);
+                }
+            }),
+            _focus_moved: cx.observe_keystrokes(|editor, event, _, _| {
+                if event.keystroke.key == "tab" {
+                    editor.clicked_focus = None;
                 }
             }),
             session,
@@ -1468,6 +1477,7 @@ impl Render for EditorView {
 
                     div()
                         .key_context(CHAT_CONTEXT)
+                        .track_focus(&self.chat_focus)
                         .absolute()
                         .top(TITLE_HEIGHT)
                         .bottom(STATUS_HEIGHT)
