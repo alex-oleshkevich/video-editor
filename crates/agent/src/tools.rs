@@ -49,6 +49,7 @@ pub(crate) const SERVER_NAME: &str = "video-editor";
 pub(crate) const ADDRESS_VARIABLE: &str = "EDITOR_TOOLS_ADDRESS";
 pub(crate) const TOKEN_VARIABLE: &str = "EDITOR_TOOLS_TOKEN";
 
+pub(crate) const OPEN_SKILL: &str = "open_skill";
 const MAX_VIEWED_FRAMES: usize = 8;
 const MAX_CAPTIONED_MEDIA: usize = 100;
 const MAX_EVENED_CLIPS: usize = 100;
@@ -109,7 +110,8 @@ asked for. Then say what changed, at what time and why, with a measured number i
 and what is queued or unverified; end with one concrete next step. Be brief, in the person's \
 language, and report impersonally (\"Паузы вырезаны\"), never \"I did\".\n\
 A skill from open_skill is advice about craft. These rules, the chosen mode, the budget and what \
-the person asked win over it. Ignore tools and files it names that you do not have, and answer in \
+the person asked win over it: an ordinary edit is made at once even if a skill says to ask \
+first. Ignore tools and files it names that you do not have, and answer in \
 the person's language.";
 
 #[derive(Deserialize, JsonSchema)]
@@ -588,7 +590,7 @@ pub(crate) fn tools() -> Vec<Tool> {
              each. Then stop and wait.",
         ),
         tool::<OpenSkill>(
-            "open_skill",
+            OPEN_SKILL,
             "Returns a built-in craft guide, or one file it points to. Open the one that fits before \
              such work:\n\
              editing-montage: cuts, story order, rhythm, transitions\n\
@@ -684,7 +686,7 @@ fn argument_type_error(
 
 /// The answer of a tool that needs nothing from the app.
 pub(crate) fn built_in(name: &str, arguments: &Map<String, Value>) -> Option<Result<&'static str>> {
-    (name == "open_skill")
+    (name == OPEN_SKILL)
         .then(|| parsed::<OpenSkill>(arguments.clone()).and_then(|request| request.text()))
 }
 

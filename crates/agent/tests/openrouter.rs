@@ -1435,3 +1435,71 @@ fn a_model_that_needs_a_picture_takes_no_order_without_one() {
     assert!(!model.accepts_frames(false, false));
     assert!(model.accepts_frames(true, false));
 }
+
+// A guide the agent opened does not stay in the history.
+// GIVEN a turn in which the model opens viral-hooks twice
+// WHEN the person sends the next message
+// THEN the second opening got a short line instead of the text
+// AND the history keeps both calls with their results, without the text
+#[test]
+fn an_opened_guide_leaves_the_history_after_its_turn() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let delta = if call < 2 {
+            json!({ "tool_calls": [{ "index": 0, "id": format!("call_{call}"),
+                "function": { "name": "open_skill", "arguments": r#"{"skill":"viral-hooks"}"# } }] })
+        } else {
+            json!({ "content": "Done." })
+        };
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    for text in ["write hooks", "one more"] {
+        agent.send(message(text));
+        while !matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            AgentEvent::TurnEnded(TurnEnd::Done)
+        ) {}
+    }
+
+    let requests = server.requests();
+    let sent = |request: usize, role: &str| -> Vec<_> {
+        let messages = requests[request].body["messages"].as_array().unwrap();
+        messages.iter().filter(|m| m["role"] == role).collect()
+    };
+    let in_turn = sent(2, "tool");
+    assert!(
+        in_turn[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("# Viral hooks")
+    );
+    assert!(
+        !in_turn[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("# Viral hooks")
+    );
+
+    let history = sent(3, "tool");
+    assert_eq!(history.len(), 2);
+    for (result, call_id) in history.iter().zip(["call_0", "call_1"]) {
+        assert_eq!(result["tool_call_id"], call_id);
+        assert!(
+            !result["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Viral hooks")
+        );
+    }
+    let called: Vec<_> = sent(3, "assistant")
+        .iter()
+        .filter_map(|m| m["tool_calls"][0]["id"].as_str())
+        .collect();
+    assert_eq!(called, ["call_0", "call_1"]);
+}
