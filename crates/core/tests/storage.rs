@@ -137,12 +137,13 @@ fn a_clip_with_a_color_a_filter_and_an_effect_is_saved_and_read_back() {
 // A project file is not trusted.
 // GIVEN a clip with brightness -101, filter strength 101 or effect strength 101
 // AND the same brightness on the original clip of a generated variant
+// AND a picture without a media file saved with a variant
 // WHEN the project is loaded
 // THEN the load is refused as damaged
 #[test]
 fn a_clip_look_out_of_range_is_refused_on_load() {
     let folder = temporary_folder("clip-look-range");
-    let damages: [fn(&mut Project); 4] = [
+    let damages: [fn(&mut Project); 5] = [
         |project| project.videos[0].clips[0].color.brightness = -101,
         |project| {
             project.videos[0].clips[0]
