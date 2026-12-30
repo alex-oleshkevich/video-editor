@@ -96,7 +96,7 @@ impl ChatView {
             tr("Stopping", "Останавливаю")
         } else if waits {
             tr("Waiting for you", "Ждёт вас")
-        } else if exchange.has_edits() {
+        } else if exchange.has_changed() {
             let length_before = session
                 .editor()
                 .length_before_reply(exchange.video_id, exchange.message_id());

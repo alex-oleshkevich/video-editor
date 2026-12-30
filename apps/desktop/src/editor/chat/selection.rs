@@ -9,7 +9,7 @@ use gpui_component::tooltip::Tooltip;
 
 use super::ChatView;
 use crate::language::{Language, tr};
-use crate::parts::{clock_text, icon, plain_button};
+use crate::parts::{clock_text, icon, plain_button, span_text};
 use crate::session::{CaptionSelection, Panel, Session};
 use crate::theme;
 
@@ -61,7 +61,7 @@ fn pointed_at(session: &Session) -> Option<Pointed> {
     if let Some((start, end)) = session.range() {
         return Some(Pointed {
             mark: "range",
-            name: format!("{} – {}", at(start), at(end)).into(),
+            name: span_text(video.frame_rate, start, end).into(),
             start: None,
         });
     }

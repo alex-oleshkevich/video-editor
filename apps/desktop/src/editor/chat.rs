@@ -26,6 +26,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Sizable, Size};
 
+use super::CloseTop;
 use super::create_tab::problem_text as creation_problem_text;
 use super::created::{
     act_button, add_label, aside_note, earlier_charge, may_stop_asking, show_clip, show_version,
@@ -657,6 +658,17 @@ impl ChatView {
         cx.notify();
     }
 
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A card that asks is answered first.
+        if self.returning.take().is_some() {
+            cx.notify();
+        } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
+            self.stop(window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
     pub(in crate::editor) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Before the cancel: a stopped turn can still end as done.
         self.give_back(window, cx);
@@ -854,7 +866,9 @@ impl ChatView {
         if is_stopped_last {
             return steps(exchange);
         }
-        let count = step_rows(exchange).len() as u64;
+        let count = (exchange.steps.iter().filter(|step| !step.is_cut).count()
+            + usize::from(watching_state(exchange).is_some())
+            + usize::from(is_pause_shown(exchange))) as u64;
         if count == 0 {
             return None;
         }
@@ -1770,16 +1784,11 @@ fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
         })
         .collect();
 
-    let watching = match exchange.watching {
-        Some(Watching::Preparing | Watching::Looking(_)) => Some(true),
-        Some(Watching::Seen) => Some(false),
-        _ => None,
-    };
-    if let Some(is_running) = watching {
+    if let Some(is_running) = watching_state(exchange) {
         let text = watching_text(is_running).into();
         rows.push(step_row(rows.len(), text, is_running));
     }
-    if exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled {
+    if is_pause_shown(exchange) {
         let text = tr(
             "Paused: you are changing the video",
             "Пауза: вы меняете ролик",
@@ -1792,6 +1801,19 @@ fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
     }
 
     rows
+}
+
+/// `Some(true)` while the files are watched, `Some(false)` when they were.
+fn watching_state(exchange: &Exchange) -> Option<bool> {
+    match exchange.watching {
+        Some(Watching::Preparing | Watching::Looking(_)) => Some(true),
+        Some(Watching::Seen) => Some(false),
+        _ => None,
+    }
+}
+
+fn is_pause_shown(exchange: &Exchange) -> bool {
+    exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled
 }
 
 fn creating_text(kind: Kind) -> &'static str {
@@ -2015,16 +2037,9 @@ impl Render for ChatView {
             .pb(px(12.0))
             .text_size(px(12.0))
             .line_height(px(18.0))
-            .on_action(cx.listener(|chat, _: &Escape, window, cx| {
-                // A card that asks is answered first.
-                if chat.returning.take().is_some() {
-                    cx.notify();
-                } else if chat.first.is_some() || chat.assistant.read(cx).is_busy() {
-                    chat.stop(window, cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
+            // In the text field Escape comes as the field's own action, elsewhere as the editor's.
+            .on_action(cx.listener(|chat, _: &Escape, window, cx| chat.escape(window, cx)))
+            .on_action(cx.listener(|chat, _: &CloseTop, window, cx| chat.escape(window, cx)))
             .child(
                 div()
                     .id("chat")

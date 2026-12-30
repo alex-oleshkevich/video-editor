@@ -122,6 +122,9 @@ pub struct Change {
     pub is_extension: bool,
     /// The result takes its place on the timeline; otherwise it is only added to the project.
     pub is_placed: bool,
+    /// The person or the agent stopped the order: its file joins the media alone.
+    #[serde(default)]
+    pub is_stopped: bool,
     /// The person's words with what the model must leave alone.
     pub told: String,
     #[serde(skip)]
@@ -147,6 +150,7 @@ impl Change {
             source_seconds: 0,
             is_extension: variant.is_extension,
             is_placed: true,
+            is_stopped: false,
             told: String::new(),
             before: None,
             source: None,
@@ -175,6 +179,7 @@ impl Change {
                 .ok()?,
             is_extension,
             is_placed,
+            is_stopped: false,
             told: format!("{prompt}. Keep faces and speech unchanged."),
             before: Some(project),
             source: None,
@@ -1091,6 +1096,8 @@ pub fn arrival(
     let added = Operation::AddMedia {
         media: media.clone(),
     };
+    // A variant of a stopped order would be a step of the history after the stop.
+    let change = change.filter(|change| !change.is_stopped);
     let Some(change) = change.filter(|change| project.video(change.video_id).is_some()) else {
         let operation = match place.and_then(|place| sound_at(project, place, &media)) {
             Some(sound) => Operation::Batch {
@@ -1575,13 +1582,17 @@ impl Jobs {
                             jobs.update(cx, |jobs, cx| jobs.stop(job_id, Stop::Gone, false, cx));
                         return;
                     }
-                    let is_placed = record.order.change.is_some_and(|change| change.is_placed);
+                    let (is_placed, is_stopped) =
+                        record.order.change.map_or((false, false), |change| {
+                            (change.is_placed, change.is_stopped)
+                        });
                     let _ = jobs.update(cx, |jobs, _| {
                         if let Some(change) = jobs
                             .job_mut(job_id)
                             .and_then(|job| job.order.change.as_mut())
                         {
                             change.is_placed &= is_placed;
+                            change.is_stopped |= is_stopped;
                         }
                     });
                     if let Some(imported) = record.imported {
@@ -2095,6 +2106,7 @@ impl Jobs {
             }
             if is_sent && let Some(change) = &mut job.order.change {
                 change.is_placed = false;
+                change.is_stopped = true;
                 if let Some(call_id) = called(&job.call_id) {
                     placements.push(call_id);
                 }
@@ -2116,6 +2128,7 @@ impl Jobs {
                 {
                     if let Some(change) = &mut record.order.change {
                         change.is_placed = false;
+                        change.is_stopped = true;
                     }
                 }
             })

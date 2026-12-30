@@ -322,6 +322,8 @@ impl Assistant {
         let Some((exchange_index, step_index)) = self.step(StepKind::Speech, cx) else {
             return;
         };
+        // From here, so a stop during the preparation cuts the step.
+        self.exchanges[exchange_index].steps[step_index].running += 1;
         let deadline = Instant::now() + SPEECH_WAIT;
         cx.spawn_in(window, async move |assistant, cx| {
             let prepared = cx
@@ -342,13 +344,13 @@ impl Assistant {
                 Ok(job) => job,
                 Err(reason) => {
                     let _ = reply.send(ToolReply::Refused(String::from(reason)));
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                        cx.notify();
+                    });
                     return;
                 }
             };
-            let _ = assistant.update(cx, |assistant, cx| {
-                assistant.exchanges[exchange_index].steps[step_index].running += 1;
-                cx.notify();
-            });
             let mut replied = false;
             loop {
                 cx.background_executor().timer(SPEECH_POLL).await;
