@@ -2429,13 +2429,9 @@ fn cause_text(cause: Option<&ExportFailure>, settings: &ExportSettings) -> Share
             "Нет доступа к папке экспорта. Проверьте её и повторите экспорт.",
         )
         .into(),
-        Some(ExportFailure::Other(reason)) => format!(
-            "{}: {reason}. {}",
-            tr("Export failed", "Экспорт не удался"),
-            tr(
-                "Try again or choose another format.",
-                "Повторите или выберите другой формат."
-            )
+        Some(ExportFailure::Other(_)) => tr(
+            "Export failed. Try again or choose another format.",
+            "Экспорт не получился. Повторите или выберите другой формат.",
         )
         .into(),
         // Only a failure with a missing or unreadable file has no cause, and it has its own text.
