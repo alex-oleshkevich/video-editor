@@ -574,7 +574,8 @@ impl Session {
                 ..place
             };
             let (_, dropped) = Self::dropped(&media, rate, None);
-            let dropped = dropped.with_green_screen(has_screen);
+            // Only the first may cover a jump: the next would cover the same one and hide it.
+            let dropped = dropped.with_green_screen(has_screen.filter(|_| step.is_none()));
             let found = || self.project().landing(self.video(), dropped, at);
             let landing = match shown.map_or_else(found, Ok) {
                 Ok(landing) => landing,

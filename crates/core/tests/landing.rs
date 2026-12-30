@@ -111,6 +111,29 @@ fn a_dropped_title_starts_and_lasts_by_where_it_is_dropped() {
     assert_eq!(landed(&project, 0, true), Err(Refused::NoVideo));
 }
 
+// A sound dropped at the very end starts earlier, so that it can be seen.
+// GIVEN a video of 300 frames at 30 frames a second
+// WHEN a sound of 60 frames is dropped at frame 300
+// THEN it starts at frame 270 and lasts 30
+// AND a sound of 10 frames dropped there starts at frame 290 and lasts 10
+#[test]
+fn a_sound_dropped_at_the_end_stays_long_enough_to_see() {
+    let project = project_with_clips(&[300]);
+    let pointed = Pointed {
+        frame: 300,
+        track: None,
+        is_over_the_video: false,
+    };
+    let landed = |length| {
+        let sound = Dropped::Sound { length };
+        let landing = project.landing(&project.videos[0], sound, pointed);
+        landing.map(|landing| (landing.start, landing.duration))
+    };
+
+    assert_eq!(landed(60), Ok((270, 30)));
+    assert_eq!(landed(10), Ok((290, 10)));
+}
+
 // Footage covers a jump only once it is known to have no green screen.
 // GIVEN a video with a jump at frame 100
 // WHEN footage of 600 frames is dropped above the video at frame 90
