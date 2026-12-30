@@ -33,7 +33,9 @@ pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
     shake_times, silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
+pub use describe::{
+    Screen, Selected, Show, describe_changes, describe_project, describe_transcript, describe_view,
+};
 pub use edit::{
     AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
@@ -132,6 +134,8 @@ pub enum AgentEvent {
     /// The agent began a call of one of its tools.
     ToolStarted,
     Tool(Box<ToolCall>),
+    /// A call of an editor tool came to nothing.
+    ToolFailed,
     /// The agent wants to use a tool of its own.
     Permission(PermissionRequest),
     /// What the agent says it spent since it started.
@@ -349,6 +353,11 @@ pub enum ToolReply {
     Done {
         text: String,
         frames_png: Vec<Vec<u8>>,
+    },
+    /// An edit is made, and `video_id` is the video the agent works on after it.
+    Changed {
+        text: String,
+        video_id: VideoId,
     },
     Refused(String),
 }
