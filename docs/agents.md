@@ -124,13 +124,13 @@
 | `freeze_frame` | `clip_id`, `at_ms` на таймлайне, `duration_ms`: режет клип и вставляет стоп-кадр |
 | `set_placement` | `clip_id` или `overlay_id`; `center_x`, `center_y` в тысячных кадра, `scale_percent`, `rotation_degrees`, `is_mirrored`, `crop`, `opacity_percent`, `corner_percent`, `border`, `has_shadow`; у клипа `is_fitted` («вписать» или «заполнить», снимает размытый фон) |
 | `set_background` | `clip_id` или `overlay_id`; `green_screen` (`null` возвращает зелёный фон), `background` за клипом: размытие, цвет или картинка; `null` — чёрный |
-| `set_overlay` | `overlay_id` и хотя бы одно из `from_ms`, `to_ms`, `volume_percent` |
+| `set_overlay` | `overlay_id` и хотя бы одно из `from_ms`, `to_ms`, `volume_percent` (отклоняется, если громкость задают точки) |
 | `delete_overlay` | `overlay_id` |
 | `delete_effect_layer` | `effect_id` |
 | `set_progress_bar` | `is_enabled`; по желанию `center_y`, `height_percent`, `color` |
 | `add_meme` | `library_id` из `search_memes`, `from_ms`, `to_ms`; по желанию `center_x`, `center_y`, `scale_percent` |
 | `delete_sound` | `music_id` |
-| `set_speed` | `clip_id`, `speed_percent` |
+| `set_speed` | `clip_id`, `speed_percent`; у клипа с отделённым звуком только 100 |
 | `set_look` | `style`: `calm`, `upbeat`, `film`, `clean` или `none` (снять стиль всего видео; сделанное вручную остаётся); `from_ms` и `to_ms` (оба или ни одного, не с `none`) ставят стиль только на этот отрезок и режут клипы по его краям |
 | `set_color` | `clip_id`, `brightness`, `contrast`, `saturation`, `temperature`, `exposure`, `highlights`, `shadows`, `whites`, `blacks`, `tint`, `vibrance`, `fade`, `filter` (`kind` или `none`, `strength_percent`) |
 | `match_color` | `clip_id`, `like_clip_id` |
@@ -148,9 +148,9 @@
 | `set_captions` | `style`; по желанию `words_per_line` (0 — сколько влезет), `center_y`, `key_look` (вид ключевых слов), вид текста как у `add_text` |
 | `make_captions` | `media_ids`: от 1 до 100 исходников со звуком на основной дорожке, необязательный `language`: `ru`, `uk`, `be` или `en`; без него язык определяется сам. Локальный Whisper заменяет субтитры одним шагом; если речь не найдена, старые субтитры остаются. Если ожидание истекает, инструмент сообщает о ходе распознавания. Для замены субтитров нужно вызвать его ещё раз |
 | `add_caption` | `text`, `from_ms`, `to_ms`; фраза вручную, где другой нет, как кнопка «Добавить фразу» |
-| `set_caption` | `caption_id`; по желанию `text`, `from_ms`, `to_ms`, `key_word_indices`, `style` и `look` только этой фразы |
+| `set_caption` | `caption_id`; по желанию `text`, `from_ms`, `to_ms`, `key_word_indices`, `style` и `look` только этой фразы. Время, где уже есть другая фраза, отклоняется |
 | `delete_captions` | `caption_ids` |
-| `set_audio` | `clip_id`, `music_id` или `overlay_id` (только для затуханий и шума), `volume_percent`, `fade_in_ms`, `fade_out_ms`; у музыки `is_ducked` (тише под голосом), `is_voice` (это голос), `from_ms`, `to_ms`, `source_from_ms` (один `from_ms` срезает начало, оставшееся звучит на прежнем месте; один `to_ms` — конец; оба вместе двигают звук); у клипа `is_muted`; `is_denoised` (убрать шум) |
+| `set_audio` | `clip_id`, `music_id` или `overlay_id` (только для затуханий и шума), `volume_percent`, `fade_in_ms`, `fade_out_ms`; у музыки `is_ducked` (тише под голосом), `is_voice` (это голос), `from_ms`, `to_ms`, `source_from_ms` (один `from_ms` срезает начало, оставшееся звучит на прежнем месте; один `to_ms` — конец; оба вместе двигают звук); у клипа `is_muted`; `is_denoised` (убрать шум). `volume_percent` там, где громкость задают точки, отклоняется |
 | `add_sound` | `library_id` или `media_id`, `from_ms`, необязательные `to_ms`, `source_from_ms` (с какого места файла) и `volume_percent` |
 | `animate` | `clip_id`, `overlay_id`, `music_id` или `effect_id`, `keyframes` (у музыки только громкость, точки заменяют `volume_percent`), `camera` у клипа |
 | `detach_audio` | `clip_id`; звук клипа становится отдельным куском, который ездит с клипом, а клип замолкает. Только при скорости 100 % |

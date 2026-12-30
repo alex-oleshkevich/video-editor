@@ -868,6 +868,18 @@ impl Session {
                 self.message = Some(self.locked_message(kind, index));
                 cx.notify();
             }
+            Err(OperationError::DetachedSound) => {
+                self.message = Some(
+                    tr(
+                        "The sound of this clip is detached and has no speed. Delete that sound \
+                         and turn the clip's sound back on, then change the pace",
+                        "Звук этого клипа отделён и не меняет темп. Удалите этот звук, включите \
+                         звук клипа и затем меняйте темп",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+            }
             Err(OperationError::InvalidProject(reason)) => {
                 tracing::info!(reason, "operation refused");
                 self.message = Some(invalid_edit_text(&reason).to_owned());
@@ -980,7 +992,11 @@ impl Session {
                 self.finish_operation(Ok(()), window, cx);
                 self.tell_person_edit(&before, cx);
             }
-            Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
+            Err(
+                error @ (OperationError::LockedTrack(..)
+                | OperationError::InvalidProject(_)
+                | OperationError::DetachedSound),
+            ) => {
                 self.finish_operation(Err(error), window, cx);
             }
             _ => {}
