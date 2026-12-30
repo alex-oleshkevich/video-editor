@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::f32::consts::TAU;
+use std::rc::Rc;
 
 use gpui::{
     Anchor, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, MouseButton,
@@ -29,6 +31,7 @@ pub struct TitleBarView {
     session: Entity<Session>,
     history: Entity<HistoryTab>,
     editor: WeakEntity<EditorView>,
+    pub export_status_place: Rc<Cell<Bounds<Pixels>>>,
     _session_changed: Subscription,
 }
 
@@ -59,6 +62,7 @@ impl TitleBarView {
             }),
             session,
             editor,
+            export_status_place: Rc::default(),
         }
     }
 
@@ -83,10 +87,13 @@ impl TitleBarView {
             ),
         };
 
+        let place = self.export_status_place.clone();
+
         button(
             "export-status",
             format!("{}: {text}", tr("Export", "Экспорт")),
         )
+        .relative()
         .mr(px(8.0))
         .h(px(28.0))
         .px(px(8.0))
@@ -96,6 +103,11 @@ impl TitleBarView {
                 .editor
                 .update(cx, |editor, cx| editor.toggle_export_queue(window, cx));
         }))
+        .child(
+            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
         .child(picture)
         .child(text)
     }
