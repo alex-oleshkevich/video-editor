@@ -2234,10 +2234,10 @@ fn cuts_inside_fades_do_not_make_the_volume_jump() {
         property: Property::VolumePercent,
         value,
     });
-    let cases: [(&[Keyframe], (i64, i64), &[i64]); 3] = [
-        (&[], (30, 0), &[20, 10]),
-        (&[], (90, 90), &[45]),
-        (&rising, (40, 0), &[60, 20]),
+    let cases = [
+        (vec![], (30, 0), vec![20, 10]),
+        (vec![], (90, 90), vec![45]),
+        (rising.to_vec(), (40, 0), vec![60, 20]),
     ];
 
     for (keyframes, (fade_in, fade_out), cuts) in cases {
@@ -2247,7 +2247,7 @@ fn cuts_inside_fades_do_not_make_the_volume_jump() {
             Operation::SetKeyframes {
                 video_id,
                 target: Target::ClipId(clip_id),
-                keyframes: keyframes.to_vec(),
+                keyframes,
             },
             Operation::SetFade {
                 video_id,
@@ -2265,7 +2265,7 @@ fn cuts_inside_fades_do_not_make_the_volume_jump() {
             editor.apply(step).unwrap();
         }
 
-        for &at in cuts {
+        for &at in &cuts {
             editor
                 .apply(Operation::SplitClip {
                     video_id,
