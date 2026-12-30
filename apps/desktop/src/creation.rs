@@ -352,6 +352,7 @@ pub enum State {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     /// Waiting for the person's approval before sending.
     Ask {
@@ -398,6 +399,13 @@ pub struct AskedBy {
     pub message_id: MessageId,
     /// The person's last yes to what this job does, for advice only.
     pub yes: Option<Yes>,
+    pub skips_questions: Option<u64>,
+}
+
+impl Job {
+    pub fn is_asked_by_agent(&self) -> bool {
+        self.asked_by.is_some()
+    }
 }
 
 pub struct Job {
@@ -460,7 +468,7 @@ impl Job {
     /// What was agreed to for all the videos the job is still to buy.
     pub fn agreed_price(&self) -> Option<i64> {
         let quote = self.quote.as_ref()?;
-        Some(quote.estimate * i64::from(self.variants))
+        Some(total_price(quote.estimate, self.variants))
     }
 
     fn outcome(&self) -> Option<Result<(), String>> {
@@ -473,17 +481,22 @@ impl Job {
     }
 }
 
+/// The sum that is held for `videos` videos at one price.
+pub fn total_price(each_micro_dollars: i64, videos: u32) -> i64 {
+    each_micro_dollars.saturating_mul(i64::from(videos))
+}
+
 impl Quote {
     /// Neither one video nor all of them may cost more than was named.
     fn covers(&self, model_id: &str, estimate: i64, variants: u32) -> bool {
         self.model_id == model_id
             && estimate <= self.estimate
-            && estimate * i64::from(variants) <= self.estimate * i64::from(self.variants)
+            && total_price(estimate, variants) <= total_price(self.estimate, self.variants)
     }
 
     fn ask(&self, previous: Option<&Self>, variants: u32) -> State {
         State::Ask {
-            estimate_micro_dollars: self.estimate * i64::from(variants),
+            estimate_micro_dollars: total_price(self.estimate, variants),
             new_model: previous
                 .filter(|previous| previous.model_id != self.model_id)
                 .map(|_| self.model_name.clone()),
@@ -694,17 +707,28 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
             let slack = time_base
                 .micros_to_ticks(SAME_CLIP_MS * MICROS_PER_MS)
                 .unsigned_abs();
+            let is_range = |clip: &&Clip| {
+                clip.media_id == media_id
+                    && clip.source_start.abs_diff(ticks) <= slack
+                    && (clip.duration * i64::from(clip.speed_percent) / 100).abs_diff(frames) <= 1
+            };
+            // A variant of this range may fill its clip by now; the clip is still the one meant.
+            let replaced = || {
+                video
+                    .generated_variants
+                    .iter()
+                    .filter(|saved| !saved.is_extension)
+                    .map(|saved| &saved.original)
+                    .find(|original| {
+                        is_range(original)
+                            && video
+                                .clips
+                                .iter()
+                                .any(|clip| clip.clip_id == original.clip_id)
+                    })
+            };
             // The range of a clip of the video is that clip, with its place and color.
-            let clip = video
-                .clips
-                .iter()
-                .find(|clip| {
-                    clip.media_id == media_id
-                        && clip.source_start.abs_diff(ticks) <= slack
-                        && (clip.duration * i64::from(clip.speed_percent) / 100).abs_diff(frames)
-                            <= 1
-                })
-                .cloned();
+            let clip = video.clips.iter().find(is_range).or_else(replaced).cloned();
             let is_placed = clip.is_some();
             let clip = clip.unwrap_or_else(|| Clip::new(media_id, ticks, frames));
             let longer_ms = duration_ms.map_or(0, |duration_ms| duration_ms - range_ms);
@@ -797,11 +821,11 @@ pub fn aspect_ratio(width: u32, height: u32) -> &'static str {
 }
 
 /// What the agent is told about a job it started.
-pub fn started(job_id: u64, estimate_micro_dollars: i64, variants: u32) -> String {
+pub fn started(job_id: u64, total_micro_dollars: i64, variants: u32) -> String {
     let mut text = format!(
         "Job {job_id} started, estimated {}. It runs in the background and the app asks the person \
          first when the price is high. get_project shows its state.",
-        dollars(estimate_micro_dollars * i64::from(variants))
+        dollars(total_micro_dollars)
     );
     if variants > 1 {
         text.push_str(&format!(
@@ -1188,6 +1212,12 @@ impl Jobs {
         }
     }
 
+    /// What was agreed to for all the variants of one order, which a new model can change.
+    pub fn order_price(&self, job_id: u64) -> Option<i64> {
+        let jobs = self.list.iter().filter(|job| job.group == job_id);
+        jobs.map(Job::agreed_price).sum()
+    }
+
     /// The editor on the screen: its project takes finished files through its history.
     pub fn opened(&mut self, session: &Entity<Session>, window: &Window) {
         self.open = Some((session.downgrade(), window.window_handle()));
@@ -1238,8 +1268,11 @@ impl Jobs {
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let needs_approval = previous
-            .is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate, variants));
+        let is_unasked = asked_by.is_some_and(|asked| settings::is_unasked(asked.skips_questions));
+        let needs_approval = !is_unasked
+            && previous.is_some_and(|previous| {
+                !previous.covers(&quote.model_id, quote.estimate, variants)
+            });
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
             job.variants = variants;
@@ -1278,6 +1311,36 @@ impl Jobs {
         });
 
         self.next_job_id
+    }
+
+    /// Why a job that asks the person nothing cannot go on without them.
+    pub fn stopped_unasked(&self, job_id: u64) -> Option<&'static str> {
+        let job = self.list.iter().find(|job| job.job_id == job_id)?;
+        let asked = job.asked_by?;
+        if !settings::is_unasked(asked.skips_questions) {
+            return None;
+        }
+        match job.state {
+            State::OverLimit { .. } => Some("the budget limit is reached"),
+            State::CostIncreased { .. } => Some("the provider charged more than estimated"),
+            _ => None,
+        }
+    }
+
+    /// The new files of one request that were ordered as variants of each other.
+    pub fn new_variants(&self, folder: &Path, task_id: &str) -> Vec<MediaId> {
+        let is_one_of_several =
+            |group: u64| self.list.iter().filter(|job| job.group == group).count() > 1;
+
+        self.list
+            .iter()
+            .filter(|job| job.folder == folder && job.task_id == task_id)
+            .filter(|job| job.order.change.is_none() && is_one_of_several(job.group))
+            .filter_map(|job| match job.state {
+                State::Done { media_id, .. } => Some(media_id),
+                _ => None,
+            })
+            .collect()
     }
 
     fn job_mut(&mut self, job_id: u64) -> Option<&mut Job> {
@@ -1503,15 +1566,21 @@ impl Jobs {
         if matches!(stop, Stop::Gone) {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
+            // Nothing was sent: a job that remembers its call is never bought again.
+            if matches!(stop, Stop::CostIncreased { .. }) {
+                job.call_id = Arc::default();
+            }
             job.state = match stop {
                 Stop::CostIncreased {
                     call_id,
                     cost,
                     estimate,
+                    is_sum,
                 } => State::CostIncreased {
                     call_id,
                     cost,
                     estimate,
+                    is_sum,
                 },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
@@ -1685,6 +1754,10 @@ impl Jobs {
         {
             let yes = Confirmation::given_by_the_person(&job.task_id, estimate_micro_dollars);
             job.say_yes();
+            // The person answered a price: the switch says nothing more about this job.
+            if let Some(asked) = &mut job.asked_by {
+                asked.skips_questions = None;
+            }
             self.run(job_id, Some(yes), cx);
         }
     }
@@ -1884,6 +1957,7 @@ impl Jobs {
                         job.asked_by = record.asked_by.map(|message_id| AskedBy {
                             message_id,
                             yes: None,
+                            skips_questions: None,
                         });
                         set_called(&job.call_id, &record.call_id);
                         job.submission.start();
@@ -1901,6 +1975,7 @@ enum Stop {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     Ask(i64),
     QuoteChanged(Quote),
@@ -1923,10 +1998,12 @@ impl From<LedgerError> for Stop {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             } => Self::CostIncreased {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
@@ -2044,8 +2121,9 @@ impl Call {
         let catalog = catalog.ok_or(Stop::Failed(Problem::NoPrice, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
         let held = self.held.take();
+        let mut unasked = self.unasked();
         let (task_id, project_id) = (&self.task_id, &self.project_id);
-        let confirmation = self.confirmation.as_mut();
+        let confirmation = unasked.as_mut().or(self.confirmation.as_mut());
         let prompt = &self.order.prompt;
         let call_id;
         let download;
@@ -2121,10 +2199,11 @@ impl Call {
             .order
             .quote(model)
             .ok_or(Stop::Failed(Problem::NoPrice, 0))?;
-        if !self
-            .quote
-            .as_ref()
-            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
+        if self.unasked().is_none()
+            && !self
+                .quote
+                .as_ref()
+                .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
         {
             return Err(Stop::QuoteChanged(current));
         }
@@ -2140,6 +2219,23 @@ impl Call {
         Ok(model)
     }
 
+    // Read right before the money is held: the switch works at once.
+    fn unasked(&self) -> Option<Confirmation> {
+        let sent = self.asked_by?.skips_questions;
+        settings::is_unasked(sent).then(|| {
+            Confirmation::questions_turned_off(&self.task_id, move || settings::is_unasked(sent))
+        })
+    }
+
+    /// Whether the switch went on for a job that passed without a question, with nobody's yes.
+    fn must_ask_now(&self) -> bool {
+        self.confirmation.is_none()
+            && self.unasked().is_none()
+            && self
+                .asked_by
+                .is_some_and(|asked| asked.skips_questions.is_some())
+    }
+
     // It reads the disk and the network, so it is not for the UI thread.
     fn hold(mut self, count: u32) -> Result<Vec<Hold>, Stop> {
         let prepared = prepare().map_err(|problem| Stop::Failed(problem, 0))?;
@@ -2147,6 +2243,7 @@ impl Call {
             account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
         let cheaper = cheaper_quote(&catalog, &self.chosen, &self.order, self.thoroughness);
+        let mut unasked = self.unasked();
         let request = self.order.video_request(model);
 
         prepared
@@ -2157,7 +2254,7 @@ impl Call {
                 model,
                 &request,
                 count,
-                self.confirmation.as_mut(),
+                unasked.as_mut().or(self.confirmation.as_mut()),
             )
             .map_err(|error| Stop::from(error).with_cheaper(cheaper, count))
     }
@@ -2211,6 +2308,12 @@ impl Call {
             let _ = remove_record(call_id);
             reserved.release();
             return Err(Stop::Failed(Problem::AdviceOnly, 0));
+        }
+        let estimate = reserved.estimate_micro_dollars();
+        if self.must_ask_now() {
+            let _ = remove_record(call_id);
+            reserved.release();
+            return Err(Stop::Ask(estimate));
         }
         set_called(&self.call_id, call_id);
         Ok(reserved.checked(self.submission.clone(), prices_fetched_at))
@@ -2267,6 +2370,11 @@ fn finished(
         off_runtime(|| remove_record(&call_id))
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(Stop::Gone);
+    }
+    if let Err(ApiError::Overrun(error)) = sent {
+        off_runtime(|| remove_record(&call_id))
+            .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
+        return Err(error.into());
     }
     let cost_micro_dollars = ledger.cost_of(&call_id).unwrap_or_default();
     // A job that ended leaves no prompt behind.
@@ -2678,6 +2786,13 @@ mod tests {
             matches!(quote.ask(Some(&previous), 1), State::Ask { new_model: Some(name), .. } if name == "Model One")
         );
         assert!(!quote.covers("two", 190_000, 1));
+        assert!(matches!(
+            quote.ask(Some(&previous), 3),
+            State::Ask {
+                estimate_micro_dollars: 600_000,
+                new_model: Some(_),
+            }
+        ));
     }
 
     #[test]

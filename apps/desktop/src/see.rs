@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use anyhow::{Context as _, Result};
 use editor_agent::{
     ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
-    Submission, Thoroughness, Work, in_background, load_notes, notes_from_reply, off_runtime,
-    read_key, reads_higher, save_notes, search, watch_messages,
+    Submission, Thoroughness, Work, Yes, in_background, load_notes, notes_from_reply, off_runtime,
+    read_key, save_notes, search, watch_messages,
 };
 use editor_core::{
     Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::account;
 use crate::assistant::{Problem, png, problem};
+use crate::settings;
 
 const FRAME_HEIGHT: u32 = 384;
 const MAX_LISTED_SCENES: usize = 50;
@@ -672,6 +673,7 @@ struct ToWatch {
 }
 
 /// A look by the watching model, made ready so that its price is exact.
+#[derive(Clone)]
 pub struct Offer {
     catalog_fetched_at: u64,
     pub names: Vec<String>,
@@ -791,19 +793,28 @@ fn request(to_watch: &ToWatch) -> ChatRequest<'_> {
     }
 }
 
-/// Only the click of the person on the offered price gets here. Returns what was paid, also when
-/// the run stopped halfway.
+/// What lets a watch be paid for.
+pub struct WatchConsent {
+    /// The person pressed the price.
+    pub is_confirmed: bool,
+    /// Their last yes, for "advice only".
+    pub yes: Option<Yes>,
+    /// The switch when the message was sent.
+    pub questions_off: Option<u64>,
+}
+
+/// `is_confirmed` only for a click of the person on the offered price. Without it `Problem::Ask`
+/// says to ask them. Returns what was paid, also when the run stopped halfway.
 pub async fn watch(
     offer: Arc<Offer>,
     folder: std::path::PathBuf,
     project_id: String,
     task_id: String,
     submission: Submission,
-) -> (i64, Option<i64>, Result<(), Problem>) {
+    consent: WatchConsent,
+) -> (i64, Result<(), Problem>) {
     let paid = Arc::new(AtomicI64::new(0));
     let total = paid.clone();
-    let increased = Arc::new(AtomicI64::new(0));
-    let overage = increased.clone();
     let watched = in_background(async move {
         let (client, ledger) = off_runtime(|| {
             let key = read_key()
@@ -813,17 +824,63 @@ pub async fn watch(
             let ledger = account::ledger().map_err(|_| Problem::NoBudget)?;
             Ok::<_, Problem>((client, ledger))
         })?;
-        for to_watch in &offer.media {
+        // "Advice only" spends nothing without the person, also when turned on meanwhile.
+        let is_held = || settings::advice().refuses(consent.yes);
+        let ask = |estimate_micro_dollars, threshold_micro_dollars| Problem::Ask {
+            task_id: task_id.clone(),
+            estimate_micro_dollars,
+            threshold_micro_dollars,
+        };
+        for (index, to_watch) in offer.media.iter().enumerate() {
             // A retry after a part was paid does not pay for that part again.
             if off_runtime(|| load_notes(&folder, to_watch.media_id)).is_some() {
                 continue;
             }
+            // The ledger asks about one call, and the person is asked about all that is left.
+            let left = off_runtime(|| {
+                offer.media[index..]
+                    .iter()
+                    .filter(|to_watch| load_notes(&folder, to_watch.media_id).is_none())
+                    .filter_map(|to_watch| offer.model.estimate(request(to_watch).usage()))
+                    .fold(0, i64::saturating_add)
+            });
+            if !consent.is_confirmed && !settings::is_unasked(consent.questions_off) {
+                let limits = off_runtime(|| ledger.limits()).map_err(|_| Problem::NoBudget)?;
+                if let Some(threshold) = limits.confirm_above
+                    && left > threshold
+                {
+                    return Err(ask(left, threshold));
+                }
+            }
             let request = request(to_watch);
             let price = offer.model.estimate(request.usage());
-            let mut yes = price.map(|price| Confirmation::given_by_the_person(&task_id, price));
+            if is_held() {
+                return Err(ask(left, 0));
+            }
+            let sent = consent.questions_off;
+            let mut yes = if settings::is_unasked(sent) {
+                Some(Confirmation::questions_turned_off(&task_id, move || {
+                    settings::is_unasked(sent)
+                }))
+            } else {
+                price
+                    .filter(|_| consent.is_confirmed)
+                    .map(|price| Confirmation::given_by_the_person(&task_id, price))
+            };
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
-                .map_err(|error| problem(Halt::Budget(error, None)))?;
+                .map_err(|error| match problem(Halt::Budget(error, None)) {
+                    Problem::Ask {
+                        threshold_micro_dollars,
+                        ..
+                    } => ask(left, threshold_micro_dollars),
+                    other => other,
+                })?;
+            // The switch can be turned on while the reservation waits for the budget file.
+            if is_held() {
+                reserved.release();
+                return Err(ask(left, 0));
+            }
             let estimate = reserved.estimate_micro_dollars();
             let reply = client
                 .chat(
@@ -831,12 +888,9 @@ pub async fn watch(
                     |_| {},
                 )
                 .await
-                .map_err(|error| problem(Halt::Api(error)))?;
+                .map_err(|error| problem(error.into()))?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
-            if reads_higher(cost, estimate) {
-                overage.fetch_max(cost, Ordering::Relaxed);
-            }
 
             let notes: Vec<SceneNote> =
                 notes_from_reply(&reply.text, &to_watch.spans).ok_or(Problem::Model)?;
@@ -850,12 +904,7 @@ pub async fn watch(
     });
     let watched = watched.await.unwrap_or(Err(Problem::Model));
 
-    let increased = increased.load(Ordering::Relaxed);
-    (
-        paid.load(Ordering::Relaxed),
-        (increased > 0).then_some(increased),
-        watched,
-    )
+    (paid.load(Ordering::Relaxed), watched)
 }
 
 #[cfg(test)]

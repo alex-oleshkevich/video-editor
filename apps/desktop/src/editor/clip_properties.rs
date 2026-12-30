@@ -1181,7 +1181,7 @@ impl ClipProperties {
                 let mut pictures = project
                     .media
                     .iter()
-                    .filter(|media| media.kind == MediaKind::Image)
+                    .filter(|media| media.kind == MediaKind::Image && !media.is_sticker_canvas())
                     .peekable();
                 if pictures.peek().is_none() {
                     return menu.item(

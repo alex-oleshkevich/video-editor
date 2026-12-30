@@ -14,7 +14,7 @@ use gpui_component::notification::Notification;
 use super::Settings;
 use crate::account;
 use crate::files;
-use crate::language::{Language, tr};
+use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{Segmented, field_ring, icon};
 use crate::theme;
 
@@ -305,7 +305,7 @@ impl BudgetPage {
                     .text_size(px(24.0))
                     .line_height(px(32.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(dollars(spent.month_total))
+                    .child(spent_dollars(spent.month_total))
                     .child(div().text_color(theme::muted()).child(rest)),
             )
             .children(bar)
@@ -379,9 +379,9 @@ impl BudgetPage {
             let name = row_name(grouping, total, &spent.names);
             let amount = if total.is_estimate {
                 let word = tr("estimate", "оценка");
-                format!("{word} {}", dollars(total.micro_dollars))
+                format!("{word} {}", spent_dollars(total.micro_dollars))
             } else {
-                dollars(total.micro_dollars)
+                spent_dollars(total.micro_dollars)
             };
 
             div()

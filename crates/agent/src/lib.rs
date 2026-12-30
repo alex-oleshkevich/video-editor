@@ -29,8 +29,8 @@ pub use catalog::{CatalogKind, describe_catalog};
 pub use client::Agent;
 pub use create::{CreateRequest, Creation};
 pub use cut::{
-    CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut, shake_times,
-    silence_cut, sounded, word_cut, word_id,
+    AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
+    shake_times, silence_cut, sounded, word_cut, word_id,
 };
 pub use describe::{Screen, Selected, describe_project, describe_transcript, describe_view};
 pub use edit::{
@@ -54,8 +54,8 @@ pub use login_path::login_path;
 pub use models::{Catalog, Model, Price, Thoroughness, Usage, Work, dollars, reads_higher};
 pub use openrouter::{ApiError, Client, Reply, ToolUse, in_background};
 pub use permission::{
-    FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, PermissionFile, PermissionKind, PermissionRequest,
-    Refused,
+    FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, Naming, PermissionFile, PermissionKind,
+    PermissionRequest, Refused,
 };
 pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
 pub use requests::{
@@ -87,6 +87,8 @@ pub enum AgentCommand {
     Outside {
         program: String,
         arguments: Vec<String>,
+        /// Set by the app for its own entry of an agent whose names of tools are proven.
+        naming: Option<Naming>,
     },
 }
 
@@ -128,9 +130,6 @@ pub enum AgentEvent {
     /// All that the built-in agent's current task has cost, by the ledger.
     TaskSpent {
         task_id: String,
-        micro_dollars: i64,
-    },
-    PriceIncreased {
         micro_dollars: i64,
     },
     /// The app said no to a question of the agent by itself.

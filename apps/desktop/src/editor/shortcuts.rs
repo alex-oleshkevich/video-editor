@@ -65,7 +65,7 @@ pub fn list(focus: &FocusHandle, cx: &mut Context<EditorView>) -> AnyElement {
         .text_size(px(12.0))
         .child(
             div()
-                .text_size(px(18.0))
+                .text_size(px(14.0))
                 .child(tr("Keyboard shortcuts", "Горячие клавиши")),
         )
         .child(

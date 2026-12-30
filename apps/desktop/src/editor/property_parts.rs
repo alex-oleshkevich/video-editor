@@ -71,7 +71,7 @@ impl<Key: Copy + PartialEq> History<Key> {
 }
 
 /// Every field of the panel: selects, steppers and the groups of toggles.
-pub const FIELD_HEIGHT: f32 = 28.0;
+const FIELD_HEIGHT: f32 = 28.0;
 const ROW_HEIGHT: f32 = 28.0;
 const CHIP_SIZE: f32 = 20.0;
 

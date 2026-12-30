@@ -28,7 +28,7 @@ use crate::account::KEY_CHANGES;
 use crate::assistant::frames_png;
 use crate::creation::{
     self, Access, Change, Job, Jobs, Kind, Order, Problem, SOURCE_EDGE, State, aspect_ratio,
-    model_for,
+    model_for, total_price,
 };
 use crate::language::{Language, tr};
 use crate::parts::{
@@ -735,7 +735,7 @@ impl CreateTab {
             return muted(text).into_any_element();
         };
         let variants = self.variants_of(&order);
-        let label = create_label(variants, price.estimate * i64::from(variants));
+        let label = create_label(variants, total_price(price.estimate, variants));
         let is_waiting = self.is_waiting_for_frame();
 
         primary_button("create", label)
@@ -909,7 +909,7 @@ impl CreateTab {
     }
 
     fn waiting(&self, job: &Job, cx: &Context<Self>) -> AnyElement {
-        if let Some(question) = question(job, &self.jobs) {
+        if let Some(question) = question(job, &self.jobs, cx) {
             return question.into_any_element();
         }
         let job_id = job.job_id;
@@ -995,11 +995,11 @@ impl CreateTab {
                         format!(
                             "{} · {}",
                             tr("Retry", "Повторить"),
-                            price_up(quote.estimate * i64::from(job.variants))
+                            price_up(total_price(quote.estimate, job.variants))
                         )
                     },
                 );
-                let kept = if is_kept {
+                let kept = if is_kept && !matches!(problem, Problem::Lost) {
                     tr(
                         ". Retry will only try to recover this result",
                         ". Повтор попробует восстановить этот результат",
@@ -1461,7 +1461,7 @@ fn stack() -> gpui::Div {
     div().flex().flex_col().gap(px(8.0))
 }
 
-fn problem_text(problem: Problem) -> &'static str {
+pub(super) fn problem_text(problem: Problem) -> &'static str {
     match problem {
         Problem::NoKey => tr(
             "No OpenRouter key. Add it in Settings",
@@ -1475,7 +1475,10 @@ fn problem_text(problem: Problem) -> &'static str {
             "OpenRouter refused the key. Check it in Settings",
             "OpenRouter не принял ключ. Проверьте его в настройках",
         ),
-        Problem::Offline => tr("No network", "Нет сети"),
+        Problem::Offline => tr(
+            "No network. Check the connection and retry",
+            "Нет сети. Проверьте подключение и повторите",
+        ),
         Problem::Timeout => tr("The model took too long", "Модель отвечала слишком долго"),
         Problem::RateLimit => tr(
             "Too many requests, try in a minute",

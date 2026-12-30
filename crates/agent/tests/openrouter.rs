@@ -555,6 +555,50 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
     }
 }
 
+// An overrun found right before sending is told as an overrun.
+// GIVEN two reserved chats
+// WHEN the first is charged $0.50 and then the second is sent
+// THEN the second fails with that overrun, its cost and its estimate
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn an_overrun_before_sending_keeps_the_next_request_home() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let request = || ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let first = ledger
+        .reserve_for("first", "project", &chat_model(), request(), None)
+        .unwrap();
+    let second = ledger
+        .reserve_for("second", "project", &chat_model(), request(), None)
+        .unwrap();
+    let first_id = first.call_id().to_owned();
+    let first_estimate = first.estimate_micro_dollars();
+    let second_id = second.call_id().to_owned();
+    let server = Server::start(|_, _| Answer::Events(vec![json!({"usage": {"cost": 0.5}})]));
+    let client = server.client();
+    client.chat(checked(first), |_| {}).await.unwrap();
+
+    let result = client.chat(checked(second), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Overrun(LedgerError::CostIncreased { call_id, cost: 500_000, estimate, .. }))
+                if *call_id == first_id && *estimate == first_estimate
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(ledger.spent_on_task("second").unwrap(), 0);
+    assert!(ledger.was_free(&second_id).unwrap());
+}
+
 // Stop during the wait for the budget file buys nothing.
 // GIVEN a video whose reservation waits for another writer
 // WHEN the person presses Stop before the writer lets go
@@ -588,9 +632,13 @@ async fn stop_while_the_reservation_waits_sends_nothing() {
 // GIVEN a $0.30 reservation
 // WHEN the provider replies with 402, 422, a 404 or a 404 that found no provider under the price
 // THEN 402 and the routing 404 release it and the others leave the estimate counted
+// AND only the routing 404 says that no provider offers the model
 #[tokio::test]
 async fn only_documented_refusals_release_the_estimate() {
-    let unrouted = json!({ "error": { "code": 404, "metadata": { "routing_funnel": [] } } });
+    let unrouted = json!({
+        "error": { "code": 404, "metadata": { "failed_routing_step": "Filter by Max Price" } },
+        "request_id": "gen-unrouted",
+    });
     for (status, body, refused) in [
         (400, json!(null), true),
         (402, json!(null), true),
@@ -600,17 +648,18 @@ async fn only_documented_refusals_release_the_estimate() {
     ] {
         let folder = Folder::new();
         let ledger = folder.ledger();
+        let is_unrouted = status == 404 && refused;
         let server = Server::start(move |_, _| Answer::Refusal(status, body.clone()));
         let request = video(&ledger);
         let call_id = request.call_id().to_owned();
 
-        assert!(
-            server
-                .client()
-                .video(request, &folder.0.join("video"))
-                .await
-                .is_err()
-        );
+        let sent = server
+            .client()
+            .video(request, &folder.0.join("video"))
+            .await;
+
+        assert_eq!(matches!(sent, Err(ApiError::NoProvider)), is_unrouted);
+        assert!(sent.is_err());
         assert_eq!(ledger.was_free(&call_id).unwrap(), refused);
         assert_eq!(
             ledger.spent_on_task("task").unwrap(),
@@ -623,7 +672,7 @@ async fn only_documented_refusals_release_the_estimate() {
 // GIVEN a model at $2 / $10 a million tokens, and $4 / $20 from the first input token on
 // WHEN a watching request is sent
 // THEN it asks for minimal reasoning
-// AND it caps the price at $4 / $20
+// AND it caps the price at $8 / $40, twice what is listed
 #[tokio::test]
 async fn a_watching_request_caps_reasoning_and_price() {
     let folder = Folder::new();
@@ -656,8 +705,51 @@ async fn a_watching_request_caps_reasoning_and_price() {
     assert_eq!(body["reasoning"], json!({ "effort": "minimal" }));
     assert_eq!(
         body["provider"],
-        json!({ "max_price": { "prompt": 4.0, "completion": 20.0 } })
+        json!({ "max_price": { "prompt": 8.0, "completion": 40.0 } })
     );
+}
+
+// The money held covers the most that the sent price cap allows.
+// GIVEN a model listed far under $0.30 / $1.20 a million tokens
+// WHEN a chat of at most 1000 output tokens is sent
+// THEN the price is capped at $0.30 / $1.20
+// AND the estimate is the whole request at that price
+#[tokio::test]
+async fn the_reservation_covers_the_price_cap() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    let model = media_model(Price::Tokens {
+        input: 1_000,
+        output: 1_000,
+        request: 0,
+        long: Vec::new(),
+    });
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let estimate = reserved.estimate_micro_dollars();
+
+    server
+        .client()
+        .chat(checked(reserved), |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(
+        server.requests()[0].body["provider"],
+        json!({ "max_price": { "prompt": 0.3, "completion": 1.2 } })
+    );
+    // A token is at most one byte; dollars a million tokens are micro-dollars a token.
+    let input_tokens = messages[0].to_string().len() as i64;
+    assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
 }
 
 #[tokio::test]
@@ -1005,7 +1097,7 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 #[test]
 fn a_stopped_task_goes_on_with_the_cheaper_model() {
     let folder = Folder::new();
-    set_limits(&folder.ledger(), limits(DOLLAR / 100)).unwrap();
+    set_limits(&folder.ledger(), limits(DOLLAR / 20)).unwrap();
     let server = Server::start(|_, _| {
         Answer::Events(vec![json!({
             "choices": [{ "delta": { "content": "Done." } }],
