@@ -6,7 +6,6 @@ mod audio;
 mod cutout;
 mod decoder;
 mod denoise;
-mod duck;
 mod export;
 mod loudness;
 mod mixer;
@@ -16,8 +15,6 @@ mod priority;
 mod probe;
 mod raw;
 mod sound_of;
-mod stretch;
-mod swoosh;
 
 pub use analysis::{
     Analysis, Beats, LOCAL_MODELS, Model, PictureMeasures, Scene, SoundMeasures, Span,

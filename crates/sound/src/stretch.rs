@@ -3,7 +3,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::audio::{AudioReader, SAMPLE_RATE};
+use crate::SAMPLE_RATE;
+use crate::source::SoundFile;
 
 // Sample pairs. Windows of two hops (40 ms) follow speech, and the search of 10 ms to each side
 // covers a whole period of a low voice.
@@ -19,8 +20,8 @@ const CHUNK_PAIRS: usize = 4096;
 /// The sound of one source at the speed of its clip, with the pitch kept: windows of the source
 /// are laid over each other, each moved a little to where it continues the one before it (WSOLA).
 /// Positions count sample pairs after the speed change.
-pub(crate) struct Stretched {
-    reader: AudioReader,
+pub(crate) struct Stretched<F> {
+    reader: F,
     speed_percent: u32,
     /// Source samples from `input_start` on.
     input: Vec<f32>,
@@ -32,10 +33,10 @@ pub(crate) struct Stretched {
     ready: Vec<f32>,
 }
 
-impl Stretched {
+impl<F: SoundFile> Stretched<F> {
     /// `None` when the file has no sound.
     pub(crate) fn open(path: &Path, speed_percent: u32) -> Result<Option<Self>> {
-        Ok(AudioReader::open(path)?.map(|reader| Self {
+        Ok(F::open(path)?.map(|reader| Self {
             reader,
             speed_percent,
             input: Vec::new(),

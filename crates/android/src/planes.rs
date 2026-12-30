@@ -51,6 +51,36 @@ pub fn pack_nv12(
     Ok((packed_luma, packed_chroma))
 }
 
+/// Puts one plane into a buffer of the phone's encoder, where rows and samples can lie apart.
+/// `samples` has a sample of the plane at every `step`, without gaps between its rows.
+pub fn unpack_plane(
+    samples: &[u8],
+    step: usize,
+    width: usize,
+    into: &mut [u8],
+    row_stride: usize,
+    pixel_stride: usize,
+) -> Result<()> {
+    ensure!(pixel_stride > 0 && width > 0, "an empty plane");
+    for (row, samples) in samples.chunks(width * step).enumerate() {
+        let start = row * row_stride;
+        // The last row ends at its last sample, without the rest of the stride.
+        let end = start + (width - 1) * pixel_stride + 1;
+        let targets = into.get_mut(start..end);
+        let targets = targets.context("a plane of the encoder is too short")?;
+        if step == 1 && pixel_stride == 1 {
+            targets.copy_from_slice(samples);
+            continue;
+        }
+        let targets = targets.iter_mut().step_by(pixel_stride);
+        for (target, sample) in targets.zip(samples.iter().step_by(step)) {
+            *target = *sample;
+        }
+    }
+
+    Ok(())
+}
+
 /// A photo as the BT.709 planes of a video picture. Its transparency is lost.
 pub fn rgba_as_nv12(pixels: &[u8], width: usize, height: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     let pixels = pixels.as_chunks::<4>().0;

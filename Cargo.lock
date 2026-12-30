@@ -1527,7 +1527,9 @@ dependencies = [
  "editor-engine",
  "editor-media",
  "editor-render",
+ "editor-sound",
  "jni",
+ "realfft",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -1595,6 +1597,7 @@ dependencies = [
  "anyhow",
  "ebur128",
  "editor-core",
+ "editor-sound",
  "ffmpeg-next",
  "realfft",
  "reqwest",
@@ -1619,6 +1622,14 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "wgpu",
+]
+
+[[package]]
+name = "editor-sound"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor-core",
 ]
 
 [[package]]

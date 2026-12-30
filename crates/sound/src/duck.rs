@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::audio::SAMPLE_RATE;
-use crate::denoise::SourceSound;
+use crate::SAMPLE_RATE;
+use crate::source::{SoundFile, SourceSound};
 
 const DUCKED_GAIN: f32 = 0.25;
 /// Sample pairs between two points of the gain, counted from the start of the timeline.
@@ -20,7 +20,7 @@ const BLOCK: i64 = SAMPLE_RATE as i64 / 50;
 const SPOKEN_LEVEL: f32 = 0.01;
 
 /// The sound of a voice without a transcript, read a little ahead of the music.
-pub(crate) struct Listener {
+pub(crate) struct Listener<F: SoundFile> {
     path: PathBuf,
     start: i64,
     end: i64,
@@ -28,13 +28,13 @@ pub(crate) struct Listener {
     speed_percent: u32,
     gain: f32,
     is_denoised: bool,
-    sound: Option<SourceSound>,
+    sound: Option<SourceSound<F>>,
     /// How far the voice is heard.
     heard: i64,
     spoken: VecDeque<Range<i64>>,
 }
 
-impl Listener {
+impl<F: SoundFile> Listener<F> {
     pub fn new(
         path: PathBuf,
         (start, end): (i64, i64),
@@ -110,16 +110,15 @@ fn join(spoken: &mut VecDeque<Range<i64>>, next: Range<i64>) {
 }
 
 /// Lowers the music that asks for it while somebody speaks.
-#[derive(Default)]
-pub(crate) struct Ducker {
+pub(crate) struct Ducker<F: SoundFile> {
     /// From transcripts, sorted by start and not overlapping.
     words: Vec<Range<i64>>,
-    listeners: Vec<Listener>,
+    listeners: Vec<Listener<F>>,
     block: Vec<f32>,
 }
 
-impl Ducker {
-    pub fn new(mut words: Vec<Range<i64>>, listeners: Vec<Listener>) -> Self {
+impl<F: SoundFile> Ducker<F> {
+    pub fn new(mut words: Vec<Range<i64>>, listeners: Vec<Listener<F>>) -> Self {
         words.sort_by_key(|word| word.start);
         let mut joined = VecDeque::new();
         for word in words {
