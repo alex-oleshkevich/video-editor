@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::animation::{Camera, Keyframe, Property};
+use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::caption::{move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
@@ -1332,10 +1332,17 @@ fn split_clip(
     clip_id: ClipId,
     at: i64,
 ) -> Result<(), OperationError> {
-    let (index, clip) = find_clip(project, video_id, clip_id)?;
+    let (index, mut clip) = find_clip(project, video_id, clip_id)?;
     if at < 1 || at >= clip.duration {
         return Err(OperationError::OutOfRange("split position"));
     }
+    keep_fades(
+        &mut clip.keyframes,
+        (&mut clip.fade_in, &mut clip.fade_out),
+        clip.volume_percent,
+        clip.duration,
+        at,
+    );
 
     let time_base = media(project, clip.media_id)?.time_base;
     let video = video_mut(project, video_id)?;
@@ -1358,6 +1365,8 @@ fn split_clip(
     }
 
     video.clips[index].camera = camera;
+    video.clips[index].keyframes.clone_from(&clip.keyframes);
+    video.clips[index].fade_in = clip.fade_in;
     video.clips[index].duration = at;
     video.clips[index].fade_out = 0;
     video.clips[index].transition = None;
@@ -1373,7 +1382,15 @@ fn split_clip(
     for music in &mut video.music {
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
-        if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+        let is_locked = video.tracks.get(TrackKind::Music, music.track).is_locked;
+        if is_own_sound(&clip, music) && (1..music.duration).contains(&head) && !is_locked {
+            keep_fades(
+                &mut music.keyframes,
+                (&mut music.fade_in, &mut music.fade_out),
+                music.volume_percent,
+                music.duration,
+                head,
+            );
             let mut second =
                 sound_piece(music, (head, music.duration), time_base, video.frame_rate);
             second.music_id = MusicId::new();
@@ -1938,6 +1955,51 @@ pub(crate) fn bad_camera(camera: &Camera) -> bool {
         !times.contains(&timing.offset) || !(1..=MAX_FRAMES).contains(&timing.length)
     }) || camera.shakes.len() > MAX_SHAKES
         || camera.shakes.iter().any(|shake| !times.contains(shake))
+}
+
+/// A fade that a cut goes through becomes keyframes, which both sides keep: the volume does not jump.
+fn keep_fades(
+    keyframes: &mut Vec<Keyframe>,
+    (fade_in, fade_out): (&mut i64, &mut i64),
+    volume_percent: u32,
+    duration: i64,
+    cut: i64,
+) {
+    if cut < *fade_in {
+        fade_to_keyframes(keyframes, volume_percent, 0, *fade_in);
+        *fade_in = 0;
+    }
+    if duration - cut < *fade_out {
+        fade_to_keyframes(keyframes, volume_percent, duration, duration - *fade_out);
+        *fade_out = 0;
+    }
+}
+
+fn fade_to_keyframes(keyframes: &mut Vec<Keyframe>, volume_percent: u32, silent: i64, full: i64) {
+    let volume = value_at(
+        keyframes,
+        Property::VolumePercent,
+        full,
+        volume_percent as f32,
+    );
+    let inside = silent.min(full)..=silent.max(full);
+    for keyframe in keyframes.iter_mut() {
+        if keyframe.property == Property::VolumePercent && inside.contains(&keyframe.at) {
+            let share = (keyframe.at - silent) as f32 / (full - silent) as f32;
+            keyframe.value = (keyframe.value as f32 * share).round() as i32;
+        }
+    }
+
+    for (at, value) in [(silent, 0), (full, volume.round() as i32)] {
+        let is_there = |key: &Keyframe| key.property == Property::VolumePercent && key.at == at;
+        if !keyframes.iter().any(is_there) {
+            keyframes.push(Keyframe {
+                at,
+                property: Property::VolumePercent,
+                value,
+            });
+        }
+    }
 }
 
 /// Times inside an item are stretched with it, and then lose what was cut off its head.

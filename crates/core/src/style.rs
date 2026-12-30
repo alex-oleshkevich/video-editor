@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::animation::{Camera, CameraKind};
+use crate::animation::{Camera, CameraKind, Property};
 use crate::look::{Outline, TextLook};
 use crate::project::{
     CaptionStyle, ColorAdjustment, Transition, TransitionKind, TransitionSound, Video,
@@ -172,6 +172,15 @@ impl VideoStyle {
             let is_cut_inside = Some(&index) != inside.last();
             let clip = &mut video.clips[index];
             clip.color = grade;
+            clip.keyframes.retain(|keyframe| {
+                !matches!(
+                    keyframe.property,
+                    Property::Brightness
+                        | Property::Contrast
+                        | Property::Saturation
+                        | Property::Temperature
+                )
+            });
             clip.camera.clone_from(&camera);
             if is_cut_inside {
                 clip.transition = Some(transition);

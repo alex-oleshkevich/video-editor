@@ -2222,6 +2222,98 @@ fn a_locked_track_holds_a_sound_and_its_clip() {
     assert_eq!(editor.project(), &before);
 }
 
+// A split changes nothing that is heard.
+// GIVEN a clip of 90 frames with a fade in of 30 and its detached sound with the same fade
+// WHEN the clip is split at frame 10
+// THEN the volume of the clip and of the sound goes on across the cut and is full at frame 30
+#[test]
+fn a_split_inside_a_fade_does_not_jump_in_volume() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::SetFade {
+            video_id,
+            item: SoundItem::ClipId(clip_id),
+            fade_in: 30,
+            fade_out: 0,
+        })
+        .unwrap();
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 10,
+        })
+        .unwrap();
+
+    let video = &editor.project().videos[0];
+    let volume = |keys: &[Keyframe], at| value_at(keys, Property::VolumePercent, at, 100.0);
+    let halves = [
+        [&video.clips[0].keyframes, &video.clips[1].keyframes],
+        [&video.music[0].keyframes, &video.music[1].keyframes],
+    ];
+    for [first, second] in halves {
+        assert_eq!(volume(first, 0), 0.0);
+        assert_eq!(volume(first, 10), volume(second, 0));
+        assert!((1.0..99.0).contains(&volume(second, 0)));
+        assert_eq!(volume(second, 20), 100.0);
+    }
+    let fades = video.clips.iter().map(|clip| clip.fade_in);
+    assert!(
+        fades
+            .chain(video.music.iter().map(|music| music.fade_in))
+            .all(|fade| fade == 0)
+    );
+}
+
+// A split leaves a locked sound whole.
+// GIVEN detached sound on a track that is then locked
+// WHEN its clip is split
+// THEN there are two clips and the sound stays as it was
+#[test]
+fn a_split_leaves_a_sound_on_a_locked_track_whole() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::DetachSound {
+            video_id,
+            clip_id,
+            music_id: MusicId::new(),
+        })
+        .unwrap();
+    editor
+        .apply(Operation::SetTrack {
+            video_id,
+            kind: TrackKind::Music,
+            index: 0,
+            track: Track {
+                is_locked: true,
+                ..Track::default()
+            },
+        })
+        .unwrap();
+    let sounds = editor.project().videos[0].music.clone();
+
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        })
+        .unwrap();
+
+    assert_eq!(durations(&editor), [30, 60]);
+    assert_eq!(editor.project().videos[0].music, sounds);
+}
+
 // GIVEN two clips on the main track
 // WHEN they are put on one screen
 // THEN each takes its half under what was on top, the longer one's rest plays alone, and one undo
