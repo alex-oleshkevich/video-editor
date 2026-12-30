@@ -32,6 +32,9 @@ use anyhow::Result;
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::app::Workspace;
 use crate::assets::Assets;
@@ -42,6 +45,19 @@ const WINDOW_WIDTH: f32 = 1440.0;
 const WINDOW_HEIGHT: f32 = 900.0;
 const MIN_WINDOW_WIDTH: f32 = 1100.0;
 const MIN_WINDOW_HEIGHT: f32 = 640.0;
+
+/// These libraries log whole messages, and a message can hold what the person wrote or said. No
+/// setting of `RUST_LOG` turns them on.
+fn logs_messages(target: &str) -> bool {
+    let library = target.split("::").next().unwrap_or(target);
+    [
+        "agent_client_protocol",
+        "rmcp",
+        "tungstenite",
+        "tokio_tungstenite",
+    ]
+    .contains(&library)
+}
 
 fn main() -> Result<()> {
     // The bridge owns the standard output, so nothing may print before it.
@@ -57,14 +73,12 @@ fn main() -> Result<()> {
         return result;
     }
 
-    // These libraries log whole messages, and a message can hold what the person wrote.
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn"))
-        .add_directive("agent_client_protocol=off".parse()?)
-        .add_directive("rmcp=off".parse()?)
-        .add_directive("tungstenite=off".parse()?)
-        .add_directive("tokio_tungstenite=off".parse()?);
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .finish()
+        .with(filter_fn(|record| !logs_messages(record.target())))
+        .init();
 
     let project = std::env::args_os().nth(1).map(PathBuf::from);
     gpui_platform::application()
