@@ -967,6 +967,7 @@ impl Session {
         self.selected_music = None;
         self.selected_overlay = None;
         self.selected_effect = None;
+        self.also.clear();
         self.range = None;
         self.tab = RightTab::Agent;
 
@@ -2014,7 +2015,10 @@ impl Session {
     fn make_filmstrip(&mut self, media: &Media, path: PathBuf, cx: &mut Context<Self>) {
         let media_id = media.media_id;
         let time_base = media.time_base;
-        let length = time_base.ticks_to_micros(media.duration).max(1);
+        let length = match media.kind {
+            MediaKind::Image => 1,
+            _ => time_base.ticks_to_micros(media.duration).max(1),
+        };
         let step_micros = MIN_THUMBNAIL_MICROS.max(length / MAX_THUMBNAILS);
         let count = (length + step_micros - 1) / step_micros;
         self.filmstrips.insert(

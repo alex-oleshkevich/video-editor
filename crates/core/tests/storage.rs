@@ -868,6 +868,28 @@ fn hostile_word_times_are_refused() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+// Markers have the same limits in a file as in an edit.
+// GIVEN a video with a marker at frame -1, and one with 1001 markers
+// WHEN each project is loaded
+// THEN it is refused as damaged
+#[test]
+fn markers_are_validated_on_load() {
+    let folder = temporary_folder("markers");
+    let too_many: Vec<i64> = (0..=1000).collect();
+
+    for markers in [vec![-1], too_many] {
+        let mut json = serde_json::to_value(project_with_text()).unwrap();
+        json["videos"][0]["markers"] = markers.into();
+        fs::write(folder.join("project.json"), json.to_string()).unwrap();
+
+        assert!(matches!(
+            load_project(&folder),
+            Err(StorageError::Damaged(_))
+        ));
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
 // A change that did not reach the disk is what opens again.
 // GIVEN a project "old" on the disk, and a change "new" that cannot be written
 // WHEN the project is opened again, and later the disk takes the write
