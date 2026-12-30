@@ -56,7 +56,8 @@ use gpui::{
     StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
 };
 use gpui::{
-    ClickEvent, CursorStyle, DragMoveEvent, Empty, ScrollHandle, StatefulInteractiveElement, Task,
+    ClickEvent, CursorStyle, DragMoveEvent, Empty, MouseDownEvent, ScrollHandle,
+    StatefulInteractiveElement, Task,
 };
 
 use crate::app::Workspace;
@@ -849,7 +850,12 @@ impl EditorView {
                         .absolute()
                         .right(px(24.0))
                         // The pressed thing decides where the focus goes.
-                        .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
+                        .on_mouse_down_out(cx.listener(|editor, event: &MouseDownEvent, _, cx| {
+                            // Closed here, the queue would open again from the click.
+                            let button = &editor.title_bar.read(cx).export_status_place;
+                            if button.get().contains(&event.position) {
+                                return;
+                            }
                             editor.overlay = None;
                             cx.notify();
                         }))

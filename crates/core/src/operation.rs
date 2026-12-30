@@ -2,16 +2,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
-use crate::caption::{move_words, retimed_words};
+use crate::caption::{clamp_words, move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipId, ClipLayers, ColorAdjustment, Effect, EffectId,
-    EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay,
-    OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
+    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
+    Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip,
+    MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
+    Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
 use crate::storage::{MAX_FRAME_SIDE, MAX_FRAMES, MIN_FRAME_SIDE, validate};
@@ -562,6 +563,11 @@ impl Operation {
     }
 
     pub(crate) fn apply_checked(&self, project: &mut Project) -> Result<(), OperationError> {
+        self.apply_unvalidated(project)?;
+        validated(project)
+    }
+
+    fn apply_unvalidated(&self, project: &mut Project) -> Result<(), OperationError> {
         let before = self
             .video_id()?
             .and_then(|video_id| project.video(video_id));
@@ -620,7 +626,8 @@ impl Operation {
                 return Err(OperationError::LockedTrack(kind, index));
             }
         }
-        validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
+
+        Ok(())
     }
 
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
@@ -942,10 +949,8 @@ impl Operation {
                 remove_first(music, "music", |music| music.music_id == *music_id)?;
             }
             Self::AddCaption { video_id, caption } => {
-                checked_text(&caption.text)?;
-                caption.look.as_ref().map_or(Ok(()), checked_look)?;
                 let video = video_mut(project, *video_id)?;
-                checked_span(video, caption.start, caption.duration)?;
+                video.check_caption(caption)?;
 
                 let index = video
                     .captions
@@ -975,10 +980,15 @@ impl Operation {
                     } else {
                         current.words.clone()
                     };
-                    // A start moved alone leaves the sound where it was.
-                    let end = |caption: &Caption| caption.start + caption.duration;
-                    if end(current) == end(caption) {
-                        move_words(&mut words, 1, 1, caption.start - current.start);
+                    // Words that came back with the old times are not new ones: they follow the
+                    // phrase. A caller's own times stand.
+                    let timing = |word: &CaptionWord| (word.start, word.duration);
+                    if words
+                        .iter()
+                        .map(timing)
+                        .eq(current.words.iter().map(timing))
+                    {
+                        current.follow_span(&mut words, caption.start, caption.duration);
                     }
                     words
                 } else if is_of_text {
@@ -1287,14 +1297,32 @@ impl Operation {
                 *video_mut(project, *video_id)? = changed;
             }
             Self::Batch { operations } => {
+                // These check their own input and read nothing another one leaves unchecked, so
+                // their batch is validated once: a check per operation is quadratic.
+                let is_captions_only = operations.iter().all(|operation| {
+                    matches!(
+                        operation,
+                        Self::AddCaption { .. }
+                            | Self::DeleteCaption { .. }
+                            | Self::SetCaptionSettings { .. }
+                    )
+                });
                 for operation in operations {
-                    operation.apply_checked(project)?;
+                    if is_captions_only {
+                        operation.apply_unvalidated(project)?;
+                    } else {
+                        operation.apply_checked(project)?;
+                    }
                 }
             }
         }
 
         Ok(())
     }
+}
+
+fn validated(project: &Project) -> Result<(), OperationError> {
+    validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
 }
 
 fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32)> {
@@ -1805,12 +1833,17 @@ fn edit_clips_with_head_trim(
 
     let end = video.duration();
     video.captions.retain_mut(|caption| {
+        let length = caption.duration;
         let Some((numerator, denominator, cut)) =
             move_span(moved, end, &mut caption.start, &mut caption.duration)
         else {
             return false;
         };
         move_words(&mut caption.words, numerator, denominator, cut);
+        // A caption this edit left as long keeps its words as they were.
+        if caption.duration != length {
+            clamp_words(&mut caption.words, caption.duration);
+        }
         true
     });
     video.captions.sort_by_key(|caption| caption.start);
@@ -2289,14 +2322,14 @@ pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     Ok(text.to_owned())
 }
 
-fn checked_look(look: &TextLook) -> Result<(), OperationError> {
+pub(crate) fn checked_look(look: &TextLook) -> Result<(), OperationError> {
     match look.bad_value() {
         Some(name) => Err(OperationError::OutOfRange(name)),
         None => Ok(()),
     }
 }
 
-fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
+pub(crate) fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
     if start < 0 || duration < 1 || start.saturating_add(duration) > video.duration() {
         return Err(OperationError::OutOfRange("position"));
     }

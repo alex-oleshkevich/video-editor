@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_agent::{
-    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, Shortfall, dollars,
 };
 use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
@@ -29,6 +29,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Icon, Sizable, Size};
 
@@ -38,7 +39,8 @@ use super::status_bar::{Activity, activity};
 use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, Pause, PlanState, Problem, Step, StepKind, THOROUGHNESS, TurnState,
+    Watching,
 };
 use crate::creation::{self, Job, Jobs, State};
 use crate::language::{Language, tr};
@@ -53,6 +55,8 @@ use crate::theme;
 
 const INPUT_LINES: usize = 6;
 const STEP_HEIGHT: f32 = 32.0;
+// The list follows new text only this close to its end; a larger gap takes back small scrolls.
+const FOLLOW_SLACK: f32 = 1.0;
 const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
@@ -107,8 +111,8 @@ pub struct ChatView {
     unfolded: HashSet<(usize, usize)>,
     /// The reply whose return the person was asked about.
     returning: Option<usize>,
-    /// The finished replies whose steps the person opened.
-    opened_steps: HashSet<usize>,
+    /// The groups of steps the person opened: the reply, and where in its text the group is.
+    opened_steps: HashSet<(usize, usize)>,
     /// What the input says while it is empty.
     placeholder: &'static str,
     /// The jobs that were seen as done: what was done before the chat opened is not news.
@@ -615,24 +619,13 @@ impl ChatView {
         let folder = self.session.read(cx).folder();
         let is_asking = self.jobs.read(cx).of_task(folder, &task_id).any(Job::asks);
         // While it waits for the person there is nothing to wait for on their side.
-        let steps = (exchange.is_busy() && !is_asking)
-            .then(|| steps(exchange))
-            .flatten();
-        let done_steps = (!exchange.is_busy())
-            .then(|| self.done_steps(index, exchange, cx))
-            .flatten();
-        let reply = (!exchange.reply.is_empty()).then(|| {
-            div()
-                .id(("reply", index))
-                .mt(px(20.0))
-                .line_height(px(22.0))
-                .child(formatted(index, exchange.reply.clone().into()))
-        });
+        let shows_steps = !(exchange.is_busy() && is_asking);
+        let reply = self.reply(index, exchange, shows_steps, cx);
         let assistant = self.assistant.read(cx);
         let advises_only = cx.global::<Settings>().advises_only;
         let suggestions = (index + 1 == assistant.exchanges.len()
             && exchange.state == TurnState::Done
-            && reply.is_some()
+            && !exchange.reply.is_empty()
             && !exchange.suggestions.is_empty())
         .then(|| {
             div().mt(px(12.0)).flex().flex_col().gap(px(4.0)).children(
@@ -688,9 +681,7 @@ impl ChatView {
             .flex_none()
             .children((index == 0).then(|| self.request_pictures(cx)).flatten())
             .child(question)
-            .children(done_steps)
             .children(reply)
-            .children(steps)
             .children((!made.is_empty()).then(|| {
                 div()
                     .mt(px(16.0))
@@ -729,35 +720,110 @@ impl ChatView {
             .children(self.send_again(index, exchange, cx))
     }
 
-    /// A stopped last reply shows its steps; any other ended one folds them into one row.
-    fn done_steps(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
+    /// What the agent wrote and did, in order. The steps between two texts fold into one row;
+    /// a reply that runs, or was stopped last, also shows the step it is at.
+    fn reply(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        shows_steps: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
             && exchange.state == TurnState::Cancelled
             && !exchange.is_restored;
-        if is_stopped_last {
-            return steps(exchange);
+        let is_open_ended = exchange.is_busy() || is_stopped_last;
+        let is_blank = |from: usize, to: usize| exchange.reply[from..to].trim().is_empty();
+        let mut groups: Vec<(usize, Vec<Row>)> = Vec::new();
+        for (reply_len, row) in work_rows(exchange) {
+            match groups.last_mut() {
+                Some((start, rows)) if is_blank(*start, reply_len) => rows.push(row),
+                _ => groups.push((reply_len, vec![row])),
+            }
         }
-        let count = (exchange.steps.iter().filter(|step| !step.is_cut).count()
-            + usize::from(watching_state(exchange).is_some())
-            + usize::from(is_pause_shown(exchange))) as u64;
-        if count == 0 {
-            return None;
+        if !shows_steps {
+            groups.clear();
         }
-        let label: SharedString = match Language::current() {
-            Language::English if count == 1 => "1 step".into(),
-            Language::English => format!("{count} steps").into(),
+
+        let text = |from: usize, to: usize| {
+            (!is_blank(from, to)).then(|| {
+                let text = exchange.reply[from..to].trim().to_owned();
+
+                div()
+                    .id(SharedString::from(format!("reply-{index}-{from}")))
+                    .mt(px(20.0))
+                    .line_height(px(22.0))
+                    .child(formatted(index, from, text.into()))
+                    .into_any_element()
+            })
+        };
+        let mut shown = Vec::new();
+        let mut from = 0;
+        // Rows are numbered over the whole reply: their spinners need ids of their own.
+        let mut first = 0;
+        let group_count = groups.len();
+        for (number, (start, mut rows)) in groups.into_iter().enumerate() {
+            shown.extend(text(from, start));
+            from = start;
+            let is_last = number + 1 == group_count;
+            let current = (is_open_ended && is_blank(start, exchange.reply.len()))
+                .then(|| rows.pop())
+                .flatten()
+                .map(|row| row_element(first + rows.len(), row));
+            // The time of the whole turn, on its last row.
+            let seconds = (is_last && !is_open_ended).then_some(exchange.worked_seconds);
+            let folded = (!rows.is_empty())
+                .then(|| self.folded_steps((index, start), &rows, first, seconds, cx));
+            first += rows.len() + usize::from(current.is_some());
+            shown.push(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .children(folded)
+                    .children(current)
+                    .into_any_element(),
+            );
+        }
+        shown.extend(text(from, exchange.reply.len()));
+
+        shown
+    }
+
+    /// "N steps": the rows under it are built once the person opens it.
+    fn folded_steps(
+        &self,
+        group: (usize, usize),
+        rows: &[Row],
+        first: usize,
+        seconds: Option<u64>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let count = rows.len() as u64;
+        let mut label = match Language::current() {
+            Language::English if count == 1 => "1 step".to_owned(),
+            Language::English => format!("{count} steps"),
             Language::Russian => {
                 let unit = plural(count, ["шаг", "шага", "шагов"]);
-                format!("{count} {unit}").into()
+                format!("{count} {unit}")
             }
         };
-        let is_opened = self.opened_steps.contains(&index);
+        let failed_count = rows.iter().filter(|row| row.is_failed()).count();
+        let mark = if failed_count > 0 {
+            label = format!("{label} · {}: {failed_count}", tr("failed", "не вышло"));
+            icon("warning", px(16.0), theme::text())
+        } else {
+            icon("check", px(16.0), theme::muted())
+        };
+        let label = SharedString::from(label);
+        let is_opened = self.opened_steps.contains(&group);
         let chevron = if is_opened {
             "chevron-down"
         } else {
             "chevron-right"
         };
-        let row = plain_button(("steps", index), label.clone())
+        let id = SharedString::from(format!("steps-{}-{}", group.0, group.1));
+        let row = plain_button(id, label.clone())
             .aria_expanded(is_opened)
             .w_full()
             .h(px(STEP_HEIGHT))
@@ -765,12 +831,12 @@ impl ChatView {
             .text_color(theme::muted())
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if !chat.opened_steps.remove(&index) {
-                    chat.opened_steps.insert(index);
+                if !chat.opened_steps.remove(&group) {
+                    chat.opened_steps.insert(group);
                 }
                 cx.notify();
             }))
-            .child(icon("check", px(16.0), theme::muted()))
+            .child(mark)
             .child(
                 div()
                     .flex()
@@ -780,16 +846,19 @@ impl ChatView {
                     .child(icon(chevron, px(14.0), theme::muted())),
             )
             .child(div().flex_1())
-            .child(clock_text(exchange.worked_seconds as i64));
+            .children(seconds.map(|seconds| clock_text(seconds as i64)));
 
-        Some(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_col()
-                .child(row)
-                .children(is_opened.then(|| steps(exchange)).flatten()),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(is_opened.then(|| {
+                let rows = rows.iter().enumerate();
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(rows.map(|(number, row)| row_element(first + number, *row)))
+            }))
     }
 
     fn plan(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
@@ -1573,6 +1642,9 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
             | Problem::Timeout
             | Problem::RateLimit
             | Problem::NoModels
+            | Problem::Unfinished(Shortfall::Silent | Shortfall::Failed)
+            | Problem::BrokenStream
+            | Problem::ServerError
     );
     if asks_to_send
         && crate::creation::jobs(cx).read(cx).unanswered.is_some()
@@ -1655,6 +1727,46 @@ fn problem_text(problem: &Problem) -> String {
             "The model did not answer. Send again",
             "Модель не ответила. Отправьте ещё раз",
         ),
+        Problem::Unfinished(Shortfall::Silent) => tr(
+            "The answer came back empty. Send again",
+            "Пришёл пустой ответ. Отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::CutOff) => tr(
+            "The answer was cut off at the length limit. Ask to go on, or send again",
+            "Ответ обрезан по лимиту длины. Попросите продолжить или отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::Filtered) => tr(
+            "A content filter stopped the answer. Try other words",
+            "Ответ остановил фильтр содержимого. Попробуйте другими словами",
+        ),
+        Problem::Unfinished(Shortfall::Refused) => tr(
+            "The model refused to answer. Try other words or another model",
+            "Модель отказалась отвечать. Попробуйте другими словами или другую модель",
+        ),
+        Problem::Unfinished(Shortfall::Failed) => tr(
+            "The answer stopped with an error. Send again",
+            "Ответ прервался из-за ошибки. Отправьте ещё раз",
+        ),
+        Problem::BrokenStream => tr(
+            "The answer broke off before the end. Send again",
+            "Ответ оборвался на середине. Отправьте ещё раз",
+        ),
+        Problem::BadRequest => tr(
+            "The model did not accept the request. Send again or choose another model",
+            "Модель не приняла запрос. Отправьте ещё раз или выберите другую модель",
+        ),
+        Problem::Blocked => tr(
+            "OpenRouter blocked the request. Try other words or another model",
+            "OpenRouter заблокировал запрос. Попробуйте другими словами или другую модель",
+        ),
+        Problem::TooLarge => tr(
+            "The request is too large for the model. Select less and send again",
+            "Запрос слишком большой для модели. Выделите меньше и отправьте ещё раз",
+        ),
+        Problem::ServerError => tr(
+            "OpenRouter or the model has a fault now. Send again in a minute",
+            "Сейчас сбой у OpenRouter или у модели. Отправьте ещё раз через минуту",
+        ),
         Problem::NoProvider => tr(
             "No provider offers this model at its usual price now. Choose another model",
             "Сейчас никто не даёт эту модель по обычной цене. Выберите другую",
@@ -1689,55 +1801,86 @@ fn selectable(text: SharedString) -> Label {
 }
 
 // The text of an agent is not trusted: it is formatted, but opens and loads nothing.
-fn formatted(index: usize, text: SharedString) -> TextView {
-    TextView::markdown(("reply-text", index), text)
+fn formatted(index: usize, from: usize, text: SharedString) -> TextView {
+    let id = SharedString::from(format!("reply-text-{index}-{from}"));
+
+    TextView::markdown(id, text)
         .selectable(true)
         .markdown_extensions(MarkdownExtensions::default().raw_html(false))
         .link(|_, _| None)
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-fn steps(exchange: &Exchange) -> Option<Div> {
-    let rows = step_rows(exchange);
-
-    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
+/// A line of the work on a reply. Its element is built only when it shows.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Step(&'a Step),
+    Watching { is_running: bool },
+    Paused,
 }
 
-fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
-    let mut rows: Vec<AnyElement> = exchange
+impl Row<'_> {
+    fn is_failed(self) -> bool {
+        matches!(self, Self::Step(step) if step.is_failed && step.running == 0)
+    }
+}
+
+/// Each row with the length of the reply when it began.
+fn work_rows(exchange: &Exchange) -> Vec<(usize, Row<'_>)> {
+    let mut rows: Vec<(usize, Row)> = exchange
         .steps
         .iter()
         // A step that a stop cut off was not done.
         .filter(|step| !step.is_cut)
-        .enumerate()
-        .map(|(index, step)| {
+        .map(|step| (step.reply_len, Row::Step(step)))
+        .collect();
+
+    if let Some(is_running) = watching_state(exchange) {
+        let began = exchange.watch_reply_len;
+        // A watch that ended goes before the steps of its place, so it never stands as current.
+        let position = rows.partition_point(|&(reply_len, _)| {
+            reply_len < began || (is_running && reply_len == began)
+        });
+        rows.insert(position, (began, Row::Watching { is_running }));
+    }
+    if is_pause_shown(exchange) {
+        rows.push((exchange.reply.len(), Row::Paused));
+    }
+
+    rows
+}
+
+fn row_element(number: usize, row: Row) -> AnyElement {
+    match row {
+        Row::Step(step) => {
             let is_running = step.running > 0;
             let label = step_text(step.kind, is_running);
+            if row.is_failed() {
+                let text = format!("{label} · {}", tr("failed", "не вышло"));
+                let mark = icon("warning", px(16.0), theme::text()).into_any_element();
+
+                return marked_row(mark, text.into(), theme::text());
+            }
             let text = match step.percent.filter(|_| is_running) {
                 Some(percent) => format!("{label} · {percent}%").into(),
                 None => SharedString::from(label),
             };
-            step_row(index, text, is_running)
-        })
-        .collect();
 
-    if let Some(is_running) = watching_state(exchange) {
-        let text = watching_text(is_running).into();
-        rows.push(step_row(rows.len(), text, is_running));
-    }
-    if is_pause_shown(exchange) {
-        let text = tr(
-            "Paused: you are changing the video",
-            "Пауза: вы меняете ролик",
-        );
-        rows.push(marked_row(
-            icon("pause", px(16.0), theme::text()).into_any_element(),
-            text.into(),
-            theme::text(),
-        ));
-    }
+            step_row(number, text, is_running)
+        }
+        Row::Watching { is_running } => {
+            step_row(number, watching_text(is_running).into(), is_running)
+        }
+        Row::Paused => {
+            let text = tr(
+                "Paused: you are changing the video",
+                "Пауза: вы меняете ролик",
+            );
+            let mark = icon("pause", px(16.0), theme::text()).into_any_element();
 
-    rows
+            marked_row(mark, text.into(), theme::text())
+        }
+    }
 }
 
 /// `Some(true)` while the files are watched, `Some(false)` when they were.
@@ -1835,6 +1978,7 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
             tr("Saving to the library", "Сохраняет в библиотеку"),
             tr("Saved to the library", "Сохранено в библиотеку"),
         ),
+        StepKind::Action => (tr("Action", "Действие"), tr("Action", "Действие")),
         StepKind::Undo => (
             tr("Undoing", "Отменяет правку"),
             tr("Undid a change", "Правка отменена"),
@@ -1891,6 +2035,14 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
+        TurnState::Stopped(AgentFailure::SlowStart) => tr(
+            "The agent did not answer while it started. Send the request again",
+            "Агент не ответил при запуске. Отправьте запрос ещё раз",
+        ),
+        TurnState::Stopped(AgentFailure::Quiet) => tr(
+            "The agent stopped answering. Send the request again",
+            "Агент перестал отвечать. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::Crashed) => tr(
             "The assistant stopped. Send the request again",
             "Помощник остановился. Отправьте запрос ещё раз",
@@ -1940,7 +2092,7 @@ impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.look_for_key(cx);
         // Follows new text, unless the person scrolled up to read.
-        if self.scroll.offset().y + self.scroll.max_offset().y <= px(STEP_HEIGHT) {
+        if self.scroll.offset().y + self.scroll.max_offset().y <= px(FOLLOW_SLACK) {
             self.scroll.scroll_to_bottom();
         }
 
@@ -1971,10 +2123,11 @@ impl Render for ChatView {
             .line_height(px(18.0))
             // In the text field Escape comes as the field's own action, elsewhere as `CloseTop`.
             .on_action(cx.listener(|chat, _: &Escape, window, cx| chat.escape(window, cx)))
-            .child(
-                div()
+            .child({
+                let list = div()
                     .id("chat")
                     .min_h_0()
+                    .px(px(16.0))
                     .pt(px(8.0))
                     .flex()
                     .flex_col()
@@ -2006,8 +2159,19 @@ impl Render for ChatView {
                             )
                     }))
                     .children(super::created::unanswered_payment(cx))
-                    .children(unread_settings_warning(cx)),
-            )
+                    .children(unread_settings_warning(cx));
+                let bar = Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always);
+
+                // Out to the edges of the panel, so the bar does not cover the messages.
+                div()
+                    .relative()
+                    .min_h_0()
+                    .mx(px(-16.0))
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(div().absolute().inset_0().child(bar))
+            })
             .children(self.docked(cx))
             .child(self.input(can_send, cx))
     }

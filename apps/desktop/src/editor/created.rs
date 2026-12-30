@@ -355,6 +355,13 @@ pub fn aside_note(job: &Job, aside: Aside, project: &Project) -> Div {
             "Включено «Только советует», поэтому ролик не изменён. Результат добавлен в медиа",
         )
         .into(),
+        Aside::NoRoom => tr(
+            "This sound is longer than the video has left from the playhead, so it was not cut or \
+             added. It is kept with the media",
+            "Звук длиннее, чем осталось ролика от бегунка, поэтому его не обрезали и не \
+             поставили. Он добавлен в медиа",
+        )
+        .into(),
     };
     card("warning", job.order.prompt.clone(), text, Vec::new())
 }
