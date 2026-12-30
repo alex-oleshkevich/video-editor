@@ -275,6 +275,26 @@ fn words_follow_the_length_of_their_phrase() {
     assert_eq!(changed(70, 30), [(0, 10), (10, 20)]);
 }
 
+// Squeezing a phrase leaves every word a frame to be shown in.
+// GIVEN a phrase of 30 frames with words of 2 and 28 frames
+// WHEN it is shortened to 14 frames
+// THEN the first word takes 1 frame and the second the other 13
+#[test]
+fn a_squeezed_phrase_keeps_a_frame_for_every_word() {
+    let word = |start, duration| CaptionWord {
+        start,
+        duration,
+        text: "кофе".into(),
+        is_key: false,
+    };
+    let caption = Caption {
+        words: vec![word(0, 2), word(2, 28)],
+        ..phrase(0, 30, "кофе кофе")
+    };
+
+    assert_eq!(caption.with_span(0, 14).words, [word(0, 1), word(1, 13)]);
+}
+
 // Word times stay on the sound when the clip under them changes.
 // GIVEN a caption with words at frames 0 and 30 of a clip
 // WHEN the clip is played at double speed

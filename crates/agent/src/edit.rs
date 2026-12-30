@@ -1820,7 +1820,7 @@ fn set_audio(
 ) -> Result<Operation> {
     let video_id = video.video_id;
     let targets = (request.clip_id, request.music_id, request.overlay_id);
-    let (item, (fade_in, fade_out), keyframes) = match targets {
+    let (item, (mut fade_in, mut fade_out), keyframes) = match targets {
         (Some(clip_id), None, None) => {
             let clip = placed(video, clip_id)?.clip;
             (
@@ -1891,6 +1891,8 @@ fn set_audio(
             changed.keyframes = music.keyframes_from(head);
             changed.start = start;
             changed.duration = duration;
+            // A fade left out of the request shortens with the sound.
+            (fade_in, fade_out) = (fade_in.min(duration), fade_out.min(duration));
             changed.track = video.free_track(
                 TrackKind::Music,
                 music.track,

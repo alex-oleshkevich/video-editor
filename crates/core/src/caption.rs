@@ -442,11 +442,28 @@ fn shared(old: &[CaptionWord], new: &[&str], words: &mut Vec<CaptionWord>) {
     }
 }
 
-/// Words that run past their caption are squeezed into it, each keeping its share.
+/// Words that run past their caption are squeezed into it, each keeping its share and, while there
+/// are frames for all, at least one of them.
 pub(crate) fn fit_words(words: &mut [CaptionWord], duration: i64) {
     let end = words.iter().map(|word| word.start + word.duration).max();
-    if let Some(end) = end.filter(|&end| end > duration) {
-        move_words(words, duration, end, 0);
+    let Some(end) = end.filter(|&end| end > duration) else {
+        return;
+    };
+    move_words(words, duration, end, 0);
+
+    let count = words.len() as i64;
+    if duration < count {
+        return;
+    }
+    // Rounding down can leave a short word no frame, and then it is never shown.
+    let mut next = 0;
+    for (index, word) in words.iter_mut().enumerate() {
+        let after = count - 1 - index as i64;
+        let start = word.start.clamp(next, duration - after - 1);
+        let end = (word.start + word.duration).clamp(start + 1, duration - after);
+        word.start = start;
+        word.duration = end - start;
+        next = end;
     }
 }
 

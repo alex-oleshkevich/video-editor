@@ -2575,7 +2575,7 @@ fn end_with_video(
 }
 
 /// A fade is never longer than what it fades.
-fn fit_fades(duration: i64, fade_in: &mut i64, fade_out: &mut i64) {
+pub(crate) fn fit_fades(duration: i64, fade_in: &mut i64, fade_out: &mut i64) {
     *fade_in = (*fade_in).min(duration);
     *fade_out = (*fade_out).min(duration);
 }
