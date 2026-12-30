@@ -12,7 +12,7 @@ use gpui::{
 
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
 use super::super::dragged::TAG_HEIGHT;
-use super::super::dragged::{Dragged, REASON_ROOM, refusal_tag, show_refused, tag};
+use super::super::dragged::{Dragged, REASON_BELOW, REASON_ROOM, refusal_tag, show_refused, tag};
 use super::super::effects_panel::effect_name;
 use super::super::keep_opened_timeline;
 use super::super::text_panel::sticker_name;
@@ -542,6 +542,8 @@ impl TimelineView {
         let has_wave = self
             .held_sound()
             .is_some_and(|(_, media_id, _)| session.peaks(media_id).is_some());
+        // The clip under it has its own name at the top.
+        let is_on_clip = matches!(landing.on, LandsOn::Clip(_));
         let block = div()
             .absolute()
             .left(px(left))
@@ -560,9 +562,22 @@ impl TimelineView {
                         .h_full()
                         .flex()
                         .items_center()
+                        .when(is_on_clip, |words| words.items_end())
                         .text_size(px(11.0))
                         .text_color(theme::text())
-                        .child(div().min_w_0().truncate().child(name)),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(is_on_clip, |words| {
+                                    words
+                                        .px(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme::accent())
+                                        .text_color(theme::white())
+                                })
+                                .child(name),
+                        ),
                 )
             });
         drawn.push(block.into_any_element());
@@ -729,7 +744,7 @@ impl TimelineView {
             }
             Some(Err(refused)) => refusal_tag(refused, session.refused_drop(refused))
                 .left(px(x.min(self.width - REASON_ROOM).max(START)))
-                .top(px(above(y))),
+                .top(px((y + REASON_BELOW).min(self.height - TAG_HEIGHT))),
             None => {
                 let text = match dropping.held {
                     Held::CaptionStyle if dropping.phrase.is_some() => {

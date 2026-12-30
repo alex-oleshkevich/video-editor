@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::cut::word_id;
@@ -9,7 +10,7 @@ use editor_core::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const MICROS_PER_MS: i64 = 1000;
 const MAX_LISTED_STARTS: usize = 50;
@@ -18,6 +19,8 @@ const MAX_LISTED_WORDS: usize = 3000;
 // The view goes with every message, so what it names and quotes is capped.
 const MAX_DESCRIBED_ITEMS: usize = 10;
 const MAX_QUOTED_CHARS: usize = 80;
+// About 200 new captions, a few minutes of speech; `get_project` lists the rest.
+const MAX_CHANGES_BYTES: usize = 32_000;
 
 /// What the person has on the screen when they send a message.
 #[derive(Clone)]
@@ -132,8 +135,112 @@ fn item_id(item: Item) -> String {
 
 /// The answer to `get_project`.
 pub fn describe_project(project: &Project, video_id: VideoId) -> String {
+    project_value(project, video_id).to_string()
+}
+
+/// What an edit did, in the fields of `get_project`: a new item whole, a changed one by its id and
+/// new values, a deleted one by its id. A value that is gone is null.
+pub fn describe_changes(before: &Project, after: &Project, video_id: VideoId) -> String {
+    let before = project_value(before, video_id);
+    let after = project_value(after, video_id);
+    let mut changes = changed_fields(&before, &after);
+
+    for (list, id) in [
+        ("media", "media_id"),
+        ("clips", "clip_id"),
+        ("overlays", "overlay_id"),
+        ("titles", "title_id"),
+        ("captions", "caption_id"),
+        ("music", "music_id"),
+        ("effects", "effect_id"),
+    ] {
+        if changes.remove(list).is_none() {
+            continue;
+        }
+        let old_items = before[list].as_array().map_or(&[][..], Vec::as_slice);
+        let new_items = after[list].as_array().map_or(&[][..], Vec::as_slice);
+        let (old_by_id, new_by_id) = (by_id(old_items, id), by_id(new_items, id));
+        let (mut added, mut changed, mut moved_captions) = (Vec::new(), Vec::new(), 0);
+        for item in new_items {
+            let Some(old) = item[id].as_str().and_then(|item_id| old_by_id.get(item_id)) else {
+                added.push(item.clone());
+                continue;
+            };
+            let mut fields = changed_fields(old, item);
+            // A cut moves every later caption with its speech: their number says enough.
+            if list == "captions" && fields.keys().eq(["start_ms"]) {
+                moved_captions += 1;
+            } else if !fields.is_empty() {
+                fields.insert(id.to_owned(), item[id].clone());
+                changed.push(fields.into());
+            }
+        }
+        let deleted = old_items
+            .iter()
+            .map(|old| old[id].clone())
+            .filter(|old_id| {
+                old_id
+                    .as_str()
+                    .is_some_and(|id| !new_by_id.contains_key(id))
+            })
+            .collect();
+
+        for (what, items) in [("new", added), ("changed", changed), ("deleted", deleted)] {
+            if !items.is_empty() {
+                changes.insert(format!("{what}_{list}"), items.into());
+            }
+        }
+        if moved_captions > 0 {
+            changes.insert("moved_captions_count".to_owned(), json!(moved_captions));
+        }
+    }
+
+    let (mut room, mut is_cut_off) = (MAX_CHANGES_BYTES, false);
+    let mut fits = |value: &Value| {
+        let left = room.checked_sub(value.to_string().len());
+        is_cut_off |= left.is_none();
+        room = left.unwrap_or(room);
+        left.is_some()
+    };
+    changes.retain(|_, value| match value {
+        Value::Array(items) => {
+            items.retain(&mut fits);
+            !items.is_empty()
+        }
+        value => fits(value),
+    });
+    if is_cut_off {
+        let note = "Too many changes to list: get_project shows them all.";
+        changes.insert("note".to_owned(), json!(note));
+    }
+
+    Value::from(changes).to_string()
+}
+
+fn by_id<'a>(items: &'a [Value], id: &str) -> HashMap<&'a str, &'a Value> {
+    let named = items
+        .iter()
+        .filter_map(|item| Some((item[id].as_str()?, item)));
+    named.collect()
+}
+
+fn changed_fields(before: &Value, after: &Value) -> Map<String, Value> {
+    let empty = Map::new();
+    let before = before.as_object().unwrap_or(&empty);
+    let after = after.as_object().unwrap_or(&empty);
+    let gone = before.keys().filter(|name| !after.contains_key(*name));
+
+    after
+        .iter()
+        .filter(|(name, value)| before.get(*name) != Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .chain(gone.map(|name| (name.clone(), Value::Null)))
+        .collect()
+}
+
+fn project_value(project: &Project, video_id: VideoId) -> Value {
     let Some(video) = project.video(video_id) else {
-        return "{}".to_owned();
+        return json!({});
     };
     let ms = |frames| millis(video, frames);
 
@@ -400,7 +507,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
             effect
         }).collect::<Vec<_>>());
     }
-    described.to_string()
+    described
 }
 
 /// Each track with only what differs from a new one.

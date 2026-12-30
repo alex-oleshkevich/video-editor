@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use editor_agent::{
     AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
     ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
-    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Submission,
+    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Shortfall, Submission,
     ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
 };
-use editor_core::MediaId;
+use editor_core::{MediaId, VideoId};
 use serde_json::json;
 use support::{Answer, DOLLAR, Folder, KEY, Server, charge, limits, set_limits};
 use ulid::Ulid;
@@ -1657,6 +1657,129 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
     assert_eq!((tasks.len(), tasks[0].calls), (1, 41));
 }
 
+// An agent that goes in circles is stopped, and its last try stays in the video.
+// GIVEN a model that never stops: it makes one edit and undoes it, or makes one edit again and
+// again with its arguments and files in another order, so that the repeat comes at step 40
+// WHEN the person sends a message
+// THEN the editor gets three edits and at most two undos, and not the next one
+// AND the model gets one more step in which it may call no tool
+// AND the turn is done only when that step has words
+#[test]
+fn an_agent_that_repeats_itself_is_stopped() {
+    let (one, two) = (Ulid::generate(), Ulid::generate());
+    let look = ("get_project", "{}".to_owned());
+    let undo = ("undo", "{}".to_owned());
+    let edit = |arguments: String| ("make_captions", arguments);
+    let first = edit(format!(
+        r#"{{"media_ids":["{one}","{two}"],"language":"en"}}"#
+    ));
+    let same = edit(format!(
+        r#"{{"language":"en","media_ids":["{two}","{one}"]}}"#
+    ));
+    for (look_count, steps, made, last_words, expected) in [
+        (
+            0,
+            [first.clone(), undo],
+            5,
+            "Two clips are left.",
+            TurnEnd::Done,
+        ),
+        (36, [first, same], 3, "", TurnEnd::Failed),
+    ] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let look = look.clone();
+        let server = Server::start(move |request, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (name, arguments) = if call < look_count {
+                &look
+            } else {
+                &steps[call % 2]
+            };
+            let is_last = request.body["tool_choice"] == "none";
+            let words = if is_last { last_words } else { "Working." };
+            let delta = json!({ "content": words, "tool_calls": [{
+                "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments },
+            }] });
+            Answer::Events(vec![
+                json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+            ])
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut it"));
+
+        let (changes, end) = edits_until_the_end(&events);
+        assert_eq!((changes, end), (made, expected));
+        let requests = server.requests();
+        assert_eq!(requests.len(), look_count + made + 2);
+        let last = &requests.last().unwrap().body;
+        assert_eq!(last["tool_choice"], "none");
+        let messages = last["messages"].as_array().unwrap();
+        let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
+        assert!(result["content"].as_str().unwrap().starts_with("Refused: "));
+    }
+}
+
+/// Answers each call as the app does and counts the edits.
+fn edits_until_the_end(events: &Receiver<AgentEvent>) -> (usize, TurnEnd) {
+    let (mut video_id, mut changes) = (VideoId::new(), 0);
+    loop {
+        // No deadline: each call waits for the disk, and a dead agent closes the channel.
+        match events.recv().unwrap() {
+            AgentEvent::Tool(call) => {
+                let text = "Done".to_owned();
+                if let ToolAction::SelectVideo { video_id: chosen } = call.action {
+                    video_id = chosen;
+                }
+                let done = if call.action.changes_something() {
+                    changes += 1;
+                    ToolReply::Changed { text, video_id }
+                } else {
+                    let frames_png = Vec::new();
+                    ToolReply::Done { text, frames_png }
+                };
+                call.reply.send(done).unwrap();
+            }
+            AgentEvent::TurnEnded(end) => return (changes, end),
+            _ => {}
+        }
+    }
+}
+
+// The same setting in several videos is no loop.
+// GIVEN a model that opens four videos in turn and turns the progress bar on in each
+// WHEN the person asks for it
+// THEN all four edits reach the editor and the turn is done
+#[test]
+fn one_edit_in_four_videos_is_no_loop() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let (name, arguments) = if call.is_multiple_of(2) {
+            ("select_video", json!({ "video_id": VideoId::new() }))
+        } else {
+            ("set_progress_bar", json!({ "is_enabled": true }))
+        };
+        let delta = if call < 8 {
+            json!({ "tool_calls": [{ "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments.to_string() } }] })
+        } else {
+            json!({ "content": "Done." })
+        };
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    agent.send(message("a progress bar in every video"));
+
+    assert_eq!(edits_until_the_end(&events), (4, TurnEnd::Done));
+}
+
 // One request of the person has one budget, whatever it pays for.
 // GIVEN a task limit of $1, and $0.999999 of it already spent under the id of a message
 // WHEN the built-in agent gets that message
@@ -1923,4 +2046,137 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
     );
     assert!(ledger.was_free(&call_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// The built-in agent says why a turn has no whole answer, and runs nothing of a cut one.
+// GIVEN answers that are empty, cut at the length limit with half a tool call, filtered or refused
+// WHEN the person sends a message
+// THEN the turn fails and says which of these it was
+// AND no edit reaches the app
+#[test]
+fn an_answer_that_is_not_whole_says_why() {
+    let cut_call = json!({ "index": 0, "id": "call_1",
+        "function": { "name": "delete_clips", "arguments": "{\"clip" } });
+    for (choice, expected) in [
+        (
+            json!({ "delta": {}, "finish_reason": "stop" }),
+            Shortfall::Silent,
+        ),
+        (
+            json!({ "delta": { "content": "I will", "tool_calls": [cut_call] },
+                "finish_reason": "length" }),
+            Shortfall::CutOff,
+        ),
+        (
+            json!({ "delta": {}, "finish_reason": "content_filter" }),
+            Shortfall::Filtered,
+        ),
+        (
+            json!({ "delta": { "refusal": "No." }, "finish_reason": "stop" }),
+            Shortfall::Refused,
+        ),
+    ] {
+        let folder = Folder::new();
+        let chunk = json!({ "choices": [choice] });
+        let server = Server::start(move |_, _| Answer::Events(vec![chunk.clone()]));
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut the start"));
+
+        let mut said = None;
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Halted(Halt::Unfinished(shortfall)) => said = Some(shortfall),
+                AgentEvent::Tool(_) => panic!("a call of a cut answer ran"),
+                AgentEvent::TurnEnded(end) => {
+                    assert_eq!(end, TurnEnd::Failed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(said, Some(expected));
+    }
+}
+
+// A turn is silent when none of its steps had words: the app then looks at what the chat shows.
+// GIVEN a model that calls a tool and then answers nothing, once with words before and once without
+// WHEN the person sends a message
+// THEN the first turn ends well
+// AND the second fails as silent
+#[test]
+fn words_of_an_earlier_step_answer_a_turn() {
+    for (words, expected) in [("Done.", None), ("", Some(Shortfall::Silent))] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let call = json!({ "choices": [{ "delta": { "content": words, "tool_calls": [
+            { "index": 0, "id": "call_1",
+              "function": { "name": "suggest", "arguments": "{\"suggestions\":[]}" } }
+        ] } }], "usage": { "cost": 0.0 } });
+        let server = Server::start(move |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Answer::Events(vec![call.clone()])
+            } else {
+                Answer::Events(vec![json!({ "choices": [], "usage": { "cost": 0.0 } })])
+            }
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("what else"));
+        let mut said = None;
+
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Tool(call) => {
+                    let done = ToolReply::Done {
+                        text: "shown".into(),
+                        frames_png: Vec::new(),
+                    };
+                    call.reply.send(done).unwrap();
+                }
+                AgentEvent::Halted(Halt::Unfinished(shortfall)) => said = Some(shortfall),
+                AgentEvent::Halted(halt) => panic!("{halt:?}"),
+                AgentEvent::TurnEnded(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(said, expected, "{words}");
+    }
+}
+
+// A stream that brings no answer ends in words, not in a long wait.
+// GIVEN a server that sends only keep-alive lines, and one whose stream ends early
+// WHEN each gets a chat call with a wait of 500 ms
+// THEN the first fails as taking too long
+// AND the second fails as broken off, not as no connection
+#[tokio::test]
+async fn a_stream_without_an_answer_fails() {
+    let early = b"data: {\"choices\":[]}\n\n".to_vec();
+    for (answer, is_expected) in [
+        (
+            None,
+            (|error| matches!(error, ApiError::Timeout)) as fn(&ApiError) -> bool,
+        ),
+        (Some(early), |error| matches!(error, ApiError::BrokenStream)),
+    ] {
+        let folder = Folder::new();
+        let server =
+            Server::start(move |_, _| answer.clone().map_or(Answer::KeepAlive, Answer::Bytes));
+        let request = ChatRequest {
+            messages: &[],
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+        };
+        let reserved = folder
+            .ledger()
+            .reserve_for("task", "project", &chat_model(), request, None)
+            .unwrap();
+
+        let client = server.client();
+        let failed = tokio::time::timeout(WAIT, client.chat(checked(reserved), |_| {})).await;
+
+        let error = failed.expect("the call ends").unwrap_err();
+        assert!(is_expected(&error), "{error:?}");
+    }
 }

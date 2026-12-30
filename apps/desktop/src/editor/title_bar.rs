@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::f32::consts::TAU;
+use std::rc::Rc;
 
 use gpui::{
-    Anchor, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
-    canvas, div, point, prelude::*, px,
+    Anchor, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, canvas, div, point,
+    prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::popover::Popover;
@@ -28,6 +31,7 @@ pub struct TitleBarView {
     session: Entity<Session>,
     history: Entity<HistoryTab>,
     editor: WeakEntity<EditorView>,
+    pub export_status_place: Rc<Cell<Bounds<Pixels>>>,
     _session_changed: Subscription,
 }
 
@@ -58,6 +62,7 @@ impl TitleBarView {
             }),
             session,
             editor,
+            export_status_place: Rc::default(),
         }
     }
 
@@ -82,10 +87,13 @@ impl TitleBarView {
             ),
         };
 
+        let place = self.export_status_place.clone();
+
         button(
             "export-status",
             format!("{}: {text}", tr("Export", "Экспорт")),
         )
+        .relative()
         .mr(px(8.0))
         .h(px(28.0))
         .px(px(8.0))
@@ -95,6 +103,11 @@ impl TitleBarView {
                 .editor
                 .update(cx, |editor, cx| editor.toggle_export_queue(window, cx));
         }))
+        .child(
+            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
         .child(picture)
         .child(text)
     }
@@ -144,10 +157,25 @@ impl Render for TitleBarView {
             .ml(px(-3.0))
             .px(px(4.0))
             .gap(px(6.0))
-            .on_click(cx.listener(|bar, _, window, cx| {
-                let _ = bar
-                    .editor
-                    .update(cx, |editor, cx| editor.toggle_videos(window, cx));
+            // The second press lands here when the list of the first click is not drawn yet.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|bar, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 2 {
+                        // Or the button takes the focus from the field.
+                        window.prevent_default();
+                        let _ = bar
+                            .editor
+                            .update(cx, |editor, cx| editor.rename_open_video(window, cx));
+                    }
+                }),
+            )
+            .on_click(cx.listener(|bar, event: &ClickEvent, window, cx| {
+                if event.click_count() == 1 {
+                    let _ = bar
+                        .editor
+                        .update(cx, |editor, cx| editor.toggle_videos(window, cx));
+                }
             }))
             .child(
                 div()

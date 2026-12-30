@@ -74,10 +74,15 @@ impl Assistant {
 
         for (index, shot) in shots.iter().enumerate() {
             let asked = self.asked_for(shot, project.clone(), video_id, cx);
+            let priced = shot.clone();
             cx.spawn(async move |assistant, cx| {
                 let price = cx.background_spawn(async move { price_of(asked) }).await;
                 let _ = assistant.update(cx, |assistant, cx| {
-                    if let Some(card) = assistant.shot_card(message_id, index) {
+                    // The cards may have been replaced since: a price fits only its own shot.
+                    if let Some(card) = assistant
+                        .shot_card(message_id, index)
+                        .filter(|card| card.shot == priced)
+                    {
                         card.price = price;
                         cx.notify();
                     }

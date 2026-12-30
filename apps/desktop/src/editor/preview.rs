@@ -25,7 +25,7 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
-use super::dragged::{Dragged, REASON_ROOM, TAG_HEIGHT, refusal_tag, show_refused};
+use super::dragged::{Dragged, REASON_BELOW, REASON_ROOM, TAG_HEIGHT, refusal_tag, show_refused};
 use super::effects_panel::effect_name;
 use super::menus;
 use super::platform_view;
@@ -859,10 +859,12 @@ impl PreviewView {
         let width = (self.place.center().x - self.origin.x) * 2.0;
         let room = px(REASON_ROOM).min(width);
 
+        let lowest = self.place.bottom() - self.origin.y - px(TAG_HEIGHT);
+
         Some(
             refusal_tag(refused, reason)
                 .left(at.x.min(width - room))
-                .top((at.y - px(TAG_HEIGHT + 2.0)).max(px(0.0)))
+                .top((at.y + px(REASON_BELOW)).min(lowest))
                 // A long track name breaks into lines.
                 .max_w(room)
                 .h_auto()

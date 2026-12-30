@@ -18,6 +18,8 @@ use crate::theme;
 pub const TAG_HEIGHT: f32 = 20.0;
 /// The width kept for a refusal, so that it stays inside the view.
 pub const REASON_ROOM: f32 = 440.0;
+/// A refusal stands this far under the pointer: the name of what is held can reach that low.
+pub const REASON_BELOW: f32 = 24.0;
 
 /// The small tag beside something held, placed and coloured by the caller.
 pub fn tag() -> Div {

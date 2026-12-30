@@ -122,6 +122,9 @@ pub struct Change {
     pub is_extension: bool,
     /// The result takes its place on the timeline; otherwise it is only added to the project.
     pub is_placed: bool,
+    /// The person or the agent stopped the order: its file joins the media alone.
+    #[serde(default)]
+    pub is_stopped: bool,
     /// The person's words with what the model must leave alone.
     pub told: String,
     #[serde(skip)]
@@ -147,6 +150,7 @@ impl Change {
             source_seconds: 0,
             is_extension: variant.is_extension,
             is_placed: true,
+            is_stopped: false,
             told: String::new(),
             before: None,
             source: None,
@@ -175,6 +179,7 @@ impl Change {
                 .ok()?,
             is_extension,
             is_placed,
+            is_stopped: false,
             told: format!("{prompt}. Keep faces and speech unchanged."),
             before: Some(project),
             source: None,
@@ -343,7 +348,7 @@ impl From<ApiError> for Problem {
     fn from(error: ApiError) -> Self {
         match error {
             ApiError::KeyRefused => Self::KeyRefused,
-            ApiError::Network => Self::Offline,
+            ApiError::Network | ApiError::BrokenStream => Self::Offline,
             ApiError::Timeout => Self::Timeout,
             ApiError::RateLimit => Self::RateLimit,
             ApiError::NoMoney => Self::NoMoney,
@@ -404,6 +409,8 @@ pub enum Aside {
     /// The video was closed or deleted when the result arrived.
     NotOpen,
     AdviceOnly,
+    /// The sound is longer than the video has left from its place.
+    NoRoom,
 }
 
 impl Aside {
@@ -522,6 +529,11 @@ impl Job {
         matches!(self.state, State::Done { .. } | State::Failed { .. })
     }
 
+    /// A paid file whose import failed: Retry or the next start brings it.
+    fn is_kept(&self) -> bool {
+        matches!(self.state, State::Failed { is_kept: true, .. })
+    }
+
     /// What was agreed to for all the videos the job is still to buy.
     pub fn agreed_price(&self) -> Option<i64> {
         let quote = self.quote.as_ref()?;
@@ -617,6 +629,14 @@ struct Creations(Entity<Jobs>);
 impl Global for Creations {}
 
 type Stopping = Option<Task<std::io::Result<()>>>;
+
+/// What a finished file of a job may do to the video now.
+#[derive(Default)]
+struct Placing {
+    change: Option<Change>,
+    place: Option<Place>,
+    is_held: bool,
+}
 
 pub struct Jobs {
     pub list: Vec<Job>,
@@ -1050,14 +1070,18 @@ fn holds_variant(project: &Project, change: &Change) -> bool {
         })
 }
 
-/// A sound effect on the timeline where it was asked for. It does not get quieter under a voice.
+/// A generated sound is speech: it goes on the timeline as voice, whole or not at all.
 fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
-    let video = project
-        .video(place.video_id)
-        .filter(|video| video.duration() > 0)?;
-    let micros = media.time_base.ticks_to_micros(media.duration);
-    let length = video.frame_rate.micros_to_frames(micros).max(1);
+    let video = project.video(place.video_id)?;
+    let length = media
+        .time_base
+        .frames_covering(media.duration, video.frame_rate)
+        .max(1);
     let (start, duration, track) = video.place_for_music(place.frame, length);
+    // Speech cut at the end of the video would lose its last words.
+    if duration < length {
+        return None;
+    }
 
     Some(Operation::AddMusic {
         video_id: place.video_id,
@@ -1074,14 +1098,14 @@ fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation>
             keyframes: Vec::new(),
             anchor_clip_id: None,
             is_ducked: false,
-            is_voice: false,
+            is_voice: true,
             is_denoised: false,
         },
     })
 }
 
 /// What a finished file does to the project: it is added, a change takes its place and a sound
-/// effect goes to the timeline. With it, why a change did not take its place.
+/// goes to the timeline. With it, why the file did not take its place.
 pub fn arrival(
     project: &Project,
     change: Option<&Change>,
@@ -1091,15 +1115,22 @@ pub fn arrival(
     let added = Operation::AddMedia {
         media: media.clone(),
     };
+    // A variant of a stopped order would be a step of the history after the stop.
+    let change = change.filter(|change| !change.is_stopped);
     let Some(change) = change.filter(|change| project.video(change.video_id).is_some()) else {
-        let operation = match place.and_then(|place| sound_at(project, place, &media)) {
+        let sound = place.and_then(|place| sound_at(project, place, &media));
+        let is_left_out = place.is_some() && sound.is_none();
+        let operation = match sound {
             Some(sound) => Operation::Batch {
                 operations: vec![added, sound],
             },
             None => added,
         };
         let is_placed = change.is_some_and(|change| change.is_placed);
-        return (operation, is_placed.then_some(Aside::NotOpen));
+        let aside = is_placed
+            .then_some(Aside::NotOpen)
+            .or(is_left_out.then_some(Aside::NoRoom));
+        return (operation, aside);
     };
     let added = Operation::Batch {
         operations: vec![
@@ -1343,6 +1374,15 @@ impl Jobs {
                     } => format!(
                         "done, media_id {media_id}. The clip changed, so it was not replaced"
                     ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::NoRoom),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. It is longer than the video has left from the \
+                         playhead, so it was not cut and is only in the media. Tell the person. \
+                         add_sound places it, then set_audio with is_voice marks it as voice"
+                    ),
                 };
                 format!("job {}: {state}", job.job_id)
             })
@@ -1575,13 +1615,17 @@ impl Jobs {
                             jobs.update(cx, |jobs, cx| jobs.stop(job_id, Stop::Gone, false, cx));
                         return;
                     }
-                    let is_placed = record.order.change.is_some_and(|change| change.is_placed);
+                    let (is_placed, is_stopped) =
+                        record.order.change.map_or((false, false), |change| {
+                            (change.is_placed, change.is_stopped)
+                        });
                     let _ = jobs.update(cx, |jobs, _| {
                         if let Some(change) = jobs
                             .job_mut(job_id)
                             .and_then(|job| job.order.change.as_mut())
                         {
                             change.is_placed &= is_placed;
+                            change.is_stopped |= is_stopped;
                         }
                     });
                     if let Some(imported) = record.imported {
@@ -1816,36 +1860,44 @@ impl Jobs {
         };
         cx.emit(SpendingChanged(Some(job.task_id.clone())));
         let project_id = job.project_id.clone();
-        let mut change = job.order.change.clone();
-        let mut place = job.order.place;
         let asked_by = job.asked_by.map(|asked| asked.message_id);
-        let is_held = is_held_by_advice(job.asked_by)
-            && (place.is_some() || change.as_ref().is_some_and(|change| change.is_placed));
-        if is_held {
-            place = None;
-            if let Some(change) = &mut change {
-                change.is_placed = false;
-            }
-        }
+        let submission = job.submission.clone();
         let is_video = job.order.kind == Kind::Video;
         let call_id = called(&job.call_id);
         let media_id = imported.media.media_id;
-        let is_missed = open.is_none() && change.as_ref().is_some_and(|change| change.is_placed);
-        let mut aside = is_held.then_some(Aside::AdviceOnly);
         cx.spawn(async move |jobs, cx| {
             let was_open = open.is_some();
+            let mut aside = None;
             if let Some((session, window)) = open {
                 let media = imported.media.clone();
                 let not_placed = window.update(cx, |_, window, cx| {
-                    session.update(cx, |session, cx| {
+                    // Asked here and not earlier: a stop may have come since.
+                    let placing = jobs
+                        .upgrade()
+                        .map(|jobs| jobs.read(cx).placing(job_id))
+                        .unwrap_or_default();
+                    let not_placed = session.update(cx, |session, cx| {
                         if session.project().media(media_id).is_some() {
                             return None;
                         }
-                        session.add_created(media, change.as_ref(), place, asked_by, window, cx)
-                    })
+                        let change = placing.change.as_ref();
+                        session.add_created(media, change, placing.place, asked_by, window, cx)
+                    });
+                    placing.is_held.then_some(Aside::AdviceOnly).or(not_placed)
                 });
-                aside = aside.or(not_placed.ok().flatten());
+                aside = not_placed.ok().flatten();
             }
+            let closed = if was_open {
+                Placing::default()
+            } else {
+                jobs.update(cx, |jobs, _| jobs.placing(job_id))
+                    .unwrap_or_default()
+            };
+            if closed.is_held {
+                aside = Some(Aside::AdviceOnly);
+            }
+            let is_missed = !was_open && closed.change.as_ref().is_some_and(|c| c.is_placed);
+            let stopped = submission.clone();
             let to = folder.clone();
             let media = imported.media.clone();
             let save_ownership = ownership.clone();
@@ -1860,8 +1912,9 @@ impl Jobs {
                             &to,
                             &project_id,
                             media,
-                            change.as_ref(),
+                            closed.change.as_ref(),
                             asked_by,
+                            &stopped,
                         )?
                     };
                     if load_project(&to)?.media(media_id).is_none() {
@@ -1898,7 +1951,9 @@ impl Jobs {
                     job.state = if let Ok(is_added_now) = result {
                         State::Done {
                             media_id,
-                            aside: aside.or((is_missed && is_added_now).then_some(Aside::NotOpen)),
+                            aside: aside
+                                .or((is_missed && is_added_now && !submission.is_stopped())
+                                    .then_some(Aside::NotOpen)),
                             library_failed: imported.library_failed,
                             price_increased: imported.price_increased,
                         }
@@ -1915,6 +1970,28 @@ impl Jobs {
             });
         })
         .detach();
+    }
+
+    fn placing(&self, job_id: u64) -> Placing {
+        let Some(job) = self.list.iter().find(|job| job.job_id == job_id) else {
+            return Placing::default();
+        };
+        let mut change = job.order.change.clone();
+        let mut place = job.order.place;
+        let is_held = is_held_by_advice(job.asked_by)
+            && (place.is_some() || change.as_ref().is_some_and(|change| change.is_placed));
+        if is_held {
+            place = None;
+            if let Some(change) = &mut change {
+                change.is_placed = false;
+            }
+        }
+
+        Placing {
+            change,
+            place,
+            is_held,
+        }
     }
 
     /// The person's yes to the price the job stopped on.
@@ -2073,7 +2150,7 @@ impl Jobs {
             .iter()
             .find(|job| job.job_id == job_id && job.folder == folder)
             .ok_or("This project has no such job; get_project lists them")?;
-        if job.is_over() {
+        if job.is_over() && !job.is_kept() {
             return Err("The job is over already; nothing was changed");
         }
         let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
@@ -2085,16 +2162,17 @@ impl Jobs {
     fn stop_jobs(&mut self, is_chosen: impl Fn(&Job) -> bool, cx: &mut Context<Self>) -> Stopping {
         let mut placements = Vec::new();
         self.list.retain_mut(|job| {
-            if !is_chosen(job) || job.is_over() {
+            if !is_chosen(job) || job.is_over() && !job.is_kept() {
                 return true;
             }
             job.submission.stop();
-            let is_sent = job.submission.has_started();
+            let is_sent = job.is_kept() || job.submission.has_started();
             if is_sent {
                 job.order.place = None;
             }
             if is_sent && let Some(change) = &mut job.order.change {
                 change.is_placed = false;
+                change.is_stopped = true;
                 if let Some(call_id) = called(&job.call_id) {
                     placements.push(call_id);
                 }
@@ -2116,6 +2194,7 @@ impl Jobs {
                 {
                     if let Some(change) = &mut record.order.change {
                         change.is_placed = false;
+                        change.is_stopped = true;
                     }
                 }
             })
@@ -2905,8 +2984,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use editor_agent::{Catalog, Model, Price, Thoroughness, Work};
+    use editor_core::{
+        Clip, Media, MediaId, MediaKind, Operation, Project, TimeBase, Video, VideoId,
+    };
 
-    use super::{Kind, Order, Quote, Record, State, cheaper_quote, is_cheaper_and_fits, model_for};
+    use super::{
+        Aside, Kind, Order, Place, Quote, Record, State, arrival, cheaper_quote,
+        is_cheaper_and_fits, model_for,
+    };
 
     const CHEAP_PICO_PER_SECOND: u64 = 10_000_000_000;
     const DEAR_PICO_PER_SECOND: u64 = 100_000_000_000;
@@ -3024,5 +3109,74 @@ mod tests {
         )
         .expect("a record without who asked, with a field this version does not know");
         assert!(record.asked_by.is_none());
+    }
+
+    // A project with a 3 s video, and a generated sound of the given length for its second second.
+    fn a_sound_for_a_short_video(micros: i64) -> (Project, VideoId, Place, Media) {
+        let sound = Media {
+            media_id: MediaId::new(),
+            kind: MediaKind::Audio,
+            name: "voice".into(),
+            file: "voice.mp3".into(),
+            time_base: TimeBase::MICROS,
+            duration: micros,
+            width: 0,
+            height: 0,
+            has_audio: true,
+            is_hdr: false,
+            is_generated: true,
+            is_removed: false,
+        };
+        let footage = Media {
+            media_id: MediaId::new(),
+            kind: MediaKind::Video,
+            file: "footage.mp4".into(),
+            duration: 3_000_000,
+            width: 1080,
+            height: 1920,
+            ..sound.clone()
+        };
+        let mut project = Project::new("Voice");
+        let video: &mut Video = &mut project.videos[0];
+        video.clips.push(Clip::new(footage.media_id, 0, 90));
+        let (video_id, frame) = (video.video_id, 30);
+        project.media.push(footage);
+
+        (project, video_id, Place { video_id, frame }, sound)
+    }
+
+    // A generated sound that fits lands whole, as voice.
+    // GIVEN a 3 s video and a 2 s sound ordered at 1 s
+    // WHEN the file arrives
+    // THEN it is on the sound track from frame 30 for 60 frames, marked as voice
+    #[test]
+    fn a_generated_sound_that_fits_lands_as_voice() {
+        let (mut project, video_id, place, media) = a_sound_for_a_short_video(2_000_000);
+
+        let (operation, aside) = arrival(&project, None, Some(place), media);
+        operation.apply(&mut project).expect("the sound is placed");
+
+        let video = project.video(video_id).expect("the video");
+        let music = &video.music[0];
+        assert_eq!(
+            (music.start, music.duration, music.is_voice),
+            (30, 60, true)
+        );
+        assert_eq!(aside, None);
+    }
+
+    // A generated sound that does not fit is not cut.
+    // GIVEN a 3 s video and a sound 1 µs longer than 2 s ordered at 1 s
+    // WHEN the file arrives
+    // THEN it only joins the media
+    // AND the reason is that there is no room
+    #[test]
+    fn a_generated_sound_that_does_not_fit_stays_in_the_media() {
+        let (project, _, place, media) = a_sound_for_a_short_video(2_000_001);
+
+        let (operation, aside) = arrival(&project, None, Some(place), media.clone());
+
+        assert_eq!(operation, Operation::AddMedia { media });
+        assert_eq!(aside, Some(Aside::NoRoom));
     }
 }

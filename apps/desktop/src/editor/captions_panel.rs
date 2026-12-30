@@ -25,9 +25,7 @@ use gpui_component::{Sizable, Size, WindowExt};
 
 use super::dragged::{DragGhost, Dragged};
 use super::panel::panel_header;
-use super::speech_job::{
-    Heard, Job, audible, fetch_model, installed_model, recognise, replace_captions,
-};
+use super::speech_job::{Heard, Job, audible, fetch_model, installed_model, recognise};
 use super::speech_tab::{SpeechProperties, SpeechTab};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
@@ -439,7 +437,10 @@ impl CaptionsPanel {
         self.speech = Speech::Idle;
         self.edited = None;
         self.session.update(cx, |session, cx| {
-            let operation = replace_captions(session.project(), video_id, captions);
+            let Some(video) = session.project().video(video_id) else {
+                return;
+            };
+            let operation = video.replace_captions(captions);
             session.apply(operation, window, cx);
         });
     }
@@ -1228,7 +1229,7 @@ pub(super) fn import_subtitle_file(
                     }
                     let first_caption_id = captions[0].caption_id;
                     session.update(cx, |session, cx| {
-                        let operation = replace_captions(session.project(), video_id, captions);
+                        let operation = session.video().replace_captions(captions);
                         session.apply(operation, window, cx);
                     });
                     if was_cut

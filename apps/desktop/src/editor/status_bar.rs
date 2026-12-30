@@ -8,12 +8,13 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 
+use super::chat::{ChatView, stop_button};
 use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
 use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline, is_timeline_shown};
 use crate::assistant::{Assistant, Problem, Watching};
 use crate::creation::{self, Job};
 use crate::language::{spent_dollars, tr};
-use crate::parts::{icon, plain_button, spinner};
+use crate::parts::{clock_text, icon, plain_button, spinner};
 use crate::session::Session;
 use crate::settings::{AgentKind, Settings};
 use crate::theme;
@@ -23,8 +24,9 @@ const BUTTON_HEIGHT: f32 = 22.0;
 /// The buttons that turn each area of the window on and off.
 pub struct StatusBar {
     session: Entity<Session>,
+    chat: Entity<ChatView>,
     assistant: Entity<Assistant>,
-    _changed: [Subscription; 4],
+    _changed: [Subscription; 5],
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +42,7 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
             Some(Problem::Ask { .. } | Problem::OverLimit { .. } | Problem::CostIncreased { .. })
         );
         asks_money
+            || assistant.paused().is_some()
             || !exchange.permissions.is_empty()
             || creation::jobs(cx)
                 .read(cx)
@@ -89,19 +92,19 @@ fn spent_text(assistant: &Assistant, agent_kind: AgentKind) -> Option<String> {
 }
 
 impl StatusBar {
-    pub fn new(
-        session: Entity<Session>,
-        assistant: Entity<Assistant>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(session: Entity<Session>, chat: Entity<ChatView>, cx: &mut Context<Self>) -> Self {
+        let assistant = chat.read(cx).assistant().clone();
         Self {
             _changed: [
                 cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&assistant, |_, _, cx| cx.notify()),
+                // The first request waits in the chat alone, before the assistant knows of it.
+                cx.observe(&chat, |_, _, cx| cx.notify()),
                 cx.observe(&creation::jobs(cx), |_, _, cx| cx.notify()),
                 cx.observe_global::<Settings>(|_, cx| cx.notify()),
             ],
             session,
+            chat,
             assistant,
         }
     }
@@ -153,8 +156,23 @@ impl Render for StatusBar {
         } else {
             activity(assistant, folder, cx)
         };
+        // With the chat open its own bar says this.
+        let work = (!has_agent).then(|| self.chat.read(cx).work(cx)).flatten();
+        // An order of the person that asks has no other sign while the chat is hidden.
+        let project_id = self.session.read(cx).project().project_id.to_string();
+        let asks_unseen = !has_agent
+            && creation::jobs(cx).read(cx).list.iter().any(|job| {
+                job.folder == folder
+                    && job.belongs_to(&project_id)
+                    && !job.is_asked_by_agent()
+                    && job.asks()
+            });
         let (agent_mark, agent_name) = match agent_activity {
-            Some(Activity::Working) => (
+            _ if asks_unseen => (
+                mark("warning", true),
+                tr("Waiting for your answer", "Жду вашего ответа"),
+            ),
+            Some(Activity::Working) if work.is_none() => (
                 spinner("agent-works").into_any_element(),
                 tr("Agent", "Агент"),
             ),
@@ -162,8 +180,34 @@ impl Render for StatusBar {
                 mark("warning", true),
                 tr("Agent is waiting for you", "Агент ждёт вас"),
             ),
-            None => (mark("chat", has_agent), tr("Agent", "Агент")),
+            Some(Activity::Working) | None => (mark("chat", has_agent), tr("Agent", "Агент")),
         };
+        let work = work.map(|work| {
+            let said = (!work.waits).then(|| {
+                let time = work.seconds.map_or_else(String::new, |seconds| {
+                    format!(", {}", clock_text(seconds as i64))
+                });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(spinner("status-work"))
+                    .child(format!("{}{time}", work.text))
+            });
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .mr(px(8.0))
+                .children(said)
+                .child(
+                    stop_button("status-stop", px(BUTTON_HEIGHT)).on_click(cx.listener(
+                        |bar, _, window, cx| {
+                            bar.chat.update(cx, |chat, cx| chat.stop(window, cx));
+                        },
+                    )),
+                )
+        });
 
         let money = spent_text(self.assistant.read(cx), settings.agent.kind());
 
@@ -199,6 +243,7 @@ impl Render for StatusBar {
                 ToggleTimeline,
             ))
             .child(div().flex_1())
+            .children(work)
             .children(money.map(|money| div().mr(px(8.0)).text_color(theme::muted()).child(money)))
             .child(toggle(
                 agent_mark,

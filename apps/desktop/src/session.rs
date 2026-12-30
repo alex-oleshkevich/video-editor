@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
-use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, same_media};
+use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, Submission, same_media};
 use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
@@ -84,6 +84,7 @@ pub fn add_to_closed(
     media: Media,
     change: Option<&Change>,
     asked_by: Option<MessageId>,
+    submission: &Submission,
 ) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
@@ -94,6 +95,10 @@ pub fn add_to_closed(
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
             is_new = true;
+            // A stop can come until the project is written.
+            if let Some(change) = &mut change {
+                change.is_stopped |= submission.is_stopped();
+            }
             let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
             if editor.apply_arrival(author, operation).is_err() {
                 editor
@@ -179,6 +184,16 @@ pub struct ExportNotice {
 }
 
 impl EventEmitter<ExportNotice> for Session {}
+
+/// A person changed this video by hand, or stepped through its history.
+pub struct PersonEdited(pub VideoId);
+
+impl EventEmitter<PersonEdited> for Session {}
+
+/// Another video is open. An event, not a look at the state: a switch there and back counts.
+pub struct VideoSwitched;
+
+impl EventEmitter<VideoSwitched> for Session {}
 
 pub enum ExportState {
     /// A video for a platform that takes parts, held until the pauses of these media are known.
@@ -785,9 +800,11 @@ impl Session {
             } => Some(media_id),
             _ => None,
         };
+        let before = self.project().clone();
         let result = self.editor.apply(operation);
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
+        self.tell_person_edit(&before, cx);
         if let Some(media_id) = removed {
             self.removed_media = Some((media_id, self.project().clone()));
         }
@@ -813,6 +830,7 @@ impl Session {
             cx.notify();
             return false;
         };
+        let before = self.project().clone();
         let result = self.editor.restore_video(video.clone());
         let opened = result.is_ok();
         if opened {
@@ -824,7 +842,21 @@ impl Session {
             }
         }
         self.finish_operation(result, window, cx);
+        self.tell_person_edit(&before, cx);
         opened
+    }
+
+    fn tell_person_edit(&self, before: &Arc<Project>, cx: &mut Context<Self>) {
+        let after = self.project();
+        if Arc::ptr_eq(before, after) {
+            return;
+        }
+        // A video that was not there before is not a changed one: the agent adds videos too.
+        for video in &before.videos {
+            if after.video(video.video_id) != Some(video) {
+                cx.emit(PersonEdited(video.video_id));
+            }
+        }
     }
 
     /// Tells the person why an operation was refused.
@@ -841,6 +873,18 @@ impl Session {
             }
             Err(OperationError::LockedTrack(kind, index)) => {
                 self.message = Some(self.locked_message(kind, index));
+                cx.notify();
+            }
+            Err(OperationError::DetachedSound) => {
+                self.message = Some(
+                    tr(
+                        "The sound of this clip is detached and has no speed. Delete that sound \
+                         and turn the clip's sound back on, then change the pace",
+                        "Звук этого клипа отделён и не меняет темп. Удалите этот звук, включите \
+                         звук клипа и затем меняйте темп",
+                    )
+                    .to_owned(),
+                );
                 cx.notify();
             }
             Err(OperationError::InvalidProject(reason)) => {
@@ -978,8 +1022,13 @@ impl Session {
                 self.is_look_only =
                     video.is_some_and(|before| differ_only_in_looks(before, self.video()));
                 self.finish_operation(Ok(()), window, cx);
+                self.tell_person_edit(&before, cx);
             }
-            Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
+            Err(
+                error @ (OperationError::LockedTrack(..)
+                | OperationError::InvalidProject(_)
+                | OperationError::DetachedSound),
+            ) => {
                 self.finish_operation(Err(error), window, cx);
             }
             _ => {}
@@ -1024,8 +1073,10 @@ impl Session {
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((media_id, _)) = self.removed_media.take() else {
+            let before = self.project().clone();
             self.editor.undo(self.video_id);
-            return self.finish_edit(Ok(()), window, cx);
+            self.finish_edit(Ok(()), window, cx);
+            return self.tell_person_edit(&before, cx);
         };
         let brought_back = Operation::SetMediaRemoved {
             media_id,
@@ -1046,8 +1097,10 @@ impl Session {
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.project().clone();
         self.editor.redo(self.video_id);
         self.finish_edit(Ok(()), window, cx);
+        self.tell_person_edit(&before, cx);
     }
 
     pub fn return_to(
@@ -1058,6 +1111,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let before = self.project().clone();
         let result = self.editor.return_to(author, video_id, step_id);
         if result.is_ok() {
             self.removed_media = None;
@@ -1067,6 +1121,7 @@ impl Session {
             return self.finish_agent_edit(result, window, cx);
         }
         self.finish_operation(result, window, cx);
+        self.tell_person_edit(&before, cx);
         Ok(())
     }
 
@@ -1165,6 +1220,11 @@ impl Session {
     }
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        // Before and after belongs to the video it was started on.
+        if self.video_id != video_id {
+            self.compare = None;
+            cx.emit(VideoSwitched);
+        }
         self.video_id = video_id;
         if self.has_selection() {
             self.left = self.left.deselected();
@@ -2227,6 +2287,15 @@ impl Session {
         cx.notify();
     }
 
+    /// Before and after is drawn on the video, so a source preview over it closes.
+    pub fn set_compare(&mut self, before: Option<Arc<Project>>, cx: &mut Context<Self>) {
+        if before.is_some() {
+            self.close_source_preview(cx);
+        }
+        self.compare = before;
+        cx.notify();
+    }
+
     pub fn close_source_preview(&mut self, cx: &mut Context<Self>) {
         self.screen_pick = None;
         self.source_picture_job = None;
@@ -2673,6 +2742,13 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// Whether an export that a reply asked for has yet to tell the chat.
+    pub fn is_exporting_for(&self, message_id: MessageId) -> bool {
+        self.exports
+            .iter()
+            .any(|export| export.message_id == Some(message_id))
     }
 
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
