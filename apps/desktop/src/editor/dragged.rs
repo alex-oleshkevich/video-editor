@@ -25,7 +25,6 @@ pub fn tag() -> Div {
         .text_size(px(12.0))
 }
 
-/// Why what is held cannot be let go here.
 pub fn refusal_tag(refused: Refused, reason: String) -> Div {
     let icon_name = match refused {
         Refused::Locked(..) => "lock",
@@ -68,11 +67,9 @@ pub fn show_refused(is_refused: bool, was_refused: bool, window: &mut Window, cx
     }
 }
 
-/// A style of text dragged from its tile.
 #[derive(Clone, Copy)]
 pub struct DraggedTitle(pub TitleStyle);
 
-/// A style of captions dragged from its tile.
 #[derive(Clone, Copy)]
 pub struct DraggedCaptionStyle(pub CaptionStyle);
 

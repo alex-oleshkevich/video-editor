@@ -32,7 +32,6 @@ const REASON_ROOM: f32 = 440.0;
 const BLOCK_FILL: f32 = 0.18;
 const HEAD_NAME_LEFT: f32 = 12.0;
 
-/// What is held over the timeline.
 #[derive(Clone)]
 pub(super) enum Held {
     Source {
@@ -134,7 +133,6 @@ impl TimelineView {
         }
     }
 
-    /// The rows of the video, with room for what is held.
     pub(super) fn rows_of(&self, session: &Session) -> Rows {
         Rows::with(session.video(), self.room, self.coming(session).as_ref())
     }
@@ -381,7 +379,6 @@ impl TimelineView {
         (landing.kind == TrackKind::Music).then_some((landing, media_id, source_start))
     }
 
-    /// The block of what is held, at its real length, and the room of a new track.
     pub(super) fn drop_block(
         &self,
         session: &Session,
@@ -503,7 +500,6 @@ impl TimelineView {
             .collect()
     }
 
-    /// The name of the row of a new track, where the heads of the others are.
     pub(super) fn drop_head(&self, new_row: Option<Row>) -> Option<AnyElement> {
         let row = new_row?;
         let top = row.top - self.rows_scroll.offset.get();

@@ -282,7 +282,6 @@ pub struct PreviewView {
     /// A style over this view, kept to work out again when the video moves on under it.
     held: Option<(HeldStyle, Point<Pixels>)>,
     held_title: Option<HeldTitle>,
-    /// Where a caption style is held that cannot be let go, and why.
     held_refusal: Option<(Point<Pixels>, Refused)>,
     _changed: [Subscription; 2],
 }
@@ -481,7 +480,6 @@ impl PreviewView {
         cx.notify();
     }
 
-    /// Lets the timeline show what is held over the video.
     fn set_held_over(&mut self, held: Option<HeldOverVideo>, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             if session.held_over_video != held {
