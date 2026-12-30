@@ -13,7 +13,7 @@ use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
-use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, shows_card, tools};
+use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{AgentEvent, AgentFailure, Message, Shortfall, ToolCall, ToolReply, TurnEnd};
 
 const MAX_STEPS: u32 = 40;
@@ -68,8 +68,7 @@ struct Task {
     task_id: String,
     model: Model,
     turn: Vec<Value>,
-    /// The person has words or a card of this task to read.
-    is_answered: bool,
+    has_words: bool,
 }
 
 /// The same commands and events as `Agent`; the model is called from the app itself.
@@ -302,7 +301,7 @@ impl Session {
             task_id: message.task_id,
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
-            is_answered: false,
+            has_words: false,
         }
     }
 
@@ -336,8 +335,8 @@ impl Session {
                     return Ok(TurnEnd::Failed);
                 }
             };
-            task.is_answered |= !reply.text.trim().is_empty();
-            let is_silent = reply.tool_uses.is_empty() && !task.is_answered;
+            task.has_words |= !reply.text.trim().is_empty();
+            let is_silent = reply.tool_uses.is_empty() && !task.has_words;
             if let Some(shortfall) = reply.shortfall.or(is_silent.then_some(Shortfall::Silent)) {
                 // A cut answer may hold half a tool call, so none of its calls runs.
                 if !reply.text.is_empty() {
@@ -353,8 +352,7 @@ impl Session {
                 task.turn.push(text);
                 return Ok(TurnEnd::Done);
             }
-            task.is_answered |= self
-                .use_tools(reply, takes_images(&task.model), &mut task.turn)
+            self.use_tools(reply, takes_images(&task.model), &mut task.turn)
                 .await;
         }
 
@@ -447,7 +445,7 @@ impl Session {
         let reply = runtime
             .spawn(async move {
                 let reply = client
-                    .chat_paid(body, reservation, |text| {
+                    .chat_paid(body, reservation, None, |text| {
                         if !submission.is_stopped() {
                             let _ = events.send(AgentEvent::Text(text.to_owned()));
                         }
@@ -470,15 +468,12 @@ impl Session {
         Ok(reply)
     }
 
-    /// Whether one of the calls put a card in the chat.
-    async fn use_tools(&self, reply: Reply, takes_images: bool, turn: &mut Vec<Value>) -> bool {
-        let mut has_card = false;
+    async fn use_tools(&self, reply: Reply, takes_images: bool, turn: &mut Vec<Value>) {
         let mut calls = Vec::new();
         let mut results = Vec::new();
         let mut frames = Vec::new();
         for tool_use in reply.tool_uses {
             let (mut text, frames_png) = self.use_tool(&tool_use).await;
-            has_card |= shows_card(&tool_use.name) && !text.starts_with(REFUSED);
             let is_open_already = tool_use.name == OPEN_SKILL
                 && !text.starts_with(REFUSED)
                 && turn
@@ -514,7 +509,6 @@ impl Session {
             }
             turn.push(json!({ "role": "user", "content": content }));
         }
-        has_card
     }
 
     // A failed call says so in words, or the model may report it as done.

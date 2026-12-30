@@ -1552,6 +1552,7 @@ impl Assistant {
             | AgentFailure::SlowConfiguration
             | AgentFailure::NotAsking
             | AgentFailure::SlowStart
+            | AgentFailure::Quiet
             | AgentFailure::Crashed => {}
         }
         self.drop_agent();
@@ -1743,10 +1744,19 @@ impl Assistant {
                     );
                 }
             }
-            AgentEvent::TurnEnded(end) => {
+            AgentEvent::TurnEnded(mut end) => {
                 if self.saving_stop {
                     self.stop_reported = true;
                     return;
+                }
+                // A reply without words still answers when the chat shows what it did.
+                if let Some(index) = self.exchanges.len().checked_sub(1)
+                    && let Some(Problem::Unfinished(Shortfall::Silent)) =
+                        self.exchanges[index].problem
+                    && self.shows_result(&self.exchanges[index], cx)
+                {
+                    self.exchanges[index].problem = None;
+                    end = TurnEnd::Done;
                 }
                 if let (TurnEnd::Done, Some(running)) = (end, &self.running) {
                     let is_on_subscription = running.is_on_subscription;
@@ -1767,6 +1777,28 @@ impl Assistant {
                 }
             }
         }
+    }
+
+    /// Whether the chat shows something of a reply besides words and steps.
+    fn shows_result(&self, exchange: &Exchange, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        let jobs = creation::jobs(cx);
+        let has_findings = exchange
+            .review
+            .as_ref()
+            .is_some_and(|(_, findings)| !findings.is_empty());
+
+        exchange.plan.is_some()
+            || !exchange.shots.is_empty()
+            || has_findings
+            || self.change(exchange, session).is_some()
+            || jobs
+                .read(cx)
+                .of_task(session.folder(), &exchange.task_id)
+                .next()
+                .is_some()
+            || !exchange.export_notices.is_empty()
+            || session.is_exporting_for(exchange.message_id)
     }
 
     /// The sum and the limit of a task as the ledger has them now. A newer read replaces one

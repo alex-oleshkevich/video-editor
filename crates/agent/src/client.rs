@@ -24,14 +24,14 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Notify, mpsc as commands, oneshot};
+use tokio::sync::{Notify, mpsc as commands, oneshot, watch};
 
 use crate::login_path::login_path;
 use crate::models::micro_from_text;
 use crate::permission::{Announced, Naming};
 use crate::tools::{
     ADDRESS_VARIABLE, CREATION_TIMEOUT, OpenTools, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT,
-    ToolServer, base64,
+    ToolServer, Waiting, base64,
 };
 use crate::{
     AgentCommand, AgentEvent, AgentFailure, AgentModel, Halt, Message, PermissionRequest,
@@ -43,6 +43,9 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(60);
 // Long enough for a first start that downloads the adapter of the agent.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 const START_SLOW: &str = "the agent did not answer at its start";
+// A model may think for minutes without an update.
+const QUIET_TIMEOUT: Duration = Duration::from_secs(600);
+const WENT_QUIET: &str = "the agent went quiet";
 const MAX_MODELS: usize = 100;
 const MAX_MODEL_TEXT: usize = 100;
 // The modes in which Claude Code and Gemini CLI ("default") and Goose ("approve") ask the person.
@@ -152,6 +155,9 @@ fn failure(error: &Error) -> AgentFailure {
     }
     if error.data.as_ref().and_then(Value::as_str) == Some(START_SLOW) {
         return AgentFailure::SlowStart;
+    }
+    if error.data.as_ref().and_then(Value::as_str) == Some(WENT_QUIET) {
+        return AgentFailure::Quiet;
     }
     if error.code == ErrorCode::AuthRequired {
         return AgentFailure::SignInNeeded;
@@ -325,7 +331,10 @@ async fn session(
         ]);
 
     let updates = events.clone();
-    let has_answered = Arc::clone(&server.has_answered);
+    let has_words = Arc::new(AtomicBool::new(false));
+    let heard_words = Arc::clone(&has_words);
+    let heard = server.waits.clone();
+    let asked_waits = server.waits.clone();
     let accounts = events.clone();
     let permissions = events.clone();
     let announced = Arc::new(Mutex::new(Announced::default()));
@@ -342,6 +351,7 @@ async fn session(
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
+                heard.send_modify(|_| {});
                 let mut announced = announced.lock().unwrap_or_else(PoisonError::into_inner);
                 announced.remember(&notification.update);
                 if held_by_agent
@@ -350,7 +360,7 @@ async fn session(
                 {
                     leaving.notify_one();
                 }
-                forward(notification.update, &updates, &has_answered);
+                forward(notification.update, &updates, &heard_words);
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -387,8 +397,10 @@ async fn session(
                     }
                 };
                 let (reply, answer) = mpsc::channel();
+                let waiting = Waiting::new(&asked_waits);
                 // Waiting here would hold back every other message of the agent.
                 connection.spawn(async move {
+                    let _waiting = waiting;
                     let answered = tokio::task::spawn_blocking(move || {
                         let question = describe(project.as_deref(), reply);
                         let _ = events.send(AgentEvent::Permission(question));
@@ -535,7 +547,11 @@ async fn session(
                             setting.config_id.clone(),
                             SessionConfigValueId::new(wanted.clone()),
                         );
-                        match connection.send_request(request).block_task().await {
+                        let reply = connection.send_request(request).block_task();
+                        let reply = tokio::time::timeout(START_TIMEOUT, reply)
+                            .await
+                            .map_err(|_| Error::internal_error().data(WENT_QUIET))?;
+                        match reply {
                             Ok(reply) => {
                                 let options = &reply.config_options;
                                 if held
@@ -551,14 +567,17 @@ async fn session(
                     }
                 }
 
-                server.has_answered.store(false, Ordering::Release);
+                has_words.store(false, Ordering::Release);
                 let open_tools = OpenTools::new(&server.is_open);
                 let prompt = prompt(session_id.clone(), message, takes_images);
                 let turn = connection.send_request(prompt).block_task();
                 tokio::pin!(turn);
+                let quiet = gone_quiet(server.waits.subscribe());
+                tokio::pin!(quiet);
                 let response = loop {
                     tokio::select! {
                         response = &mut turn => break response,
+                        () = &mut quiet => return Err(Error::internal_error().data(WENT_QUIET)),
                         () = left.notified() => {
                             return Err(Error::internal_error().data(NOT_ASKING_FAILURE));
                         }
@@ -578,8 +597,7 @@ async fn session(
 
                 let (end, shortfall) = match response {
                     Ok(response) => {
-                        let has_answered = server.has_answered.load(Ordering::Acquire);
-                        turn_end(response.stop_reason, has_answered)
+                        turn_end(response.stop_reason, has_words.load(Ordering::Acquire))
                     }
                     Err(error) if error.code == ErrorCode::AuthRequired => return Err(error),
                     Err(error) => {
@@ -717,9 +735,20 @@ async fn in_time<T>(reply: impl Future<Output = Result<T, Error>>) -> Result<T, 
         .map_err(|_| Error::internal_error().data(START_SLOW))?
 }
 
-fn turn_end(reason: StopReason, has_answered: bool) -> (TurnEnd, Option<Shortfall>) {
+/// Ends after [`QUIET_TIMEOUT`] with no update and nothing waiting on this side.
+async fn gone_quiet(mut activity: watch::Receiver<usize>) {
+    loop {
+        let waits = *activity.borrow_and_update();
+        tokio::select! {
+            _ = activity.changed() => {}
+            () = tokio::time::sleep(QUIET_TIMEOUT), if waits == 0 => return,
+        }
+    }
+}
+
+fn turn_end(reason: StopReason, has_words: bool) -> (TurnEnd, Option<Shortfall>) {
     let shortfall = match reason {
-        StopReason::EndTurn if has_answered => return (TurnEnd::Done, None),
+        StopReason::EndTurn if has_words => return (TurnEnd::Done, None),
         StopReason::Cancelled => return (TurnEnd::Cancelled, None),
         StopReason::EndTurn => Shortfall::Silent,
         StopReason::MaxTokens => Shortfall::CutOff,
@@ -746,12 +775,12 @@ fn prompt(session_id: SessionId, message: Message, takes_images: bool) -> Prompt
     PromptRequest::new(session_id, blocks)
 }
 
-fn forward(update: SessionUpdate, events: &Sender<AgentEvent>, has_answered: &AtomicBool) {
+fn forward(update: SessionUpdate, events: &Sender<AgentEvent>, has_words: &AtomicBool) {
     let event = match update {
         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
             ContentBlock::Text(content) => {
                 if !content.text.trim().is_empty() {
-                    has_answered.store(true, Ordering::Release);
+                    has_words.store(true, Ordering::Release);
                 }
                 AgentEvent::Text(content.text)
             }

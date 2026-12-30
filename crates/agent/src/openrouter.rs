@@ -321,7 +321,7 @@ impl Client {
         &self,
         path: &str,
         body: &Value,
-        timeout: Duration,
+        deadline: Option<Duration>,
         mut reservation: Reservation,
     ) -> Result<(Response, Reservation), ApiError> {
         let url = match self.url(path) {
@@ -341,11 +341,13 @@ impl Client {
                 reservation.release();
                 return Err(ApiError::PriceExpired);
             }
-            let request = self
+            let mut request = self
                 .request(Method::POST, url.clone())
                 .header(CONTENT_TYPE, "application/json")
-                .body(body.clone())
-                .timeout(timeout);
+                .body(body.clone());
+            if let Some(deadline) = deadline {
+                request = request.timeout(deadline);
+            }
             let checked = reservation
                 .check_before_sending()
                 .and_then(|()| reservation.prepare_receipt());
@@ -424,8 +426,10 @@ impl Client {
         checked: Checked<ChatRequest<'_>>,
         on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
+        // Watching has no one to stop it; a chat answer lasts as long as it sends data.
+        let deadline = checked.0.request.is_watching.then_some(STREAM_TIMEOUT);
         let (body, reservation) = Self::chat_body(checked);
-        self.chat_paid(body, reservation, on_text).await
+        self.chat_paid(body, reservation, deadline, on_text).await
     }
 
     pub(crate) fn chat_body(checked: Checked<ChatRequest<'_>>) -> (Value, Reservation) {
@@ -480,10 +484,11 @@ impl Client {
         &self,
         body: Value,
         reservation: Reservation,
+        deadline: Option<Duration>,
         mut on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
         let (response, reservation) = self
-            .submit("chat/completions", &body, STREAM_TIMEOUT, reservation)
+            .submit("chat/completions", &body, deadline, reservation)
             .await?;
         let mut reply = Streamed::default();
         read_stream(
@@ -534,7 +539,7 @@ impl Client {
             .submit(
                 "chat/completions",
                 &body,
-                STREAM_TIMEOUT,
+                Some(STREAM_TIMEOUT),
                 reserved.reservation,
             )
             .await?;
@@ -583,7 +588,7 @@ impl Client {
             .submit(
                 "audio/speech",
                 &body,
-                self.request_timeout,
+                Some(self.request_timeout),
                 reserved.reservation,
             )
             .await?;
@@ -629,7 +634,7 @@ impl Client {
             body["aspect_ratio"] = json!(aspect_ratio);
         }
         let (response, reservation) = self
-            .submit("images", &body, self.request_timeout, reservation)
+            .submit("images", &body, Some(self.request_timeout), reservation)
             .await?;
 
         let answer: ImageAnswer = json_body(response, MAX_MEDIA_BYTES).await?;
@@ -663,7 +668,12 @@ impl Client {
         let Checked(reserved) = checked;
         let body = video_body(reserved.reservation.model(), &reserved.request);
         let (response, reservation) = self
-            .submit("videos", &body, self.request_timeout, reserved.reservation)
+            .submit(
+                "videos",
+                &body,
+                Some(self.request_timeout),
+                reserved.reservation,
+            )
             .await?;
         let job: Job = json_body(response, MAX_JSON_BYTES).await?;
         job.save_generation(&reservation);

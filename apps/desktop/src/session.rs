@@ -2705,6 +2705,13 @@ impl Session {
         }
     }
 
+    /// Whether an export that a reply asked for has yet to tell the chat.
+    pub fn is_exporting_for(&self, message_id: MessageId) -> bool {
+        self.exports
+            .iter()
+            .any(|export| export.message_id == Some(message_id))
+    }
+
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
         let before = self.exports.len();
         // From the end, so that what is removed moves nothing still to be looked at.

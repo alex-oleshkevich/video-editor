@@ -1941,6 +1941,10 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The agent did not answer while it started. Send the request again",
             "Агент не ответил при запуске. Отправьте запрос ещё раз",
         ),
+        TurnState::Stopped(AgentFailure::Quiet) => tr(
+            "The agent stopped answering. Send the request again",
+            "Агент перестал отвечать. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::Crashed) => tr(
             "The assistant stopped. Send the request again",
             "Помощник остановился. Отправьте запрос ещё раз",

@@ -1976,30 +1976,19 @@ fn an_answer_that_is_not_whole_says_why() {
     }
 }
 
-// A turn is silent only when the person has nothing to read: suggestions show only under words.
-// GIVEN a model that calls a tool and then answers nothing: words with suggestions, suggestions
-//     alone, and a card of missing shots alone
+// A turn is silent when none of its steps had words: the app then looks at what the chat shows.
+// GIVEN a model that calls a tool and then answers nothing, once with words before and once without
 // WHEN the person sends a message
-// THEN the first and the third turn end well
+// THEN the first turn ends well
 // AND the second fails as silent
 #[test]
-fn only_words_or_a_card_answer_a_turn() {
-    let shots = json!({ "shots": [{ "what": "Hands", "why": "No close shot", "seconds": 3 }] });
-    for (words, tool, arguments, expected) in [
-        ("Done.", "suggest", json!({ "suggestions": [] }), None),
-        (
-            "",
-            "suggest",
-            json!({ "suggestions": [] }),
-            Some(Shortfall::Silent),
-        ),
-        ("", "suggest_shots", shots, None),
-    ] {
+fn words_of_an_earlier_step_answer_a_turn() {
+    for (words, expected) in [("Done.", None), ("", Some(Shortfall::Silent))] {
         let folder = Folder::new();
         let calls = AtomicUsize::new(0);
         let call = json!({ "choices": [{ "delta": { "content": words, "tool_calls": [
             { "index": 0, "id": "call_1",
-              "function": { "name": tool, "arguments": arguments.to_string() } }
+              "function": { "name": "suggest", "arguments": "{\"suggestions\":[]}" } }
         ] } }], "usage": { "cost": 0.0 } });
         let server = Server::start(move |_, _| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {

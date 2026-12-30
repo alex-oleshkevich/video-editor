@@ -158,7 +158,7 @@ pub enum AgentEvent {
 /// Why a turn that ended has no whole answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortfall {
-    /// It has no words and no card.
+    /// It has no words. The chat may still show what it did.
     Silent,
     /// It reached the length limit.
     CutOff,
@@ -185,6 +185,8 @@ pub enum AgentFailure {
     NotAsking,
     /// It did not answer while its session was set up.
     SlowStart,
+    /// It sent nothing for too long during a turn or a model change.
+    Quiet,
     Crashed,
 }
 

@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream as ServerStream};
+use tokio::sync::watch;
 use ulid::Ulid;
 
 use crate::catalog::CatalogKind;
@@ -837,11 +838,6 @@ pub(crate) fn built_in(name: &str, arguments: &Map<String, Value>) -> Option<Res
         .then(|| parsed::<OpenSkill>(arguments.clone()).and_then(|request| request.text()))
 }
 
-// A card of these shows without words; suggestions do not.
-pub(crate) fn shows_card(name: &str) -> bool {
-    matches!(name, "propose_plan" | "suggest_shots")
-}
-
 pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option<ToolAction>> {
     let edit = |request| Ok(Some(ToolAction::Edit(request)));
     let create = |what, request: CreateRequest, is_estimate| {
@@ -1209,7 +1205,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
 struct EditorTools {
     events: Sender<AgentEvent>,
     is_open: Arc<AtomicBool>,
-    has_answered: Arc<AtomicBool>,
+    waits: watch::Sender<usize>,
 }
 
 impl EditorTools {
@@ -1217,6 +1213,7 @@ impl EditorTools {
         let (reply, answer) = mpsc::channel();
         let timeout = reply_timeout(&action);
         let call = ToolCall { action, reply };
+        let _waiting = Waiting::new(&self.waits);
         if self.events.send(AgentEvent::Tool(Box::new(call))).is_err() {
             return refused("the editor is closed");
         }
@@ -1276,13 +1273,7 @@ impl ServerHandler for EditorTools {
         }
 
         let result = match action(&request.name, arguments) {
-            Ok(Some(action)) => {
-                let result = self.ask_app(action).await;
-                if shows_card(&request.name) && result.is_error != Some(true) {
-                    self.has_answered.store(true, Ordering::Release);
-                }
-                result
-            }
+            Ok(Some(action)) => self.ask_app(action).await,
             Ok(None) => return Err(ErrorData::invalid_params("unknown tool", None)),
             Err(error) => refused(error.to_string()),
         };
@@ -1297,8 +1288,8 @@ pub(crate) struct ToolServer {
     pub token: String,
     /// Tool calls are refused unless an [`OpenTools`] lives.
     pub is_open: Arc<AtomicBool>,
-    /// Set once the turn has words or a card for the person.
-    pub has_answered: Arc<AtomicBool>,
+    /// How many answers the agent waits for from the app or the person.
+    pub waits: watch::Sender<usize>,
 }
 
 impl ToolServer {
@@ -1309,11 +1300,11 @@ impl ToolServer {
         let token = format!("{}{}", Ulid::generate(), Ulid::generate());
 
         let is_open = Arc::new(AtomicBool::new(false));
-        let has_answered = Arc::new(AtomicBool::new(false));
+        let waits = watch::Sender::new(0);
         let tools = EditorTools {
             events,
             is_open: Arc::clone(&is_open),
-            has_answered: Arc::clone(&has_answered),
+            waits: waits.clone(),
         };
         let expected = format!("{token}\n");
         tokio::spawn(async move {
@@ -1326,8 +1317,24 @@ impl ToolServer {
             address,
             token,
             is_open,
-            has_answered,
+            waits,
         })
+    }
+}
+
+/// Holds back the quiet deadline of a turn while the app or the person works on an answer.
+pub(crate) struct Waiting(watch::Sender<usize>);
+
+impl Waiting {
+    pub(crate) fn new(waits: &watch::Sender<usize>) -> Self {
+        waits.send_modify(|count| *count += 1);
+        Self(waits.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
