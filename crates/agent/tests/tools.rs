@@ -9,8 +9,8 @@ use editor_agent::{
     ReturnToStep, SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions,
     SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
     SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note, cut_said, cut_waste,
-    describe_catalog, describe_project, describe_view, load_notes, said_words, same_media,
-    save_notes, silence_cut, sounded, waste, word_cut, word_id,
+    describe_catalog, describe_changes, describe_project, describe_view, load_notes, said_words,
+    same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
@@ -660,6 +660,76 @@ fn the_size_read_back_changes_nothing() {
     assert_eq!(set_size(46), sample.project.videos[0].titles[0]);
     let resized = set_size(60);
     assert_eq!((resized.look.size, resized.scale_percent), (Some(60), 100));
+}
+
+// The reply to an edit names what the next edit needs, so the project is not read again.
+// GIVEN two clips of 3000 ms
+// WHEN the first is split at 1000 ms, and then its first part is deleted
+// THEN the split names the new clip whole, with its ID and start, and only the new length of the old
+// AND the delete names the ID that is gone and the new starts of the clips after it
+#[test]
+fn an_edit_says_what_it_changed() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let (first, second) = (sample.first, sample.second);
+    let mut changes = |request: EditRequest| -> serde_json::Value {
+        let before = sample.project.clone();
+        let operation = request.operation(&before, video_id).unwrap();
+        operation.apply(&mut sample.project).unwrap();
+        serde_json::from_str(&describe_changes(&before, &sample.project, video_id)).unwrap()
+    };
+
+    let split = changes(EditRequest::SplitClip(arguments(
+        json!({ "clip_id": first, "at_ms": 1000 }),
+    )));
+    let added = &split["new_clips"][0];
+    assert_eq!(
+        (&added["start_ms"], &added["length_ms"]),
+        (&json!(1000), &json!(2000))
+    );
+    assert!(added["media_id"].is_string());
+    assert_eq!(
+        split["changed_clips"],
+        json!([{ "clip_id": first, "length_ms": 1000 }])
+    );
+    assert!(split.get("deleted_clips").is_none());
+
+    let deleted = changes(EditRequest::DeleteClips(arguments(
+        json!({ "clip_ids": [first] }),
+    )));
+    assert_eq!(deleted["deleted_clips"], json!([first]));
+    assert_eq!(
+        deleted["changed_clips"],
+        json!([
+            { "clip_id": added["clip_id"], "start_ms": 0 },
+            { "clip_id": second, "start_ms": 2000 },
+        ])
+    );
+    assert_eq!(deleted["length_ms"], 5000);
+}
+
+// The list of changes stays short for the model, however much an edit changes.
+// GIVEN a video that gets 1000 markers and 1000 captions in one edit
+// WHEN the changes are described
+// THEN they take less than 40,000 bytes, some captions are there and a note names get_project
+#[test]
+fn a_long_list_of_changes_is_cut_off() {
+    let before = sample().project;
+    let mut after = before.clone();
+    let video = &mut after.videos[0];
+    video.markers = (0..1000).collect();
+    let caption = video.captions[0].clone();
+    video.captions.extend((0..1000).map(|_| Caption {
+        caption_id: CaptionId::new(),
+        ..caption.clone()
+    }));
+
+    let text = describe_changes(&before, &after, before.videos[0].video_id);
+
+    assert!(text.len() < 40_000);
+    let changes: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(changes["new_captions"][0]["caption_id"].is_string());
+    assert!(changes["note"].as_str().unwrap().contains("get_project"));
 }
 
 /// The arguments of a tool call as the agent sends them.
