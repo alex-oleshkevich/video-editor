@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use anyhow::Context as _;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
-    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Over, Platform,
-    Pointed, Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId,
-    media_path, split_screen,
+    Edge, Item, Landing, LandsOn, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Over,
+    Platform, Pointed, Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video,
+    VideoId, media_path, split_screen,
 };
 use editor_media::meme_volume;
 use gpui::{App, AppContext, Context, Window};
@@ -75,7 +75,7 @@ pub fn new_title(style: TitleStyle, landing: Landing) -> Title {
         center_y,
         scale_percent: 100,
         look: TextLook::default(),
-        track: landing.track,
+        track: landing.row().1,
         animation: Default::default(),
     }
 }
@@ -133,9 +133,13 @@ fn format_of(video: &Video) -> Format {
 impl Shown {
     /// Whether `landing`, with the aim now at `aimed`, is what was shown. The app chose the track.
     pub(super) fn is_still(&self, landing: Landing, aimed: i64, video: &Video) -> bool {
+        let on = match (landing.on, self.landing.on) {
+            (LandsOn::Track(kind, _), LandsOn::Track(_, track)) => LandsOn::Track(kind, track),
+            (on, _) => on,
+        };
         let moved_back = Landing {
+            on,
             start: landing.start - (aimed - self.frame),
-            track: self.landing.track,
             ..landing
         };
 
@@ -631,24 +635,27 @@ impl Session {
         let video_id = video.video_id;
         let (source_start, dropped) = Self::dropped(&media, video.frame_rate, range.as_ref());
 
-        match landing.kind {
-            TrackKind::Music => {
-                let span = (landing.start, landing.duration, landing.track);
+        match landing.on {
+            LandsOn::Track(TrackKind::Music, track) => {
+                let span = (landing.start, landing.duration, track);
                 let music = new_music(media.media_id, source_start, span);
                 self.apply(Operation::AddMusic { video_id, music }, window, cx);
             }
-            TrackKind::Overlays => {
+            LandsOn::Track(TrackKind::Overlays, _) => {
                 let dropped = dropped.with_green_screen(self.green_screen(&media.file));
                 let shown = self.shown(dropped, landing, place);
                 self.add_overlay_at(media, (shown, place), source_start, true, window, cx);
             }
-            _ => {
+            LandsOn::Track(TrackKind::Main, _) => {
                 let before = video.placed_clips();
                 let index = before
                     .take_while(|placed| placed.start < landing.start)
                     .count();
                 self.add_source_range(&media, index, range.as_ref(), window, cx);
             }
+            // No file lands on these.
+            LandsOn::Track(TrackKind::Effects | TrackKind::Text | TrackKind::Captions, _)
+            | LandsOn::Clip(_) => {}
         }
     }
 
@@ -835,7 +842,7 @@ impl Session {
                 reasons.push(place_changed());
                 continue;
             }
-            let is_placed = if landing.kind != TrackKind::Overlays {
+            let is_placed = if !matches!(landing.on, LandsOn::Track(TrackKind::Overlays, _)) {
                 self.join_step(&mut step, video_id, cx, |session, cx| {
                     session.drop_media(media, None, landing, at, window, cx)
                 })
@@ -854,7 +861,7 @@ impl Session {
             // The next file of its sort follows this one.
             if is_placed {
                 *end = Some(landing.start + landing.duration);
-                if landing.kind == TrackKind::Main {
+                if matches!(landing.on, LandsOn::Track(TrackKind::Main, _)) {
                     picture_over = Over::Timeline {
                         track: None,
                         is_above_main: false,

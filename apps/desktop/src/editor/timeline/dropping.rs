@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use editor_core::{
-    CaptionId, Dropped, FrameRate, Landing, MediaId, Over, Pointed, Refused, TrackKind, Video,
-    VideoId,
+    CaptionId, Dropped, FrameRate, Landing, LandsOn, MediaId, Over, Pointed, Refused, TrackKind,
+    Video, VideoId,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, Point, SharedString,
@@ -82,6 +82,8 @@ impl Held {
                 Dropped::Picture { .. } => Some(TrackKind::Overlays),
                 Dropped::Sound { .. } => Some(TrackKind::Music),
                 Dropped::Title => Some(TrackKind::Text),
+                Dropped::Sticker => Some(TrackKind::Overlays),
+                Dropped::Effect => Some(TrackKind::Effects),
                 Dropped::Moment { .. } => None,
             },
             Self::Files | Self::Subtitles | Self::CaptionStyle => None,
@@ -206,7 +208,10 @@ impl TimelineView {
 
         let mut landing = land(pointed);
         let edges = match landing {
-            Some(Ok(found)) if found.kind != TrackKind::Main && !found.is_cover => {
+            Some(Ok(found))
+                if matches!(found.on, LandsOn::Track(kind, _) if kind != TrackKind::Main)
+                    && !found.is_cover =>
+            {
                 let end = found.start + found.duration;
                 // An end cut to the video would stick to it and hold the start where it is.
                 if end < video.duration() {
@@ -382,7 +387,9 @@ impl TimelineView {
     pub(super) fn drop_line(&self, scale: &Scale) -> Option<f32> {
         let dropping = self.dropping.as_ref()?;
         match dropping.landing {
-            Some(Ok(landing)) if landing.kind == TrackKind::Main => Some(scale.x(landing.start)),
+            Some(Ok(landing)) if matches!(landing.on, LandsOn::Track(TrackKind::Main, _)) => {
+                Some(scale.x(landing.start))
+            }
             None if matches!(dropping.held, Held::Files) => Some(scale.x(dropping.pointed.frame)),
             _ => None,
         }
@@ -401,7 +408,11 @@ impl TimelineView {
         };
         let landing = dropping.landed()?;
 
-        (landing.kind == TrackKind::Music).then_some((landing, media_id, source_start))
+        matches!(landing.on, LandsOn::Track(TrackKind::Music, _)).then_some((
+            landing,
+            media_id,
+            source_start,
+        ))
     }
 
     pub(super) fn drop_block(

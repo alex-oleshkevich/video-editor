@@ -119,7 +119,10 @@ impl Project {
         let canvas = canvas.cloned().unwrap_or_else(Media::sticker_canvas);
 
         let mut overlay = Overlay::new(canvas.media_id, start, duration, false);
-        let appear_frames = video.frame_rate.micros_to_frames(APPEAR_MICROS);
+        let appear_frames = video
+            .frame_rate
+            .micros_to_frames(APPEAR_MICROS)
+            .min(duration - 1);
         overlay.sticker = Some(Sticker::new(kind, appear_frames));
         let size = (CANVAS_SIDE, CANVAS_SIDE);
         let place = platforms.free_place(video, size, STICKER_SCALE_PERCENT);

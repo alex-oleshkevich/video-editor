@@ -862,6 +862,12 @@ impl Session {
             Refused::SoundOnVideo => {
                 tr("Drop a sound on the timeline", "Звук бросают на таймлайн").to_owned()
             }
+            Refused::NoClip => tr(
+                "Drop it on a clip or above the clips",
+                "Бросьте на клип или над клипами",
+            )
+            .to_owned(),
+            Refused::TooManyLayers => too_many_layers().to_owned(),
             Refused::Hidden(kind) => format!(
                 "{} «{}» {}",
                 tr("The track", "Дорожка"),
@@ -2829,13 +2835,17 @@ pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
     format!("{platform} {number} {} {count}", tr("of", "из")).into()
 }
 
+fn too_many_layers() -> &'static str {
+    tr(
+        "Too many effect layers at one moment. Move or delete one",
+        "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
+    )
+}
+
 /// The validator's words are for the log and the agent, not for the person.
 fn invalid_edit_text(reason: &str) -> &'static str {
     if reason.ends_with("too many overlapping effect layers") {
-        tr(
-            "Too many effect layers at one moment. Move or delete one",
-            "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
-        )
+        too_many_layers()
     } else {
         tr(
             "The edit was not made. Try it another way",

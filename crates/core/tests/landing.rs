@@ -1,13 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
 use editor_core::{
-    Clip, Dropped, Landing, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Over,
-    Pointed, Project, Refused, TimeBase, Track, TrackKind,
+    Clip, ColorAdjustment, Dropped, EffectId, EffectLayer, Landing, LandsOn,
+    MAX_ACTIVE_EFFECT_LAYERS, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Over,
+    PlatformTable, Pointed, Project, Refused, StickerKind, TimeBase, Track, TrackKind,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
 const ON_PICTURE: Over = Over::Picture {
     center: Some((250, 700)),
+};
+const ABOVE_THE_CLIPS: Over = Over::Timeline {
+    track: None,
+    is_above_main: true,
 };
 
 // Sound lands at the dropped time, on the pointed track when it has room.
@@ -28,7 +33,7 @@ fn a_dropped_sound_lands_where_there_is_room() {
     };
     let landed = |project: &Project, frame| {
         let landing = project.landing(&project.videos[0], sound, on_first(frame));
-        landing.map(|landing| (landing.start, landing.duration, landing.track))
+        landing.map(|landing| (landing.start, landing.duration, landing.row().1))
     };
     assert_eq!(landed(&project, 100), Ok((100, 60, 0)));
     assert_eq!(landed(&project, 30), Ok((30, 60, 1)));
@@ -71,8 +76,7 @@ fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
         project.landing(&project.videos[0], picture, pointed)
     };
     let clip = Landing {
-        kind: TrackKind::Main,
-        track: 0,
+        on: LandsOn::Track(TrackKind::Main, 0),
         start: 100,
         duration: 60,
         is_cover: false,
@@ -83,7 +87,7 @@ fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
     assert_eq!(
         landed(true),
         Ok(Landing {
-            kind: TrackKind::Overlays,
+            on: LandsOn::Track(TrackKind::Overlays, 0),
             start: 90,
             ..clip
         })
@@ -256,8 +260,7 @@ fn a_file_let_go_on_the_video_stays_where_it_was_put() {
     assert_eq!(
         landed(100, 90, false),
         Ok(Landing {
-            kind: TrackKind::Overlays,
-            track: 0,
+            on: LandsOn::Track(TrackKind::Overlays, 0),
             start: 100,
             duration: 90,
             is_cover: false,
@@ -298,7 +301,7 @@ fn a_sound_is_refused_on_the_video_and_a_moment_lies_over_it() {
     let project = project_with_clips(&[300]);
     let landed = |dropped, over| {
         let landing = project.landing(&project.videos[0], dropped, at(100, over));
-        landing.map(|landing| landing.kind)
+        landing.map(|landing| landing.row().0)
     };
     let sound = Dropped::Sound { length: 60 };
     let moment = Dropped::Moment { length: 60 };
@@ -323,7 +326,7 @@ fn pictures_dropped_on_an_empty_video_join_it_in_order() {
     };
     let landed = |project: &Project, pointed| {
         let landing = project.landing(&project.videos[0], photo, pointed);
-        landing.map(|landing| (landing.kind, landing.start))
+        landing.map(|landing| (landing.row().0, landing.start))
     };
     assert_eq!(
         landed(&project, at(0, ON_PICTURE)),
@@ -383,6 +386,246 @@ fn the_files_after_the_first_follow_it_on_the_video() {
         landed(&project, 100),
         Err(Refused::Locked(TrackKind::Overlays, 0))
     );
+}
+
+// A sticker let go on the video stays at that point, from the playhead for three seconds.
+// GIVEN a video of 300 frames at 30 frames a second
+// WHEN a sticker is let go on the video at frame 100
+// THEN it lies over the video from frame 100 for 90 frames, centred where it was let go
+#[test]
+fn a_sticker_let_go_on_the_video_stays_where_it_was_put() {
+    let project = project_with_clips(&[300]);
+    let landing = project.landing(&project.videos[0], Dropped::Sticker, at(100, ON_PICTURE));
+
+    assert_eq!(
+        landing,
+        Ok(Landing {
+            on: LandsOn::Track(TrackKind::Overlays, 0),
+            start: 100,
+            duration: 90,
+            is_cover: false,
+            center: Some((250, 700)),
+        })
+    );
+}
+
+// A sticker at the end is cut short and is seen in its last frame at least.
+// GIVEN a video of 300 frames
+// WHEN a sticker is let go on the video at frames 299 and 295, and added there
+// THEN it lasts 1 and 5 frames
+// AND it takes 0 and 4 frames to appear
+#[test]
+fn a_sticker_at_the_end_appears_before_it_goes() {
+    let project = project_with_clips(&[300]);
+    let video = &project.videos[0];
+    let added = |frame| {
+        let landing = project.landing(video, Dropped::Sticker, at(frame, ON_PICTURE));
+        let landing = landing.unwrap();
+        let (_, overlay) = project
+            .add_sticker(
+                video.video_id,
+                StickerKind::Check,
+                (landing.start, landing.duration),
+                (None, None),
+                &PlatformTable::default(),
+            )
+            .unwrap();
+        (
+            overlay.start,
+            overlay.duration,
+            overlay.sticker.unwrap().appear_frames,
+        )
+    };
+
+    assert_eq!(added(299), (299, 1, 0));
+    assert_eq!(added(295), (295, 5, 4));
+}
+
+// On the timeline a sticker starts at that moment in the middle of the frame.
+// GIVEN a video of two clips of 150 frames with a jump between them
+// WHEN a sticker is let go at frame 140 on the video's row, above it and on a music row
+// THEN each time it lies over the video from frame 140, centred at 500, 500
+// AND it is no cover and no clip of the video
+#[test]
+fn a_sticker_on_the_timeline_starts_at_that_moment_in_the_middle() {
+    let project = project_with_clips(&[150, 150]);
+    let rows = [
+        on_row(Some((TrackKind::Main, 0))),
+        ABOVE_THE_CLIPS,
+        on_row(Some((TrackKind::Music, 0))),
+    ];
+
+    for over in rows {
+        let landing = project.landing(&project.videos[0], Dropped::Sticker, at(140, over));
+
+        assert_eq!(
+            landing,
+            Ok(Landing {
+                on: LandsOn::Track(TrackKind::Overlays, 0),
+                start: 140,
+                duration: 90,
+                is_cover: false,
+                center: Some((500, 500)),
+            })
+        );
+    }
+}
+
+// A sticker and an effect need a video to stand on.
+// GIVEN a video with no clips
+// WHEN a sticker or an effect is let go on the video or above the clips
+// THEN it is refused
+#[test]
+fn a_sticker_and_an_effect_need_a_video() {
+    let project = project_with_clips(&[]);
+
+    for dropped in [Dropped::Sticker, Dropped::Effect] {
+        for over in [ON_PICTURE, ABOVE_THE_CLIPS] {
+            let landing = project.landing(&project.videos[0], dropped, at(0, over));
+
+            assert_eq!(landing, Err(Refused::NoVideo));
+        }
+    }
+}
+
+// An effect goes on the clip under the pointer.
+// GIVEN a video of clips of 100 and 200 frames
+// WHEN an effect is let go on the video at frames 150 and 300, and on the video's row at frame 50
+// THEN it goes on the second clip, on the last clip, and on the first one
+#[test]
+fn an_effect_goes_on_the_clip_under_the_pointer() {
+    let project = project_with_clips(&[100, 200]);
+    let clips = &project.videos[0].clips;
+    let landed = |frame, over| {
+        let landing = project.landing(&project.videos[0], Dropped::Effect, at(frame, over));
+        landing.map(|landing| (landing.on, landing.start, landing.duration))
+    };
+    let first = Ok((LandsOn::Clip(clips[0].clip_id), 0, 100));
+    let second = Ok((LandsOn::Clip(clips[1].clip_id), 100, 200));
+
+    assert_eq!(landed(150, ON_PICTURE), second);
+    assert_eq!(landed(300, ON_PICTURE), second);
+    assert_eq!(landed(50, on_row(Some((TrackKind::Main, 0)))), first);
+}
+
+// An effect above the clips becomes a layer; where it names neither, it is refused.
+// GIVEN a video of 300 frames at 30 frames a second
+// WHEN an effect is let go above the clips at frames 60 and 270
+// THEN the layers are 90 frames from 60 and 30 frames from 270
+// AND below the video's row it is refused
+// AND so it is on the video's row before the start and at the end of the video
+#[test]
+fn an_effect_above_the_clips_becomes_a_layer() {
+    let project = project_with_clips(&[300]);
+    let landed = |frame, over| {
+        let landing = project.landing(&project.videos[0], Dropped::Effect, at(frame, over));
+        landing.map(|landing| (landing.on, landing.start, landing.duration))
+    };
+    let layer = LandsOn::Track(TrackKind::Effects, 0);
+    let on_video = on_row(Some((TrackKind::Main, 0)));
+
+    assert_eq!(landed(60, ABOVE_THE_CLIPS), Ok((layer, 60, 90)));
+    assert_eq!(landed(270, ABOVE_THE_CLIPS), Ok((layer, 270, 30)));
+    let below = on_row(Some((TrackKind::Music, 0)));
+    assert_eq!(landed(60, below), Err(Refused::NoClip));
+    assert_eq!(landed(60, on_row(None)), Err(Refused::NoClip));
+    assert_eq!(landed(-1, on_video), Err(Refused::NoClip));
+    assert_eq!(landed(300, on_video), Err(Refused::NoClip));
+}
+
+// A locked track takes no effect, and a hidden one none over the video.
+// GIVEN a video of 300 frames
+// WHEN the video's track or the effects track is locked
+// THEN an effect on a clip or above the clips is refused
+// AND over the video a sticker or an effect is refused while its track is hidden
+// AND on the timeline and by a click it still lands there
+#[test]
+fn locked_and_hidden_tracks_refuse_stickers_and_effects() {
+    let mut project = project_with_clips(&[300]);
+    let landed = |project: &Project, dropped, over| {
+        let landing = project.landing(&project.videos[0], dropped, at(100, over));
+        landing.map(|landing| landing.row().0)
+    };
+    let locked = Track {
+        is_locked: true,
+        ..Track::default()
+    };
+    let on_video = on_row(Some((TrackKind::Main, 0)));
+
+    project.videos[0].tracks.main = locked.clone();
+    assert_eq!(
+        landed(&project, Dropped::Effect, on_video),
+        Err(Refused::Locked(TrackKind::Main, 0))
+    );
+    project.videos[0].tracks.effects = locked;
+    assert_eq!(
+        landed(&project, Dropped::Effect, ABOVE_THE_CLIPS),
+        Err(Refused::Locked(TrackKind::Effects, 0))
+    );
+
+    let hidden = Track {
+        is_hidden: true,
+        ..Track::default()
+    };
+    project.videos[0].tracks.main = hidden.clone();
+    project.videos[0].tracks.overlays = hidden;
+    assert_eq!(
+        landed(&project, Dropped::Sticker, ON_PICTURE),
+        Err(Refused::Hidden(TrackKind::Overlays))
+    );
+    assert_eq!(
+        landed(&project, Dropped::Effect, ON_PICTURE),
+        Err(Refused::Hidden(TrackKind::Main))
+    );
+    assert_eq!(
+        landed(&project, Dropped::Sticker, on_video),
+        Ok(TrackKind::Overlays)
+    );
+    assert_eq!(
+        landed(&project, Dropped::Effect, on_video),
+        Ok(TrackKind::Main)
+    );
+    let click = Over::Picture { center: None };
+    assert_eq!(
+        landed(&project, Dropped::Sticker, click),
+        Ok(TrackKind::Overlays)
+    );
+}
+
+// One more effect layer is refused where the limits of a project are reached.
+// GIVEN as many layers as may play at once, all on frames 40 to 50
+// WHEN a layer of frames 0 to 90 is let go above the clips
+// THEN it is refused, and one that starts at frame 50 lands
+// AND with 1000 layers in all it is refused anywhere
+#[test]
+fn a_layer_over_the_limits_is_refused() {
+    let mut project = project_with_clips(&[30_000]);
+    project.videos[0].effects = (0..MAX_ACTIVE_EFFECT_LAYERS)
+        .map(|_| layer_on(40, 10))
+        .collect();
+    let landed = |project: &Project, frame| {
+        let pointed = at(frame, ABOVE_THE_CLIPS);
+        let landing = project.landing(&project.videos[0], Dropped::Effect, pointed);
+        landing.map(|landing| landing.start)
+    };
+    assert_eq!(landed(&project, 0), Err(Refused::TooManyLayers));
+    assert_eq!(landed(&project, 50), Ok(50));
+
+    project.videos[0].effects = (0..1000).map(|place| layer_on(place * 10, 10)).collect();
+    assert_eq!(landed(&project, 20_000), Err(Refused::TooManyLayers));
+}
+
+fn layer_on(start: i64, duration: i64) -> EffectLayer {
+    EffectLayer {
+        effect_id: EffectId::new(),
+        start,
+        duration,
+        kind: None,
+        strength_percent: 70,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    }
 }
 
 fn at(frame: i64, over: Over) -> Pointed {

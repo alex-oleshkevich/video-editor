@@ -1645,7 +1645,7 @@ impl TimelineView {
         }
 
         if let Some((landing, media_id, source_start)) = self.held_sound()
-            && let Some(row) = rows.get(TrackKind::Music, landing.track)
+            && let Some(row) = rows.of_landing(&landing)
             && let Some(peaks) = session.peaks(media_id)
             && let Some(media) = session.project().media(media_id)
         {

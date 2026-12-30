@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use editor_core::{
     CameraKind, CaptionId, CaptionStyle, Clip, Dropped, Editor, FrameRate, GreenScreen, Keyframe,
-    Landing, MediaId, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar, Project,
-    Property, Refused, Target, Title, TitleStyle, TrackKind, Video, VideoId, media_path, value_at,
+    Landing, LandsOn, MediaId, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar,
+    Project, Property, Refused, Target, Title, TitleStyle, TrackKind, Video, VideoId, media_path,
+    value_at,
 };
 use editor_engine::{
     PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_bounds, overlay_corners,
@@ -445,7 +446,7 @@ impl PreviewView {
                 .project()
                 .first_video_frame(video, tile.kind, tile.size)
                 .filter(|&(width, height)| {
-                    landing.kind == TrackKind::Main
+                    matches!(landing.on, LandsOn::Track(TrackKind::Main, _))
                         && u64::from(width) * u64::from(video.height)
                             != u64::from(height) * u64::from(video.width)
                 });
@@ -480,7 +481,8 @@ impl PreviewView {
         cx: &App,
     ) -> Bounds<Pixels> {
         let (frame_width, frame_height) = (video.width as f32, video.height as f32);
-        let (left, top, across, down) = if landing.kind == TrackKind::Overlays {
+        let is_overlay = matches!(landing.on, LandsOn::Track(TrackKind::Overlays, _));
+        let (left, top, across, down) = if is_overlay {
             let mut overlay = Overlay::new(MediaId::new(), 0, 1, false);
             let platforms = &cx.global::<Settings>().platforms;
             place_overlay(

@@ -87,7 +87,7 @@ impl Rows {
     /// row moves under it. `coming` is where it would land now.
     pub fn with(video: &Video, room: Option<TrackKind>, coming: Option<&Landing>) -> Self {
         let tracks = &video.tracks;
-        let coming_on = |kind| coming.filter(|landing| landing.kind == kind);
+        let coming_on = |kind| coming.filter(|landing| landing.row().0 == kind);
         let is_held = |kind| room == Some(kind) || coming_on(kind).is_some();
         let has_text_row = !video.titles.is_empty() || !tracks.text.is_empty();
         let has_music_row = !video.music.is_empty() || !tracks.music.is_empty();
@@ -98,7 +98,7 @@ impl Rows {
                 && has_row
                 && !(0..count).any(|track| video.is_free_track(kind, track, (0, i64::MAX), &[]));
             let more = u32::from(is_full);
-            let coming = coming_on(kind).map_or(0, |landing| landing.track + 1);
+            let coming = coming_on(kind).map_or(0, |landing| landing.row().1 + 1);
             (count + more).min(MAX_TRACKS).max(coming)
         };
         let has_text = has_text_row || is_held(TrackKind::Text);
@@ -218,9 +218,9 @@ impl Rows {
 
     /// Where what is being dragged in is drawn.
     pub fn of_landing(&self, landing: &Landing) -> Option<Row> {
-        match landing.kind {
-            TrackKind::Overlays => self.lane(self.coming_lane),
-            kind => self.get(kind, landing.track),
+        match landing.row() {
+            (TrackKind::Overlays, _) => self.lane(self.coming_lane),
+            (kind, track) => self.get(kind, track),
         }
     }
 

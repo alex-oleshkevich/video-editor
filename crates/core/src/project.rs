@@ -20,6 +20,7 @@ use crate::{DEFAULT_GREEN_STRENGTH, DEFAULT_OVERLAY_SCALE_PERCENT, DEFAULT_OVERL
 /// How many tracks of music or of text a video can have.
 pub const MAX_TRACKS: u32 = 32;
 pub const MAX_ACTIVE_EFFECT_LAYERS: usize = 8;
+const MAX_EFFECT_LAYERS: usize = 1000;
 
 /// Draft: version 0 can change without a migration until the owner approves the format.
 pub const SCHEMA_VERSION: u32 = 0;
@@ -893,6 +894,25 @@ pub struct PlacedClip<'a> {
     pub clip: &'a Clip,
 }
 
+/// `spans` are the start and end of every effect layer of a video, by start.
+pub(crate) fn check_layer_count(
+    spans: impl Iterator<Item = (i64, i64)>,
+) -> Result<(), &'static str> {
+    let mut active = Vec::new();
+    for (index, (start, end)) in spans.enumerate() {
+        if index >= MAX_EFFECT_LAYERS {
+            return Err("effect layer");
+        }
+        active.retain(|end| *end > start);
+        active.push(end);
+        if active.len() > MAX_ACTIVE_EFFECT_LAYERS {
+            return Err("too many overlapping effect layers");
+        }
+    }
+
+    Ok(())
+}
+
 /// A transition with its derived position. Short clips make it shorter than it was set.
 #[derive(Clone, Copy, Debug)]
 pub struct PlacedTransition<'a> {
@@ -1400,6 +1420,18 @@ impl Video {
                     duration,
                 })
             })
+    }
+
+    pub(crate) fn has_room_for_layer(&self, start: i64, duration: i64) -> bool {
+        let span = |layer: &EffectLayer| (layer.start, layer.end());
+        let (before, after) = self
+            .effects
+            .split_at(self.effects.partition_point(|layer| layer.start <= start));
+        let spans = (before.iter().map(span))
+            .chain([(start, start + duration)])
+            .chain(after.iter().map(span));
+
+        check_layer_count(spans).is_ok()
     }
 
     pub fn clip_at(&self, frame: i64) -> Option<PlacedClip<'_>> {
