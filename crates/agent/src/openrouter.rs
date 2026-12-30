@@ -24,7 +24,8 @@ use crate::key::ApiKey;
 use crate::ledger::{LedgerError, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
-    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
+    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, TranscribeRequest,
+    VideoRequest,
 };
 use crate::tools::base64;
 
@@ -47,6 +48,7 @@ const MAX_CHAT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
+const MAX_TRANSCRIPT_CHARS: usize = 20_000;
 const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
 const MAX_CODE_BYTES: usize = 40;
 
@@ -583,6 +585,56 @@ impl Client {
         saved
     }
 
+    /// The words of a recording; the model tells the language.
+    #[instrument(
+        skip_all,
+        fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
+        level = Level::WARN,
+        err(Debug, level = Level::WARN)
+    )]
+    pub async fn transcribe(
+        &self,
+        checked: Checked<TranscribeRequest<'_>>,
+    ) -> Result<String, ApiError> {
+        let Checked(Reserved {
+            reservation,
+            request,
+        }) = checked;
+        let body = json!({
+            "model": reservation.model(),
+            "input_audio": { "data": base64(request.wav), "format": "wav" },
+        });
+        let (response, reservation) = self
+            .submit(
+                "audio/transcriptions",
+                &body,
+                self.request_timeout,
+                reservation,
+            )
+            .await?;
+        let generation_id = generation_header(&response).map(str::to_owned);
+        let answer: Result<Transcript, ApiError> = json_body(response, MAX_JSON_BYTES).await;
+        let reported = answer
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.usage.as_ref());
+        let cost = match reported.and_then(UsageBlock::cost) {
+            Some(cost) => Some(cost),
+            None => self.generation_cost(generation_id.as_deref()).await,
+        };
+        if let Some(cost) = cost {
+            let _ = reservation.settle(cost, Some(i64::from(request.seconds)));
+        }
+
+        let text = answer?.text;
+        Ok(text
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control() || *character == '\n')
+            .take(MAX_TRANSCRIPT_CHARS)
+            .collect())
+    }
+
     /// A picture, saved to `destination`.
     #[instrument(
         skip_all,
@@ -1039,6 +1091,12 @@ struct Generation {
 #[derive(Deserialize)]
 struct GenerationData {
     total_cost: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Transcript {
+    text: String,
+    usage: Option<UsageBlock>,
 }
 
 #[derive(Deserialize)]

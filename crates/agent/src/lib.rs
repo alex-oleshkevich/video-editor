@@ -64,7 +64,7 @@ pub use permission::{
 pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
 pub use requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
-    SourceVideo, Submission, VideoRequest,
+    SourceVideo, Submission, TranscribeRequest, VideoRequest,
 };
 pub use review::describe_review;
 pub use see::{

@@ -11,7 +11,8 @@ use editor_agent::{
     AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
     ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
     LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Submission,
-    ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
+    ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage, VideoRequest, Work, in_background,
+    search,
 };
 use editor_core::MediaId;
 use serde_json::json;
@@ -1923,4 +1924,36 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
     );
     assert!(ledger.was_free(&call_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// GIVEN a speech model priced per second and a recording of 10 seconds
+// WHEN the recording is sent
+// THEN only the audio and the model leave, and the charge of the provider replaces the hold
+#[tokio::test]
+async fn a_recording_is_sent_alone_and_paid_as_charged() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| {
+        Answer::Json(r#"{"text":" hello ","usage":{"seconds":10,"cost":0.0004}}"#.into())
+    });
+    let model = media_model(Price::AudioSecond(50_000_000));
+    let request = TranscribeRequest {
+        wav: b"RIFF",
+        seconds: 10,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    assert_eq!(reserved.estimate_micro_dollars(), 500);
+
+    let text = server.client().transcribe(checked(reserved)).await.unwrap();
+
+    assert_eq!(text, "hello");
+    let sent = &server.requests()[0];
+    assert_eq!(
+        sent.body,
+        json!({ "model": "a/chat", "input_audio": { "data": "UklGRg==", "format": "wav" } })
+    );
+    assert_eq!(ledger.cost_of(&call_id).unwrap(), 400);
 }

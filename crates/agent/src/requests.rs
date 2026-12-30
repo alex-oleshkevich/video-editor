@@ -150,6 +150,12 @@ pub struct SoundRequest<'a> {
     pub prompt: &'a str,
 }
 
+/// The recording of the person, and nothing else.
+pub struct TranscribeRequest<'a> {
+    pub wav: &'a [u8],
+    pub seconds: u32,
+}
+
 impl PaidRequest for ChatRequest<'_> {
     fn work(&self) -> Work {
         if self.is_watching {
@@ -224,6 +230,18 @@ impl PaidRequest for SoundRequest<'_> {
     fn usage(&self) -> Usage<'_> {
         Usage::Sound {
             seconds: MAX_SOUND_SECONDS,
+        }
+    }
+}
+
+impl PaidRequest for TranscribeRequest<'_> {
+    fn work(&self) -> Work {
+        Work::Transcribe
+    }
+
+    fn usage(&self) -> Usage<'_> {
+        Usage::Speech {
+            seconds: self.seconds,
         }
     }
 }

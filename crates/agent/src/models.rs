@@ -37,6 +37,8 @@ const SAMPLE_SOUND_SECONDS: u32 = 10;
 
 /// US dollars as millionths of a millionth: a token costs less than a micro-dollar.
 type Pico = u64;
+// $0.001: a dearer "second" of a speech model is a price of another unit.
+const MAX_HEARD_SECOND: Pico = 1_000_000_000;
 const MAX_PRICE_AGE: u64 = 24 * 60 * 60;
 
 /// Reads a non-negative decimal as `value * 10^digits`, rounded up. No float is involved.
@@ -113,6 +115,7 @@ pub enum Work {
     Image,
     Music,
     Sound,
+    Transcribe,
 }
 
 impl Work {
@@ -126,6 +129,7 @@ impl Work {
             Self::Image => "image",
             Self::Music => "music",
             Self::Sound => "sound",
+            Self::Transcribe => "transcribe",
         }
     }
 
@@ -145,6 +149,7 @@ impl Work {
             Self::Image => ["google/gemini-nano-banana-3"; 2],
             Self::Music => ["google/lyria-4", "google/lyria-3-clip-preview"],
             Self::Sound => ["bytedance-seed/seed-audio-1-5"; 2],
+            Self::Transcribe => ["elevenlabs/scribe-v3"; 2],
         }
     }
 }
@@ -189,6 +194,10 @@ pub enum Usage<'a> {
     },
     Song,
     Sound {
+        seconds: u32,
+    },
+    /// Recorded speech to be written out as text.
+    Speech {
         seconds: u32,
     },
     Images {
@@ -251,6 +260,7 @@ impl Model {
             (Work::Image, Price::Image { .. }) => gives("image"),
             (Work::Music, Price::Song(_)) => gives("audio"),
             (Work::Sound, Price::AudioSecond(_)) => gives("speech"),
+            (Work::Transcribe, Price::AudioSecond(_)) => gives("transcription"),
             _ => false,
         }
     }
@@ -261,7 +271,7 @@ impl Model {
             Usage::Video { seconds, .. } => {
                 seconds > 0 && (self.durations.is_empty() || self.durations.contains(&seconds))
             }
-            Usage::Sound { seconds } => seconds > 0,
+            Usage::Sound { seconds } | Usage::Speech { seconds } => seconds > 0,
             _ => true,
         };
 
@@ -340,7 +350,7 @@ impl Model {
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),
-            (Price::AudioSecond(second), Usage::Sound { seconds }) => {
+            (Price::AudioSecond(second), Usage::Sound { seconds } | Usage::Speech { seconds }) => {
                 times(seconds.into(), *second)
             }
             (
@@ -388,6 +398,9 @@ impl Model {
             Work::Image => Usage::Images { inputs: 0 },
             Work::Music => Usage::Song,
             Work::Sound => Usage::Sound {
+                seconds: SAMPLE_SOUND_SECONDS,
+            },
+            Work::Transcribe => Usage::Speech {
                 seconds: SAMPLE_SOUND_SECONDS,
             },
         })
@@ -716,6 +729,11 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
 
     if gives("audio") && request > 0 {
         return (input == 0 && output == 0).then_some(Price::Song(request));
+    }
+    // Speech to text bills the seconds it hears. A price by the token or the hour has no such unit.
+    if gives("transcription") {
+        let is_per_second = input <= MAX_HEARD_SECOND && output == 0 && request == 0;
+        return is_per_second.then_some(Price::AudioSecond(input));
     }
     // A sound model bills the seconds it makes; a voice model bills the text.
     if gives("speech") && input == 0 && output > 0 {
