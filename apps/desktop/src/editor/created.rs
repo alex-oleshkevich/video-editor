@@ -406,6 +406,8 @@ pub fn show_version(
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;
         };
+        // Also when the clip has this file already: the person asked to see the clip.
+        session.close_source_preview(cx);
         if old.media_id == new.media_id {
             return;
         }

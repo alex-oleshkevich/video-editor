@@ -1172,6 +1172,10 @@ impl Session {
     }
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        // Before and after belongs to the video it was started on.
+        if self.video_id != video_id {
+            self.compare = None;
+        }
         self.video_id = video_id;
         if self.has_selection() {
             self.left = self.left.deselected();

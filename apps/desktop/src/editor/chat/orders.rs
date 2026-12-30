@@ -655,8 +655,11 @@ impl ChatView {
 
     /// Plays or stops a sound. Its file is resolved and checked off the UI thread.
     fn play(&mut self, media_id: MediaId, micros: i64, cx: &mut Context<Self>) {
-        // A newer press replaces a look that still runs.
-        self.finding_sound = None;
+        // A newer press drops a look that still runs; on the same sound it only cancels.
+        let was_finding = self.finding_sound.take().map(|(id, _)| id);
+        if was_finding == Some(media_id) {
+            return;
+        }
         if let Some((playing, path)) = &self.listening_to
             && *playing == media_id
             && self.listening.is_playing(path)
@@ -672,19 +675,31 @@ impl ChatView {
         };
         let (folder, file) = (session.folder().to_owned(), media.file.clone());
 
-        self.finding_sound = Some(cx.spawn(async move |chat, cx| {
+        let task = cx.spawn(async move |chat, cx| {
             let found = cx
-                .background_spawn(async move { media_path(&folder, &file) })
+                .background_spawn(async move {
+                    media_path(&folder, &file).filter(|path| path.is_file())
+                })
                 .await;
             let _ = chat.update(cx, |chat, cx| {
+                chat.finding_sound = None;
                 let Some(path) = found else {
+                    chat.session.update(cx, |session, cx| {
+                        let text = tr(
+                            "The file is missing. Put it back into the project folder",
+                            "Файла нет на месте. Верните его в папку проекта",
+                        );
+                        session.message = Some(text.into());
+                        cx.notify();
+                    });
                     return;
                 };
                 chat.listening_to = Some((media_id, path.clone()));
                 chat.listening
                     .toggle(path, micros, |chat: &mut Self| &mut chat.listening, cx);
             });
-        }));
+        });
+        self.finding_sound = Some((media_id, task));
     }
 
     /// A card with a price on it needs the key and the models, also when the form never opened.

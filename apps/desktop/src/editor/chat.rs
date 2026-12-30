@@ -112,8 +112,8 @@ pub struct ChatView {
     opened_steps: HashSet<usize>,
     /// What the input says while it is empty.
     placeholder: &'static str,
-    /// The newest change this chat has put side by side with what was there.
-    compared: Option<MediaId>,
+    /// The jobs that were seen as done: what was done before the chat opened is not news.
+    seen_done: HashSet<u64>,
     create: Entity<CreateForm>,
     /// The "+" of the input, where the keyboard goes after an order.
     create_focus: FocusHandle,
@@ -126,8 +126,8 @@ pub struct ChatView {
     listening: Listening,
     /// The sound that plays and its checked file.
     listening_to: Option<(MediaId, PathBuf)>,
-    /// Looks up the file of the sound that was pressed.
-    finding_sound: Option<Task<()>>,
+    /// The sound that was pressed, while its file is looked up.
+    finding_sound: Option<(MediaId, Task<()>)>,
     /// The result the person marked, with the task it belongs to.
     chosen_result: Option<(String, MediaId)>,
     /// The count of key changes that the last look at the key saw.
@@ -199,7 +199,7 @@ impl ChatView {
                     .update(cx, |message, cx| message.focus(window, cx));
             }),
             cx.observe_in(&jobs, window, |chat, _, window, cx| {
-                chat.compare_newest(window, cx);
+                chat.compare_finished(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&assistant, window, |chat, _, window, cx| {
@@ -229,6 +229,13 @@ impl ChatView {
         Self::read_catalog(cx);
 
         let opened_with = assistant.read(cx).exchanges.len();
+        let seen_done = jobs
+            .read(cx)
+            .list
+            .iter()
+            .filter(|job| matches!(job.state, State::Done { .. }))
+            .map(|job| job.job_id)
+            .collect();
         let mut chat = Self {
             create,
             create_focus: cx.focus_handle().tab_stop(true),
@@ -254,7 +261,7 @@ impl ChatView {
             returning: None,
             opened_steps: HashSet::new(),
             placeholder: "",
-            compared: None,
+            seen_done,
             _subscriptions: subscriptions,
         };
         chat.update_placeholder(window, cx);
@@ -316,38 +323,34 @@ impl ChatView {
         .detach();
     }
 
-    /// A change that was asked for here shows before and after as soon as it arrives.
-    fn compare_newest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// A change of the agent shows before and after when it takes its place in front of the
+    /// person. Each finished job is looked at once.
+    fn compare_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let exchanges = &self.assistant.read(cx).exchanges;
-        let newest = self.jobs.read(cx).list.iter().rev().find_map(|job| {
-            let (
-                State::Done {
-                    media_id, aside, ..
-                },
-                Some(change),
-            ) = (&job.state, &job.order.change)
-            else {
-                return None;
+        let mut newest = None;
+        for job in &self.jobs.read(cx).list {
+            let State::Done { aside, .. } = &job.state else {
+                continue;
             };
-            let is_shown = !matches!(aside, Some(creation::Aside::AdviceOnly))
+            if !self.seen_done.insert(job.job_id) {
+                continue;
+            }
+            let Some(change) = &job.order.change else {
+                continue;
+            };
+            if job.is_asked_by_agent()
                 && job.folder == session.folder()
                 && change.video_id == session.video_id()
                 && !change.is_extension
                 && change.is_placed
-                && exchanges
-                    .iter()
-                    .any(|exchange| exchange.task_id() == job.task_id);
-
-            is_shown.then(|| (*media_id, job.task_id.clone(), change.clone()))
-        });
-        let Some((media_id, task_id, change)) = newest else {
+                && aside.is_none()
+            {
+                newest = Some((job.task_id.clone(), change.clone()));
+            }
+        }
+        let Some((task_id, change)) = newest else {
             return;
         };
-        if self.compared == Some(media_id) {
-            return;
-        }
-        self.compared = Some(media_id);
         self.chosen_result.take_if(|(task, _)| *task == task_id);
 
         show_clip(&self.session, change.clip.clip_id, window, cx);
