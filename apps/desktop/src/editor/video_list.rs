@@ -100,7 +100,9 @@ impl EditorView {
         let video_id = renaming.video_id;
         self.session.update(cx, |session, cx| {
             let video = session.project().video(video_id);
-            if name.is_empty() || video.is_none_or(|video| video.name == name) {
+            if name.is_empty()
+                || video.is_none_or(|video| video.name == name || video.name == *written)
+            {
                 return;
             }
             // Opened, so that Ctrl+Z right after takes this name back and nothing else.
