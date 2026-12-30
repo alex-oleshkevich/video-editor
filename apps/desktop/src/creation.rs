@@ -12,7 +12,8 @@ use editor_agent::{
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
-    Project, StorageError, VideoId, can_replace, load_project, sent_range, swap_clip,
+    OperationError, Project, StorageError, TrackKind, VideoId, is_as_sent, load_project,
+    sent_range, swap_clip,
 };
 use editor_engine::{ExportJob, ExportStatus, clean_video_pictures};
 use editor_library::{Library, NewItem, Origin};
@@ -384,7 +385,22 @@ pub enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aside {
     ClipChanged,
+    /// The clip holds another variant of the same change.
+    OtherVariant,
+    Locked(TrackKind, u32),
+    /// The video was closed or deleted when the result arrived.
+    NotOpen,
     AdviceOnly,
+}
+
+impl Aside {
+    /// The lock that refused a placement, if a lock did.
+    pub fn locked(error: &OperationError) -> Option<Self> {
+        match error {
+            OperationError::LockedTrack(kind, index) => Some(Self::Locked(*kind, *index)),
+            _ => None,
+        }
+    }
 }
 
 /// Whether "advice only" keeps what the agent asked for off the timeline and out of the budget.
@@ -946,6 +962,42 @@ pub fn version_clip(project: &Project, change: &Change, media: &Media) -> Option
     Some(clip)
 }
 
+/// Whether the clip is as another variant of this change left it, untouched since.
+fn holds_variant(project: &Project, change: &Change) -> bool {
+    let Some(video) = project.video(change.video_id) else {
+        return false;
+    };
+    // An extension leaves the clip without its end and puts the new part after it.
+    let before = Clip {
+        fade_out: 0,
+        transition: None,
+        ..change.clip.clone()
+    };
+
+    video
+        .generated_variants
+        .iter()
+        .filter(|saved| {
+            saved.is_extension == change.is_extension
+                && saved.original.clip_id == change.clip.clip_id
+        })
+        .filter_map(|saved| project.media(saved.media_id))
+        .filter_map(|media| version_clip(project, change, media))
+        .any(|left| {
+            if !change.is_extension {
+                return video.clips.contains(&left);
+            }
+            video.clips.windows(2).any(|pair| {
+                // The new part got an id of its own when it was put there.
+                let part = Clip {
+                    clip_id: pair[1].clip_id,
+                    ..left.clone()
+                };
+                pair[0] == before && pair[1] == part
+            })
+        })
+}
+
 /// A sound effect on the timeline where it was asked for. It does not get quieter under a voice.
 fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
     let video = project
@@ -977,23 +1029,25 @@ fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation>
 }
 
 /// What a finished file does to the project: it is added, a change takes its place and a sound
-/// effect goes to the timeline.
+/// effect goes to the timeline. With it, why a change did not take its place.
 pub fn arrival(
     project: &Project,
     change: Option<&Change>,
     place: Option<Place>,
     media: Media,
-) -> Operation {
+) -> (Operation, Option<Aside>) {
     let added = Operation::AddMedia {
         media: media.clone(),
     };
     let Some(change) = change.filter(|change| project.video(change.video_id).is_some()) else {
-        return match place.and_then(|place| sound_at(project, place, &media)) {
+        let operation = match place.and_then(|place| sound_at(project, place, &media)) {
             Some(sound) => Operation::Batch {
                 operations: vec![added, sound],
             },
             None => added,
         };
+        let is_placed = change.is_some_and(|change| change.is_placed);
+        return (operation, is_placed.then_some(Aside::NotOpen));
     };
     let added = Operation::Batch {
         operations: vec![
@@ -1009,21 +1063,33 @@ pub fn arrival(
             },
         ],
     };
-    // A newer trim or a lock of the person wins: the result is only added.
-    if !change.is_placed || !can_replace(project, change.video_id, &change.clip) {
-        return added;
+    if !change.is_placed {
+        return (added, None);
+    }
+    // A newer trim of the person wins: the result is only added.
+    let is_changed = !is_as_sent(project, change.video_id, &change.clip);
+    // A second extension would go in front of the first, also after a clip still as sent.
+    if (is_changed || change.is_extension) && holds_variant(project, change) {
+        return (added, Some(Aside::OtherVariant));
+    }
+    if is_changed {
+        return (added, Some(Aside::ClipChanged));
     }
 
     let mut after = project.clone();
-    let placed = added.apply(&mut after).ok().and_then(|()| {
-        let new = version_clip(&after, change, &media)?;
+    let placed = added.apply(&mut after).and_then(|()| {
+        let new = version_clip(&after, change, &media).ok_or(OperationError::NotFound("video"))?;
         if !change.is_extension {
             return swap_clip(&after, change.video_id, change.clip.clip_id, new);
         }
-        let clips = &after.video(change.video_id)?.clips;
+        let clips = &after
+            .video(change.video_id)
+            .ok_or(OperationError::NotFound("video"))?
+            .clips;
         let index = clips
             .iter()
-            .position(|clip| clip.clip_id == change.clip.clip_id)?;
+            .position(|clip| clip.clip_id == change.clip.clip_id)
+            .ok_or(OperationError::NotFound("clip"))?;
         // What ends the clip now ends the new part, so the join stays a plain cut.
         let original = Clip {
             fade_out: 0,
@@ -1037,14 +1103,15 @@ pub fn arrival(
             clip: new,
         });
 
-        Some(steps)
+        Ok(steps)
     });
 
     match placed {
-        Some(steps) => Operation::Batch {
-            operations: [added].into_iter().chain(steps).collect(),
-        },
-        None => added,
+        Ok(steps) => {
+            let operations = [added].into_iter().chain(steps).collect();
+            (Operation::Batch { operations }, None)
+        }
+        Err(error) => (added, Aside::locked(&error)),
     }
 }
 
@@ -1177,9 +1244,36 @@ impl Jobs {
                         "done, media_id {media_id}. The person wants advice only, so it is only \
                          in the media"
                     ),
-                    State::Done { media_id, .. } => format!(
-                        "done, media_id {media_id}. The clip changed or its track is locked, so \
-                         it was not replaced"
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::OtherVariant),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. The clip holds another variant of this \
+                         change, so this one is only in the media"
+                    ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::Locked(kind, index)),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. It was not replaced: {}",
+                        OperationError::LockedTrack(*kind, *index)
+                    ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::NotOpen),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. The video was not open, so the clip was not \
+                         replaced"
+                    ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::ClipChanged),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. The clip changed, so it was not replaced"
                     ),
                 };
                 format!("job {}: {state}", job.job_id)
@@ -1624,37 +1718,25 @@ impl Jobs {
         let is_video = job.order.kind == Kind::Video;
         let call_id = called(&job.call_id);
         let media_id = imported.media.media_id;
-        let is_aside = open
-            .as_ref()
-            .zip(change.as_ref().filter(|change| change.is_placed))
-            .is_some_and(|((session, _), change)| {
-                let project = session.read(cx).project();
-                project.media(media_id).is_none()
-                    && !can_replace(project, change.video_id, &change.clip)
-            });
-        let aside = if is_held {
+        let is_missed = open.is_none() && change.as_ref().is_some_and(|change| change.is_placed);
+        let mut aside = if is_held {
             Some(Aside::AdviceOnly)
         } else {
-            is_aside.then_some(Aside::ClipChanged)
+            is_missed.then_some(Aside::NotOpen)
         };
         cx.spawn(async move |jobs, cx| {
             let was_open = open.is_some();
             if let Some((session, window)) = open {
                 let media = imported.media.clone();
-                let _ = window.update(cx, |_, window, cx| {
+                let not_placed = window.update(cx, |_, window, cx| {
                     session.update(cx, |session, cx| {
-                        if session.project().media(media_id).is_none() {
-                            session.add_created(
-                                media,
-                                change.as_ref(),
-                                place,
-                                asked_by,
-                                window,
-                                cx,
-                            );
+                        if session.project().media(media_id).is_some() {
+                            return None;
                         }
-                    });
+                        session.add_created(media, change.as_ref(), place, asked_by, window, cx)
+                    })
                 });
+                aside = aside.or(not_placed.ok().flatten());
             }
             let to = folder.clone();
             let media = imported.media.clone();

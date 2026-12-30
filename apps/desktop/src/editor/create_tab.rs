@@ -814,7 +814,8 @@ impl CreateTab {
                 } => {
                     done.push(*media_id);
                     if let Some(aside) = aside {
-                        rows.push(aside_note(&job.order.prompt, *aside).into_any_element());
+                        let project = self.session.read(cx).project();
+                        rows.push(aside_note(job, *aside, project).into_any_element());
                     }
                     if *library_failed {
                         rows.push(
@@ -1111,7 +1112,8 @@ impl CreateTab {
                                             video_id,
                                             clip_id,
                                             original_for_compare.clone(),
-                                        )?;
+                                        )
+                                        .ok()?;
                                         Operation::Batch { operations }.apply(&mut project).ok()?;
                                         Some(Arc::new(project))
                                     })

@@ -75,6 +75,6 @@ pub use storage::{
 };
 pub use style::{StyleOverride, VideoStyle};
 pub use subtitle::{SubtitleError, SubtitleFormat, read_subtitles, write_subtitles};
-pub use swap::{can_replace, swap_clip, version_ceiling};
+pub use swap::{is_as_sent, swap_clip, version_ceiling};
 pub use text_animation::{MAX_MOTION_SECONDS, Motion, TextAnimation, TextEffect, TextPose};
 pub use time::{FrameRate, TimeBase};

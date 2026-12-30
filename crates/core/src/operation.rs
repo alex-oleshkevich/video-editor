@@ -2064,7 +2064,7 @@ pub fn can_replace_source(video: &Video, media: &Media, clip: &Clip) -> bool {
     fits_source(video, media, &replaced)
 }
 
-fn fits_source(video: &Video, media: &Media, clip: &Clip) -> bool {
+pub(crate) fn fits_source(video: &Video, media: &Media, clip: &Clip) -> bool {
     if media.kind == MediaKind::Image {
         return true;
     }
@@ -2073,7 +2073,7 @@ fn fits_source(video: &Video, media: &Media, clip: &Clip) -> bool {
     clip.source_start >= 0 && last_frame < media.duration
 }
 
-fn media(project: &Project, media_id: MediaId) -> Result<&Media, OperationError> {
+pub(crate) fn media(project: &Project, media_id: MediaId) -> Result<&Media, OperationError> {
     project
         .media(media_id)
         .ok_or(OperationError::NotFound("media"))

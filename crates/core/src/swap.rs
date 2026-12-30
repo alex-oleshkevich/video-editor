@@ -1,15 +1,15 @@
 use crate::cut::{cut_ranges, is_own_sound};
+use crate::operation::{fits_source, media};
 use crate::{
-    Clip, ClipId, ClipLayers, Edge, GeneratedVariant, Item, MusicClip, Operation, Overlay, Project,
-    TrackKind, Video, VideoId,
+    Clip, ClipId, ClipLayers, Edge, GeneratedVariant, Item, MusicClip, Operation, OperationError,
+    Overlay, Project, TrackKind, Video, VideoId,
 };
 
-/// Whether a result made from `sent` may take its place with no newer edit lost: the clip is
-/// still as it was, and its track is not locked.
-pub fn can_replace(project: &Project, video_id: VideoId, sent: &Clip) -> bool {
-    project.video(video_id).is_some_and(|video| {
-        video.clips.contains(sent) && !video.tracks.get(TrackKind::Main, 0).is_locked
-    })
+/// Whether a result made from `sent` may take its place with no newer edit lost.
+pub fn is_as_sent(project: &Project, video_id: VideoId, sent: &Clip) -> bool {
+    project
+        .video(video_id)
+        .is_some_and(|video| video.clips.contains(sent))
 }
 
 /// How long another result of the clip may be. A clip that only its short file keeps short gets
@@ -40,16 +40,19 @@ fn shows_whole_file(project: &Project, video: &Video, clip: &Clip) -> bool {
 }
 
 /// The steps that put `new` where the clip `old` is. A shorter one is cut to its length first and
-/// a longer one stretched after, so what lies on the picture stays on it. `None` when a lock
-/// refuses a step.
+/// a longer one stretched after, so what lies on the picture stays on it.
 pub fn swap_clip(
     project: &Project,
     video_id: VideoId,
     old_id: ClipId,
     mut new: Clip,
-) -> Option<Vec<Operation>> {
-    let video = project.video(video_id)?;
-    let placed = video.placed_clip(old_id)?;
+) -> Result<Vec<Operation>, OperationError> {
+    let video = project
+        .video(video_id)
+        .ok_or(OperationError::NotFound("video"))?;
+    let placed = video
+        .placed_clip(old_id)
+        .ok_or(OperationError::NotFound("clip"))?;
     let (start, old) = (placed.start, placed.clip);
     // Heard or muted as before, so a detached voice never plays next to a second copy of itself.
     (new.clip_id, new.is_muted) = (old_id, old.is_muted);
@@ -64,12 +67,13 @@ pub fn swap_clip(
         new.transition = old.transition;
         new.fade_in = new.fade_in.min(new.duration);
         new.fade_out = old.fade_out.min(new.duration);
-        let shown = &project.media(old.media_id)?.time_base;
+        let shown = media(project, old.media_id)?.time_base;
+        let file = media(project, new.media_id)?;
         let trimmed = shown.ticks_to_micros(old.source_start) * i64::from(new.speed_percent) / 100;
-        new.source_start += project
-            .media(new.media_id)?
-            .time_base
-            .micros_to_ticks(trimmed);
+        new.source_start += file.time_base.micros_to_ticks(trimmed);
+        if !fits_source(video, file, &new) {
+            return Err(OperationError::SourceTooShort);
+        }
     }
     let longer = new.duration - old.duration;
     let replace = |clip: Clip| Operation::ReplaceClip {
@@ -106,9 +110,10 @@ pub fn swap_clip(
     Operation::Batch {
         operations: steps.clone(),
     }
-    .apply(&mut after)
-    .ok()?;
-    let left = after.video(video_id)?;
+    .apply(&mut after)?;
+    let left = after
+        .video(video_id)
+        .ok_or(OperationError::NotFound("video"))?;
 
     if longer < 0 {
         steps.extend(kept_music(project, video, left, video_id, old, start));
@@ -117,16 +122,16 @@ pub fn swap_clip(
         && new.duration <= variant.original.duration
     {
         let lengths = [old.duration, new.duration, variant.original.duration];
-        let restored = restored_layers(project, video_id, old_id, &variant.layers, lengths, left)?;
+        let restored = restored_layers(project, video_id, old_id, &variant.layers, lengths, left)
+            .ok_or(OperationError::NotFound("clip"))?;
         Operation::Batch {
             operations: restored.clone(),
         }
-        .apply(&mut after)
-        .ok()?;
+        .apply(&mut after)?;
         steps.extend(restored);
     }
 
-    Some(steps)
+    Ok(steps)
 }
 
 /// A cut moves and shortens sounds with the picture. Background music, and a sound that travels

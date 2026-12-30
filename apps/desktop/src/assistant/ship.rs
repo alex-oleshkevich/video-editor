@@ -389,7 +389,10 @@ impl Assistant {
                                 captions_from_speech(project, video, &heard)
                             });
                             ensure!(!captions.is_empty(), "No speech was heard in these files");
-                            let note = format!("{} captions are on the video", captions.len());
+                            let note = format!(
+                                "{} captions are on the video. Mark their key words with set_caption key_word_indices",
+                                captions.len()
+                            );
                             let operation = replace_captions(project, video_id, captions);
                             Ok((operation, Some(note)))
                         });
