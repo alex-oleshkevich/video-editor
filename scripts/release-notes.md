@@ -6,7 +6,7 @@
 xattr -dr com.apple.quarantine "/Applications/Video Editor.app"
 ```
 
-**Linux x86_64, glibc 2.36 или новее:** скачайте `video-editor-linux-x86_64.tar.gz`, распакуйте и запустите `video-editor` из распакованной папки.
+**Linux x86_64, glibc 2.36 или новее:** скачайте `video-editor-linux-x86_64.AppImage`, разрешите запуск (`chmod +x video-editor-linux-x86_64.AppImage` или в свойствах файла) и откройте. Если нет FUSE, запускайте с ключом `--appimage-extract-and-run`. Ярлык в меню сделают Gear Lever или AppImageLauncher.
 
 **Android 10 или новее:** скачайте `video-editor-android.apk`, откройте на телефоне и разрешите установку из этого источника. Приложение пока только открывает проект, сделанный на компьютере, и проигрывает его без звука.
 

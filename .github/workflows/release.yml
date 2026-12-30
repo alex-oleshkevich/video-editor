@@ -136,7 +136,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: video-editor-linux-x86_64
-          path: ${{ runner.temp }}/linux/video-editor-linux-*.tar.gz
+          path: |
+            ${{ runner.temp }}/linux/video-editor-linux-*.AppImage
+            ${{ runner.temp }}/linux/video-editor-linux-*-sources.tar.gz
           if-no-files-found: error
           retention-days: 7
 

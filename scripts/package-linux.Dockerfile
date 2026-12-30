@@ -8,7 +8,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang cmake meson nasm ninja-build pkg-config \
+    clang cmake desktop-file-utils meson nasm ninja-build pkg-config squashfs-tools \
     libasound2-dev libclang-dev libdrm-dev libfontconfig1-dev libudev-dev libva-dev \
     libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -37,3 +37,13 @@ RUN arch=$(uname -m); \
     && printf '%s  /tmp/just.tar.gz\n' "$sha" | sha256sum --check \
     && tar -xzf /tmp/just.tar.gz -C /usr/local/bin just \
     && rm /tmp/just.tar.gz
+
+RUN arch=$(uname -m); \
+    case "$arch" in \
+      x86_64) sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;; \
+      aarch64) sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;; \
+      *) exit 1 ;; \
+    esac \
+    && curl --fail --location --retry 2 -o /opt/appimage-runtime \
+    "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch" \
+    && printf '%s  /opt/appimage-runtime\n' "$sha" | sha256sum --check
