@@ -1191,6 +1191,65 @@ fn a_swapped_clip_keeps_its_detached_sound_and_stays_muted() {
     assert_eq!(*editor.project(), before);
 }
 
+// A shorter new version of the last clip takes what lay up to the end of the video.
+// GIVEN a caption, a title and an effect layer that end with the last of three clips
+// WHEN that clip is swapped for one that is 5 frames shorter
+// THEN the swap applies and each of them ends with the video
+// AND one undo gives the project back
+#[test]
+fn a_shorter_swapped_clip_shortens_what_lay_up_to_the_end() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    add_caption(&mut editor, video_id, 170);
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 150,
+        duration: 30,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let layer = EffectLayer {
+        effect_id: EffectId::new(),
+        start: 150,
+        duration: 30,
+        kind: Some(EffectKind::Blur),
+        strength_percent: 50,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    };
+    for operation in [
+        Operation::AddTitle { video_id, title },
+        Operation::AddEffectLayer { video_id, layer },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[2].clone();
+    let new = Clip {
+        duration: 85,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    let caption = &video.captions[0];
+    let title = &video.titles[0];
+    let layer = &video.effects[0];
+    assert_eq!((caption.start, caption.duration), (170, 5));
+    assert_eq!((title.start, title.duration), (150, 25));
+    assert_eq!((layer.start, layer.duration), (150, 25));
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast

@@ -41,13 +41,20 @@ pub fn swap_clip(
     .apply(&mut after)
     .ok()?;
     let left = after.video(video_id)?;
+    // The new clip may be shorter, and nothing is put back past the end of the video.
+    let end = left.duration();
 
     for caption in &video.captions {
+        let mut caption = caption.clone();
+        caption.duration = caption.duration.min(end - caption.start);
+        if caption.duration < 1 {
+            continue;
+        }
         let kept = left
             .captions
             .iter()
             .find(|k| k.caption_id == caption.caption_id);
-        let (caption, is_kept) = (caption.clone(), kept.is_some());
+        let is_kept = kept.is_some();
         if kept != Some(&caption) {
             steps.push(if is_kept {
                 Operation::UpdateCaption { video_id, caption }
@@ -57,8 +64,13 @@ pub fn swap_clip(
         }
     }
     for title in &video.titles {
+        let mut title = title.clone();
+        title.duration = title.duration.min(end - title.start);
+        if title.duration < 1 {
+            continue;
+        }
         let kept = left.titles.iter().find(|k| k.title_id == title.title_id);
-        let (title, is_kept) = (title.clone(), kept.is_some());
+        let is_kept = kept.is_some();
         if kept != Some(&title) {
             steps.push(if is_kept {
                 Operation::UpdateTitle { video_id, title }
@@ -68,11 +80,16 @@ pub fn swap_clip(
         }
     }
     for overlay in &video.overlays {
+        let mut overlay = overlay.clone();
+        overlay.duration = overlay.duration.min(end - overlay.start);
+        if overlay.duration < 1 {
+            continue;
+        }
         let kept = left
             .overlays
             .iter()
             .find(|k| k.overlay_id == overlay.overlay_id);
-        let (overlay, is_kept) = (overlay.clone(), kept.is_some());
+        let is_kept = kept.is_some();
         if kept != Some(&overlay) {
             steps.push(if is_kept {
                 Operation::UpdateOverlay { video_id, overlay }
@@ -82,8 +99,13 @@ pub fn swap_clip(
         }
     }
     for layer in &video.effects {
+        let mut layer = layer.clone();
+        layer.duration = layer.duration.min(end - layer.start);
+        if layer.duration < 1 {
+            continue;
+        }
         let kept = left.effects.iter().find(|k| k.effect_id == layer.effect_id);
-        let (layer, is_kept) = (layer.clone(), kept.is_some());
+        let is_kept = kept.is_some();
         if kept != Some(&layer) {
             steps.push(if is_kept {
                 Operation::SetEffectLayer { video_id, layer }
@@ -92,7 +114,6 @@ pub fn swap_clip(
             });
         }
     }
-    let end = left.duration();
     for music in &video.music {
         let Some(anchor_id) = music.anchor_clip_id else {
             continue;
