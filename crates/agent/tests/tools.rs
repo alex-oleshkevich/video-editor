@@ -570,6 +570,46 @@ fn an_unclear_or_unknown_target_is_refused() {
     assert!(nothing.unwrap_err().to_string().contains("at least one"));
 }
 
+// The agent cannot lay one phrase over another.
+// GIVEN a phrase from 1000 to 2000 ms and a phrase from 2000 to 3000 ms
+// WHEN set_caption gives the first to_ms 2500
+// THEN it is refused with a reason
+#[test]
+fn a_changed_phrase_overlaps_nothing() {
+    let mut sample = sample();
+    let captions = &mut sample.project.videos[0].captions;
+    let next = Caption {
+        caption_id: CaptionId::new(),
+        start: 60,
+        ..captions[0].clone()
+    };
+    captions.push(next);
+    let change = json!({"caption_id": sample.caption_id.to_string(), "to_ms": 2500});
+
+    let over = edited(&sample, EditRequest::SetCaption(arguments(change)));
+
+    assert!(over.unwrap_err().to_string().contains("at that time"));
+}
+
+// A volume that points override is refused, not reported as done.
+// GIVEN music with a volume point
+// WHEN set_audio gives volume_percent 0
+// THEN it is refused with a reason that names the points
+#[test]
+fn a_volume_that_points_override_is_refused() {
+    let mut sample = sample();
+    sample.project.videos[0].music[0].keyframes = vec![Keyframe {
+        at: 0,
+        property: Property::VolumePercent,
+        value: 80,
+    }];
+    let change = json!({"music_id": sample.music_id.to_string(), "volume_percent": 0});
+
+    let silenced = edited(&sample, EditRequest::SetAudio(arguments(change)));
+
+    assert!(silenced.unwrap_err().to_string().contains("volume points"));
+}
+
 // The agent sets how text looks with plain parameters of the text tools.
 // GIVEN a video with a title
 // WHEN set_text arrives with "font": "Lora" and "is_italic": true

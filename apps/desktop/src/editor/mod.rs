@@ -4,7 +4,6 @@ mod clip_properties;
 mod color_panel;
 mod commands;
 mod compare;
-mod create_tab;
 mod created;
 mod crop;
 mod dragged;
@@ -65,12 +64,12 @@ use crate::language::tr;
 use crate::parts::window_room;
 use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
 use crate::session::{AddTo, ExportSummary, LeftArea, Panel, Session};
-use crate::settings::{Page, Settings};
+use crate::settings::Settings;
 use crate::theme;
 use gpui_component::window_paddings;
 
 use captions_panel::{CaptionsPanel, import_subtitle_file, subtitle_file};
-use chat::ChatView;
+use chat::{ChatView, Making};
 use color_panel::ColorPanel;
 use commands::Run;
 pub use crop::is_cropping;
@@ -119,6 +118,8 @@ const LEAP_FRAMES: i64 = 10;
 
 const KEY_CONTEXT: &str = "Editor";
 const EDITING_KEYS: &str = "Editor && !Input && !Dialog && !ColorPick";
+/// The agent's panel: with the focus there, letters are the start of a message.
+const CHAT_CONTEXT: &str = "Chat";
 const STEP_KEYS: &str = "Editor && !Input && !Dialog && !Slider && !ColorPick";
 const DIALOG_KEY_CONTEXT: &str = "Dialog";
 
@@ -268,6 +269,8 @@ pub struct EditorView {
     workspace: WeakEntity<Workspace>,
     session: Entity<Session>,
     focus: FocusHandle,
+    /// The agent's panel itself, for a press there that no text field takes.
+    chat_focus: FocusHandle,
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
     title_bar: Entity<TitleBarView>,
@@ -301,6 +304,7 @@ pub struct EditorView {
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
     _focus_lost: Subscription,
+    _focus_moved: Subscription,
     _window_back: Subscription,
 }
 
@@ -399,6 +403,7 @@ impl EditorView {
         Self {
             workspace: workspace.clone(),
             focus,
+            chat_focus: cx.focus_handle(),
             clicked_focus: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
@@ -437,7 +442,15 @@ impl EditorView {
             // A deleted thing takes the focus with it, and the shortcuts would stop.
             _focus_lost: cx.on_focus_lost(window, |editor, window, cx| {
                 if editor.files.is_none() {
-                    window.focus(&editor.focus, cx);
+                    let in_chat = window
+                        .focus_lost_restore_target(cx)
+                        .filter(|target| *target == editor.chat_focus);
+                    window.focus(in_chat.as_ref().unwrap_or(&editor.focus), cx);
+                }
+            }),
+            _focus_moved: cx.observe_keystrokes(|editor, event, _, _| {
+                if event.keystroke.key == "tab" {
+                    editor.clicked_focus = None;
                 }
             }),
             session,
@@ -560,13 +573,11 @@ impl EditorView {
         cx.notify();
     }
 
-    pub fn show_settings_page(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.show_settings_page(page, window, cx);
-            });
-        });
+    /// Shows the agent and turns its input into the form.
+    fn create(&mut self, making: Making, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_areas(|settings| settings.is_agent_hidden = false, cx);
+        self.chat
+            .update(cx, |chat, cx| chat.open_form(making, window, cx));
     }
 
     pub fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -837,9 +848,11 @@ impl EditorView {
                     div()
                         .absolute()
                         .right(px(24.0))
-                        .on_mouse_down_out(
-                            cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                        )
+                        // The pressed thing decides where the focus goes.
+                        .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
+                            editor.overlay = None;
+                            cx.notify();
+                        }))
                         .child(queue.clone()),
                 )
                 .into_any_element(),
@@ -1124,7 +1137,9 @@ impl Render for EditorView {
             // keyboard is on takes Space itself; a mouse press alone does not give it the key.
             .on_action(cx.listener(|editor, _: &TogglePlayback, window, cx| {
                 let is_on_a_control = window.focused(cx).is_some_and(|focused| {
-                    focused != editor.focus && editor.clicked_focus.as_ref() != Some(&focused)
+                    focused != editor.focus
+                        && focused != editor.chat_focus
+                        && editor.clicked_focus.as_ref() != Some(&focused)
                 });
                 if is_on_a_control {
                     cx.propagate();
@@ -1461,6 +1476,7 @@ impl Render for EditorView {
                         ),
                 )
                 .children(has_agent.then(|| {
+                    let chat = self.chat.clone();
                     let label = tr("Close the panel", "Закрыть панель");
                     let close = icon_button("close-agent", "close", label, theme::muted())
                         .on_click(|_, window, cx| {
@@ -1468,6 +1484,17 @@ impl Render for EditorView {
                         });
 
                     div()
+                        .key_context(CHAT_CONTEXT)
+                        .track_focus(&self.chat_focus)
+                        // A pressed button takes no focus, and a menu gives it back where it was.
+                        .capture_any_mouse_down(cx.listener(|editor, _, window, cx| {
+                            if !editor.chat_focus.contains_focused(window, cx) {
+                                window.focus(&editor.chat_focus, cx);
+                            }
+                        }))
+                        .on_action(move |_: &CloseTop, window, cx| {
+                            chat.update(cx, |chat, cx| chat.escape(window, cx));
+                        })
                         .absolute()
                         .top(TITLE_HEIGHT)
                         .bottom(STATUS_HEIGHT)
