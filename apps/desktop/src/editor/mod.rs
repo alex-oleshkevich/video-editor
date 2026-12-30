@@ -678,6 +678,12 @@ impl EditorView {
             self.close_overlay(window, cx);
             return;
         }
+        if self
+            .chat
+            .update(cx, |chat, cx| chat.take_back_first(window, cx))
+        {
+            return;
+        }
         if self.session.read(cx).screen_pick.is_some() {
             self.session
                 .update(cx, |session, cx| session.close_source_preview(cx));

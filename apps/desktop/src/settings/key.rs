@@ -8,6 +8,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use crate::account;
 use crate::language::tr;
 use crate::parts::{field_ring, icon, primary_button, quiet_button};
+use crate::settings::Settings;
 use crate::settings::agents::{gray_button, inset};
 use crate::theme;
 
@@ -100,11 +101,15 @@ impl KeyField {
                         cx,
                     );
                 });
-                if is_change {
-                    account::key_changed();
-                }
                 cx.notify();
             });
+            if is_change {
+                account::key_changed();
+                // The first screen reads the key again, also when this view is gone.
+                let _ = cx.update(|_, cx| {
+                    cx.global_mut::<Settings>();
+                });
+            }
 
             let Some(key) = key else { return };
             let checked = cx

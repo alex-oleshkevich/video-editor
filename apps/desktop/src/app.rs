@@ -15,7 +15,7 @@ use crate::language::tr;
 use crate::media_library::MediaLibrary;
 use crate::parts::{dialog_shade, popover_surface, primary_button, quiet_button, window_bar};
 use crate::playback::Playback;
-use crate::projects::{ProjectsView, RequestForm, centered_text, duplication};
+use crate::projects::{ProjectsView, RequestForm, centered_text, duplication, format_of};
 use crate::session::{AddTo, Session, StartingRequest, refused_text};
 use crate::settings::{Page, Settings, SettingsView};
 use crate::{files, session, theme};
@@ -418,9 +418,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Started here: a copy that ends before the task runs must not send the first request.
+        let closed = session
+            .as_ref()
+            .map(|session| session.update(cx, |session, cx| session.close(cx)));
         self.closing = Some(cx.spawn_in(window, async move |workspace, cx| {
-            if let Some(session) = &session {
-                session.update(cx, |session, cx| session.close(cx)).await;
+            if let Some(closed) = closed {
+                closed.await;
             }
             let failed = cx
                 .background_spawn(async { session::write_waiting() })
@@ -511,6 +515,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let offered = paths.clone();
+        let is_from_form = request.is_some();
         let load = move || {
             let first = offered.iter().find(|path| files::is_importable(path));
             // A project is not made for files that would all be refused.
@@ -531,6 +536,18 @@ impl Workspace {
                 .map_or(tr("New video", "Новое видео").into(), |name| {
                     name.to_string_lossy().into_owned()
                 });
+
+            let format = format.or_else(|| {
+                if !is_from_form {
+                    return None;
+                }
+                let frame = offered
+                    .iter()
+                    .filter_map(|path| files::probe_media(path).ok())
+                    .find(|probed| probed.kind == MediaKind::Video)
+                    .map(|probed| (probed.width, probed.height))?;
+                format_of(frame)
+            });
 
             files::create_project(&files::projects_folder(), &name, format)
                 .and_then(|(folder, _)| {

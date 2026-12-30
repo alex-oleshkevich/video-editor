@@ -528,20 +528,30 @@ impl ChatView {
         }
     }
 
-    /// A message whose agent the person did not let start goes back into the input.
+    /// `false` when no first request waits for its files.
+    pub fn take_back_first(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let is_waiting = self.first.is_some();
+        if is_waiting {
+            self.give_back(window, cx);
+        }
+
+        is_waiting
+    }
+
     fn take_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let unsent = self
             .assistant
             .update(cx, |assistant, _| assistant.unsent.take());
         if let Some(text) = unsent {
-            self.first_files.clear();
+            if self.assistant.read(cx).exchanges.is_empty() {
+                self.first_files.clear();
+            }
             self.put_back(text, window, cx);
         }
     }
 
     /// Sends the waiting message after a turn that ended well, or gives it back.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // What waited behind the first request stays behind it.
         if self.first.is_some() {
             self.send_first(window, cx);
             return;
@@ -582,7 +592,6 @@ impl ChatView {
         }
     }
 
-    /// Puts the first request and the waiting message back into the input.
     fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.first.take().map(|first| first.text);
         let waiting = self.waiting.take().map(|waiting| waiting.text);

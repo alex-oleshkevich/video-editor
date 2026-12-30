@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use editor_agent::{Catalog, read_key};
 use editor_core::{MediaKind, PORTRAIT_FRAME, Platform, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME};
@@ -17,7 +18,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Sizable, Size, VirtualListScrollHandle, h_virtual_list};
 
 use super::plural;
-use crate::account;
+use crate::account::{self, KEY_CHANGES};
 use crate::app::Workspace;
 use crate::editor::chat::{chosen_agent, mode_menu, model_button};
 use crate::files;
@@ -68,6 +69,23 @@ struct Destination {
     label: Label,
 }
 
+impl Destination {
+    fn format(&self) -> ((u32, u32), Option<Platform>) {
+        (self.frame, self.platform)
+    }
+}
+
+fn destination_of((width, height): (u32, u32)) -> Option<usize> {
+    DESTINATIONS
+        .iter()
+        .position(|Destination { frame, .. }| frame.0 * height == frame.1 * width)
+}
+
+/// The format a video of this frame suggests; `None` for a frame of another shape.
+pub fn format_of(frame: (u32, u32)) -> Option<((u32, u32), Option<Platform>)> {
+    destination_of(frame).map(|index| DESTINATIONS[index].format())
+}
+
 /// The request of the first screen: the files, the text and the destination.
 pub struct RequestForm {
     workspace: WeakEntity<Workspace>,
@@ -80,6 +98,7 @@ pub struct RequestForm {
     refreshing: Task<()>,
     /// `None` until the keychain answered, and when it cannot say.
     has_key: Option<bool>,
+    key_changes: u64,
     /// Only for the name of the chosen model.
     catalog: Option<Catalog>,
     _subscriptions: [Subscription; 2],
@@ -148,7 +167,6 @@ fn drop_picture(file: PickedFile, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// The frame of a destination as a small outline.
 fn outline((width, height): (u32, u32)) -> Div {
     let scale = SHAPE_SIZE / width.max(height).max(1) as f32;
 
@@ -257,7 +275,6 @@ fn add_tile(cx: &mut Context<RequestForm>) -> Stateful<Div> {
         .on_click(cx.listener(|form, _, window, cx| form.pick_files(false, window, cx)))
 }
 
-/// A button under the input, with a ground and an icon.
 fn under_button(id: &'static str, picture: &'static str, label: &'static str) -> Stateful<Div> {
     plain_button(id, label)
         .h(px(28.0))
@@ -270,7 +287,6 @@ fn under_button(id: &'static str, picture: &'static str, label: &'static str) ->
         .child(label)
 }
 
-/// A warning line under the input.
 fn warning_line(text: String) -> Div {
     div()
         .w(px(INPUT_WIDTH))
@@ -305,6 +321,9 @@ impl RequestForm {
             form.text.update(cx, |text, cx| {
                 text.set_placeholder(placeholder(), window, cx);
             });
+            if form.key_changes != KEY_CHANGES.load(Ordering::Relaxed) {
+                form.refresh(cx);
+            }
             cx.notify();
         });
 
@@ -317,6 +336,7 @@ impl RequestForm {
             reading: Task::ready(()),
             refreshing: Task::ready(()),
             has_key: None,
+            key_changes: 0,
             catalog: None,
             _subscriptions: [typed, settings],
         }
@@ -328,6 +348,8 @@ impl RequestForm {
 
     /// Reads whether there is a key, and the model list, off the UI thread.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.key_changes = KEY_CHANGES.load(Ordering::Relaxed);
+        self.has_key = None;
         self.refreshing = cx.spawn(async move |form, cx| {
             let read = cx.background_spawn(async {
                 let has_key = read_key().ok().map(|key| key.is_some());
@@ -398,13 +420,8 @@ impl RequestForm {
             let paths: Vec<PathBuf> = picked.iter().map(|file| file.path().to_owned()).collect();
             let _ = form.update_in(cx, |form, window, cx| {
                 if replaces_unreadable {
-                    let (unreadable, readable): (Vec<_>, Vec<_>) = std::mem::take(&mut form.files)
-                        .into_iter()
-                        .partition(|file| matches!(file.picture, Picture::Unreadable));
-                    form.files = readable;
-                    for file in unreadable {
-                        drop_picture(file, window, cx);
-                    }
+                    form.files
+                        .retain(|file| !matches!(file.picture, Picture::Unreadable));
                 }
                 form.add_files(paths, cx);
                 form.focus(window, cx);
@@ -444,17 +461,15 @@ impl RequestForm {
     }
 
     fn video_frame(&self) -> Option<(u32, u32)> {
-        self.files.iter().find_map(|file| file.frame)
+        self.files
+            .iter()
+            .filter(|file| !matches!(file.picture, Picture::Unreadable))
+            .find_map(|file| file.frame)
     }
 
-    /// The destination the project is made for, if anything says one.
     fn destination(&self) -> Option<usize> {
-        self.chosen.or_else(|| {
-            let (width, height) = self.video_frame()?;
-            DESTINATIONS
-                .iter()
-                .position(|Destination { frame, .. }| frame.0 * height == frame.1 * width)
-        })
+        self.chosen
+            .or_else(|| self.video_frame().and_then(destination_of))
     }
 
     fn is_agent_missing(&self, cx: &App) -> bool {
@@ -487,12 +502,8 @@ impl RequestForm {
             .filter(|file| !to_agent || !matches!(file.picture, Picture::Unreadable))
             .map(|file| file.path.clone())
             .collect();
-        let format = self.destination().map(|index| {
-            let Destination {
-                frame, platform, ..
-            } = DESTINATIONS[index];
-            (frame, platform)
-        });
+        // A file can still be unread here, so the workspace asks the videos when nobody chose.
+        let format = self.chosen.map(|index| DESTINATIONS[index].format());
         let request = StartingRequest { text, agent };
 
         // The workspace is drawn around this form, so it changes after the event.
@@ -685,7 +696,8 @@ impl RequestForm {
                 }
             }
         };
-        if count < self.files.len() {
+        let is_read = |file: &PickedFile| !matches!(file.picture, Picture::Reading);
+        if count < self.files.len() && self.files.iter().all(is_read) {
             text.push_str(tr(". The rest is fine", ". Остальное в порядке"));
         }
 
