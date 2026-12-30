@@ -1240,7 +1240,7 @@ impl Ledger {
                 let _ = store.flush(Duration::ZERO);
                 for call_id in &call_ids {
                     let mark = "INSERT OR IGNORE INTO unsent (call_id) VALUES (?1)";
-                    store.receipts.execute(mark, [call_id])?;
+                    off_runtime(|| store.receipts.execute(mark, [call_id]))?;
                 }
                 Ok(())
             },
