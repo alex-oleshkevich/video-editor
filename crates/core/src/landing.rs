@@ -23,9 +23,7 @@ pub enum Dropped {
     Moment {
         length: i64,
     },
-    Title {
-        is_on_timeline: bool,
-    },
+    Title,
 }
 
 impl Dropped {
@@ -51,13 +49,25 @@ impl Dropped {
     }
 }
 
-/// Where the pointer is on the timeline.
-#[derive(Clone, Copy)]
+/// What the pointer is over. One of the two, so a place in the frame and a track cannot both be
+/// given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    Picture {
+        /// Where a person pointed. `None` for a click: the app chooses the place.
+        center: Option<(i32, i32)>,
+    },
+    Timeline {
+        /// The track of the row under the pointer.
+        track: Option<(TrackKind, u32)>,
+        is_above_main: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Pointed {
     pub frame: i64,
-    /// The track of the row under the pointer.
-    pub track: Option<(TrackKind, u32)>,
-    pub is_over_the_video: bool,
+    pub over: Over,
     /// Another file of the same drop ends at `frame`: this one starts exactly there.
     pub is_following: bool,
 }
@@ -70,6 +80,20 @@ pub struct Landing {
     pub duration: i64,
     /// A picture over a jump, which it hides.
     pub is_cover: bool,
+    /// `None`: the app chooses.
+    pub center: Option<(i32, i32)>,
+}
+
+impl Landing {
+    /// Whether this is the place in the frame that `drawn` showed. The start follows the playhead,
+    /// and near the end of the video the length goes with it.
+    pub fn is_same_place(&self, drawn: &Self) -> bool {
+        Self {
+            start: drawn.start,
+            duration: drawn.duration,
+            ..*self
+        } == *drawn
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +109,8 @@ pub enum Refused {
     NoRoom,
     /// A sound let go on the video.
     SoundOnVideo,
+    /// A picture on a hidden track would not be seen.
+    Hidden(TrackKind),
 }
 
 impl Project {
@@ -99,16 +125,54 @@ impl Project {
         let end = video.duration();
         let rate = video.frame_rate;
         let wanted = |kind: TrackKind| {
-            let track = pointed.track.filter(|(of, _)| *of == kind);
-            track.map(|(_, track)| track)
+            let Over::Timeline { track, .. } = pointed.over else {
+                return None;
+            };
+            track.filter(|(of, _)| *of == kind).map(|(_, track)| track)
+        };
+        let (is_on_picture, center) = match pointed.over {
+            Over::Picture { center } => (true, center),
+            Over::Timeline { .. } => (false, None),
         };
 
         let landing = match dropped {
+            Dropped::Sound { .. } if is_on_picture => return Err(Refused::SoundOnVideo),
+            Dropped::Picture { length, .. } | Dropped::Moment { length }
+                if is_on_picture && end > 0 =>
+            {
+                let still = rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
+                // A loop stays as long as a still picture does.
+                let is_loop = matches!(dropped, Dropped::Picture { is_loop: true, .. });
+                let length = if is_loop { still } else { length };
+                // Near the end it starts earlier, long enough to be seen and grabbed.
+                let shortest = if pointed.is_following {
+                    0
+                } else {
+                    length.min(still)
+                };
+                let start = pointed.frame.min(end - shortest).clamp(0, end - 1);
+
+                Landing {
+                    kind: TrackKind::Overlays,
+                    track: 0,
+                    start,
+                    duration: length.min(end - start),
+                    is_cover: false,
+                    center,
+                }
+            }
             Dropped::Picture {
                 length,
                 is_loop,
                 is_footage,
-            } if pointed.is_over_the_video && end > 0 => {
+            } if matches!(
+                pointed.over,
+                Over::Timeline {
+                    is_above_main: true,
+                    ..
+                }
+            ) && end > 0 =>
+            {
                 let length = if is_loop {
                     rate.micros_to_frames(DEFAULT_PICTURE_MICROS)
                 } else {
@@ -137,6 +201,7 @@ impl Project {
                     start,
                     duration: duration.min(end - start),
                     is_cover: join.is_some(),
+                    center,
                 }
             }
             Dropped::Picture { length, .. } | Dropped::Moment { length } => {
@@ -150,16 +215,17 @@ impl Project {
                         .map_or(end, |placed| placed.start),
                     duration: length,
                     is_cover: false,
+                    center,
                 }
             }
-            Dropped::Sound { .. } | Dropped::Title { .. } if end == 0 => {
+            Dropped::Sound { .. } | Dropped::Title if end == 0 => {
                 return Err(Refused::NoVideo);
             }
-            Dropped::Title { is_on_timeline } => {
+            Dropped::Title => {
                 let full = rate.micros_to_frames(TITLE_MICROS).min(end);
                 // Near the end a title gives up length on the timeline, and moves earlier over
                 // the video.
-                let kept = if is_on_timeline {
+                let kept = if !is_on_picture {
                     rate.micros_to_frames(SHORTEST_BLOCK_MICROS).min(end)
                 } else {
                     full
@@ -173,6 +239,7 @@ impl Project {
                     start,
                     duration,
                     is_cover: false,
+                    center,
                 }
             }
             Dropped::Sound { length } => {
@@ -193,6 +260,7 @@ impl Project {
                     start,
                     duration,
                     is_cover: false,
+                    center,
                 }
             }
         };
@@ -210,6 +278,11 @@ impl Project {
             .find(|track| video.tracks.get(landing.kind, *track).is_locked)
         {
             return Err(Refused::Locked(landing.kind, track));
+        }
+        let is_file = matches!(dropped, Dropped::Picture { .. } | Dropped::Moment { .. });
+        // Only a person who pointed at the picture expects to see it there.
+        if is_file && center.is_some() && video.tracks.get(landing.kind, landing.track).is_hidden {
+            return Err(Refused::Hidden(landing.kind));
         }
         let span = (landing.start, landing.duration);
         if !video.is_free_track(landing.kind, landing.track, span, &[]) {

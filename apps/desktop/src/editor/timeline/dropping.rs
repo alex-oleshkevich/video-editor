@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use editor_core::{
-    CaptionId, Dropped, FrameRate, Landing, MediaId, Pointed, Refused, TrackKind, Video,
+    CaptionId, Dropped, FrameRate, Landing, MediaId, Over, Pointed, Refused, TrackKind, Video,
+    VideoId,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, IntoElement, ParentElement, Pixels, Point, SharedString,
@@ -19,7 +20,7 @@ use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
 use crate::parts::clock_text;
-use crate::session::{HeldOverVideo, Session, TITLE_CENTER, source_frames};
+use crate::session::{FileDropped, HeldOverVideo, Session, source_frames};
 use crate::theme;
 
 /// How close to a side of the timeline something held makes it scroll.
@@ -66,9 +67,7 @@ impl Held {
 
     pub(super) fn title() -> Self {
         Self::Source {
-            dropped: Dropped::Title {
-                is_on_timeline: true,
-            },
+            dropped: Dropped::Title,
             name: tr("Text", "Текст").into(),
             media_id: None,
             source_start: 0,
@@ -94,7 +93,7 @@ impl Held {
             Self::Source { dropped, .. } => match dropped {
                 Dropped::Picture { .. } => Some(TrackKind::Overlays),
                 Dropped::Sound { .. } => Some(TrackKind::Music),
-                Dropped::Title { .. } => Some(TrackKind::Text),
+                Dropped::Title => Some(TrackKind::Text),
                 Dropped::Moment { .. } => None,
             },
             Self::Files | Self::Subtitles | Self::CaptionStyle => None,
@@ -106,6 +105,7 @@ impl Held {
 pub(super) struct Dropping {
     held: Held,
     position: Point<Pixels>,
+    video_id: VideoId,
     pointed: Pointed,
     /// `None` for what is not known until it is read.
     landing: Option<Result<Landing, Refused>>,
@@ -120,6 +120,12 @@ impl Dropping {
 
     fn is_refused(&self) -> bool {
         matches!(self.landing, Some(Err(_)))
+    }
+
+    /// Whether it shows what `other` showed, for the same video.
+    fn is_same(&self, other: &Self) -> bool {
+        (self.video_id, self.pointed, self.landing, self.phrase)
+            == (other.video_id, other.pointed, other.landing, other.phrase)
     }
 }
 
@@ -184,13 +190,16 @@ impl TimelineView {
         let row = (y >= ROWS_TOP)
             .then(|| rows.at(self.content_y(y)))
             .flatten();
+        let track = row.map(|row| (row.kind, row.track));
         let mut pointed = Pointed {
             frame: scale.frame(x).clamp(0, video.duration()),
-            track: row.map(|row| (row.kind, row.track)),
-            is_over_the_video: self.content_y(y) < rows.main_top(),
+            over: Over::Timeline {
+                track,
+                is_above_main: self.content_y(y) < rows.main_top(),
+            },
             is_following: false,
         };
-        let restyled = restyled_at(video, pointed, x < HEADS_WIDTH);
+        let restyled = restyled_at(video, (track, pointed.frame), x < HEADS_WIDTH);
         let land = |pointed| match &held {
             Held::Source { dropped, file, .. } => {
                 let has_screen = file.as_ref().and_then(|file| session.green_screen(file));
@@ -232,6 +241,7 @@ impl TimelineView {
         Dropping {
             held,
             position,
+            video_id: video.video_id,
             pointed,
             landing,
             phrase: restyled.ok().flatten(),
@@ -282,14 +292,26 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let phrase = self.dropping.as_ref().and_then(|dropping| dropping.phrase);
-        if self.take_drop(cx).is_none() {
+        let Some(dropping) = self.take_drop(cx) else {
             return;
-        }
+        };
         let style = style.0;
         self.session.update(cx, |session, cx| {
-            session.set_caption_style(style, phrase, window, cx);
+            session.set_caption_style(style, dropping.phrase, window, cx);
         });
+    }
+
+    /// Once no drag is left. The rows are back to the real ones, so the scroll is too.
+    pub(in crate::editor) fn let_go(&mut self, window: &mut Window, cx: &mut App) {
+        self.forget_drop(window, cx);
+        if let Some(below_main) = self.scroll_after_drag.take() {
+            // The preview takes its held title away one frame later, so only the real rows count.
+            let rows = Rows::of(self.session.read(cx).video());
+            self.rows_scroll
+                .offset
+                .set((rows.main_top() + below_main).max(0.0));
+            self.rows_shown = rows.list.len();
+        }
     }
 
     /// Lets go of where the held thing would be dropped, and of the cursor that refused it.
@@ -302,15 +324,19 @@ impl TimelineView {
         show_refused(false, was_refused, window, cx);
     }
 
-    /// Where the pointer was and the block that was shown: nothing where it is refused.
-    fn take_drop(&mut self, cx: &App) -> Option<(Pointed, Option<Landing>)> {
+    /// What a release does now: nothing where it is refused, or where it is not what was shown.
+    fn take_drop(&mut self, cx: &App) -> Option<Dropping> {
         let below_main = self.scroll_below_main(cx);
-        let dropping = self
-            .dropping
-            .take()
-            .filter(|dropping| !dropping.is_refused())?;
+        let shown = self.dropping.as_ref()?;
+        // Asked while the rows are still as drawn.
+        let now = self.dropping_at(shown.position, shown.held.clone(), cx);
+        let is_as_shown = !now.is_refused() && now.is_same(shown);
+        self.dropping = None;
+        if !is_as_shown {
+            return None;
+        }
         self.scroll_after_drag = Some(below_main);
-        Some((dropping.pointed, dropping.landed()))
+        Some(now)
     }
 
     fn scroll_below_main(&self, cx: &App) -> f32 {
@@ -323,12 +349,17 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, Some(landing))) = self.take_drop(cx) else {
+        let Some(Dropping {
+            landing: Some(Ok(landing)),
+            pointed,
+            ..
+        }) = self.take_drop(cx)
+        else {
             return;
         };
         let DraggedMedia(media, moment) = media.clone();
         self.session.update(cx, |session, cx| {
-            session.drop_media(media, moment, landing, window, cx)
+            session.drop_media(media, moment, landing, pointed, window, cx)
         });
     }
 
@@ -338,12 +369,16 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, Some(landing))) = self.take_drop(cx) else {
+        let Some(Dropping {
+            landing: Some(Ok(landing)),
+            ..
+        }) = self.take_drop(cx)
+        else {
             return;
         };
         let style = title.0;
         self.session.update(cx, |session, cx| {
-            session.add_title(style, landing, TITLE_CENTER, window, cx);
+            session.add_title(style, landing, window, cx);
         });
     }
 
@@ -353,29 +388,48 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let files = vec![(
-            file.path.clone(),
-            Some((file.name.clone(), file.is_generated)),
-        )];
-        self.drop_paths(files, window, cx);
+        let Some(Dropping {
+            held: Held::Source { dropped, .. },
+            pointed,
+            ..
+        }) = self.take_drop(cx)
+        else {
+            return;
+        };
+        let has_screen = self.session.read(cx).green_screen(&file.path);
+        let files = vec![FileDropped {
+            path: file.path.clone(),
+            library: Some((file.name.clone(), file.is_generated)),
+            dropped: Some(dropped.with_green_screen(has_screen)),
+        }];
+        self.session.update(cx, |session, cx| {
+            session.drop_files(files, pointed, window, cx)
+        });
     }
 
     pub(super) fn drop_paths(
         &mut self,
-        files: Vec<(PathBuf, Option<(String, bool)>)>,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((place, shown)) = self.take_drop(cx) else {
+        let Some(dropping) = self.take_drop(cx) else {
             return;
         };
-        let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
         if let Some(path) = subtitle_file(&paths) {
             import_subtitle_file(self.session.clone(), path.clone(), window, cx);
             return;
         }
+        let files = paths
+            .into_iter()
+            .map(|path| FileDropped {
+                path,
+                library: None,
+                dropped: None,
+            })
+            .collect();
         self.session.update(cx, |session, cx| {
-            session.drop_files(files, place, shown, window, cx)
+            session.drop_files(files, dropping.pointed, window, cx)
         });
     }
 
@@ -601,20 +655,20 @@ impl TimelineView {
 /// What a caption style held here changes: one phrase, or all of them (`None`).
 fn restyled_at(
     video: &Video,
-    pointed: Pointed,
+    (track, frame): (Option<(TrackKind, u32)>, i64),
     is_on_head: bool,
 ) -> Result<Option<CaptionId>, Refused> {
     if video.tracks.captions.is_locked {
         return Err(Refused::Locked(TrackKind::Captions, 0));
     }
-    if pointed.track != Some((TrackKind::Captions, 0)) {
+    if track != Some((TrackKind::Captions, 0)) {
         return Err(Refused::NoPhrase);
     }
     if is_on_head {
         return Ok(None);
     }
 
-    let phrase = video.caption_at(pointed.frame);
+    let phrase = video.caption_at(frame);
     phrase
         .map(|caption| Some(caption.caption_id))
         .ok_or(Refused::NoPhrase)

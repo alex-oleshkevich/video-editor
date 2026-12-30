@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, CaptionStyle, Clip, Dropped, Editor, FrameRate, GreenScreen, Keyframe,
-    Landing, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar, Project, Property,
-    Refused, Target, Title, TitleStyle, TrackKind, VideoId, media_path, value_at,
+    CameraKind, CaptionId, CaptionStyle, Clip, Editor, FrameRate, GreenScreen, Keyframe, Landing,
+    MediaKind, Operation, Overlay, Placement, ProgressBar, Project, Property, Refused, Target,
+    Title, TitleStyle, TrackKind, VideoId, media_path, value_at,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_corners};
 use gpui::{
@@ -410,18 +410,9 @@ impl PreviewView {
         cx: &mut Context<Self>,
     ) {
         let session = self.session.read(cx);
-        let video = session.video();
-        let video_id = video.video_id;
-        let pointed = Pointed {
-            frame: self.playback.read(cx).frame(),
-            track: None,
-            is_over_the_video: true,
-            is_following: false,
-        };
-        let title = Dropped::Title {
-            is_on_timeline: false,
-        };
-        let landing = match session.project().landing(video, title, pointed) {
+        let video_id = session.video_id();
+        let center = self.picture_point(position);
+        let landing = match session.title_over_picture(center, cx) {
             Ok(landing) => landing,
             Err(refused) => {
                 self.put_back(window, cx);
@@ -432,25 +423,14 @@ impl PreviewView {
         let base = session.project().clone();
         self.refuse(false, None, window, cx);
 
-        let at = position - self.place.origin;
-        let along = |at: Pixels, length: Pixels| {
-            near_middle((f32::from(at) / f32::from(length).max(1.0) * 1000.0).round() as i32)
-        };
-        let center = (
-            along(at.x, self.place.size.width),
-            along(at.y, self.place.size.height),
-        );
         let is_shown = self.held_title.as_ref().is_some_and(|held| {
-            Arc::ptr_eq(&held.base, &base)
-                && held.video_id == video_id
-                && held.landing == landing
-                && (held.title.center_x, held.title.center_y) == center
+            Arc::ptr_eq(&held.base, &base) && held.video_id == video_id && held.landing == landing
         });
         if is_shown {
             return;
         }
 
-        let title = new_title(style, landing, center);
+        let title = new_title(style, landing);
 
         let mut editor = Editor::new((*base).clone());
         let operation = Operation::AddTitle {
@@ -472,6 +452,31 @@ impl PreviewView {
             playback.draw_project(project, video_id, window, cx);
         });
         cx.notify();
+    }
+
+    /// Where in the frame `position` is, in thousandths of it.
+    fn picture_point(&self, position: Point<Pixels>) -> (i32, i32) {
+        let at = position - self.place.origin;
+        let along = |at: Pixels, length: Pixels| {
+            near_middle((f32::from(at) / f32::from(length).max(1.0) * 1000.0).round() as i32)
+        };
+
+        (
+            along(at.x, self.place.size.width),
+            along(at.y, self.place.size.height),
+        )
+    }
+
+    /// Once no drag is left: it was dropped elsewhere, or Esc let it go.
+    pub(super) fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.held = None;
+        self.is_refusing = false;
+        self.held_refusal = None;
+        if self.held_title.is_some() {
+            cx.defer_in(window, Self::put_back);
+        } else if self.session.read(cx).held_over_video.is_some() {
+            cx.defer_in(window, |preview, _, cx| preview.set_held_over(None, cx));
+        }
     }
 
     /// Gives the player the project of the session again.
@@ -498,21 +503,26 @@ impl PreviewView {
     }
 
     fn drop_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
-        self.held = None;
-        let Some(held) = self.held_title.clone() else {
+        let position = self.held.take().map(|(_, position)| position);
+        let Some((held, position)) = self.held_title.clone().zip(position) else {
             return;
         };
-        // An edit since the last frame leaves the held title worked out for what is gone.
+        // Asked again: an edit since the last frame leaves the held title worked out for what is
+        // gone.
+        let center = self.picture_point(position);
         let session = self.session.read(cx);
-        let is_current =
-            Arc::ptr_eq(&held.base, session.project()) && held.video_id == session.video_id();
+        let is_as_shown = self.can_take_drop(position, cx)
+            && Arc::ptr_eq(&held.base, session.project())
+            && held.video_id == session.video_id()
+            && session
+                .title_over_picture(center, cx)
+                .is_ok_and(|now| now.is_same_place(&held.landing));
         self.put_back(window, cx);
-        if !is_current {
+        if !is_as_shown {
             return;
         }
         self.session.update(cx, |session, cx| {
-            let center = (held.title.center_x, held.title.center_y);
-            session.add_title_to_type(style, Some(held.landing), center, window, cx);
+            session.add_title_to_type(style, center, window, cx);
         });
     }
 
@@ -542,10 +552,14 @@ impl PreviewView {
         cx: &mut Context<Self>,
     ) {
         let shown = self.session.read(cx).held_over_video;
-        self.held = None;
+        let position = self.held.take().map(|(_, position)| position);
         self.refuse(false, None, window, cx);
         self.set_held_over(None, cx);
-        let Some(HeldOverVideo::Phrase(phrase)) = shown else {
+        // Asked again, as the video may have changed since the frame was drawn.
+        let can_take = position.is_some_and(|position| self.can_take_drop(position, cx));
+        let now = self.visible_phrase(cx).ok().filter(|_| can_take);
+        let Some(phrase) = now.filter(|&phrase| shown == Some(HeldOverVideo::Phrase(phrase)))
+        else {
             return;
         };
         self.session.update(cx, |session, cx| {
@@ -1051,17 +1065,7 @@ fn follow_mouse(preview: &WeakEntity<PreviewView>, window: &mut Window) {
 
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !cx.has_active_drag() {
-            self.held = None;
-            self.is_refusing = false;
-            self.held_refusal = None;
-            // The drag ended elsewhere, or Esc let it go.
-            if self.held_title.is_some() {
-                cx.defer_in(window, Self::put_back);
-            } else if self.session.read(cx).held_over_video.is_some() {
-                cx.defer_in(window, |preview, _, cx| preview.set_held_over(None, cx));
-            }
-        } else if self.held.is_some() {
+        if cx.has_active_drag() && self.held.is_some() {
             cx.defer_in(window, Self::refresh_held);
         }
         let session = self.session.read(cx);

@@ -10,9 +10,10 @@ use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
-    MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay,
-    OverlayId, PlacedClip, Project, ProjectHold, Refused, SaveQueue, StorageError, Target,
-    TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
+    MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
+    Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold, Refused, SaveQueue,
+    StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project,
+    media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -42,7 +43,8 @@ pub use sticker::write_canvas;
 
 pub use left_area::LeftArea;
 pub use range::range_within;
-pub use selection::{TITLE_CENTER, new_music, new_title, phrase_in_style};
+use selection::place_changed;
+pub use selection::{FileDropped, TITLE_CENTER, new_music, new_title, phrase_in_style};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
@@ -859,6 +861,15 @@ impl Session {
             Refused::SoundOnVideo => {
                 tr("Drop a sound on the timeline", "Звук бросают на таймлайн").to_owned()
             }
+            Refused::Hidden(kind) => format!(
+                "{} «{}» {}",
+                tr("The track", "Дорожка"),
+                track_name(self.video(), kind, 0),
+                tr(
+                    "is hidden. Show it to add this",
+                    "скрыта. Чтобы добавить, покажите её"
+                ),
+            ),
         }
     }
 
@@ -1902,30 +1913,18 @@ impl Session {
 
     /// Puts a video or a picture of the project above the video, at the playhead.
     pub fn add_overlay(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
-        let playhead = self.playback.read(cx).frame();
         let video = self.video();
-        let end = video.duration();
-        if end == 0 || media.kind == MediaKind::Audio {
+        if video.duration() == 0 || media.kind == MediaKind::Audio {
             return;
         }
 
-        // An animation loops, so it stays as long as a picture does.
-        let picture_length = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
-        let length = if media.is_loop() {
-            picture_length
-        } else {
-            media_frames(&media, video.frame_rate)
+        let (source_start, dropped) = Self::dropped(&media, video.frame_rate, None);
+        let pointed = Pointed {
+            frame: self.playback.read(cx).frame(),
+            over: Over::Picture { center: None },
+            is_following: false,
         };
-        // At the very end it starts earlier, long enough to be seen and grabbed.
-        let start = playhead.min(end - length.min(picture_length)).max(0);
-        let landing = Landing {
-            kind: TrackKind::Overlays,
-            track: 0,
-            start,
-            duration: length.min(end - start),
-            is_cover: false,
-        };
-        self.add_overlay_at(media, landing, false, window, cx);
+        self.add_overlay_at(media, (dropped, pointed), source_start, false, window, cx);
     }
 
     /// `is_dropped`: the person dragged it here. Without that it comes in as a meme does, with its
@@ -1933,7 +1932,9 @@ impl Session {
     fn add_overlay_at(
         &mut self,
         media: Media,
-        landing: Landing,
+        // Asked once the file is read, at the moment it was aimed at: an edit moves frames.
+        (dropped, pointed): (Dropped, Pointed),
+        source_start: i64,
         is_dropped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1945,8 +1946,7 @@ impl Session {
             .then(|| media.time_base.ticks_to_micros(media.duration));
         let known_screen = self.green_screen(&media.file);
 
-        // The person may open another video while the file is read.
-        let video_id = self.video_id;
+        let aim = self.aim_at(pointed.frame);
         cx.spawn_in(window, async move |session, cx| {
             let measured = cx
                 .background_spawn(async move {
@@ -1958,16 +1958,30 @@ impl Session {
                 })
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {
-                Ok(measured) if session.video_id == video_id => {
-                    session.insert_overlay(&media, landing, measured, window, cx);
-                }
-                Ok(_) => {
-                    let message = tr(
-                        "Another video was opened, so nothing was added over it",
-                        "Открыто другое видео, поэтому поверх него ничего не добавлено",
-                    );
-                    session.message = Some(message.into());
-                    cx.notify();
+                Ok(measured) => {
+                    let frame = session.aimed_at(aim);
+                    let Some(frame) = frame.filter(|_| session.video().duration() > 0) else {
+                        // A meme of the library is not among the sources yet.
+                        session.add_source(&media, window, cx);
+                        session.message = Some(place_changed());
+                        cx.notify();
+                        return;
+                    };
+                    let at = Pointed { frame, ..pointed };
+                    match session.project().landing(session.video(), dropped, at) {
+                        Ok(landing) => session.insert_overlay(
+                            &media,
+                            landing,
+                            source_start,
+                            measured,
+                            window,
+                            cx,
+                        ),
+                        Err(refused) => {
+                            session.message = Some(session.refused_drop(refused));
+                            cx.notify();
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::info!(error = format!("{error:#}"), "overlay refused");
@@ -1984,6 +1998,7 @@ impl Session {
         &mut self,
         media: &Media,
         landing: Landing,
+        source_start: i64,
         (has_screen, volume_percent): (bool, Option<u32>),
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1991,6 +2006,7 @@ impl Session {
         let video = self.video();
         let (start, duration) = (landing.start, landing.duration);
         let mut overlay = Overlay::new(media.media_id, start, duration, has_screen);
+        overlay.source_start = source_start;
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
         if landing.is_cover {
             overlay.make_cover(video, media);
@@ -1998,8 +2014,8 @@ impl Session {
             let size = (media.width, media.height);
             let platforms = &cx.global::<Settings>().platforms;
             let place = platforms.free_place(video, size, overlay.scale_percent);
-            overlay.center_x = place.center_x;
-            overlay.center_y = place.center_y;
+            let free = (place.center_x, place.center_y);
+            (overlay.center_x, overlay.center_y) = landing.center.unwrap_or(free);
             overlay.scale_percent = place.scale_percent;
         }
         let overlay_id = overlay.overlay_id;

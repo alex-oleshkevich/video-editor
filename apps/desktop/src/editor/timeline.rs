@@ -2127,9 +2127,6 @@ fn dragged_overlay(
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.width = (window_room(window).width - chat_width(cx)).into();
-        if !cx.has_active_drag() {
-            self.forget_drop(window, cx);
-        }
         self.scroll_held(window, cx);
         self.point_again(cx);
         let session = self.session.read(cx);
@@ -2154,20 +2151,13 @@ impl Render for TimelineView {
         self.rows_scroll.content.set(rows.height);
         // Once when the project opens and again for a new track; in between the person scrolls.
         // A row that is there only while something is held does not count.
-        if self.height > 0.0 && !cx.has_active_drag() && rows.list.len() != self.rows_shown {
-            if rows.list.len() > self.rows_shown {
-                self.rows_scroll.offset.set(rows.main_top());
+        if self.height > 0.0 && !cx.has_active_drag() {
+            // A title held over the video stays a frame longer than the drag: only real rows count.
+            let real = Rows::of(video);
+            if real.list.len() > self.rows_shown {
+                self.rows_scroll.offset.set(real.main_top());
             }
-            self.rows_shown = rows.list.len();
-        }
-        if !cx.has_active_drag()
-            && let Some(below_main) = self.scroll_after_drag.take()
-        {
-            // The preview takes its held title away one frame later, so only the real rows count.
-            let main_top = Rows::of(video).main_top();
-            self.rows_scroll
-                .offset
-                .set((main_top + below_main).max(0.0));
+            self.rows_shown = real.list.len();
         }
         let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
@@ -2380,12 +2370,7 @@ impl Render for TimelineView {
             .on_drop(cx.listener(Self::drop_caption_style))
             .on_drop(cx.listener(Self::drop_library_file))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
-                let files = paths
-                    .paths()
-                    .iter()
-                    .map(|path| (path.clone(), None))
-                    .collect();
-                timeline.drop_paths(files, window, cx);
+                timeline.drop_paths(paths.paths().to_vec(), window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,

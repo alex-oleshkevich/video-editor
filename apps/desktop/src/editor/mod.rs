@@ -1038,6 +1038,13 @@ impl Render for EditorView {
                 .into_any_element(),
         });
         let panel = properties.or(panel);
+        // Here, because a hidden view does not render and the root does.
+        if !cx.has_active_drag() {
+            self.timeline
+                .update(cx, |timeline, cx| timeline.let_go(window, cx));
+            self.preview
+                .update(cx, |preview, cx| preview.let_go(window, cx));
+        }
         let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
         let has_agent = !cx.global::<Settings>().is_agent_hidden;
         let chat_width = chat_width(cx);

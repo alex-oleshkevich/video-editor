@@ -40,7 +40,7 @@ pub use frame::{
 pub use framing::{Framing, framed};
 pub use group::{Copied, Item};
 pub use history::{Author, Editor, HistoryEntry, ReplySteps};
-pub use landing::{Dropped, Landing, Pointed, Refused};
+pub use landing::{Dropped, Landing, Over, Pointed, Refused};
 pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,
     TextLook, Units,
