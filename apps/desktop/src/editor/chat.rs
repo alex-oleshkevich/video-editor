@@ -702,7 +702,11 @@ impl ChatView {
         });
         let build = tr("Build", "Собрать");
         let build_label = match plan.price() {
-            Some(price) => format!("{} {}", tr("Build for", "Собрать за"), price_up(price)),
+            Some(price) => format!(
+                "{} {}",
+                tr("Build for about", "Собрать примерно за"),
+                price_up(price)
+            ),
             None => build.to_owned(),
         };
         let change = tr("Change", "Изменить");
