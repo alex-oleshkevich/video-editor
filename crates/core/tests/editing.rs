@@ -7,8 +7,8 @@ use editor_core::{
     Operation, OperationError, Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem,
     Split, Sticker, StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase,
     Title, TitleId, TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound,
-    Video, VideoId, VideoStyle, is_as_sent, sent_range, split_screen, swap_clip, value_at,
-    version_ceiling,
+    Video, VideoId, VideoStyle, is_as_sent, place_result, sent_range, split_screen, swap_clip,
+    value_at, version_ceiling,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -3281,6 +3281,60 @@ fn going_back_after_a_head_trim_starts_as_much_later() {
         (clip.source_start, clip.duration),
         (original.source_start + 500_000, 60)
     );
+}
+
+// Extending a trimmed result leaves it as it is, with a plain cut before the new part.
+// GIVEN the shorter result on the first clip, with 15 frames trimmed off its start
+// WHEN the clip is put in its own place without fade and transition, as an extension does
+// THEN it is exactly that clip
+#[test]
+fn an_extension_does_not_trim_a_trimmed_result_again() {
+    let (mut editor, video_id, original, shorter) = project_with_a_shorter_variant();
+    let operations = swap_clip(editor.project(), video_id, original.clip_id, shorter).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id: original.clip_id,
+            edge: Edge::Start,
+            by: 15,
+        })
+        .unwrap();
+    let clip = Clip {
+        fade_out: 0,
+        transition: None,
+        ..editor.project().videos[0].clips[0].clone()
+    };
+
+    let operations =
+        place_result(editor.project(), video_id, original.clip_id, clip.clone()).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(editor.project().videos[0].clips[0], clip);
+}
+
+// Music that stays does not change its track for a sound that only passes by.
+// GIVEN two clips of 90 frames, and music from 0 to 60 and from 60 to 180 on one track
+// WHEN the first clip is swapped for one of 45 frames
+// THEN both pieces stay on that track, the second ending with the video
+#[test]
+fn a_much_shorter_swapped_clip_keeps_music_on_its_track() {
+    let (mut editor, video_id) = project_with_two_pieces_of_music();
+    let old = editor.project().videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 45,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(editor.project(), video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let places: Vec<_> = editor.project().videos[0]
+        .music
+        .iter()
+        .map(|music| (music.start, music.duration, music.track))
+        .collect();
+    assert_eq!(places, [(0, 60, 0), (60, 75, 0)]);
 }
 
 // What comes back goes under what lay above it.

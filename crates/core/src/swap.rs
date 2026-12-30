@@ -39,13 +39,36 @@ fn shows_whole_file(project: &Project, video: &Video, clip: &Clip) -> bool {
     })
 }
 
-/// The steps that put `new` where the clip `old` is. A shorter one is cut to its length first and
-/// a longer one stretched after, so what lies on the picture stays on it.
+/// The steps that show another saved file, a result or the original, where the clip `old` is.
+/// What was trimmed off its head stays trimmed.
 pub fn swap_clip(
     project: &Project,
     video_id: VideoId,
     old_id: ClipId,
+    new: Clip,
+) -> Result<Vec<Operation>, OperationError> {
+    swap(project, video_id, old_id, new, true)
+}
+
+/// The steps that put `new`, made from the clip `old` as it is now, in its place. Its file starts
+/// where the clip starts.
+pub fn place_result(
+    project: &Project,
+    video_id: VideoId,
+    old_id: ClipId,
+    new: Clip,
+) -> Result<Vec<Operation>, OperationError> {
+    swap(project, video_id, old_id, new, false)
+}
+
+/// A shorter clip is cut to its length first and a longer one stretched after, so what lies on
+/// the picture stays on it.
+fn swap(
+    project: &Project,
+    video_id: VideoId,
+    old_id: ClipId,
     mut new: Clip,
+    is_switch: bool,
 ) -> Result<Vec<Operation>, OperationError> {
     let video = project
         .video(video_id)
@@ -56,20 +79,40 @@ pub fn swap_clip(
     let (start, old) = (placed.start, placed.clip);
     // Heard or muted as before, so a detached voice never plays next to a second copy of itself.
     (new.clip_id, new.is_muted) = (old_id, old.is_muted);
-    let is_result = video
-        .generated_variants
-        .iter()
-        .any(|variant| !variant.is_extension && variant.media_id == old.media_id);
-    // A result that was cut or trimmed since keeps its length and its end, and the new file starts
-    // as much later as its head was trimmed, or footage would show twice.
-    if is_result && !shows_whole_file(project, video, old) {
+    let is_result = |media_id| {
+        video
+            .generated_variants
+            .iter()
+            .any(|variant| !variant.is_extension && variant.media_id == media_id)
+    };
+    // A result that was cut or trimmed since keeps its length and its end.
+    let is_cut_result =
+        is_switch && is_result(old.media_id) && !shows_whole_file(project, video, old);
+    if is_cut_result {
         new.duration = new.duration.min(old.duration);
         new.transition = old.transition;
         new.fade_in = new.fade_in.min(new.duration);
         new.fade_out = old.fade_out.min(new.duration);
-        let shown = media(project, old.media_id)?.time_base;
+    }
+    // The new file starts as much later as the head was trimmed, or footage would show twice.
+    // The trim is counted in the time of a result, which plays at the speed of its clip.
+    let shown = media(project, old.media_id)?.time_base;
+    let trimmed = if is_cut_result {
+        shown.ticks_to_micros(old.source_start)
+    } else {
+        saved_variant(video, old_id)
+            .map(|variant| &variant.original)
+            .filter(|original| {
+                is_switch && original.media_id == old.media_id && is_result(new.media_id)
+            })
+            .map_or(0, |original| {
+                let ticks = (old.source_start - original.source_start).max(0);
+                shown.ticks_to_micros(ticks) * 100 / i64::from(original.speed_percent)
+            })
+    };
+    if trimmed > 0 {
         let file = media(project, new.media_id)?;
-        let trimmed = shown.ticks_to_micros(old.source_start) * i64::from(new.speed_percent) / 100;
+        let trimmed = trimmed * i64::from(new.speed_percent) / 100;
         new.source_start += file.time_base.micros_to_ticks(trimmed);
         if !fits_source(video, file, &new) {
             return Err(OperationError::SourceTooShort);
@@ -158,10 +201,10 @@ fn kept_music(
         is_before && !is_own
     });
 
-    let mut placed = left.clone();
-    let mut steps = Vec::new();
+    let kept = |id| left.music.iter().find(|k| k.music_id == id);
+    let mut wanted = Vec::new();
     for music in staying {
-        let kept = left.music.iter().find(|k| k.music_id == music.music_id);
+        let kept = kept(music.music_id);
         // Music the cut did not touch stays as it is if it already ran past the end or is locked.
         let ran_past = music.start + music.duration > video.duration();
         let is_locked = video.tracks.get(TrackKind::Music, music.track).is_locked;
@@ -169,33 +212,48 @@ fn kept_music(
         if (kept == Some(music) && (ran_past || is_locked)) || duration < 1 {
             continue;
         }
-        let mut music = MusicClip {
+        wanted.push(MusicClip {
             duration,
+            fade_in: music.fade_in.min(duration),
+            fade_out: music.fade_out.min(duration),
             ..music.clone()
-        };
-        if kept != Some(&music) {
-            // What moved up with its clip may lie where this one stays.
-            let id = music.music_id;
-            let span = (music.start, music.duration);
-            let next_on = |track: u32| {
-                placed
-                    .music
-                    .iter()
-                    .filter(|o| o.track == track && o.music_id != id)
-                    .filter(|o| o.start < span.0 + span.1 && span.0 < o.start + o.duration)
-                    .map(|o| o.start)
-                    .min()
-            };
-            let free = placed.free_track(TrackKind::Music, music.track, span, &[Item::Music(id)]);
-            if next_on(free).is_none() {
-                music.track = free;
-            } else if let Some(next) = next_on(music.track) {
-                music.duration = (next - music.start).max(1);
-            }
+        });
+    }
+
+    // Every sound that stays is at its final place before any of them is looked at.
+    let mut placed = left.clone();
+    placed
+        .music
+        .retain(|o| wanted.iter().all(|music| music.music_id != o.music_id));
+    placed.music.extend(wanted.iter().cloned());
+
+    let mut steps = Vec::new();
+    for mut music in wanted {
+        let id = music.music_id;
+        let kept = kept(id);
+        if kept == Some(&music) {
+            continue;
         }
-        music.fade_in = music.fade_in.min(music.duration);
-        music.fade_out = music.fade_out.min(music.duration);
-        placed.music.retain(|o| o.music_id != music.music_id);
+        // What moved up with its clip may lie where this one stays.
+        let span = (music.start, music.duration);
+        let next_on = |track: u32| {
+            placed
+                .music
+                .iter()
+                .filter(|o| o.track == track && o.music_id != id)
+                .filter(|o| o.start < span.0 + span.1 && span.0 < o.start + o.duration)
+                .map(|o| o.start)
+                .min()
+        };
+        let free = placed.free_track(TrackKind::Music, music.track, span, &[Item::Music(id)]);
+        if next_on(free).is_none() {
+            music.track = free;
+        } else if let Some(next) = next_on(music.track) {
+            music.duration = (next - music.start).max(1);
+            music.fade_in = music.fade_in.min(music.duration);
+            music.fade_out = music.fade_out.min(music.duration);
+        }
+        placed.music.retain(|o| o.music_id != id);
         placed.music.push(music.clone());
 
         match kept {
