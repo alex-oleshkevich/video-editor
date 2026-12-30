@@ -562,18 +562,17 @@ fn positions(media: &Media, at_ms: &[i64]) -> Vec<i64> {
 
 fn frames(folder: &Path, media: &Media, positions: &[i64]) -> Result<Vec<Vec<u8>>> {
     let mut frames = vec![Vec::new(); positions.len()];
-    let mut failed = None;
     thumbnails(
         &file(folder, media)?,
         positions,
         FRAME_HEIGHT,
-        |index, picture| match png(picture.width, picture.height, picture.bgra) {
-            Ok(encoded) => frames[index] = encoded,
-            Err(error) => failed = Some(error),
+        |index, picture| {
+            frames[index] = png(picture.width, picture.height, picture.bgra)?;
+            Ok(())
         },
     )?;
 
-    failed.map_or(Ok(frames), Err)
+    Ok(frames)
 }
 
 fn brightness(scene: &Scene) -> Option<f32> {
