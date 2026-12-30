@@ -227,8 +227,13 @@ impl Video {
         };
         let inserted = copied.clips.iter().map(|clip| clip.duration).sum::<i64>();
         let end = self.duration() + inserted;
-        // The video as it will be once the clips are in: the sounds after them move along.
+        // The video as it will be once the clips are in: the titles and sounds after them move along.
         let mut shifted = self.clone();
+        for title in &mut shifted.titles {
+            if title.start >= at {
+                title.start += inserted;
+            }
+        }
         for music in &mut shifted.music {
             let clip = music.anchor_clip_id.and_then(|id| self.placed_clip(id));
             if clip.is_some_and(|placed| placed.index >= index) {
@@ -418,6 +423,24 @@ impl Video {
             edge,
             by,
         })
+    }
+
+    /// The step that cuts the clips at both ends of a range. `None` when both are on cuts.
+    pub fn split_at_edges(&self, from: i64, to: i64) -> Option<Operation> {
+        // The later edge first: the first piece of a split keeps the id and the start of the clip.
+        let operations: Vec<Operation> = [to, from]
+            .into_iter()
+            .filter_map(|frame| {
+                let placed = self.clip_at(frame)?;
+                (frame > placed.start).then(|| Operation::SplitClip {
+                    video_id: self.video_id,
+                    clip_id: placed.clip.clip_id,
+                    at: frame - placed.start,
+                })
+            })
+            .collect();
+
+        (!operations.is_empty()).then_some(Operation::Batch { operations })
     }
 
     /// The cut before or after `frame`, the ends of the video included.

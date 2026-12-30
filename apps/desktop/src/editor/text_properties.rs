@@ -30,7 +30,7 @@ use crate::language::{decimal, tr};
 use crate::parts::{
     Rows, Segmented, button, field_ring, icon, is_news, plain_button, quiet_button, revealed, rows,
 };
-use crate::session::{CaptionSelection, Session, phrase_in_style};
+use crate::session::{CaptionSelection, Panel, Session, phrase_in_style};
 use crate::theme;
 
 const TILE_WIDTH: f32 = 66.0;
@@ -751,6 +751,29 @@ impl TextProperties {
             .child(end_here)
             .into_any_element()
     }
+
+    /// An effect layer has its settings on the left, not here.
+    fn layer_pointer(&self, panel: Panel, cx: &mut Context<Self>) -> Div {
+        let open = quiet_button("open-layer-settings", tr("Open them", "Открыть")).on_click(
+            cx.listener(move |view, _, _, cx| {
+                view.session.update(cx, |session, cx| {
+                    session.panel = Some(panel);
+                    cx.notify();
+                });
+            }),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().text_color(theme::muted()).child(tr(
+                "The effect layer is set up in \"Effects\" or \"Color\" on the left.",
+                "Слой эффекта настраивается в «Эффектах» или «Цвете» слева.",
+            )))
+            .child(open)
+    }
 }
 
 impl Render for TextProperties {
@@ -764,6 +787,15 @@ impl Render for TextProperties {
             .pt(px(4.0))
             .pb(px(24.0));
         let Some(target) = self.target(cx) else {
+            if let Some(layer) = self.session.read(cx).selected_effect() {
+                // A layer with a color or a filter alone was set up in "Color".
+                let panel = if layer.kind.is_some() {
+                    Panel::Effects
+                } else {
+                    Panel::Color
+                };
+                return content.child(self.layer_pointer(panel, cx));
+            }
             return content.child(div().text_color(theme::muted()).child(tr(
                 "Select something on the timeline or the picture to set it up.",
                 "Выберите что-нибудь на дорожке или в кадре, чтобы настроить.",

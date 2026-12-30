@@ -275,6 +275,7 @@ pub struct PreviewView {
     bar_drag: Option<(ProgressBar, Pixels, bool)>,
     editing: Option<in_place::InPlace>,
     pub(super) compare: Compare,
+    pub(super) is_full_screen: bool,
     loading: Option<Task<()>>,
     show_loading: bool,
     /// What is held over the video cannot be let go there.
@@ -306,6 +307,7 @@ impl PreviewView {
             bar_drag: None,
             editing: None,
             compare: Compare::default(),
+            is_full_screen: false,
             loading: None,
             show_loading: false,
             is_refusing: false,
@@ -704,9 +706,11 @@ impl PreviewView {
         title.or(overlay).or(clip)
     }
 
-    /// The clip is not moved on a moving picture or on the one from before a change.
+    /// The clip is not moved where the person only watches.
     fn is_clip_held(&self, cx: &Context<Self>) -> bool {
-        self.playback.read(cx).is_playing() || self.session.read(cx).compare.is_some()
+        self.is_full_screen
+            || self.playback.read(cx).is_playing()
+            || self.session.read(cx).compare.is_some()
     }
 
     fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -729,7 +733,8 @@ impl PreviewView {
         if self.session.read(cx).screen_pick.is_some() {
             return;
         }
-        if self.editing.is_some() && self.press_in_text(event, window, cx) {
+        let was_editing = self.editing.is_some();
+        if was_editing && self.press_in_text(event, window, cx) {
             return;
         }
         let session = self.session.read(cx);
@@ -800,7 +805,9 @@ impl PreviewView {
                     Item::Title(title) => session.select_title(title.title_id, cx),
                     Item::Overlay(overlay, ..) => session.select_overlay(overlay.overlay_id, cx),
                 });
-                let is_held = matches!(item, Item::Clip(..)) && self.is_clip_held(cx);
+                // The press that leaves a text only leaves it.
+                let is_held =
+                    matches!(item, Item::Clip(..)) && (was_editing || self.is_clip_held(cx));
                 self.drag = (!is_held).then(|| Drag {
                     item,
                     from: event.position,
@@ -867,7 +874,9 @@ impl PreviewView {
             self.drag_in_text(event.position, cx);
             return;
         }
-        let frame_size = self.place_in_pixels();
+        // The preview is rounded to whole pixels, and an edge that sticks to it leaves a black strip.
+        let video = self.session.read(cx).video();
+        let frame_size = (video.width, video.height);
         let Some(drag) = &mut self.drag else {
             return;
         };

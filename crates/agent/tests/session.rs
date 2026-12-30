@@ -7,14 +7,14 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, FilePlace, Message, PermissionKind, Refused,
-    TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Message,
+    PermissionKind, Refused, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
 use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 73] = [
+const TOOL_NAMES: [&str; 84] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -27,6 +27,11 @@ const TOOL_NAMES: [&str; 73] = [
     "get_export_status",
     "set_markers",
     "set_track",
+    "add_track",
+    "delete_track",
+    "add_video",
+    "rename_video",
+    "show",
     "duplicate_clips",
     "get_project",
     "view_frames",
@@ -41,6 +46,7 @@ const TOOL_NAMES: [&str; 73] = [
     "search_memes",
     "add_meme",
     "add_sound",
+    "add_sticker",
     "delete_sound",
     "add_clip",
     "split_clip",
@@ -62,6 +68,7 @@ const TOOL_NAMES: [&str; 73] = [
     "delete_text",
     "set_progress_bar",
     "set_captions",
+    "add_caption",
     "set_caption",
     "delete_captions",
     "set_audio",
@@ -82,11 +89,15 @@ const TOOL_NAMES: [&str; 73] = [
     "make_captions",
     "review",
     "export",
+    "cancel_export",
+    "cancel_creation",
+    "save_to_library",
     "suggest",
     "suggest_shots",
     "set_cover",
     "write_post",
     "propose_plan",
+    "open_skill",
     "undo",
 ];
 
@@ -150,6 +161,7 @@ fn main() {
             a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes();
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
+            the_line_about_the_frame_goes_only_with_the_picture();
             a_question_about_an_edit_names_its_files_and_their_change();
             a_question_names_every_file_and_one_with_too_many_is_refused();
             a_question_shows_all_that_the_call_would_do();
@@ -233,7 +245,10 @@ fn message(text: &str) -> Message {
         task_id: "request".into(),
         text: text.to_owned(),
         view: "Video: \"Coffee\"".to_owned(),
-        frame_png: Some(vec![1, 2, 3, 4]),
+        frame: Some(AttachedFrame {
+            png: vec![1, 2, 3, 4],
+            line: "The attached picture is the app's frame.".to_owned(),
+        }),
     }
 }
 
@@ -313,6 +328,17 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
             "{name}: {refused}"
         );
     }
+    for (refused, reason) in report["export_refusals"].as_array().unwrap().iter().zip([
+        "height is one of",
+        "frame_rate is one of",
+        "quality_percent is from 1 to 100",
+        "unknown variant",
+    ]) {
+        assert!(
+            refused.as_str().is_some_and(|text| text.contains(reason)),
+            "{refused}"
+        );
+    }
     assert_eq!(report["wrong_token_answer"], "");
     assert_eq!(report["options"]["tools"], json!([]));
     assert_eq!(report["options"]["settingSources"], json!([]));
@@ -345,6 +371,26 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
         }
     };
     assert_eq!(stopped, AgentFailure::Crashed);
+}
+
+// An agent is not told of a picture it did not get.
+// GIVEN an agent that takes images and one that does not
+// WHEN a message with the app's frame is sent to each
+// THEN the first gets the line about the frame and then the picture
+// AND the second gets neither
+fn the_line_about_the_frame_goes_only_with_the_picture() {
+    let sent_to = |mode: &str| {
+        let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, mode]);
+        agent.send(message("cut the pauses"));
+        serde_json::from_str::<Value>(&next_text(&events)).unwrap()
+    };
+
+    let seen = sent_to("echo");
+    assert_eq!(seen[2]["text"], "The attached picture is the app's frame.");
+    assert_eq!(seen[3]["data"], "AQIDBA==");
+
+    let blind = sent_to("echo-blind");
+    assert_eq!(blind.as_array().unwrap().len(), 2);
 }
 
 // No agent gets to answer in place of the person.
@@ -567,16 +613,19 @@ fn a_question_that_says_nothing_or_too_much_is_refused() {
     }
 }
 
-// An agent with no asking mode gets no message without the person's yes.
-// GIVEN an agent that offers no modes
-// WHEN a message is sent, refused, sent again and allowed
-// THEN the refused one ends as cancelled and never reaches the agent
-// AND the allowed one does
+// An agent with no asking mode gets no message and no editor tool without the person's yes.
+// GIVEN an agent that offers no modes and calls get_project as its session starts
+// WHEN a message is sent, refused, sent again and allowed, and another with a new model
+// THEN that call is refused and no tool call reaches the app
+// AND the refused message ends as cancelled and never reaches the agent
+// AND the allowed one does, and the same call now reaches the app
+// AND a call between the two turns is refused, and one in the second turn reaches the app
 fn an_agent_that_never_asks_waits_for_the_persons_yes() {
     let (agent, events) = start(
         std::env::current_exe().unwrap(),
         &[FAKE_AGENT, "never-asks"],
     );
+    assert!(matches!(next(&events), AgentEvent::Models(_)));
     let answer = |is_allowed| {
         agent.send(message("cut the pauses"));
         let AgentEvent::Permission(question) = next(&events) else {
@@ -591,21 +640,54 @@ fn an_agent_that_never_asks_waits_for_the_persons_yes() {
         next(&events),
         AgentEvent::TurnEnded(TurnEnd::Cancelled)
     ));
+    let refusal = "the editor tools answer only during a turn the person allowed";
+    let give_the_project = || {
+        let AgentEvent::Tool(call) = next(&events) else {
+            panic!("expected a tool call");
+        };
+        assert_eq!(call.action, ToolAction::GetProject);
+        let done = ToolReply::Done {
+            text: "the project".to_owned(),
+            frames_png: Vec::new(),
+        };
+        assert!(call.reply.send(done).is_ok());
+    };
+    let said = || serde_json::from_str::<Value>(&next_text(&events)).unwrap();
+
     answer(true);
-    assert_eq!(next_text(&events), "Done.");
-}
-
-// GIVEN an agent that switches itself to a mode that does not ask
-// WHEN it does so in the middle of a turn
-// THEN the session stops
-fn an_agent_that_leaves_its_asking_mode_is_stopped() {
-    let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, "leaves"]);
-    agent.send(message("cut the pauses"));
-
+    give_the_project();
+    assert_eq!(said(), json!([refusal, null, "the project"]));
     assert!(matches!(
         next(&events),
-        AgentEvent::Stopped(AgentFailure::NotAsking)
+        AgentEvent::TurnEnded(TurnEnd::Done)
     ));
+
+    agent.choose_model(Some("b".into()));
+    agent.send(message("cut the pauses"));
+    give_the_project();
+    assert_eq!(said(), json!([refusal, refusal, "the project"]));
+}
+
+// GIVEN agents that leave the asking mode: by a notice, and in the reply to a settings request
+// WHEN one does so in a turn, one as it is asked to change mode, and one as it gets a model
+// THEN each session stops
+fn an_agent_that_leaves_its_asking_mode_is_stopped() {
+    for mode in ["leaves", "keeps-auto", "leaves-in-reply"] {
+        let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, mode]);
+        agent.choose_model(Some("b".into()));
+        agent.send(message("cut the pauses"));
+
+        let stopped = loop {
+            match next(&events) {
+                AgentEvent::Models(_) => {}
+                event => break event,
+            }
+        };
+        assert!(
+            matches!(stopped, AgentEvent::Stopped(AgentFailure::NotAsking)),
+            "{mode}"
+        );
+    }
 }
 
 // GIVEN an agent that offers a browser sign-in and a saved one ("cached_token")
@@ -741,7 +823,18 @@ fn mode_option(current: &str) -> Value {
         "type": "select",
         "currentValue": current,
         "options": [{ "value": "auto", "name": "Auto" }, { "value": "approve", "name": "Approve" }],
-    }])
+    }, model_option()])
+}
+
+fn model_option() -> Value {
+    json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "a",
+        "options": [{ "value": "a", "name": "A" }, { "value": "b", "name": "B" }],
+    })
 }
 
 fn say(text: &str) {
@@ -767,6 +860,9 @@ fn fake_agent(mode: Option<&str>) {
     let mut client = Value::Null;
     let mut session = Value::Null;
     let mut asking_mode = Value::Null;
+    let mut early_call = None;
+    let mut call_between_turns = Value::Null;
+    let get_project = json!({ "name": "get_project", "arguments": {} });
     let mut is_signed_in = false;
 
     loop {
@@ -778,7 +874,9 @@ fn fake_agent(mode: Option<&str>) {
                 client = params["clientCapabilities"].clone();
                 let mut result = json!({
                     "protocolVersion": 1,
-                    "agentCapabilities": { "promptCapabilities": { "image": true } },
+                    "agentCapabilities": {
+                        "promptCapabilities": { "image": mode != Some("echo-blind") },
+                    },
                 });
                 if mode == Some("saved-sign-in") {
                     result["authMethods"] = json!([
@@ -804,7 +902,9 @@ fn fake_agent(mode: Option<&str>) {
                 let mut result = json!({ "sessionId": "session" });
                 let (current, offered): (&str, &[&str]) = match mode {
                     Some("goose") => ("auto", &["auto", "approve"]),
-                    Some("never-asks" | "config-mode") => ("", &[]),
+                    Some("never-asks" | "config-mode" | "keeps-auto" | "leaves-in-reply") => {
+                        ("", &[])
+                    }
                     Some("locked") => ("read-only", &["read-only", "agent"]),
                     // What codex-acp falls back to when "read-only" is forbidden.
                     Some("forbidden") => ("agent", &["agent"]),
@@ -817,14 +917,38 @@ fn fake_agent(mode: Option<&str>) {
                         .collect();
                     result["modes"] = json!({ "currentModeId": current, "availableModes": modes });
                 }
-                if mode == Some("config-mode") {
+                if matches!(mode, Some("config-mode" | "keeps-auto" | "leaves-in-reply")) {
                     result["configOptions"] = mode_option("auto");
+                }
+                if mode == Some("never-asks") {
+                    result["configOptions"] = json!([model_option()]);
+                    let mut tools = bridge(&params["mcpServers"][0], None);
+                    tools.initialize();
+                    let answer = tools.request("tools/call", get_project.clone());
+                    early_call = Some((tools, answer));
                 }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
             Some("session/set_config_option") => {
-                asking_mode = params["value"].clone();
-                let result = json!({ "configOptions": mode_option("approve") });
+                let sets_mode = params["configId"] == "mode";
+                if sets_mode {
+                    asking_mode = params["value"].clone();
+                } else if let Some((tools, _)) = early_call.as_mut() {
+                    // No turn runs while the model is set.
+                    let answer = tools.request("tools/call", get_project.clone());
+                    call_between_turns = answer["content"][0]["text"].clone();
+                }
+                let leaving = if sets_mode {
+                    "keeps-auto"
+                } else {
+                    "leaves-in-reply"
+                };
+                let current = if mode == Some(leaving) {
+                    "auto"
+                } else {
+                    "approve"
+                };
+                let result = json!({ "configOptions": mode_option(current) });
                 write(&mut output, json!({ "id": id, "result": result }));
             }
             Some("session/set_mode") => {
@@ -842,8 +966,31 @@ fn fake_agent(mode: Option<&str>) {
                     ask_raw(&announced, &asked, &mut input);
                     continue;
                 }
-                if matches!(mode, Some("never-asks" | "saved-sign-in")) {
+                if matches!(mode, Some("echo" | "echo-blind")) {
+                    say(&params["prompt"].to_string());
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("saved-sign-in") {
                     say("Done.");
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if mode == Some("never-asks") {
+                    let (tools, early) = early_call.as_mut().unwrap();
+                    let late = tools.request("tools/call", get_project.clone());
+                    let texts = [
+                        &early["content"][0]["text"],
+                        &call_between_turns,
+                        &late["content"][0]["text"],
+                    ];
+                    say(&json!(texts).to_string());
                     write(
                         &mut output,
                         json!({"id": id, "result": {"stopReason": "end_turn"}}),
@@ -995,6 +1142,19 @@ fn work(input: &mut Input, client: &Value, session: &Value) {
         }),
     );
 
+    let export_refusals: Vec<Value> = [
+        json!({"platforms": ["reels"], "height": 1000}),
+        json!({"platforms": ["reels"], "frame_rate": 29}),
+        json!({"platforms": ["reels"], "quality_percent": 0}),
+        json!({"platforms": ["reels"], "subtitles": "ass"}),
+    ]
+    .into_iter()
+    .map(|arguments| {
+        let params = json!({"name": "export", "arguments": arguments});
+        tools.request("tools/call", params)["content"][0]["text"].clone()
+    })
+    .collect();
+
     // As long as the real token, so that only the comparison can refuse it.
     let mut intruder = bridge(server, Some("0".repeat(52)));
     // It may be gone already, so the write can fail.
@@ -1007,6 +1167,7 @@ fn work(input: &mut Input, client: &Value, session: &Value) {
         "nine_frames_refused": refused["isError"],
         "invalid_media_id": invalid_media_id["content"][0]["text"],
         "finish_refusals": finish_refusals,
+        "export_refusals": export_refusals,
         "wrong_token_answer": intruder_answer.join(""),
         "options": session["_meta"]["claudeCode"]["options"],
         "client": client,

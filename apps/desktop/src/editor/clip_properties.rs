@@ -1187,8 +1187,7 @@ impl ClipProperties {
             .label(label)
             .dropdown_menu(move |menu, _, _| {
                 let mut pictures = project
-                    .media
-                    .iter()
+                    .listed_media()
                     .filter(|media| media.kind == MediaKind::Image)
                     .peekable();
                 if pictures.peek().is_none() {

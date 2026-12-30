@@ -16,7 +16,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
-use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Work};
+use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Usage, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
 const SCHEMA_VERSION: i64 = 4;
@@ -47,7 +47,7 @@ const CLEAR_UNSENT: &str = "DELETE FROM unsent WHERE call_id = ?1";
 const AGENT_COST: &str = "
 INSERT INTO calls (call_id, task_id, project_id, work, model, at, estimate, cost)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-ON CONFLICT (call_id) DO UPDATE SET cost = excluded.cost";
+ON CONFLICT (call_id) DO UPDATE SET cost = MAX(COALESCE(cost, 0), excluded.cost)";
 
 // The first values of the settings screen: $2 a task, $5 a project, $30 a month, ask over $0.50.
 const SCHEMA: &str = "
@@ -93,7 +93,11 @@ pub enum LedgerError {
         offer: Box<AllowanceOffer>,
     },
     #[error("the provider charged more than the estimate")]
-    CostIncreased { call_id: String, cost: i64 },
+    CostIncreased {
+        call_id: String,
+        cost: i64,
+        estimate: i64,
+    },
     #[error("the model has no price for this request")]
     NoPrice,
     #[error("the person must confirm {estimate_micro_dollars} micro-dollars")]
@@ -211,6 +215,8 @@ pub struct Reservation {
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
+    /// Pico-dollars per input and output token that the estimate used.
+    pub(crate) token_prices: Option<(u64, u64)>,
     pub(crate) submission: Option<Submission>,
     pub(crate) catalog_fetched_at: Option<u64>,
     /// The lock of a running video job. The system ends it when the process dies.
@@ -717,7 +723,16 @@ impl Ledger {
             return;
         };
         let mut store = self.store();
-        store.pending.insert((call_id.clone(), sql), values);
+        let key = (call_id.clone(), sql);
+        // A late report of an outside agent must not replace a larger one that still waits.
+        let is_older = sql == AGENT_COST
+            && matches!(
+                (store.pending.get(&key).and_then(|held| held.last()), values.last()),
+                (Some(Value::Integer(held)), Some(Value::Integer(cost))) if held > cost
+            );
+        if !is_older {
+            store.pending.insert(key, values);
+        }
         let Err(error) = store.flush(Duration::ZERO) else {
             return;
         };
@@ -771,8 +786,9 @@ impl Ledger {
         Ok(store.flush(BUSY_TIMEOUT)?)
     }
 
-    /// What an outside agent says one task cost so far. Each call replaces the last one. No
-    /// limit stops it, because the app cannot, but it counts towards all of them.
+    /// What an outside agent says one task cost so far. The largest report counts, as reports can
+    /// land out of order. No limit stops it, because the app cannot, but it counts towards all of
+    /// them.
     pub fn record_agent_cost(
         &self,
         task_id: &str,
@@ -995,9 +1011,14 @@ impl Ledger {
         request: R,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reserved<R>, LedgerError> {
-        let estimate = model
-            .estimate(request.usage())
-            .ok_or(LedgerError::NoPrice)?;
+        let usage = request.usage();
+        let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
+        // The question is about the listed price; the limits and the hold take the ceiling.
+        let asked = model.price_of(usage).ok_or(LedgerError::NoPrice)?;
+        let token_prices = match usage {
+            Usage::Tokens { input, .. } => model.token_ceiling(input),
+            _ => None,
+        };
         let charge = Charge {
             task_id: task_id.to_owned(),
             project_id: project_id.to_owned(),
@@ -1005,7 +1026,8 @@ impl Ledger {
             model: model.model_id.clone(),
             estimate_micro_dollars: estimate,
         };
-        let reservation = self.reserve(charge, confirmation)?;
+        let mut reservation = self.reserve_asking(charge, asked, confirmation)?;
+        reservation.token_prices = token_prices;
 
         Ok(Reserved {
             reservation,
@@ -1059,6 +1081,7 @@ impl Ledger {
                             call_id: call_id.to_owned(),
                             model,
                             estimate_micro_dollars: row.get(3)?,
+                            token_prices: None,
                             submission: None,
                             catalog_fetched_at: None,
                             claim: Some(claim),
@@ -1109,7 +1132,7 @@ impl Ledger {
                 })?;
             }
         }
-        let reservations = self.reserve_calls(charge, &call_ids, confirmation)?;
+        let reservations = self.reserve_calls(charge, &call_ids, estimate, confirmation)?;
 
         Ok(reservations
             .into_iter()
@@ -1126,8 +1149,18 @@ impl Ledger {
         charge: Charge,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reservation, LedgerError> {
+        let asked = charge.estimate_micro_dollars;
+        self.reserve_asking(charge, asked, confirmation)
+    }
+
+    fn reserve_asking(
+        &self,
+        charge: Charge,
+        asked: i64,
+        confirmation: Option<&mut Confirmation>,
+    ) -> Result<Reservation, LedgerError> {
         let call_id = Ulid::generate().to_string();
-        let mut reservations = self.reserve_calls(charge, &[call_id], confirmation)?;
+        let mut reservations = self.reserve_calls(charge, &[call_id], asked, confirmation)?;
 
         reservations.pop().ok_or(LedgerError::NoPrice)
     }
@@ -1136,12 +1169,16 @@ impl Ledger {
         &self,
         charge: Charge,
         call_ids: &[String],
+        asked_each: i64,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Vec<Reservation>, LedgerError> {
         let each = charge
             .estimate_micro_dollars
             .clamp(0, MAX_CALL_MICRO_DOLLARS);
         let total = each.saturating_mul(call_ids.len() as i64);
+        let asked = asked_each
+            .clamp(0, MAX_CALL_MICRO_DOLLARS)
+            .saturating_mul(call_ids.len() as i64);
         let first = call_ids.first().ok_or(LedgerError::NoPrice)?;
 
         let used = self.write_limits(
@@ -1187,7 +1224,7 @@ impl Ledger {
                 }
                 let mut used = None;
                 if let Some(threshold) = limits.confirm_above
-                    && total > threshold
+                    && asked > threshold
                 {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id && total <= yes.left_micro_dollars
@@ -1234,6 +1271,7 @@ impl Ledger {
                 call_id: call_id.clone(),
                 model: charge.model.clone(),
                 estimate_micro_dollars: each,
+                token_prices: None,
                 submission: None,
                 catalog_fetched_at: None,
                 claim: None,
@@ -1572,17 +1610,21 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 fn check_cost_hold(connection: &Connection) -> Result<(), LedgerError> {
     let increased = connection
         .query_row(
-            "SELECT call_id, cost FROM calls
+            "SELECT call_id, cost, estimate FROM calls
             WHERE (cost + ?1 - 1) / ?1 > (estimate + ?1 - 1) / ?1
             AND cost > COALESCE(accepted_cost, 0)
             ORDER BY at, call_id LIMIT 1",
             // Both are shown rounded up to cents: equal there, there is nothing to ask.
             [MICRO_DOLLARS_PER_CENT],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((call_id, cost)) = increased {
-        return Err(LedgerError::CostIncreased { call_id, cost });
+    if let Some((call_id, cost, estimate)) = increased {
+        return Err(LedgerError::CostIncreased {
+            call_id,
+            cost,
+            estimate,
+        });
     }
     Ok(())
 }

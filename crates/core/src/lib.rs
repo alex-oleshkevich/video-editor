@@ -50,8 +50,8 @@ pub use operation::{
 };
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
 pub use platform::{
-    FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules, PlatformTable,
-    SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
+    FRAME_RATES, FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules,
+    PlatformTable, SHORT_SIDES, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
 };
 pub use project::{
     Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ColorAdjustment, Effect, EffectId,
@@ -61,7 +61,9 @@ pub use project::{
     TitleStyle, Track, TrackKind, Tracks, Transition, TransitionKind, TransitionSound, Video,
     VideoId,
 };
-pub use review::{Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions};
+pub use review::{
+    Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions, speech_scraps,
+};
 pub use sent::{SentRange, sent_range};
 pub use split::{Split, split_screen};
 pub use sticker::{

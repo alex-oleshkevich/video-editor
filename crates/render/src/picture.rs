@@ -198,17 +198,6 @@ pub(crate) fn params(
     let chroma_height = frame.height.div_ceil(2) as f32;
     let (luma_range, chroma_range) = ranges(frame);
 
-    let [adjust, light, finish] = rows(grade.color, 1.0);
-    let (filter_color, split, strength) = match grade.filter {
-        Some(filter) => {
-            let (color, split) = filter_values(filter.kind);
-            let strength = filter.strength_percent.min(100) as f32 / 100.0;
-            (color, split * strength, strength)
-        }
-        None => (ColorAdjustment::default(), 0.0, 0.0),
-    };
-    let [filter_adjust, filter_light, filter_finish] = rows(filter_color, strength);
-
     PictureParams {
         origin,
         axis_x,
@@ -230,15 +219,33 @@ pub(crate) fn params(
         luma_range,
         chroma_range,
         weights: weights(frame.color.matrix),
-        split,
-        padding: 0.0,
         tone: tone(frame.color.transfer, is_hdr_output),
+        ..grade_params(grade)
+    }
+}
+
+/// The uniform with the grade alone, which is all that `fs_grade` reads.
+pub(crate) fn grade_params(grade: Grade) -> PictureParams {
+    let [adjust, light, finish] = rows(grade.color, 1.0);
+    let (filter_color, split, strength) = match grade.filter {
+        Some(filter) => {
+            let (color, split) = filter_values(filter.kind);
+            let strength = filter.strength_percent.min(100) as f32 / 100.0;
+            (color, split * strength, strength)
+        }
+        None => (ColorAdjustment::default(), 0.0, 0.0),
+    };
+    let [filter_adjust, filter_light, filter_finish] = rows(filter_color, strength);
+
+    PictureParams {
+        split,
         adjust,
         light,
         finish,
         filter_adjust,
         filter_light,
         filter_finish,
+        ..PictureParams::zeroed()
     }
 }
 

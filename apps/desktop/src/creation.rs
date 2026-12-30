@@ -8,7 +8,7 @@ use editor_agent::{
     AllowanceOffer, ApiError, Catalog, Checked, Client, Confirmation, CreateRequest, Creation,
     Hold, ImageRequest, Ledger, LedgerError, Model, MusicRequest, PaidRequest, Reserved, Scope,
     SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes, dollars,
-    in_background, off_runtime, read_key,
+    in_background, off_runtime, read_key, reads_higher,
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
@@ -351,6 +351,7 @@ pub enum State {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     /// Waiting for the person's approval before sending.
     Ask {
@@ -363,6 +364,7 @@ pub enum State {
         offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
+        cheaper: Option<Quote>,
     },
     Failed {
         problem: Problem,
@@ -430,6 +432,16 @@ pub struct Quote {
 }
 
 impl Job {
+    /// What the whole job costs with the model of "Cheaper model", when that helps.
+    pub fn cheaper_micro_dollars(&self) -> Option<i64> {
+        let State::OverLimit { cheaper, .. } = &self.state else {
+            return None;
+        };
+        let quote = cheaper.as_ref()?;
+
+        Some(quote.estimate.saturating_mul(self.variants.into()))
+    }
+
     /// The person pressed a button of this job, which is their yes to what it does.
     fn say_yes(&mut self) {
         if let Some(asked) = &mut self.asked_by {
@@ -445,6 +457,16 @@ impl Job {
         (agreed.model_id != quote.model_id).then_some(quote.model_name.as_str())
     }
 
+    fn is_over(&self) -> bool {
+        matches!(self.state, State::Done { .. } | State::Failed { .. })
+    }
+
+    /// What was agreed to for all the videos the job is still to buy.
+    pub fn agreed_price(&self) -> Option<i64> {
+        let quote = self.quote.as_ref()?;
+        Some(total_price(quote.estimate, self.variants))
+    }
+
     fn outcome(&self) -> Option<Result<(), String>> {
         match &self.state {
             State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
@@ -455,17 +477,22 @@ impl Job {
     }
 }
 
+/// The sum that is held for `videos` videos at one price.
+pub fn total_price(each_micro_dollars: i64, videos: u32) -> i64 {
+    each_micro_dollars.saturating_mul(i64::from(videos))
+}
+
 impl Quote {
     /// Neither one video nor all of them may cost more than was named.
     fn covers(&self, model_id: &str, estimate: i64, variants: u32) -> bool {
         self.model_id == model_id
             && estimate <= self.estimate
-            && estimate * i64::from(variants) <= self.estimate * i64::from(self.variants)
+            && total_price(estimate, variants) <= total_price(self.estimate, self.variants)
     }
 
     fn ask(&self, previous: Option<&Self>, variants: u32) -> State {
         State::Ask {
-            estimate_micro_dollars: self.estimate * i64::from(variants),
+            estimate_micro_dollars: total_price(self.estimate, variants),
             new_model: previous
                 .filter(|previous| previous.model_id != self.model_id)
                 .map(|_| self.model_name.clone()),
@@ -525,6 +552,8 @@ struct Creations(Entity<Jobs>);
 
 impl Global for Creations {}
 
+type Stopping = Option<Task<std::io::Result<()>>>;
+
 pub struct Jobs {
     pub list: Vec<Job>,
     pub access: Access,
@@ -559,14 +588,19 @@ pub fn jobs(cx: &App) -> Entity<Jobs> {
     cx.global::<Creations>().0.clone()
 }
 
-/// The person's choice of the settings, else the automatic one. Not every editor can extend.
+/// The person's choice of the settings, else the automatic one. A job is `Fast` only after "Cheaper
+/// model", which passes the choice by. Not every editor can extend.
 pub fn model_for<'a>(
     catalog: &'a Catalog,
     chosen: &BTreeMap<String, String>,
     order: &Order,
     thoroughness: Thoroughness,
 ) -> Option<&'a Model> {
-    let model = account::model_for(catalog, chosen, order.work(), thoroughness)?;
+    let model = if thoroughness == Thoroughness::Fast {
+        catalog.automatic(order.work(), thoroughness)
+    } else {
+        account::model_for(catalog, chosen, order.work(), thoroughness)
+    }?;
     let is_extension = order.change.as_ref().is_some_and(|c| c.is_extension);
     let extends = |model: &Model| model.tasks.iter().any(|task| task == "extend");
     if !is_extension || extends(model) {
@@ -577,6 +611,26 @@ pub fn model_for<'a>(
         .for_work(Work::EditVideo)
         .filter(|model| extends(model))
         .min_by_key(|model| order.estimate(model).unwrap_or(i64::MAX))
+}
+
+/// The offer of the model of "Cheaper model"; none for a job that is on it already.
+fn cheaper_quote(
+    catalog: &Catalog,
+    chosen: &BTreeMap<String, String>,
+    order: &Order,
+    thoroughness: Thoroughness,
+) -> Option<Quote> {
+    if thoroughness == Thoroughness::Fast {
+        return None;
+    }
+    let model = model_for(catalog, chosen, order, Thoroughness::Fast)
+        .filter(|model| order.fits_frames(model))?;
+
+    order.quote(model)
+}
+
+fn is_cheaper_and_fits(total: i64, stopped_micro_dollars: i64, left_micro_dollars: i64) -> bool {
+    total < stopped_micro_dollars && total <= left_micro_dollars
 }
 
 /// What an agent asked for, with all it takes to turn it into an order.
@@ -651,17 +705,28 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
             let slack = time_base
                 .micros_to_ticks(SAME_CLIP_MS * MICROS_PER_MS)
                 .unsigned_abs();
+            let is_range = |clip: &&Clip| {
+                clip.media_id == media_id
+                    && clip.source_start.abs_diff(ticks) <= slack
+                    && (clip.duration * i64::from(clip.speed_percent) / 100).abs_diff(frames) <= 1
+            };
+            // A variant of this range may fill its clip by now; the clip is still the one meant.
+            let replaced = || {
+                video
+                    .generated_variants
+                    .iter()
+                    .filter(|saved| !saved.is_extension)
+                    .map(|saved| &saved.original)
+                    .find(|original| {
+                        is_range(original)
+                            && video
+                                .clips
+                                .iter()
+                                .any(|clip| clip.clip_id == original.clip_id)
+                    })
+            };
             // The range of a clip of the video is that clip, with its place and color.
-            let clip = video
-                .clips
-                .iter()
-                .find(|clip| {
-                    clip.media_id == media_id
-                        && clip.source_start.abs_diff(ticks) <= slack
-                        && (clip.duration * i64::from(clip.speed_percent) / 100).abs_diff(frames)
-                            <= 1
-                })
-                .cloned();
+            let clip = video.clips.iter().find(is_range).or_else(replaced).cloned();
             let is_placed = clip.is_some();
             let clip = clip.unwrap_or_else(|| Clip::new(media_id, ticks, frames));
             let longer_ms = duration_ms.map_or(0, |duration_ms| duration_ms - range_ms);
@@ -754,11 +819,11 @@ pub fn aspect_ratio(width: u32, height: u32) -> &'static str {
 }
 
 /// What the agent is told about a job it started.
-pub fn started(job_id: u64, estimate_micro_dollars: i64, variants: u32) -> String {
+pub fn started(job_id: u64, total_micro_dollars: i64, variants: u32) -> String {
     let mut text = format!(
         "Job {job_id} started, estimated {}. It runs in the background and the app asks the person \
          first when the price is high. get_project shows its state.",
-        dollars(estimate_micro_dollars * i64::from(variants))
+        dollars(total_micro_dollars)
     );
     if variants > 1 {
         text.push_str(&format!(
@@ -853,8 +918,8 @@ pub fn version_clip(project: &Project, change: &Change, media: &Media) -> Option
             clip_id: change.clip.clip_id,
             volume_percent: change.clip.volume_percent,
             is_muted: change.clip.is_muted,
-            fade_in: change.clip.fade_in,
-            fade_out: change.clip.fade_out,
+            fade_in: change.clip.fade_in.min(duration),
+            fade_out: change.clip.fade_out.min(duration),
             transition: change.clip.transition,
             ..Clip::new(media.media_id, 0, duration)
         });
@@ -1134,7 +1199,9 @@ impl Jobs {
         let count = results.len();
         let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
         match failed.first() {
-            None if count == 0 => Some(Err("The person said no. Nothing was made".into())),
+            None if count == 0 => Some(Err(
+                "The person said no or the job was stopped. Nothing was made".into(),
+            )),
             None => Some(Ok(String::new())),
             Some(why) if failed.len() == count => Some(Err(why.clone())),
             Some(why) => Some(Ok(format!(
@@ -1143,6 +1210,12 @@ impl Jobs {
                 failed.len()
             ))),
         }
+    }
+
+    /// What was agreed to for all the variants of one order, which a new model can change.
+    pub fn order_price(&self, job_id: u64) -> Option<i64> {
+        let jobs = self.list.iter().filter(|job| job.group == job_id);
+        jobs.map(Job::agreed_price).sum()
     }
 
     /// The editor on the screen: its project takes finished files through its history.
@@ -1235,6 +1308,22 @@ impl Jobs {
         });
 
         self.next_job_id
+    }
+
+    /// The new files of one request that were ordered as variants of each other.
+    pub fn new_variants(&self, folder: &Path, task_id: &str) -> Vec<MediaId> {
+        let is_one_of_several =
+            |group: u64| self.list.iter().filter(|job| job.group == group).count() > 1;
+
+        self.list
+            .iter()
+            .filter(|job| job.folder == folder && job.task_id == task_id)
+            .filter(|job| job.order.change.is_none() && is_one_of_several(job.group))
+            .filter_map(|job| match job.state {
+                State::Done { media_id, .. } => Some(media_id),
+                _ => None,
+            })
+            .collect()
     }
 
     fn job_mut(&mut self, job_id: u64) -> Option<&mut Job> {
@@ -1330,9 +1419,15 @@ impl Jobs {
                 })
                 .await;
             let finished = match prepared {
-                Ok((prepared, catalog, call)) => in_background(call.make(prepared, catalog))
-                    .await
-                    .unwrap_or(Err(Stop::Failed(Problem::Refused, 0))),
+                Ok((prepared, catalog, call)) => {
+                    let cheaper = catalog.as_ref().and_then(|catalog| {
+                        cheaper_quote(catalog, &call.chosen, &call.order, call.thoroughness)
+                    });
+                    in_background(call.make(prepared, catalog))
+                        .await
+                        .unwrap_or(Err(Stop::Failed(Problem::Refused, 0)))
+                        .map_err(|stop| stop.with_cheaper(cheaper, 1))
+                }
                 Err(problem) => Err(Stop::Failed(problem, 0)),
             };
             let finished = match finished {
@@ -1455,7 +1550,15 @@ impl Jobs {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
             job.state = match stop {
-                Stop::CostIncreased { call_id, cost } => State::CostIncreased { call_id, cost },
+                Stop::CostIncreased {
+                    call_id,
+                    cost,
+                    estimate,
+                } => State::CostIncreased {
+                    call_id,
+                    cost,
+                    estimate,
+                },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
                     new_model: None,
@@ -1470,11 +1573,13 @@ impl Jobs {
                     offer,
                     left_micro_dollars,
                     estimate_micro_dollars,
+                    cheaper,
                 } => State::OverLimit {
                     scope,
                     offer,
                     left_micro_dollars,
                     estimate_micro_dollars,
+                    cheaper,
                 },
                 Stop::Failed(problem, cost_micro_dollars) => State::Failed {
                     problem,
@@ -1636,9 +1741,10 @@ impl Jobs {
         };
         let accept = match &job.state {
             State::OverLimit { offer, .. } => Ok(offer.clone()),
-            State::CostIncreased { call_id, cost } => Err((call_id.clone(), *cost)),
+            State::CostIncreased { call_id, cost, .. } => Err((call_id.clone(), *cost)),
             _ => return,
         };
+        let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
         job.say_yes();
         job.state = State::Running;
         cx.notify();
@@ -1659,7 +1765,12 @@ impl Jobs {
                 })
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
-                Ok(()) => jobs.run(job_id, None, cx),
+                Ok(()) => {
+                    jobs.run(job_id, None, cx);
+                    if let Some(call_id) = accepted_call {
+                        jobs.cost_accepted(&call_id, cx);
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "cannot raise the limit");
                     jobs.stop(job_id, Stop::Failed(Problem::NoBudget, 0), false, cx);
@@ -1669,10 +1780,28 @@ impl Jobs {
         .detach();
     }
 
+    /// The other jobs that charge stopped now ask for their own price: nothing is bought for
+    /// them without a press.
+    pub fn cost_accepted(&mut self, accepted_call_id: &str, cx: &mut Context<Self>) {
+        for job in &mut self.list {
+            if matches!(&job.state, State::CostIncreased { call_id, .. } if call_id == accepted_call_id)
+                && let Some(quote) = &job.quote
+            {
+                job.state = quote.ask(None, job.variants);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn use_cheaper_model(&mut self, job_id: u64, cx: &mut Context<Self>) {
         if let Some(job) = self.job_mut(job_id)
-            && matches!(job.state, State::OverLimit { .. })
+            && let State::OverLimit {
+                cheaper: Some(quote),
+                ..
+            } = &job.state
         {
+            // The button showed this price, so it is what the person agreed to.
+            job.quote = Some(quote.clone());
             job.thoroughness = Thoroughness::Fast;
             job.say_yes();
             self.run(job_id, None, cx);
@@ -1707,15 +1836,36 @@ impl Jobs {
 
     /// The person stopped a request: what is not sent yet is not bought, and what is on its way
     /// does not change the video.
-    pub fn stop_request(
+    pub fn stop_request(&mut self, task_id: &str, cx: &mut Context<Self>) -> Stopping {
+        self.stop_jobs(|job| job.task_id == task_id, cx)
+    }
+
+    /// Stops one job of this project by the same rule. The first value says that it was sent
+    /// already, so it is still on its way.
+    pub fn cancel(
         &mut self,
-        task_id: &str,
+        job_id: u64,
+        folder: &Path,
         cx: &mut Context<Self>,
-    ) -> Option<Task<std::io::Result<()>>> {
+    ) -> Result<(bool, Stopping), &'static str> {
+        let job = self
+            .list
+            .iter()
+            .find(|job| job.job_id == job_id && job.folder == folder)
+            .ok_or("This project has no such job; get_project lists them")?;
+        if job.is_over() {
+            return Err("The job is over already; nothing was changed");
+        }
+        let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
+        let is_sent = self.list.iter().any(|job| job.job_id == job_id);
+
+        Ok((is_sent, saved))
+    }
+
+    fn stop_jobs(&mut self, is_chosen: impl Fn(&Job) -> bool, cx: &mut Context<Self>) -> Stopping {
         let mut placements = Vec::new();
         self.list.retain_mut(|job| {
-            let is_over = matches!(job.state, State::Done { .. } | State::Failed { .. });
-            if job.task_id != task_id || is_over {
+            if !is_chosen(job) || job.is_over() {
                 return true;
             }
             job.submission.stop();
@@ -1817,6 +1967,7 @@ enum Stop {
     CostIncreased {
         call_id: String,
         cost: i64,
+        estimate: i64,
     },
     Ask(i64),
     QuoteChanged(Quote),
@@ -1825,6 +1976,7 @@ enum Stop {
         offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
+        cheaper: Option<Quote>,
     },
     Failed(Problem, i64),
     /// There is nothing left of the job.
@@ -1834,7 +1986,15 @@ enum Stop {
 impl From<LedgerError> for Stop {
     fn from(error: LedgerError) -> Self {
         match error {
-            LedgerError::CostIncreased { call_id, cost } => Self::CostIncreased { call_id, cost },
+            LedgerError::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            } => Self::CostIncreased {
+                call_id,
+                cost,
+                estimate,
+            },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
                 ..
@@ -1849,11 +2009,31 @@ impl From<LedgerError> for Stop {
                 offer,
                 left_micro_dollars,
                 estimate_micro_dollars,
+                cheaper: None,
             },
             LedgerError::NoPrice => Self::Failed(Problem::NoPrice, 0),
             LedgerError::UnconfirmedPayment => Self::Failed(Problem::UnconfirmedPayment, 0),
             _ => Self::Failed(Problem::NoBudget, 0),
         }
+    }
+}
+
+impl Stop {
+    fn with_cheaper(mut self, offered: Option<Quote>, variants: u32) -> Self {
+        if let Self::OverLimit {
+            left_micro_dollars,
+            estimate_micro_dollars,
+            cheaper,
+            ..
+        } = &mut self
+        {
+            *cheaper = offered.filter(|quote| {
+                let total = quote.estimate.saturating_mul(variants.into());
+                is_cheaper_and_fits(total, *estimate_micro_dollars, *left_micro_dollars)
+            });
+        }
+
+        self
     }
 }
 
@@ -2033,16 +2213,20 @@ impl Call {
         let catalog =
             account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
+        let cheaper = cheaper_quote(&catalog, &self.chosen, &self.order, self.thoroughness);
         let request = self.order.video_request(model);
 
-        Ok(prepared.ledger.hold(
-            &self.task_id,
-            &self.project_id,
-            model,
-            &request,
-            count,
-            self.confirmation.as_mut(),
-        )?)
+        prepared
+            .ledger
+            .hold(
+                &self.task_id,
+                &self.project_id,
+                model,
+                &request,
+                count,
+                self.confirmation.as_mut(),
+            )
+            .map_err(|error| Stop::from(error).with_cheaper(cheaper, count))
     }
 
     // Written before the request leaves, so a restart knows what was paid for.
@@ -2176,7 +2360,7 @@ fn finished(
         price_increased: ledger
             .estimate_of(&call_id)
             .ok()
-            .filter(|&estimate| cost_micro_dollars > estimate)
+            .filter(|&estimate| reads_higher(cost_micro_dollars, estimate))
             .map(|_| cost_micro_dollars),
         call_id,
     })
@@ -2457,7 +2641,83 @@ fn change_records(change: impl FnOnce(&mut Vec<Record>)) -> std::io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Quote, Record, State};
+    use std::collections::BTreeMap;
+
+    use editor_agent::{Catalog, Model, Price, Thoroughness, Work};
+
+    use super::{Kind, Order, Quote, Record, State, cheaper_quote, is_cheaper_and_fits, model_for};
+
+    const CHEAP_PICO_PER_SECOND: u64 = 10_000_000_000;
+    const DEAR_PICO_PER_SECOND: u64 = 100_000_000_000;
+
+    fn video_model(model_id: &str, pico_per_second: u64) -> Model {
+        Model {
+            model_id: model_id.into(),
+            name: model_id.into(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            parameters: Vec::new(),
+            max_output_tokens: 0,
+            price: Price::Video(vec![("duration_seconds".into(), pico_per_second)]),
+            durations: Vec::new(),
+            resolutions: Vec::new(),
+            tasks: Vec::new(),
+            required_inputs: Vec::new(),
+            frame_images: Vec::new(),
+        }
+    }
+
+    fn a_pick_of_the_dear_model() -> (Catalog, BTreeMap<String, String>, Order) {
+        let catalog = Catalog {
+            fetched_at: 0,
+            models: vec![
+                video_model("dear", DEAR_PICO_PER_SECOND),
+                video_model("cheap", CHEAP_PICO_PER_SECOND),
+            ],
+        };
+        let chosen = BTreeMap::from([(Work::CreateVideo.name().into(), "dear".into())]);
+        let mut order = Order::new(Kind::Video, "sea".into(), "9:16");
+        order.seconds = 5;
+
+        (catalog, chosen, order)
+    }
+
+    // "Cheaper model" passes the person's pick by.
+    // GIVEN two video models and the dear one picked in the settings
+    // WHEN a job asks for its model
+    // THEN a Fast job gets the cheaper one
+    // AND a Normal job gets the pick
+    #[test]
+    fn a_fast_job_does_not_use_the_picked_model() {
+        let (catalog, chosen, order) = a_pick_of_the_dear_model();
+        let id = |thoroughness| {
+            model_for(&catalog, &chosen, &order, thoroughness).map(|model| model.model_id.as_str())
+        };
+
+        assert_eq!(id(Thoroughness::Fast), Some("cheap"));
+        assert_eq!(id(Thoroughness::Normal), Some("dear"));
+    }
+
+    // "Cheaper model" is offered only when it leads somewhere.
+    // GIVEN a job stopped at $0.50 on the dear model
+    // WHEN a $0.05 model is listed and $0.10 is left
+    // THEN the offer is made
+    // AND not when $0.01 is left, no cheaper model is listed or the job is on it already
+    #[test]
+    fn a_cheaper_model_is_offered_only_when_it_fits() {
+        let (mut catalog, chosen, order) = a_pick_of_the_dear_model();
+        let offer = |catalog: &Catalog, thoroughness| {
+            cheaper_quote(catalog, &chosen, &order, thoroughness).map(|quote| quote.estimate)
+        };
+
+        assert_eq!(offer(&catalog, Thoroughness::Normal), Some(50_000));
+        assert!(is_cheaper_and_fits(50_000, 500_000, 100_000));
+        assert!(!is_cheaper_and_fits(50_000, 500_000, 10_000));
+        assert_eq!(offer(&catalog, Thoroughness::Fast), None);
+        catalog.models.retain(|model| model.model_id == "dear");
+        assert_eq!(offer(&catalog, Thoroughness::Normal), Some(500_000));
+        assert!(!is_cheaper_and_fits(500_000, 500_000, 1_000_000));
+    }
 
     #[test]
     fn purchase_must_fit_the_model_and_price_the_person_saw() {
@@ -2485,6 +2745,13 @@ mod tests {
             matches!(quote.ask(Some(&previous), 1), State::Ask { new_model: Some(name), .. } if name == "Model One")
         );
         assert!(!quote.covers("two", 190_000, 1));
+        assert!(matches!(
+            quote.ask(Some(&previous), 3),
+            State::Ask {
+                estimate_micro_dollars: 600_000,
+                new_model: Some(_),
+            }
+        ));
     }
 
     #[test]

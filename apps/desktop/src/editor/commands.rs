@@ -11,14 +11,14 @@ use super::clip_properties::{keyframe_at_playhead, point_at_playhead};
 use super::timeline::{CutBy, toggled_fade, track_list};
 use super::track_heads::{add_track, set_track, track_name};
 use super::{
-    CopyItems, CopySettings, CutItems, DeleteClip, DuplicateItems, EDITING_KEYS, EditTextByEnter,
-    EditorView, FitTimeline, FreezeFrame, GoToEnd, GoToStart, ImportFiles, JoinPhrases,
-    KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport, PasteItems, Pause,
-    PlaceOverVideo, Play, PlayBack, PreviousCut, Redo, ReplaceSource, STEP_KEYS, SelectAbove,
-    SelectAll, SelectBelow, SelectNext, SelectPrevious, ShowPalette, ShowShortcuts, SplitClip,
-    SplitSideBySide, SplitStacked, StepBack, StepForward, ToggleFullScreen, ToggleMarker,
-    TogglePlayback, ToggleSnapping, TrimEnd, TrimStart, Undo, ZoomIn, ZoomOut, crop,
-    toggle_playback,
+    ClearRange, CopyItems, CopySettings, CutItems, DeleteClip, DuplicateItems, EDITING_KEYS,
+    EditTextByEnter, EditorView, FitTimeline, FreezeFrame, GoToEnd, GoToStart, ImportFiles,
+    JoinPhrases, KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport, PasteItems,
+    Pause, PlaceOverVideo, Play, PlayBack, PreviousCut, RangeEnd, RangeStart, Redo, ReplaceSource,
+    STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext, SelectPrevious, ShowPalette,
+    ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack, StepForward,
+    ToggleFullScreen, ToggleMarker, TogglePlayback, ToggleRange, ToggleSnapping, TrimEnd,
+    TrimStart, Undo, ZoomIn, ZoomOut, crop, toggle_playback,
 };
 use crate::language::tr;
 use crate::parts::SlidePhase;
@@ -45,6 +45,8 @@ pub enum Run {
 pub enum Need {
     Nothing,
     Selection,
+    SelectionOrRange,
+    Range,
     /// Two picked clips that can share one screen.
     Pair,
     Clip,
@@ -151,7 +153,7 @@ pub fn table() -> Vec<Command> {
         keyed(TrimStart, ("Trim start to the playhead", "Обрезать начало до бегунка"), "split", &["q"], edit, Clips),
         keyed(TrimEnd, ("Trim end to the playhead", "Обрезать конец до бегунка"), "split", &["w"], edit, Clips),
         keyed(FreezeFrame, ("Freeze frame", "Стоп-кадр"), "pause", &["shift-f"], edit, Clip),
-        keyed(DeleteClip, ("Delete", "Удалить"), "trash", &["delete", "backspace"], edit, Selection),
+        keyed(DeleteClip, ("Delete", "Удалить"), "trash", &["delete", "backspace"], edit, Need::SelectionOrRange),
         keyed(CopyItems, ("Copy", "Копировать"), "copy", &["secondary-c"], edit, Selection),
         keyed(CutItems, ("Cut", "Вырезать"), "copy", &["secondary-x"], edit, Selection),
         keyed(PasteItems, ("Paste at the playhead", "Вставить на бегунке"), "copy", &["secondary-v"], edit, Copied),
@@ -162,6 +164,10 @@ pub fn table() -> Vec<Command> {
         keyed(MuteItems, ("Sound of the selected clips on or off", "Звук выбранных клипов вкл/выкл"), "volume", &[], anywhere, Selection),
         keyed(SplitStacked, ("Two clips on one screen: above and below", "Два клипа в кадре: сверху и снизу"), "split", &[], anywhere, Need::Pair),
         keyed(SplitSideBySide, ("Two clips on one screen: side by side", "Два клипа в кадре: рядом"), "split", &[], anywhere, Need::Pair),
+        keyed(ToggleRange, ("Range tool", "Инструмент «Отрезок»"), "range", &["r"], edit, Clips),
+        keyed(RangeStart, ("Start the range at the playhead", "Начало отрезка на бегунке"), "range", &["i"], edit, Clips),
+        keyed(RangeEnd, ("End the range at the playhead", "Конец отрезка на бегунке"), "range", &["o"], edit, Clips),
+        keyed(ClearRange, ("Clear the range", "Снять отрезок"), "close", &[], edit, Need::Range),
         keyed(ToggleMarker, ("Marker on or off", "Поставить или снять метку"), "bookmark", &["m"], edit, Nothing),
         keyed(Undo, ("Undo", "Отменить"), "undo", &["secondary-z"], edit, Need::Undo),
         keyed(Redo, ("Redo", "Повторить"), "redo", &["secondary-shift-z", "secondary-y"], edit, Need::Redo),
@@ -340,6 +346,8 @@ impl Command {
         let is_possible = match self.need {
             Need::Nothing => true,
             Need::Selection => !session.picked().is_empty(),
+            Need::SelectionOrRange => !session.picked().is_empty() || session.range().is_some(),
+            Need::Range => session.range().is_some(),
             Need::Pair => session.can_split_screen(),
             Need::Clip => has_clip,
             Need::Clips => !session.video().clips.is_empty(),
@@ -378,7 +386,10 @@ impl Command {
         }
 
         Some(match self.need {
-            Need::Selection => tr("Select something first", "Сначала что-то выделите"),
+            Need::Selection | Need::SelectionOrRange => {
+                tr("Select something first", "Сначала что-то выделите")
+            }
+            Need::Range => tr("Make a range first", "Сначала выделите отрезок"),
             Need::Pair => tr(
                 "Select two clips, the later one at 1× pace",
                 "Выделите два клипа, у второго темп 1×",

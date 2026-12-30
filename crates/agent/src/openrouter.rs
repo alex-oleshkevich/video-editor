@@ -47,6 +47,7 @@ const MAX_CHAT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
+const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
 const MAX_CODE_BYTES: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
@@ -274,7 +275,7 @@ impl Client {
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
-                    let (error, _) = refusal(response).await;
+                    let (error, ..) = refusal(response).await;
                     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
                         return Err(error);
                     }
@@ -357,8 +358,9 @@ impl Client {
                     let wait = retry_after(&response);
                     Span::current().record("http_status", status.as_u16());
                     // https://openrouter.ai/docs/api_reference/errors-and-debugging
-                    let (error, generation_id) = refusal(response).await;
-                    let is_free = status.as_u16() == 401
+                    let (error, generation_id, is_unrouted) = refusal(response).await;
+                    let is_free = is_unrouted
+                        || status.as_u16() == 401
                         || (status.as_u16() == 400 && path == "videos")
                         || matches!(error, ApiError::NoMoney);
                     if !is_free && let Some(id) = generation_id.as_deref() {
@@ -410,6 +412,31 @@ impl Client {
         });
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools);
+        }
+        // Claude caches only when asked; the other chat models cache by themselves.
+        let model_id = reservation.model().trim_start_matches('~');
+        if !request.is_watching && model_id.starts_with("anthropic/") {
+            let mark = json!({ "type": "ephemeral" });
+            body["cache_control"] = mark.clone();
+            // An entry is written only at a mark: this one outlives a turn that changes messages.
+            if let Some(system) = body["messages"].get_mut(0)
+                && system["role"] == "system"
+                && let Some(text) = system["content"].as_str()
+            {
+                system["content"] =
+                    json!([{ "type": "text", "text": text, "cache_control": mark }]);
+            }
+        }
+        // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
+        if request.is_watching {
+            body["reasoning"] = json!({ "effort": "minimal" });
+        }
+        // OpenRouter routes to any provider, also to one far above the listed price.
+        if let Some((input, output)) = reservation.token_prices {
+            let per_million = |pico: u64| pico as f64 / PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION;
+            body["provider"] = json!({
+                "max_price": { "prompt": per_million(input), "completion": per_million(output) }
+            });
         }
         (body, reservation)
     }
@@ -1061,7 +1088,7 @@ fn retry_after(response: &Response) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-async fn refusal(response: Response) -> (ApiError, Option<String>) {
+async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
     let code = response.status().as_u16();
     let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();
@@ -1073,7 +1100,10 @@ async fn refusal(response: Response) -> (ApiError, Option<String>) {
             .filter(|id| id.starts_with("gen-"))
             .map(str::to_owned)
     });
-    (status_error(code, is_key_limit), generation_id)
+    // No provider under max_price: nothing ran, although the reply names a generation.
+    let is_unrouted =
+        code == 404 && body["error"]["metadata"]["failed_routing_step"] == "Filter by Max Price";
+    (status_error(code, is_key_limit), generation_id, is_unrouted)
 }
 
 async fn bytes(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, ApiError> {

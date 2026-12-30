@@ -28,7 +28,7 @@ use crate::account::KEY_CHANGES;
 use crate::assistant::frames_png;
 use crate::creation::{
     self, Access, Change, Job, Jobs, Kind, Order, Problem, SOURCE_EDGE, State, aspect_ratio,
-    model_for,
+    model_for, total_price,
 };
 use crate::language::{Language, tr};
 use crate::parts::{
@@ -735,7 +735,7 @@ impl CreateTab {
             return muted(text).into_any_element();
         };
         let variants = self.variants_of(&order);
-        let label = create_label(variants, price.estimate * i64::from(variants));
+        let label = create_label(variants, total_price(price.estimate, variants));
         let is_waiting = self.is_waiting_for_frame();
 
         primary_button("create", label)
@@ -798,6 +798,7 @@ impl CreateTab {
         let folder: PathBuf = self.session.read(cx).folder().to_owned();
         let jobs = self.jobs.clone();
         let jobs = jobs.read(cx);
+        let video_id = self.session.read(cx).video_id();
         let mine = |job: &&Job| job.folder == folder && self.shows(job.order.kind);
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -844,7 +845,7 @@ impl CreateTab {
                     let change = job.order.change.clone();
                     changes.extend(
                         change
-                            .filter(|change| change.is_placed)
+                            .filter(|change| change.is_placed && change.video_id == video_id)
                             .map(|change| (*media_id, change)),
                     );
                 }
@@ -972,14 +973,18 @@ impl CreateTab {
                 is_kept,
             } => {
                 let is_kept = *is_kept;
-                let quote = match &self.jobs.read(cx).access {
+                let model = match &self.jobs.read(cx).access {
                     Access::Ready(catalog) if !is_kept => {
                         let chosen = &cx.global::<Settings>().models;
                         model_for(catalog, chosen, &job.order, job.thoroughness)
-                            .and_then(|model| job.order.quote(model))
                     }
                     _ => None,
                 };
+                // Money that may be gone is said first, whatever the model can start from.
+                let misfit = model.filter(|model| {
+                    !matches!(problem, Problem::Lost) && !job.order.fits_frames(model)
+                });
+                let quote = model.and_then(|model| job.order.quote(model));
                 let other = quote
                     .as_ref()
                     .and_then(|quote| job.other_model(quote))
@@ -991,11 +996,11 @@ impl CreateTab {
                         format!(
                             "{} · {}",
                             tr("Retry", "Повторить"),
-                            price_up(quote.estimate * i64::from(job.variants))
+                            price_up(total_price(quote.estimate, job.variants))
                         )
                     },
                 );
-                let kept = if is_kept {
+                let kept = if is_kept && !matches!(problem, Problem::Lost) {
                     tr(
                         ". Retry will only try to recover this result",
                         ". Повтор попробует восстановить этот результат",
@@ -1017,7 +1022,7 @@ impl CreateTab {
                 } else {
                     remove()
                 }];
-                if !matches!(problem, Problem::Lost) {
+                if !matches!(problem, Problem::Lost) && misfit.is_none() {
                     actions.insert(
                         0,
                         act_button(("job-retry", job_id as usize), again).on_click(cx.listener(
@@ -1030,24 +1035,26 @@ impl CreateTab {
                         )),
                     );
                 }
-                if matches!(
-                    problem,
-                    Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
-                ) {
+                if misfit.is_some()
+                    || matches!(
+                        problem,
+                        Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
+                    )
+                {
                     actions.push(self.settings_button(("job-settings", job_id as usize), cx));
                 }
-                (
-                    "warning",
-                    match other {
-                        Some(model) => format!(
-                            "{}{cost}{kept}\n{} {model}",
-                            problem_text(*problem),
-                            tr("Another model now:", "Теперь другая модель:")
-                        ),
-                        None => format!("{}{cost}{kept}", problem_text(*problem)),
-                    },
-                    actions,
-                )
+                let text = match (misfit, other) {
+                    (Some(model), _) => {
+                        format!("{}{cost}", frames_needed(&job.order, &model.name))
+                    }
+                    (None, Some(model)) => format!(
+                        "{}{cost}{kept}\n{} {model}",
+                        problem_text(*problem),
+                        tr("Another model now:", "Теперь другая модель:")
+                    ),
+                    (None, None) => format!("{}{cost}{kept}", problem_text(*problem)),
+                };
+                ("warning", text, actions)
             }
             State::Ask { .. }
             | State::OverLimit { .. }
@@ -1469,7 +1476,10 @@ fn problem_text(problem: Problem) -> &'static str {
             "OpenRouter refused the key. Check it in Settings",
             "OpenRouter не принял ключ. Проверьте его в настройках",
         ),
-        Problem::Offline => tr("No network", "Нет сети"),
+        Problem::Offline => tr(
+            "No network. Check the connection and retry",
+            "Нет сети. Проверьте подключение и повторите",
+        ),
         Problem::Timeout => tr("The model took too long", "Модель отвечала слишком долго"),
         Problem::RateLimit => tr(
             "Too many requests, try in a minute",
@@ -1520,6 +1530,28 @@ fn problem_text(problem: Problem) -> &'static str {
         Problem::Lost => tr(
             "The result cannot be fetched and may have been charged. Check OpenRouter before creating it again",
             "Результат недоступен. Деньги могли списаться. Проверьте расходы в OpenRouter перед новым запросом",
+        ),
+    }
+}
+
+/// Why a failed job cannot be bought again from the model that would take it now.
+fn frames_needed(order: &Order, model_name: &str) -> String {
+    let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+    match (has_no_frame, Language::current()) {
+        (true, Language::English) => format!(
+            "{model_name} needs a first frame, and this request has none. Choose another video \
+             model in Settings"
+        ),
+        (true, Language::Russian) => format!(
+            "Модели {model_name} нужен первый кадр, а в этом запросе его нет. Выберите другую \
+             модель видео в настройках"
+        ),
+        (false, Language::English) => format!(
+            "{model_name} does not take these frames. Choose another video model in Settings"
+        ),
+        (false, Language::Russian) => format!(
+            "Модель {model_name} не принимает такие кадры. Выберите другую модель видео в \
+             настройках"
         ),
     }
 }

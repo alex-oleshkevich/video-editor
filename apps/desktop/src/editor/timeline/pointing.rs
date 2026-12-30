@@ -3,7 +3,7 @@ use gpui::{App, Context, MouseDownEvent, Window};
 
 use super::drag::Dragged;
 use super::rows::Rows;
-use super::{Drag, ROWS_TOP, Scale, TimelineView};
+use super::{Drag, ROWS_TOP, RULER_TOP, Scale, TimelineView};
 use crate::session::Session;
 
 /// How close an edge has to come to a cut to stick to it.
@@ -206,6 +206,14 @@ impl TimelineView {
     ) {
         let (x, y) = self.place(event.position);
         let session = self.session.read(cx);
+        let frame = self.scale(session.video()).frame(x);
+        let is_in_range = session
+            .range()
+            .is_some_and(|(from, to)| (from..to).contains(&frame));
+        // The menu is then about the range.
+        if y >= RULER_TOP && is_in_range {
+            return;
+        }
         match self.item_at((x, y), session) {
             Some(item) if !session.picked().contains(&item) => {
                 self.session
