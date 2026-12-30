@@ -271,10 +271,15 @@ impl TextProperties {
 
         let look = self.shown_look(&target, cx);
         let family = FontFamily::named(look.font.as_deref().unwrap_or_default());
-        self.font.update(cx, |font, cx| {
-            font.set_selected_value(&family.name.into(), window, cx);
-        });
-        if self.shown_family != Some(family.name) {
+        let font_name = family.name.into();
+        if is_new || self.font.read(cx).selected_value() != Some(&font_name) {
+            self.font.update(cx, |font, cx| {
+                font.set_selected_value(&font_name, window, cx);
+            });
+        }
+
+        let is_new_family = self.shown_family != Some(family.name);
+        if is_new_family {
             self.shown_family = Some(family.name);
             let weights = (family.min_weight..=family.max_weight)
                 .step_by(100)
@@ -284,9 +289,11 @@ impl TextProperties {
                 .update(cx, |weight, cx| weight.set_items(weights, window, cx));
         }
         let weight = family.weight(look.weight.unwrap_or(REGULAR));
-        self.weight.update(cx, |state, cx| {
-            state.set_selected_value(&weight, window, cx);
-        });
+        if is_new || is_new_family || self.weight.read(cx).selected_value() != Some(&weight) {
+            self.weight.update(cx, |state, cx| {
+                state.set_selected_value(&weight, window, cx);
+            });
+        }
 
         for (paint, state) in PAINTS.into_iter().zip(&self.colors) {
             let color = color_of(&look, paint);

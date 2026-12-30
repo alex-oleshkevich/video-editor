@@ -287,8 +287,8 @@ impl Session {
         if is_look_dropped {
             self.message = Some(
                 tr(
-                    "The second clip’s color and effects do not carry over",
-                    "Цвет и эффекты второго клипа не переносятся",
+                    "The second clip’s color and effects did not carry over. Undo brings them back",
+                    "Цвет и эффекты второго клипа не перенеслись. «Отменить» вернёт их",
                 )
                 .to_owned(),
             );
@@ -548,8 +548,8 @@ impl Session {
     ) {
         if self.video_id != video_id {
             let message = tr(
-                "Another video was opened, so the files are in Media",
-                "Открыто другое видео, поэтому файлы лежат в «Медиа»",
+                "Another video was opened, so the files are in Media. Add them from there",
+                "Открыто другое видео, поэтому файлы лежат в «Медиа». Добавьте их оттуда",
             );
             self.message = Some(message.into());
             cx.notify();

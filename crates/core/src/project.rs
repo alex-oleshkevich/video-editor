@@ -108,9 +108,25 @@ pub struct GeneratedVariant {
     pub media_id: MediaId,
     pub original: Clip,
     pub is_extension: bool,
+    /// What lay on the original clip, so that going back to it can undo what a shorter result cut.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub layers: ClipLayers,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipLayers {
+    /// Where the clip started when they were saved.
+    pub start: i64,
+    pub captions: Vec<Caption>,
+    pub titles: Vec<Title>,
+    pub overlays: Vec<Overlay>,
+    pub effects: Vec<EffectLayer>,
 }
 
 pub(crate) const MAX_GENERATED_VARIANTS: usize = 100;
+/// Of one kind, saved with a variant.
+pub(crate) const MAX_SAVED_LAYERS: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Video {
@@ -1065,10 +1081,12 @@ impl Video {
             };
             [Some(clip.media_id), background].into_iter().flatten()
         });
-        let variants = self
-            .generated_variants
-            .iter()
-            .flat_map(|variant| [variant.media_id, variant.original.media_id]);
+        let variants = self.generated_variants.iter().flat_map(|variant| {
+            let overlays = variant.layers.overlays.iter();
+            [variant.media_id, variant.original.media_id]
+                .into_iter()
+                .chain(overlays.map(|overlay| overlay.media_id))
+        });
 
         clips
             .chain(self.music.iter().map(|music| music.media_id))
@@ -1366,6 +1384,39 @@ impl Video {
     pub fn clip_at(&self, frame: i64) -> Option<PlacedClip<'_>> {
         self.placed_clips()
             .find(|placed| (placed.start..placed.end()).contains(&frame))
+    }
+
+    /// Empty when `clip` is not on the video as it is here.
+    pub(crate) fn layers_on(&self, clip: &Clip) -> ClipLayers {
+        let Some(placed) = self.placed_clips().find(|placed| placed.clip == clip) else {
+            return ClipLayers::default();
+        };
+        let (start, end) = (placed.start, placed.start + clip.duration);
+        let is_on = |from: i64, duration: i64| from < end && from + duration > start;
+
+        ClipLayers {
+            start,
+            captions: (self.captions.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+            titles: (self.titles.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+            overlays: (self.overlays.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+            effects: (self.effects.iter())
+                .filter(|item| is_on(item.start, item.duration))
+                .take(MAX_SAVED_LAYERS)
+                .cloned()
+                .collect(),
+        }
     }
 
     pub fn placed_clip(&self, clip_id: ClipId) -> Option<PlacedClip<'_>> {

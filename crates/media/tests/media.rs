@@ -181,6 +181,7 @@ fn a_rotated_video_is_reported_upright() {
     let mut sizes = Vec::new();
     thumbnails(&dir.file("turned.mp4"), &[0], 80, |_, thumbnail| {
         sizes.push((thumbnail.width, thumbnail.height, thumbnail.bgra.len()));
+        Ok(())
     })
     .expect("thumbnails");
     assert_eq!(sizes, [(60, 80, 60 * 80 * 4)]);

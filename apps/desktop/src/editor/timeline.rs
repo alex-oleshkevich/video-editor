@@ -1791,6 +1791,10 @@ impl Picture {
             window.paint_quad(gpui::fill(ground, theme::black().opacity(0.5)));
             window.paint_quad(gpui::fill(ground, stripes));
         }
+        // Under the music blocks: what goes past the end stays readable.
+        if let Some(x) = self.past_end {
+            paint_past_end(bounds, x, window);
+        }
         for ((left, top, width, height), is_silent) in self.sounds {
             let ground = area(bounds, left, top, width, height);
             let color = if is_silent {
@@ -1816,9 +1820,6 @@ impl Picture {
         });
         for line in self.volume {
             line.paint(bounds, window);
-        }
-        if let Some(x) = self.past_end {
-            paint_past_end(bounds, x, window);
         }
         let border = gpui::BorderStyle::Solid;
         for (left, top, width, height) in self.outlines {

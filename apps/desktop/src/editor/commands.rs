@@ -366,7 +366,7 @@ impl Command {
                 .selected_clip()
                 .is_some_and(|placed| placed.clip.speed_percent == 100),
             Need::Text => session.selected_title().is_some(),
-            Need::Undo => session.editor().can_undo(session.video_id()),
+            Need::Undo => session.can_undo(),
             Need::Redo => session.editor().can_redo(session.video_id()),
             Need::Copied => session.has_copied(),
             Need::PointPlace => point_at_playhead(session, cx).is_some(),
@@ -398,7 +398,10 @@ impl Command {
             Need::Splittable if session.selected_phrase().is_some() => {
                 let phrase = session.selected_phrase()?;
                 if phrase.text.split_whitespace().count() < 2 {
-                    tr("The phrase has one word", "Во фразе одно слово")
+                    tr(
+                        "Choose a phrase with two words or more",
+                        "Выберите фразу из двух слов или больше",
+                    )
                 } else {
                     tr(
                         "Put the playhead on the phrase",
@@ -412,14 +415,14 @@ impl Command {
                     "Сначала выделите фразу субтитров",
                 ),
                 Some(phrase) if session.video().captions.last() == Some(phrase) => {
-                    tr("There is no phrase after it", "После неё нет фраз")
+                    tr("Choose an earlier phrase", "Выберите фразу раньше")
                 }
-                Some(_) => tr(
-                    "Together the two phrases are too long",
-                    "Вместе фразы слишком длинные",
-                ),
+                Some(_) => tr("Shorten a phrase first", "Сначала сократите фразу"),
             },
-            Need::Clips | Need::Splittable => tr("The video is empty", "Ролик пуст"),
+            Need::Clips | Need::Splittable => tr(
+                "Add a clip to the video first",
+                "Сначала добавьте клип в видео",
+            ),
             Need::Cut => tr("Needs two clips", "Нужно два клипа"),
             Need::PlainSpeed => tr("Select a clip at 1× pace", "Выделите клип с темпом 1×"),
             Need::Text => tr("Select a text first", "Сначала выделите текст"),
@@ -438,9 +441,10 @@ impl Command {
                 "Select one item with sound",
                 "Выделите один элемент со звуком",
             ),
-            Need::FocusedOverVideo if session.video().clips.is_empty() => {
-                tr("The video is empty", "Ролик пуст")
-            }
+            Need::FocusedOverVideo if session.video().clips.is_empty() => tr(
+                "Add a clip to the video first",
+                "Сначала добавьте клип в видео",
+            ),
             Need::Focused | Need::FocusedOverVideo => tr(
                 "Choose a file in Media first",
                 "Сначала выберите файл в «Медиа»",

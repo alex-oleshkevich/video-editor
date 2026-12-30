@@ -191,7 +191,8 @@ impl ChatView {
     }
 
     fn aside_notes(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let folder = self.session.read(cx).folder();
+        let session = self.session.read(cx);
+        let folder = session.folder();
         let task_id = exchange.task_id();
 
         self.jobs
@@ -203,7 +204,7 @@ impl ChatView {
                 State::Done { aside, .. } => aside.map(|aside| (job, aside)),
                 _ => None,
             })
-            .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
+            .map(|(job, aside)| aside_note(job, aside, session.project()).mt(px(20.0)))
             .collect()
     }
 
@@ -1380,9 +1381,10 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
-        TurnState::Stopped(AgentFailure::Crashed) => {
-            tr("The assistant stopped", "Помощник остановился")
-        }
+        TurnState::Stopped(AgentFailure::Crashed) => tr(
+            "The assistant stopped. Send the request again",
+            "Помощник остановился. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::UnsafeConfiguration) => tr(
             "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP and try again.",
             "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP и попробуйте ещё раз.",
@@ -1548,5 +1550,10 @@ fn refusal_text(why: Refused) -> String {
         .to_owned(),
     };
 
-    format!("{refused}: {reason}.")
+    let next = tr(
+        "Ask the agent again, in smaller steps",
+        "Попросите агента ещё раз, по частям",
+    );
+
+    format!("{refused}: {reason}. {next}.")
 }
