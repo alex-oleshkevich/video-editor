@@ -34,7 +34,7 @@ use_full_install_names() {
 
 source_archive ffmpeg 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
 source_archive openh264 558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69 https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.6.0
-source_archive svt d0d73bfea42fdcc1222272bf2b0e2319e9df5574721298090c3d28315586ecb1 https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v3.1.2/SVT-AV1-v3.1.2.tar.gz
+source_archive svt 95ce8fc2381ba707e65ac8b9b2e165915bfbe9cd4d2f7b0f58d64ce31bd98f6d https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v4.3.0/SVT-AV1-v4.3.0.tar.gz
 source_archive dav1d 401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21 https://download.videolan.org/pub/videolan/dav1d/1.5.1/dav1d-1.5.1.tar.xz
 source_archive vpx 26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa https://codeload.github.com/webmproject/libvpx/tar.gz/refs/tags/v1.15.2
 source_archive opus 65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1 https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
