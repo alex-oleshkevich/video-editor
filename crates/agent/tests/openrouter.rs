@@ -8,10 +8,10 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
-    AgentEvent, ApiError, BuiltinAgent, BuiltinSettings, Catalog, ChatRequest, Checked,
-    Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger, LedgerError, Limits, Message,
-    Model, Price, Reserved, Scope, Searchable, Submission, ToolAction, ToolReply, TurnEnd, Usage,
-    VideoRequest, Work, in_background, search,
+    AgentEvent, ApiError, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog, ChatRequest,
+    Checked, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger, LedgerError, Limits,
+    Message, Model, Price, Reserved, Scope, Searchable, Submission, ToolAction, ToolReply, TurnEnd,
+    Usage, VideoRequest, Work, in_background, search,
 };
 use editor_core::MediaId;
 use serde_json::json;
@@ -821,7 +821,10 @@ fn the_tools_and_instructions_stay_cached_across_turns() {
     .unwrap();
 
     let mut with_frame = message("what is here");
-    with_frame.frame_png = Some(vec![1, 2, 3]);
+    with_frame.frame = Some(AttachedFrame {
+        png: vec![1, 2, 3],
+        line: String::new(),
+    });
     for turn in [with_frame, message("cut the start")] {
         agent.send(turn);
         while !matches!(
