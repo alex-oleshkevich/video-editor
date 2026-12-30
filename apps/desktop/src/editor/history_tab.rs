@@ -82,7 +82,7 @@ impl HistoryTab {
         let entry = &session.editor().entries(video_id)[index];
         let step_id = entry.step_id;
         let is_current = index + 1 == applied;
-        let is_undone = index >= applied;
+        let is_undone = !session.editor().is_in_effect(video_id, index);
         let text = sentence(&entry.operation);
         let author = match entry.author {
             Author::Person => tr("You", "Вы"),

@@ -121,6 +121,20 @@ impl ChangesByVideo {
         counted.map_or_else(Changes::default, |(_, changes)| *changes)
     }
 
+    pub fn set_start_length(&mut self, video_id: VideoId, length: i64) {
+        if let Some((_, changes)) = self.0.iter_mut().find(|(counted, _)| *counted == video_id) {
+            changes.length_at_start = length;
+        } else {
+            self.0.push((
+                video_id,
+                Changes {
+                    length_at_start: length,
+                    ..Changes::default()
+                },
+            ));
+        }
+    }
+
     pub fn add_clips(&mut self, video_id: VideoId, count: u32) {
         if let Some((_, changes)) = self.0.iter_mut().find(|(counted, _)| *counted == video_id) {
             changes.clips_added = changes.clips_added.saturating_add(count);

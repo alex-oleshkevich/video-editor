@@ -67,6 +67,30 @@ fn the_counts_of_a_big_edit_are_kept_for_each_video() {
     assert!(changes.of(first).needs_plan(500, true, false));
 }
 
+// Subsequent edits are measured against the restored length.
+// GIVEN a reply starts with a 100-frame video and a 40-frame video, and adds a clip to the first
+// WHEN returns shorten the first to 40 frames and lengthen the second to 100 frames
+// THEN a title on the first needs no plan, a cut to 79 frames on the second needs one
+// AND adding another clip to the first still needs a plan
+#[test]
+fn a_return_resets_the_length_used_for_the_next_edit() {
+    let (shorter, longer) = (VideoId::new(), VideoId::new());
+    let mut changes = ChangesByVideo::new([(shorter, 100), (longer, 40)]);
+    changes.add_clips(shorter, 1);
+
+    changes.set_start_length(shorter, 40);
+    changes.set_start_length(longer, 100);
+
+    assert_eq!(
+        (
+            changes.of(shorter).needs_plan(40, false, false),
+            changes.of(longer).needs_plan(79, false, false),
+            changes.of(shorter).needs_plan(40, true, false),
+        ),
+        (false, true, true)
+    );
+}
+
 // Turning "advice only" on takes back what the person said yes to before.
 // GIVEN a yes given while the switch is off
 // WHEN the switch is turned on, and then the person says yes again

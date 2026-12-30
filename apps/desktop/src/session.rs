@@ -61,17 +61,19 @@ pub fn add_to_closed(
     project_id: &str,
     media: Media,
     change: Option<&Change>,
+    asked_by: Option<MessageId>,
 ) -> Result<(), StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
         change.is_placed = false;
     }
+    let author = asked_by.map_or(Author::Person, Author::Agent);
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
             let operation = arrival(editor.project(), change.as_ref(), None, media.clone());
-            if editor.apply(operation).is_err() {
+            if editor.apply_as(author, operation).is_err() {
                 editor
-                    .apply(Operation::AddMedia { media })
+                    .apply_as(author, Operation::AddMedia { media })
                     .map_err(|error| StorageError::Damaged(error.to_string()))?;
             }
         }
@@ -145,14 +147,6 @@ pub struct ExportNotice {
 }
 
 impl EventEmitter<ExportNotice> for Session {}
-
-pub struct AgentEditNotice {
-    pub message_id: MessageId,
-    pub video_id: VideoId,
-    pub step_id: u64,
-}
-
-impl EventEmitter<AgentEditNotice> for Session {}
 
 pub enum ExportState {
     /// A video for a platform that takes parts, held until the pauses of these media are known.
@@ -648,27 +642,8 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let video_id = operation.video_id()?;
         let result = self.editor.apply_as(Author::Agent(message_id), operation);
-        self.finish_agent_edit(result, window, cx)?;
-        if let Some(video_id) = video_id {
-            self.note_agent_edit(message_id, video_id, cx);
-        }
-        Ok(())
-    }
-
-    fn note_agent_edit(&self, message_id: MessageId, video_id: VideoId, cx: &mut Context<Self>) {
-        let applied = self.editor.applied(video_id);
-        if let Some(step) = self.editor.entries(video_id)[..applied].last()
-            && step.author == Author::Agent(message_id)
-            && step.is_edit()
-        {
-            cx.emit(AgentEditNotice {
-                message_id,
-                video_id,
-                step_id: step.step_id,
-            });
-        }
+        self.finish_agent_edit(result, window, cx)
     }
 
     fn finish_agent_edit(
@@ -727,13 +702,10 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let result = self.editor.return_to(author, video_id, step_id);
-        match author {
-            Author::Person => self.finish_operation(result, window, cx),
-            Author::Agent(message_id) => {
-                self.finish_agent_edit(result, window, cx)?;
-                self.note_agent_edit(message_id, video_id, cx);
-            }
+        if author != Author::Person {
+            return self.finish_agent_edit(result, window, cx);
         }
+        self.finish_operation(result, window, cx);
         Ok(())
     }
 
@@ -1153,7 +1125,6 @@ impl Session {
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
         let operation = arrival(self.editor.project(), change, place, media.clone());
-        let video_id = operation.video_id().ok().flatten();
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_as(author, operation) {
             Err(_) => {
@@ -1168,11 +1139,6 @@ impl Session {
             }
             result => result,
         };
-        if result.is_ok()
-            && let (Some(message_id), Some(video_id)) = (asked_by, video_id)
-        {
-            self.note_agent_edit(message_id, video_id, cx);
-        }
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
     }
 

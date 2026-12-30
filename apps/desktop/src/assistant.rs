@@ -217,7 +217,6 @@ pub struct Exchange {
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
     edited: Vec<VideoId>,
-    edit_steps: BTreeMap<VideoId, u64>,
     pub is_writing: bool,
     /// Nothing has come from the agent for a while.
     pub is_slow: bool,
@@ -257,28 +256,27 @@ pub struct Change {
     /// Some of the edits are in the video, some were taken back; both can be true.
     pub is_applied: bool,
     pub is_undone: bool,
-    pub can_undo: bool,
     /// Steps of others that go with the edits of the message, or went with them.
     pub by_person: usize,
     pub by_agent: usize,
 }
 
 impl Change {
-    fn of(steps: Option<ReplySteps>, forgotten: Option<bool>) -> Self {
+    fn of(steps: Option<ReplySteps>) -> Self {
+        // No step is kept: the history is full, or a new edit dropped the undone ones. Which of the
+        // two is not known, so it is not called undone.
         let Some(steps) = steps else {
-            // A missing step number leaves its status unknown.
             return Self {
-                is_applied: forgotten == Some(true),
-                is_undone: forgotten == Some(false),
-                can_undo: false,
+                is_applied: false,
+                is_undone: false,
                 by_person: 0,
                 by_agent: 0,
             };
         };
+
         Self {
             is_applied: steps.applied > 0,
             is_undone: steps.undone > 0,
-            can_undo: steps.applied > 0,
             by_person: steps.by_person,
             by_agent: steps.by_agent,
         }
@@ -298,7 +296,6 @@ impl Change {
         Self {
             is_applied: self.is_applied || other.is_applied,
             is_undone: self.is_undone || other.is_undone,
-            can_undo: self.can_undo || other.can_undo,
             by_person,
             by_agent,
         }
@@ -379,7 +376,6 @@ pub struct Assistant {
     saving_stop: bool,
     stop_reported: bool,
     _exports: Subscription,
-    _edit_notices: Subscription,
 }
 
 impl Assistant {
@@ -397,19 +393,6 @@ impl Assistant {
                 }
             },
         );
-        let edit_notices = cx.subscribe(
-            &session,
-            |assistant, _, notice: &crate::session::AgentEditNotice, cx| {
-                if let Some(exchange) = assistant
-                    .exchanges
-                    .iter_mut()
-                    .find(|exchange| exchange.message_id == notice.message_id)
-                {
-                    exchange.edit_steps.insert(notice.video_id, notice.step_id);
-                    cx.notify();
-                }
-            },
-        );
         Self {
             session,
             exchanges: Vec::new(),
@@ -423,7 +406,6 @@ impl Assistant {
             saving_stop: false,
             stop_reported: false,
             _exports: exports,
-            _edit_notices: edit_notices,
         }
     }
 
@@ -716,7 +698,6 @@ impl Assistant {
             // The row of the task holds its whole cost, so what it had counts on.
             cost_before: cost_now - outside_cost,
             edited: Vec::new(),
-            edit_steps: BTreeMap::new(),
             is_writing: false,
             is_slow: false,
             watching: None,
@@ -1048,20 +1029,8 @@ impl Assistant {
 
     /// What became of the edits of a message, in all the videos it changed.
     pub fn change(&self, exchange: &Exchange, session: &Session) -> Option<Change> {
-        let editor = session.editor();
         videos_changed(exchange, session)
-            .map(|video_id| {
-                let steps = editor.reply_steps(video_id, exchange.message_id);
-                let forgotten = if steps.is_none() {
-                    editor.forgotten_step_is_applied(
-                        video_id,
-                        exchange.edit_steps.get(&video_id).copied(),
-                    )
-                } else {
-                    None
-                };
-                Change::of(steps, forgotten)
-            })
+            .map(|video_id| Change::of(session.editor().reply_steps(video_id, exchange.message_id)))
             .reduce(Change::with)
     }
 
@@ -2005,6 +1974,7 @@ impl Assistant {
                     ));
                     return;
                 }
+                let length = video.duration();
                 let operation = Operation::RestoreVideo {
                     video: Box::new(video.clone()),
                 };
@@ -2014,6 +1984,9 @@ impl Assistant {
                 if let Err(error) = applied {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));
                     return;
+                }
+                if let Some(exchange) = self.exchanges.last_mut() {
+                    exchange.changes.set_start_length(video_id, length);
                 }
                 self.edited(&project, &operation, None, false, reply, cx);
             }
@@ -2827,9 +2800,7 @@ fn videos_changed<'a>(
 
     videos.map(|video| video.video_id).filter(move |&video_id| {
         let entries = session.editor().entries(video_id);
-        exchange.edited.contains(&video_id)
-            || exchange.edit_steps.contains_key(&video_id)
-            || entries.iter().any(|entry| entry.author == author)
+        exchange.edited.contains(&video_id) || entries.iter().any(|entry| entry.author == author)
     })
 }
 

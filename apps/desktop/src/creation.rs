@@ -1559,7 +1559,13 @@ impl Jobs {
                     if was_open {
                         crate::session::write_waiting();
                     } else {
-                        crate::session::add_to_closed(&to, &project_id, media, change.as_ref())?;
+                        crate::session::add_to_closed(
+                            &to,
+                            &project_id,
+                            media,
+                            change.as_ref(),
+                            asked_by,
+                        )?;
                     }
                     if load_project(&to)?.media(media_id).is_none() {
                         return Err(StorageError::Io(std::io::Error::other(

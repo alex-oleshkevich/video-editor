@@ -701,7 +701,7 @@ impl ChatView {
                 .into(),
             ),
         };
-        let undo = change.can_undo.then(|| {
+        let undo = change.is_applied.then(|| {
             let label: SharedString = if more == 0 {
                 tr("Undo", "Отменить").into()
             } else if is_only_mine {

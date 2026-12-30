@@ -589,6 +589,29 @@ fn an_agent_undo_after_a_persons_undo_does_not_restore_the_persons_edit() {
     assert_eq!(editor.project().videos[0].name, "X");
 }
 
+// Two replies that undo edits keep separate steps in history.
+// GIVEN two replies named the video X then Y
+// WHEN a third reply undoes Y and a fourth undoes X and names the video Z
+// THEN the return to X belongs to the third reply and undoing the fourth gives X
+#[test]
+fn two_agents_undoing_in_a_row_keep_their_own_steps() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let [first, second, third, fourth] = std::array::from_fn(|_| Author::Agent(MessageId::new()));
+    editor.apply_as(first, rename(video_id, "X")).unwrap();
+    editor.apply_as(second, rename(video_id, "Y")).unwrap();
+
+    editor.undo_as(third, video_id).unwrap();
+    editor.undo_as(fourth, video_id).unwrap();
+    editor.apply_as(fourth, rename(video_id, "Z")).unwrap();
+
+    let entries = editor.entries(video_id);
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[2].author, third);
+    assert_eq!(entries[3].author, fourth);
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0].name, "X");
+}
+
 // A return follows the selected step when two versions have equal states.
 // GIVEN the person named a video A then B, the agent named it A again, and the person named it C
 // WHEN the person returns to the first A, then to the agent's A after another edit
@@ -614,6 +637,45 @@ fn a_return_follows_the_selected_step_even_when_states_match() {
         .collect();
     assert_eq!(in_effect, [true, true, true, false, false, false, true]);
     assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 1);
+}
+
+// Chat Undo takes a reply out of effect even if the video already looks the same.
+// GIVEN the person named the video A, a reply named it B, and the person named it A again
+// WHEN the person returns to the step before the reply
+// THEN the reply is undone and all three earlier steps are kept
+// AND one Ctrl+Z puts the reply back in effect, with the video still named A
+#[test]
+fn undoing_a_reply_still_records_a_return_when_the_video_matches() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let message_id = MessageId::new();
+    editor.apply(rename(video_id, "A")).unwrap();
+    editor
+        .apply_as(Author::Agent(message_id), rename(video_id, "B"))
+        .unwrap();
+    editor.apply(rename(video_id, "A")).unwrap();
+    let before: Vec<_> = editor
+        .entries(video_id)
+        .iter()
+        .map(|step| step.step_id)
+        .collect();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    editor
+        .return_to(Author::Person, video_id, steps.before)
+        .unwrap();
+
+    assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 0);
+    assert_eq!(editor.entries(video_id).len(), 4);
+    assert!(
+        editor.entries(video_id)[..3]
+            .iter()
+            .map(|step| step.step_id)
+            .eq(before)
+    );
+    editor.undo(video_id);
+    assert_eq!(editor.applied(video_id), 3);
+    assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 1);
+    assert_eq!(editor.project().videos[0].name, "A");
 }
 
 // A return has no earlier steps in effect once its target drops out of history.
@@ -1799,35 +1861,34 @@ fn an_unrelated_return_does_not_count_edits_with_an_earlier_reply() {
     );
 }
 
-// A missing step keeps its status only when its number and the return path can identify it.
-// GIVEN the first of 101 steps has fallen off the history
-// WHEN the person asks about that step before and after returning to the start, then cuts a new step
-// THEN the old step is applied until the return, the cut step is undone, and an unknown step has no status
+// A reply that only returns to an earlier step can be undone from chat.
+// GIVEN a first reply named the video A and the person named it B
+// WHEN another reply returns to A
+// THEN the new reply has one applied step, counted as a later agent edit for the first reply
+// AND returning to the new reply's undo target brings back B
 #[test]
-fn a_missing_step_status_distinguishes_aging_out_returning_and_cutting() {
+fn a_reply_that_only_returns_can_be_undone() {
     let (mut editor, video_id) = project_with_clips(&[90]);
-    for name in 1..=101 {
-        editor.apply(rename(video_id, &name.to_string())).unwrap();
-    }
-    assert_eq!(editor.forgotten_step_is_applied(video_id, None), None);
-    assert_eq!(
-        editor.forgotten_step_is_applied(video_id, Some(1)),
-        Some(true)
-    );
-    editor.return_to(Author::Person, video_id, 0).unwrap();
-    assert_eq!(
-        editor.forgotten_step_is_applied(video_id, Some(1)),
-        Some(false)
-    );
+    let first = MessageId::new();
+    let second = MessageId::new();
+    editor
+        .apply_as(Author::Agent(first), rename(video_id, "A"))
+        .unwrap();
+    editor.apply(rename(video_id, "B")).unwrap();
+    let entries = editor.entries(video_id);
+    let (earlier, latest) = (entries[0].step_id, entries[1].step_id);
 
-    editor.apply(rename(video_id, "Cut")).unwrap();
-    let cut_step_id = editor.entries(video_id).last().unwrap().step_id;
-    editor.undo(video_id);
-    editor.apply(rename(video_id, "Kept")).unwrap();
-    assert_eq!(
-        editor.forgotten_step_is_applied(video_id, Some(cut_step_id)),
-        Some(false)
-    );
+    editor
+        .return_to(Author::Agent(second), video_id, earlier)
+        .unwrap();
+    let steps = editor.reply_steps(video_id, second).unwrap();
+    assert_eq!((steps.applied, steps.before), (1, latest));
+    let first_steps = editor.reply_steps(video_id, first).unwrap();
+    assert_eq!((first_steps.by_agent, first_steps.by_person), (1, 0));
+    editor
+        .return_to(Author::Person, video_id, steps.before)
+        .unwrap();
+    assert_eq!(editor.project().videos[0].name, "B");
 }
 
 // A result that arrives late does not undo what the person did meanwhile.
