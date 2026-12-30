@@ -2,6 +2,7 @@ mod permission_card;
 mod review_panel;
 mod selection;
 mod shot_card;
+mod voice;
 mod work;
 
 pub(super) use work::stop_button;
@@ -115,6 +116,7 @@ pub struct ChatView {
     placeholder: &'static str,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
+    dictation: voice::Dictation,
     _subscriptions: [Subscription; 5],
 }
 
@@ -218,6 +220,7 @@ impl ChatView {
             opened_steps: HashSet::new(),
             placeholder: "",
             compared: None,
+            dictation: voice::Dictation::Idle,
             _subscriptions: subscriptions,
         };
         chat.update_placeholder(window, cx);
@@ -674,7 +677,7 @@ impl ChatView {
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A card that asks is answered first.
-        if self.returning.take().is_some() {
+        if self.returning.take().is_some() || self.stop_dictation_unsent() {
             cx.notify();
         } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
             self.stop(window, cx);
@@ -1479,6 +1482,7 @@ impl ChatView {
             .rounded(px(12.0))
             .bg(theme::raised())
             .children(self.selection_chip(cx))
+            .children(self.dictation_status(cx))
             .child(
                 div().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
@@ -1500,6 +1504,7 @@ impl ChatView {
                         self.catalog.as_ref(),
                         cx,
                     )))
+                    .child(self.dictation_button(cx))
                     .child(action),
             )
             .relative()

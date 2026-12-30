@@ -76,7 +76,7 @@ cat > "$contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSMicrophoneUsageDescription</key><string>Video Editor records your voice-over.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Video Editor records your voice-over and dictated messages.</string>
 </dict>
 </plist>
 PLIST

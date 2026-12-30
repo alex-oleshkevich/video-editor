@@ -537,6 +537,7 @@ fn row_name(grouping: Grouping, total: &Total, names: &HashMap<String, String>) 
             "image" => tr("Pictures", "Картинки"),
             "music" => tr("Music", "Музыка"),
             "sound" => tr("Sound effects", "Звуковые эффекты"),
+            "transcribe" => tr("Speech recognition", "Распознавание речи"),
             other => return other.to_owned(),
         }
         .to_owned(),
