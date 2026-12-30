@@ -607,7 +607,7 @@ impl PreviewView {
         landing: Landing,
         base: &Project,
         cx: &App,
-    ) -> Option<(SharedString, Option<Item>, Project)> {
+    ) -> Option<(SharedString, Option<Item>, Arc<Project>)> {
         let session = self.session.read(cx);
         let video_id = session.video_id();
         let mut editor = Editor::new(base.clone());
