@@ -1397,6 +1397,68 @@ fn a_shorter_swapped_clip_ends_its_caption_at_its_new_end() {
     assert_eq!(spans, [(80, 5), (85, 10)]);
 }
 
+// What lay on the lost end of a shorter clip moves back to its new end, words and all.
+// GIVEN two clips of 90 frames, a title from 85 to 100 and a caption from 60 to 105 with words
+//       at frames 60 and 90
+// WHEN the first clip is swapped for one of 75 frames
+// THEN the title runs from 75 to 85 and the caption from 60 to 90, its second word at offset 15
+// AND one undo gives the project back
+#[test]
+fn a_shorter_swapped_clip_pulls_back_what_lay_on_its_lost_end() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 10,
+        text: text.into(),
+        is_key: false,
+    };
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 60,
+        duration: 45,
+        text: "Fresh coffee".into(),
+        look: None,
+        style: None,
+        words: vec![word(0, "Fresh"), word(30, "coffee")],
+    };
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 85,
+        duration: 15,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    for operation in [
+        Operation::AddCaption { video_id, caption },
+        Operation::AddTitle { video_id, title },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 75,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    let (title, caption) = (&video.titles[0], &video.captions[0]);
+    assert_eq!((title.start, title.duration), (75, 10));
+    assert_eq!((caption.start, caption.duration), (60, 30));
+    assert_eq!(caption.words[1].start, 15);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast

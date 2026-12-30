@@ -1,5 +1,5 @@
-use crate::cut::is_own_sound;
-use crate::{Clip, ClipId, MusicClip, Operation, Project, TrackKind, VideoId};
+use crate::cut::{cut_caption, cut_silent_overlay, cuts, is_own_sound};
+use crate::{Clip, ClipId, MediaKind, MusicClip, Operation, Project, TrackKind, VideoId};
 
 /// Whether a result made from `sent` may take its place with no newer edit lost: the clip is
 /// still as it was, and its track is not locked.
@@ -43,34 +43,37 @@ pub fn swap_clip(
     let left = after.video(video_id)?;
     let end = left.duration();
     let old_end: i64 = video.clips[..=index].iter().map(|clip| clip.duration).sum();
-    let lost = (old.duration - new_duration).max(0);
     let new_end = old_end - old.duration + new_duration;
-    // What starts after the old clip moves with the later clips. The rest is put back where it
-    // was. A shorter new clip takes from its end: what ended on the old clip ends on the new one,
-    // and what ran past it loses as many frames as the clip did.
+    // What a shorter new clip loses is cut out for what lay on the picture. Nothing is cut for
+    // one that is not shorter.
+    let cuts = cuts(&[(new_end, old_end)], video.duration());
+    let map = |frame: i64| cuts.as_ref().map_or(frame, |cuts| cuts.map(frame));
+    // What starts after the old clip moves with the later clips. The rest is put back.
     let put_back = |start: i64, duration: i64| {
-        let stop = start + duration;
-        let stop = if stop <= old_end {
-            stop.min(new_end)
-        } else {
-            stop - lost
-        };
-        let duration = stop.min(end) - start;
-        (start < old_end && duration > 0).then_some(duration)
+        let from = map(start);
+        let duration = map(start + duration).min(end) - from;
+        (start < old_end && duration > 0).then_some((from, duration))
     };
 
-    for caption in &video.captions {
-        let Some(duration) = put_back(caption.start, caption.duration) else {
-            continue;
-        };
+    for caption in video.captions.iter().filter(|c| c.start < old_end) {
         let mut caption = caption.clone();
-        caption.duration = duration;
+        let is_left = cuts
+            .as_ref()
+            .is_none_or(|cuts| cut_caption(&mut caption, cuts));
+        caption.duration = caption.duration.min(end - caption.start);
         let kept = left
             .captions
             .iter()
             .find(|k| k.caption_id == caption.caption_id);
         let is_kept = kept.is_some();
-        if kept != Some(&caption) {
+        if !is_left || caption.duration < 1 {
+            if is_kept {
+                steps.push(Operation::DeleteCaption {
+                    video_id,
+                    caption_id: caption.caption_id,
+                });
+            }
+        } else if kept != Some(&caption) {
             steps.push(if is_kept {
                 Operation::UpdateCaption { video_id, caption }
             } else {
@@ -79,11 +82,11 @@ pub fn swap_clip(
         }
     }
     for title in &video.titles {
-        let Some(duration) = put_back(title.start, title.duration) else {
+        let Some((start, duration)) = put_back(title.start, title.duration) else {
             continue;
         };
         let mut title = title.clone();
-        title.duration = duration;
+        (title.start, title.duration) = (start, duration);
         let kept = left.titles.iter().find(|k| k.title_id == title.title_id);
         let is_kept = kept.is_some();
         if kept != Some(&title) {
@@ -95,11 +98,16 @@ pub fn swap_clip(
         }
     }
     for overlay in &video.overlays {
-        let Some(duration) = put_back(overlay.start, overlay.duration) else {
+        let Some((start, duration)) = put_back(overlay.start, overlay.duration) else {
             continue;
         };
         let mut overlay = overlay.clone();
-        overlay.duration = duration;
+        if let Some(cuts) = &cuts {
+            let media = project.media(overlay.media_id);
+            let source = media.filter(|media| media.kind != MediaKind::Image);
+            cut_silent_overlay(&mut overlay, source, cuts, video.frame_rate);
+        }
+        (overlay.start, overlay.duration) = (start, duration);
         let kept = left
             .overlays
             .iter()
@@ -114,11 +122,14 @@ pub fn swap_clip(
         }
     }
     for layer in &video.effects {
-        let Some(duration) = put_back(layer.start, layer.duration) else {
+        let Some((start, duration)) = put_back(layer.start, layer.duration) else {
             continue;
         };
         let mut layer = layer.clone();
-        layer.duration = duration;
+        for point in &mut layer.keyframes {
+            point.at = map(layer.start + point.at) - start;
+        }
+        (layer.start, layer.duration) = (start, duration);
         let kept = left.effects.iter().find(|k| k.effect_id == layer.effect_id);
         let is_kept = kept.is_some();
         if kept != Some(&layer) {
