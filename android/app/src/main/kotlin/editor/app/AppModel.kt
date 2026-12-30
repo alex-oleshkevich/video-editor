@@ -13,7 +13,6 @@ import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -176,10 +175,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                         addedPercent = percent
                     }
                     store.copySources(files, store.folder(projectId), onPercent) { sources ->
-                        // The player finishes an insertion it took, so the wait cannot be cancelled either.
-                        val isInserted = withContext(NonCancellable + Dispatchers.Main) {
-                            player.insertAfterPlayhead(sources)
-                        }
+                        val isInserted = withContext(Dispatchers.Main) { player.insertAfterPlayhead(sources) }
                         if (!isInserted) throw IOException("the project refused the files")
                     }
                 }

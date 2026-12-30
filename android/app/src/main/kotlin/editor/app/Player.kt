@@ -20,13 +20,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -52,11 +53,15 @@ class Player(context: Context, folder: File, private val cover: File) {
     /** Where the playhead stands. While a finger holds the start of a clip, `trimmed` is that clip as it was found. */
     private class Playhead(val at: Float, val trimmed: Clip? = null)
 
-    private val thread = Executors.newSingleThreadExecutor()
-    private val scope = CoroutineScope(SupervisorJob() + thread.asCoroutineDispatcher())
+    /** What a finger holds: all it does to one item is one step of the history. */
+    private enum class Control { Speed, Volume, Fades, Trim, Text }
+
+    private data class Gesture(val control: Control, val itemId: String)
+
+    private val scope = CoroutineScope(SupervisorJob() + thread)
 
     /** The same thread. Closing cancels the pictures on their way, but not the edits. */
-    private val edits = CoroutineScope(SupervisorJob() + thread.asCoroutineDispatcher())
+    private val edits = CoroutineScope(SupervisorJob() + thread)
     private val publishing = Any()
     private var session: ProjectSession? = null
     private var pictures = emptyList<Bitmap>()
@@ -66,8 +71,11 @@ class Player(context: Context, folder: File, private val cover: File) {
     private var resizing: Job? = null
     private var showing: Job? = null
     private var dragging: Job? = null
+    private var dragged: Gesture? = null
     private var saving: Job? = null
-    private var isDragOpen = false
+
+    /** Whose step is the newest one of the history. Used on the thread of the player. */
+    private var openGesture: Gesture? = null
     private var isEdited = false
     private val times = ArrayDeque<Duration>()
     private var trim: Trim? = null
@@ -99,7 +107,6 @@ class Player(context: Context, folder: File, private val cover: File) {
     /** The place of the timeline that is drawn under the playhead. */
     val drawnPosition: Float
         get() {
-            if (isPlaying) return (picture?.frame ?: 0).toFloat()
             val at = playhead.at.coerceIn(0f, lastFrame.toFloat())
             val found = playhead.trimmed ?: return at
             // What is after the start stays in its place on the screen, so the edge follows the finger.
@@ -138,6 +145,7 @@ class Player(context: Context, folder: File, private val cover: File) {
         val first = if (frame >= lastFrame) 0 else frame
         showing?.cancel()
         trim = null
+        playhead = Playhead(first.toFloat())
         isPlaying = true
         focus.take()
         playing = scope.launch {
@@ -146,7 +154,7 @@ class Player(context: Context, folder: File, private val cover: File) {
             session.playSound(first, onFailed = { problem = R.string.no_sound }).use { sound ->
                 var next = first
                 while (next < info.frameCount && !hasFailed) {
-                    show(next, isStale = { !isActive })
+                    show(next, playing = coroutineContext.job)
                     // A pause that came during a slow frame must not end the next play.
                     ensureActive()
                     // A slow phone leaves frames out and keeps the time.
@@ -163,12 +171,11 @@ class Player(context: Context, folder: File, private val cover: File) {
     fun pause() {
         if (!isPlaying) return
         // No later picture may come after the playhead has stopped.
-        synchronized(publishing) {
-            playing?.cancel()
-            playhead = Playhead(position)
-            isPlaying = false
-        }
+        synchronized(publishing) { playing?.cancel() }
+        isPlaying = false
         focus.leave()
+        // One from before the play can still be on its way.
+        showFrame()
     }
 
     fun seek(to: Float) {
@@ -246,7 +253,9 @@ class Player(context: Context, folder: File, private val cover: File) {
     /** `false` when nothing was heard: then the old captions stay. */
     suspend fun putCaptions(listening: Listening): Boolean {
         var isPut = false
-        edit { isPut = putCaptions(listening) }.await()
+        val putting = edit { isPut = putCaptions(listening) }
+        // The caller frees `listening` after this, so a cancel must wait for the edit too.
+        withContext(NonCancellable) { putting.await() }
         return isPut
     }
 
@@ -260,9 +269,11 @@ class Player(context: Context, folder: File, private val cover: File) {
     }
 
     /** All that is typed until the next `startDrag` is one step of the history. */
-    fun typeCaption(captionId: String, text: String) = drag { isSameDrag -> typeCaption(captionId, text, isSameDrag) }
+    fun typeCaption(captionId: String, text: String) =
+        drag(Gesture(Control.Text, captionId)) { isSameDrag -> typeCaption(captionId, text, isSameDrag) }
 
-    fun deleteCaption(captionId: String) = edit { deleteCaption(captionId) }
+    /** Deletes a phrase that was erased at `step` of the history. An undo or a redo after that has its own words. */
+    fun deleteErased(captionId: String, step: Int) = edit { if (historySteps == step) deleteCaption(captionId) }
 
     fun markWord(captionId: String, index: Int) = edit { markWord(captionId, index) }
 
@@ -279,20 +290,21 @@ class Player(context: Context, folder: File, private val cover: File) {
         pause()
         // The last step of the drag before this one still counts.
         dragging = null
-        edits.launch { isDragOpen = false }
+        edits.launch { openGesture = null }
     }
 
-    fun setSpeed(clip: Clip, percent: Int) = drag { isSameDrag ->
+    fun setSpeed(clip: Clip, percent: Int) = drag(Gesture(Control.Speed, clip.clipId)) { isSameDrag ->
         setSpeed(clip, percent, isSameDrag)
         // A faster clip can end before the playhead.
         this@Player.info = info
         keepInside(clip.clipId)
     }
 
-    fun setVolume(clip: Clip, percent: Int) = drag { isSameDrag -> setVolume(clip, percent, isSameDrag) }
+    fun setVolume(clip: Clip, percent: Int) =
+        drag(Gesture(Control.Volume, clip.clipId)) { isSameDrag -> setVolume(clip, percent, isSameDrag) }
 
     fun setFades(clip: Clip, fadeIn: Long, fadeOut: Long) =
-        drag { isSameDrag -> setFades(clip, fadeIn, fadeOut, isSameDrag) }
+        drag(Gesture(Control.Fades, clip.clipId)) { isSameDrag -> setFades(clip, fadeIn, fadeOut, isSameDrag) }
 
     /** A finger takes an edge of the selected clip. */
     fun startTrim(isStart: Boolean) {
@@ -306,7 +318,9 @@ class Player(context: Context, folder: File, private val cover: File) {
     fun trimBy(frames: Long) {
         val held = trim ?: return
         val edge = { info?.clip(held.clipId)?.let { if (held.isStart) it.start else it.end - 1 } ?: frame }
-        drag(edge) { isSameDrag -> trim(held.clipId, held.isStart, frames, isSameDrag) }
+        drag(Gesture(Control.Trim, held.clipId), edge) { isSameDrag ->
+            trim(held.clipId, held.isStart, frames, isSameDrag)
+        }
     }
 
     fun endTrim() {
@@ -338,13 +352,13 @@ class Player(context: Context, folder: File, private val cover: File) {
     fun close(onClosed: (isSaved: Boolean) -> Unit) {
         pause()
         scope.cancel()
-        thread.execute {
+        edits.launch {
             // The writer keeps what it could not write, so the next save tries again.
             val isSaved = runCatching { NativeSession.save() }.isSuccess
             session?.use { saveCover() }
+            session = null
             onClosed(isSaved)
         }
-        thread.shutdown()
     }
 
     /** The result is `false` when the project refused the change. */
@@ -354,7 +368,7 @@ class Player(context: Context, folder: File, private val cover: File) {
         dragging = null
         val editing = edits.async {
             // A step of a drag replaces the newest step of the history, which is this edit now.
-            isDragOpen = false
+            openGesture = null
             perform(change)
         }
         showFrame()
@@ -362,10 +376,15 @@ class Player(context: Context, folder: File, private val cover: File) {
     }
 
     /** Only the newest step counts, so a slow phone leaves out those the finger has already passed. */
-    private fun drag(shown: () -> Long = { frame }, change: ProjectSession.(isSameDrag: Boolean) -> Unit) {
-        dragging?.cancel()
+    private fun drag(
+        gesture: Gesture,
+        shown: () -> Long = { frame },
+        change: ProjectSession.(isSameDrag: Boolean) -> Unit,
+    ) {
+        if (dragged == gesture) dragging?.cancel()
+        dragged = gesture
         dragging = edits.launch {
-            if (perform { change(isDragOpen) }) isDragOpen = true
+            if (perform { change(openGesture == gesture) }) openGesture = gesture
         }
         showFrame(shown)
     }
@@ -396,7 +415,8 @@ class Player(context: Context, folder: File, private val cover: File) {
         showing = scope.launch { show(shown()) }
     }
 
-    private fun show(frame: Long, isStale: () -> Boolean = { false }) {
+    /** While `playing` goes on, the playhead moves with the pictures. */
+    private fun show(frame: Long, playing: Job? = null) {
         val session = session ?: return
         if (session.info.frameCount == 0L || pictures.isEmpty()) return
 
@@ -405,8 +425,9 @@ class Player(context: Context, folder: File, private val cover: File) {
         val time = measureTime { hasFailed = runCatching { session.draw(frame, bitmap) }.isFailure }
         if (hasFailed) return
         synchronized(publishing) {
-            if (isStale()) return
+            if (playing?.isActive == false) return
             picture = Picture(frame, bitmap.asImageBitmap())
+            if (playing != null) playhead = Playhead(frame.toFloat())
         }
         if (BuildConfig.DEBUG) measure(time)
     }
@@ -426,4 +447,9 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     private fun ProjectInfo.timeOf(frames: Long): Duration =
         1.seconds * (frames.toDouble() * frameRate.denominator / frameRate.numerator)
+
+    private companion object {
+        /** One for all projects: a project that is opened again waits until its last edits are written. */
+        val thread = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    }
 }

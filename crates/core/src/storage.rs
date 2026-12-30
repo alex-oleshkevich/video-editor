@@ -12,7 +12,7 @@ use crate::animation::Property;
 use crate::history::Editor;
 use crate::look::TextLook;
 use crate::operation::{
-    MAX_SPEED_PERCENT, MAX_VOLUME_PERCENT, MAX_WORDS_PER_LINE, MIN_SPEED_PERCENT,
+    MAX_SPEED_PERCENT, MAX_TEXT_CHARS, MAX_VOLUME_PERCENT, MAX_WORDS_PER_LINE, MIN_SPEED_PERCENT,
 };
 use crate::operation::{
     bad_camera, bad_keyframes, bad_volume_points, checked_color, checked_effect, checked_filter,
@@ -550,6 +550,7 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     };
     let captions_fit = video.captions.iter().all(|caption| {
         is_span(caption.start, caption.duration)
+            && caption.text.chars().count() <= MAX_TEXT_CHARS
             && caption.words.len() <= MAX_CAPTION_WORDS
             && caption.words.iter().all(is_word)
     });

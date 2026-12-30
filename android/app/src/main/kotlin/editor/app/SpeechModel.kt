@@ -69,7 +69,11 @@ class SpeechModel(
 
         try {
             // A server without ranges sends the whole file again.
-            val isRest = connection.responseCode == HttpsURLConnection.HTTP_PARTIAL
+            val isRest = when (val code = connection.responseCode) {
+                HttpsURLConnection.HTTP_PARTIAL -> true
+                HttpsURLConnection.HTTP_OK -> false
+                else -> throw IOException("the server answers $code")
+            }
             RandomAccessFile(part, "rw").use { file ->
                 var done = if (isRest) before else 0
                 file.setLength(done)

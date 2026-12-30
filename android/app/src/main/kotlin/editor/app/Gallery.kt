@@ -16,6 +16,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 
 private const val LONGEST_NAME = 60
+private const val CHUNK_BYTES = 1 shl 20
 private val FORBIDDEN_IN_NAMES = Regex("[\\p{Cntrl}/\\\\:*?\"<>|]")
 
 /** The finished videos of the app in the gallery of the phone. Nobody sees a file there before it is whole. */
@@ -36,7 +37,8 @@ class Gallery(context: Context) {
         val uri = resolver.insert(videos, row) ?: throw IOException("the gallery takes no file")
         try {
             open(uri, "rw").use(write)
-            resolver.update(uri, ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }, null, null)
+            val shown = resolver.update(uri, ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }, null, null)
+            if (shown == 0) throw IOException("the gallery lost the file")
         } catch (error: Throwable) {
             resolver.delete(uri, null, null)
             throw error
@@ -44,9 +46,18 @@ class Gallery(context: Context) {
         return uri
     }
 
-    fun copy(from: Uri, into: ParcelFileDescriptor) {
+    /** `onChunk` can throw to stop it. */
+    fun copy(from: Uri, into: ParcelFileDescriptor, onChunk: () -> Unit) {
         open(from, "r").use { source ->
-            FileInputStream(source.fileDescriptor).copyTo(FileOutputStream(into.fileDescriptor))
+            val input = FileInputStream(source.fileDescriptor)
+            val output = FileOutputStream(into.fileDescriptor)
+            val chunk = ByteArray(CHUNK_BYTES)
+            while (true) {
+                onChunk()
+                val count = input.read(chunk)
+                if (count < 0) break
+                output.write(chunk, 0, count)
+            }
         }
     }
 

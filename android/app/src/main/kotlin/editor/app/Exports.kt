@@ -144,7 +144,7 @@ object Exports {
             val uri = gallery.save("${export.name} ${file.name}") { output ->
                 val same = finished[file.part]
                 if (same != null) {
-                    gallery.copy(same, output)
+                    gallery.copy(same, output, onChunk = { job.ensureActive() })
                 } else {
                     val started = TimeSource.Monotonic.markNow()
                     val frames = file.part.end - file.part.start
@@ -157,6 +157,8 @@ object Exports {
                         }
                     }
                 }
+                // The end of a file takes time too, and the gallery shows it after this.
+                job.ensureActive()
             }
             finished[file.part] = uri
             FinishedFile(file.name, uri, gallery.bytes(uri))

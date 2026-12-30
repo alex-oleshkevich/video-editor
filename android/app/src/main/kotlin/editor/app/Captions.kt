@@ -90,7 +90,9 @@ enum class CaptionsTab(@param:StringRes val title: Int) { Style(R.string.style),
 class Captions(private val context: Context, private val player: Player) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
-    private var isErased = false
+
+    /** Where the history was when the phrase on the page lost its last letter. */
+    private var erasedAt: Int? = null
 
     var isOpen by mutableStateOf(false)
         private set
@@ -160,14 +162,14 @@ class Captions(private val context: Context, private val player: Player) : Close
     /** A phrase whose words are all erased is gone. */
     private fun leavePhrase() {
         val captionId = (page as? CaptionsPage.Phrase)?.captionId ?: return
-        if (isErased) player.deleteCaption(captionId)
-        isErased = false
+        erasedAt?.let { player.deleteErased(captionId, it) }
+        erasedAt = null
     }
 
     fun type(captionId: String, text: String) {
-        isErased = text.isBlank()
         // The project keeps no empty phrase.
-        if (!isErased) player.typeCaption(captionId, text)
+        erasedAt = if (text.isBlank()) player.historySteps else null
+        if (erasedAt == null) player.typeCaption(captionId, text)
     }
 
     /** Hears the video and puts captions into it. Downloads the model the first time. */

@@ -25,7 +25,9 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.maxLengthTrim
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -65,6 +67,9 @@ private const val MICROS_PER_SECOND = 1_000_000L
 private const val STYLES_IN_ROW = 2
 private const val OPAQUE = 0xFF000000.toInt()
 private val PLATE_SHAPE = RoundedCornerShape(4.dp)
+
+/** The same limit as in `crates/core/src/operation.rs`. */
+private const val LONGEST_PHRASE = 500
 
 @Composable
 fun CaptionsSheet(player: Player, captions: Captions, modifier: Modifier) =
@@ -355,6 +360,7 @@ private fun Phrase(player: Player, captions: Captions, info: ProjectInfo, captio
         field,
         Modifier.fillMaxWidth().background(Palette.raised, RoundedCornerShape(12.dp)).padding(GUTTER)
             .semantics { contentDescription = label },
+        inputTransformation = InputTransformation.maxLengthTrim(LONGEST_PHRASE),
         textStyle = Type.body,
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         cursorBrush = SolidColor(Palette.accent),

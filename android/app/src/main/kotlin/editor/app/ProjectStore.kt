@@ -14,8 +14,10 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -87,7 +89,10 @@ class ProjectStore(private val context: Context) {
         }
     }
 
-    /** Copies videos and photos into a project folder for `use`. A failure or a cancel, also there, leaves none of them. */
+    /**
+     * Copies videos and photos into a project folder for `use`. A failure, also there, or a cancel before it leaves
+     * none of them.
+     */
     suspend fun copySources(
         uris: List<Uri>,
         folder: File,
@@ -109,7 +114,8 @@ class ProjectStore(private val context: Context) {
                 measure(path, target, file)
             }
             currentCoroutineContext().ensureActive()
-            use(sources)
+            // The files belong to the project from here on, so a cancel must not come back as a failure.
+            withContext(NonCancellable) { use(sources) }
         } catch (error: Exception) {
             copies.forEach { it.delete() }
             // The app that gives the files can throw anything.
