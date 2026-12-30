@@ -275,24 +275,56 @@ fn words_follow_the_length_of_their_phrase() {
     assert_eq!(changed(70, 30), [(0, 10), (10, 20)]);
 }
 
-// Squeezing a phrase leaves every word a frame to be shown in.
-// GIVEN a phrase of 30 frames with words of 2 and 28 frames
-// WHEN it is shortened to 14 frames
-// THEN the first word takes 1 frame and the second the other 13
+// A retimed phrase keeps a frame for every word.
+// GIVEN a phrase over a clip of 30 frames with words of 2 and 28 frames
+// WHEN its start alone is moved 3 frames on
+// THEN the first word takes 1 frame and the second 26
+// AND with the clip at 210 percent instead, they take 1 frame and 13
 #[test]
-fn a_squeezed_phrase_keeps_a_frame_for_every_word() {
-    let word = |start, duration| CaptionWord {
+fn a_retimed_phrase_keeps_a_frame_for_every_word() {
+    let (project, _) = project_with_clips(&[(0, 30, 100)]);
+    let video_id = project.videos[0].video_id;
+    let clip_id = project.videos[0].clips[0].clip_id;
+    let word = |start, duration, text: &str| CaptionWord {
         start,
         duration,
-        text: "кофе".into(),
+        text: text.into(),
         is_key: false,
     };
     let caption = Caption {
-        words: vec![word(0, 2), word(2, 28)],
-        ..phrase(0, 30, "кофе кофе")
+        words: vec![word(0, 2, "я"), word(2, 28, "кофе")],
+        ..phrase(0, 30, "я кофе")
     };
+    let mut editor = Editor::new(project);
+    editor
+        .apply(Operation::AddCaption {
+            video_id,
+            caption: caption.clone(),
+        })
+        .unwrap();
+    let words = |editor: &Editor| editor.project().videos[0].captions[0].words.clone();
 
-    assert_eq!(caption.with_span(0, 14).words, [word(0, 1), word(1, 13)]);
+    editor
+        .apply(Operation::UpdateCaption {
+            video_id,
+            caption: Caption {
+                start: 3,
+                duration: 27,
+                ..caption
+            },
+        })
+        .unwrap();
+    assert_eq!(words(&editor), [word(0, 1, "я"), word(1, 26, "кофе")]);
+
+    editor.undo(video_id);
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 210,
+        })
+        .unwrap();
+    assert_eq!(words(&editor), [word(0, 1, "я"), word(1, 13, "кофе")]);
 }
 
 // Word times stay on the sound when the clip under them changes.

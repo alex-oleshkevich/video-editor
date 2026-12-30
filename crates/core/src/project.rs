@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ulid::Ulid;
 
 use crate::animation::{Camera, Keyframe, Property, value_at};
+use crate::caption::keep_every_word;
 use crate::group::Item;
 use crate::look::TextLook;
 use crate::operation::Operation;
@@ -1305,6 +1306,7 @@ impl Video {
                 word.start = convert(word.start);
                 word.duration = end - word.start;
             }
+            keep_every_word(&mut caption.words, caption.duration);
         }
         for title in &mut self.titles {
             move_span(&mut title.start, &mut title.duration);

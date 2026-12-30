@@ -44,6 +44,7 @@ impl Caption {
         let texts: Vec<&str> = self.text.split_whitespace().collect();
         let mut words = Vec::with_capacity(texts.len());
         shared(&[whole], &texts, &mut words);
+        keep_every_word(&mut words, self.duration);
 
         words
     }
@@ -442,20 +443,21 @@ fn shared(old: &[CaptionWord], new: &[&str], words: &mut Vec<CaptionWord>) {
     }
 }
 
-/// Words that run past their caption are squeezed into it, each keeping its share and, while there
-/// are frames for all, at least one of them.
+/// Words that run past their caption are squeezed into it, each keeping its share.
 pub(crate) fn fit_words(words: &mut [CaptionWord], duration: i64) {
     let end = words.iter().map(|word| word.start + word.duration).max();
-    let Some(end) = end.filter(|&end| end > duration) else {
-        return;
-    };
-    move_words(words, duration, end, 0);
+    if let Some(end) = end.filter(|&end| end > duration) {
+        move_words(words, duration, end, 0);
+    }
+}
 
+/// Rounding and a cut start can leave a word no frame, and then it is never shown. While the
+/// caption has a frame for every word, each one gets at least one.
+pub(crate) fn keep_every_word(words: &mut [CaptionWord], duration: i64) {
     let count = words.len() as i64;
-    if duration < count {
+    if duration < count || words.iter().all(|word| word.duration > 0) {
         return;
     }
-    // Rounding down can leave a short word no frame, and then it is never shown.
     let mut next = 0;
     for (index, word) in words.iter_mut().enumerate() {
         let after = count - 1 - index as i64;

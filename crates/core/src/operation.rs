@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
-use crate::caption::{fit_words, move_words, retimed_words};
+use crate::caption::{fit_words, keep_every_word, move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
@@ -614,6 +614,17 @@ impl Operation {
         if let Some((video_id, end, ending_ids, heard_ids)) = ending {
             keep_music_in_video(project, video_id, end, &heard_ids)?;
             end_with_video(project, video_id, end, &ending_ids)?;
+        }
+        // Every edit that retimes words ends here: a cut, a trim, a speed, a new span or text.
+        let video_id = self.video_id()?;
+        let changed = project
+            .videos
+            .iter_mut()
+            .find(|video| Some(video.video_id) == video_id);
+        if let Some(video) = changed.filter(|video| !video.tracks.captions.is_locked) {
+            for caption in &mut video.captions {
+                keep_every_word(&mut caption.words, caption.duration);
+            }
         }
         if let Some(before) = before {
             let after = video(project, before.video_id)?;
