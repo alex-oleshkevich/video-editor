@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use editor_agent::{
-    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, Work, dollars,
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
 };
 use editor_core::{MediaId, VideoId};
 use gpui::{
@@ -37,7 +37,7 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, is_news, plain_button, primary_button, quiet_button, spinner,
+    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::session::{Panel, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
@@ -90,7 +90,7 @@ pub struct ChatView {
     unfolded: HashSet<(usize, usize)>,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 4],
 }
 
 /// A message of the person, at the right edge.
@@ -132,7 +132,6 @@ impl ChatView {
             input
         });
         let jobs = creation::jobs(cx);
-        let mut known_model = None;
         let subscriptions = [
             cx.observe_in(&jobs, window, |chat, _, window, cx| {
                 chat.compare_newest(window, cx);
@@ -144,14 +143,6 @@ impl ChatView {
             }),
             cx.observe_in(&session, window, |chat, _, window, cx| {
                 chat.settle(window, cx);
-                cx.notify();
-            }),
-            // A model is picked in Settings, maybe from a list fetched since the last read.
-            cx.observe_global::<Settings>(move |_, cx| {
-                let model_id = cx.global::<Settings>().models.get(Work::Chat.name());
-                if is_news(&mut known_model, model_id.cloned()) {
-                    Self::read_catalog(cx);
-                }
                 cx.notify();
             }),
             cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
@@ -179,7 +170,8 @@ impl ChatView {
         }
     }
 
-    fn read_catalog(cx: &mut Context<Self>) {
+    /// Also after Settings, where a model is picked and the list is fetched.
+    pub fn read_catalog(cx: &mut Context<Self>) {
         cx.spawn(async move |chat, cx| {
             let saved = cx.background_spawn(async { account::saved_catalog() });
             let catalog = saved.await;

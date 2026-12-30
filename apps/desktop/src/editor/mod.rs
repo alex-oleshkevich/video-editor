@@ -452,6 +452,10 @@ impl EditorView {
         });
     }
 
+    pub fn came_back_from_settings(&self, cx: &mut App) {
+        self.chat.update(cx, |_, cx| ChatView::read_catalog(cx));
+    }
+
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Result(_))) {
             self.close_overlay(window, cx);

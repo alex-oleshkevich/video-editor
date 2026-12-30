@@ -448,6 +448,7 @@ impl Workspace {
             Screen::Settings(_, Some(editor)) => {
                 let editor = editor.clone();
                 window.focus(&editor.focus_handle(cx), cx);
+                editor.update(cx, |editor, cx| editor.came_back_from_settings(cx));
                 self.screen = Screen::Editor(editor);
                 cx.notify();
             }
