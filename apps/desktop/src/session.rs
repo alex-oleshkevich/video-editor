@@ -158,10 +158,15 @@ pub enum LibrarySave {
     Saved,
 }
 
+pub enum ExportFiles {
+    Platforms(Vec<(SharedString, Option<Range<i64>>)>),
+    Custom(SharedString),
+}
+
 pub struct Export {
     pub name: SharedString,
-    /// The person's folder for a custom export; `None` saves into the project.
-    target: Option<PathBuf>,
+    pub target: Option<PathBuf>,
+    is_custom: bool,
     settings: ExportSettings,
     project: Arc<Project>,
     edit: Arc<Project>,
@@ -2369,7 +2374,7 @@ impl Session {
     pub fn start_exports(
         &mut self,
         source: (&Project, VideoId),
-        names: &[(SharedString, Option<Range<i64>>)],
+        files: ExportFiles,
         target: Option<PathBuf>,
         settings: &ExportSettings,
         message_id: Option<MessageId>,
@@ -2390,11 +2395,17 @@ impl Session {
         });
         let project = project.with_frame_rate(video_id, settings.frame_rate);
         let project = Arc::new(project);
+        let is_custom = matches!(files, ExportFiles::Custom(_));
+        let names = match files {
+            ExportFiles::Platforms(names) => names,
+            ExportFiles::Custom(name) => vec![(name, None)],
+        };
         for (name, frames) in names {
             self.exports.push(Export {
-                name: name.clone(),
-                frames: frames.clone(),
+                name,
+                frames,
                 target: target.clone(),
+                is_custom,
                 settings: settings.clone(),
                 project: project.clone(),
                 edit: edit.clone(),
@@ -2439,6 +2450,7 @@ impl Session {
                         name: part_name(&held.name, number + 1, count),
                         frames: Some(frames),
                         target: held.target.clone(),
+                        is_custom: held.is_custom,
                         settings: held.settings.clone(),
                         project: held.project.clone(),
                         edit: held.edit.clone(),
@@ -2638,23 +2650,34 @@ impl Session {
             return;
         };
         let extension = export.settings.file_extension();
-        let name = export.name.clone();
+        let name = export.render_name();
+        let project_folder = self.folder.join(files::RENDERS);
         self.prepare_export(
             index,
             move || {
-                std::fs::create_dir_all(&target)?;
-                Ok(free_path(&target, &name, &format!(".{extension}")))
+                let resolved = target.canonicalize()?;
+                if project_folder
+                    .canonicalize()
+                    .is_ok_and(|folder| folder == resolved)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(free_path(&target, &name, &format!(".{extension}"))))
             },
-            move |session, index, path: Result<PathBuf>| {
+            move |session, index, path: Result<Option<PathBuf>>| {
                 let export = &mut session.exports[index];
-                export.state =
-                    match path.and_then(|path| export.copy_export(rendered.clone(), path)) {
-                        Ok(job) => ExportState::Copying { job, rendered },
-                        Err(error) => ExportState::CopyFailed {
-                            rendered,
-                            reason: error.downcast_ref().map(std::io::Error::kind),
-                        },
-                    };
+                let copy = path.and_then(|path| {
+                    path.map(|path| export.copy_export(rendered.clone(), path))
+                        .transpose()
+                });
+                export.state = match copy {
+                    Ok(Some(job)) => ExportState::Copying { job, rendered },
+                    Ok(None) => ExportState::Done(rendered),
+                    Err(error) => ExportState::CopyFailed {
+                        rendered,
+                        reason: error.downcast_ref().map(std::io::Error::kind),
+                    },
+                };
             },
             cx,
         );
@@ -2835,21 +2858,19 @@ impl Export {
     }
 
     fn render_name(&self) -> String {
+        if self.is_custom {
+            return self.name.to_string();
+        }
+
         let video_name = self
             .project
             .video(self.video_id)
             .map_or(tr("Video", "Видео"), |video| video.name.as_str());
-        match self.target {
-            Some(_) => self.name.to_string(),
-            None => {
-                // `safe_name` cuts the end, and the platform and the part must stay.
-                let room =
-                    files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
-                let video_name: String = video_name.chars().take(room).collect();
-                let video_name = video_name.trim_end_matches([' ', ',']);
-                format!("{video_name}, {}", self.name)
-            }
-        }
+        // `safe_name` cuts the end, and the platform and the part must stay.
+        let room = files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
+        let video_name: String = video_name.chars().take(room).collect();
+        let video_name = video_name.trim_end_matches([' ', ',']);
+        files::safe_name(&format!("{video_name}, {}", self.name))
     }
 
     fn start(
