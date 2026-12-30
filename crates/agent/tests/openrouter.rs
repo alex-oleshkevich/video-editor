@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +46,20 @@ fn chat_model() -> Model {
         tasks: Vec::new(),
         required_inputs: Vec::new(),
         frame_images: Vec::new(),
+    }
+}
+
+fn cheap_model() -> Model {
+    Model {
+        model_id: "cheap/model".into(),
+        price: Price::Tokens {
+            input: 1_000,
+            output: 1_000,
+            request: 0,
+            long: Vec::new(),
+            cache_writes: Vec::new(),
+        },
+        ..chat_model()
     }
 }
 
@@ -206,7 +220,8 @@ fn a_tool_call_ends_in_an_edit_and_a_settled_cost() {
     let messages = second["messages"].as_array().unwrap();
     assert_eq!(&messages[..first.len()], first);
     let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
-    assert_eq!(result["content"], "1 clip removed");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.starts_with("1 clip removed"));
     let totals = folder.ledger().totals(Grouping::Work, None).unwrap();
     assert_eq!(totals[0].micro_dollars, 2_001);
 }
@@ -1277,23 +1292,12 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
             "usage": { "cost": 0.0001 },
         })])
     });
-    let cheaper = Model {
-        model_id: "cheap/model".into(),
-        price: Price::Tokens {
-            input: 1_000,
-            output: 1_000,
-            request: 0,
-            long: Vec::new(),
-            cache_writes: Vec::new(),
-        },
-        ..chat_model()
-    };
     let (agent, events) = BuiltinAgent::start(BuiltinSettings {
         catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
-        cheaper: Some(cheaper),
+        cheaper: Some(cheap_model()),
         project_id: "project".into(),
     })
     .unwrap();
@@ -1320,6 +1324,82 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
             .to_string()
             .contains("cut the start")
     );
+}
+
+// The price of the cheaper model is the price of what it gets.
+// GIVEN a limit a little over the first step, which costs most of it and brings a long thought
+// WHEN the next step is over the limit, and the thought alone costs the cheaper model more than
+// what is left
+// THEN the cheaper model is offered, and it gets the turn without the thought
+#[test]
+fn the_cheaper_model_is_priced_without_the_thought() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |request, _| {
+        let estimate = estimate.load(Ordering::SeqCst);
+        let (delta, cost) = if request.body["model"] == "cheap/model" {
+            (json!({ "content": "Done." }), 0)
+        } else {
+            let thought = "a".repeat(estimate as usize);
+            let delta = json!({
+                "reasoning_details": [{ "type": "reasoning.text", "text": thought }],
+                "tool_calls": [{ "index": 0, "id": "call_0",
+                    "function": { "name": "no_such_tool", "arguments": "{}" } }],
+            });
+            (delta, estimate / 100 * 95)
+        };
+        let usage = json!({ "cost": cost as f64 / DOLLAR as f64 });
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": usage }),
+        ])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: chat_model(),
+        cheaper: Some(cheap_model()),
+        project_id: "project".into(),
+    })
+    .unwrap();
+    let halted = || {
+        loop {
+            if let AgentEvent::Halted(halt) = events.recv_timeout(WAIT).unwrap() {
+                events.recv_timeout(WAIT).unwrap();
+                break halt;
+            }
+        }
+    };
+
+    agent.send(message("cut the start"));
+    let Halt::Budget(
+        LedgerError::OverLimit {
+            estimate_micro_dollars: estimate,
+            ..
+        },
+        None,
+    ) = halted()
+    else {
+        panic!("the first step fits under the limit");
+    };
+    first_estimate.store(estimate, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(estimate / 100 * 105)).unwrap();
+    agent.resume(None);
+
+    assert!(matches!(
+        halted(),
+        Halt::Budget(LedgerError::OverLimit { .. }, Some(_))
+    ));
+    agent.resume_cheaper(None);
+    while !matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Done)
+    ) {}
+    let sent = &server.requests()[1].body;
+    assert_eq!(sent["model"], "cheap/model");
+    assert!(!sent.to_string().contains("reasoning_details"));
 }
 
 // Cancel forgets a stopped task, so a late yes cannot pay for it.
@@ -1754,6 +1834,69 @@ fn edits_until_the_end(events: &Receiver<AgentEvent>) -> (usize, TurnEnd) {
     }
 }
 
+// The model goes on with its own thought after a tool, and hears of the budget there.
+// GIVEN a model whose thought comes in two pieces, an encrypted block and two signed blocks with
+// no index, with a tool call
+// WHEN the result goes back, and later the person sends another message
+// THEN the thought goes back whole and unchanged, and little reasoning is asked for
+// AND the budget is told in the result, with no message in the name of the person
+// AND the next turn sends the thought no more
+#[test]
+fn a_thought_goes_back_with_the_result_of_its_tool() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Answer::Events(vec![
+                json!({ "choices": [{ "delta": { "content": "Done." } }], "usage": { "cost": 0.0 } }),
+            ]);
+        }
+        let thought =
+            |detail| json!({ "choices": [{ "delta": { "reasoning_details": [detail] } }] });
+        Answer::Events(vec![
+            thought(
+                json!({ "type": "reasoning.text", "index": 0, "text": "Look ", "signature": null }),
+            ),
+            thought(
+                json!({ "type": "reasoning.text", "index": 0, "text": "first.", "signature": "s" }),
+            ),
+            thought(json!({ "type": "reasoning.encrypted", "index": 1, "data": "e" })),
+            thought(
+                json!({ "type": "reasoning.text", "id": "a", "text": "Cut.", "signature": "t" }),
+            ),
+            thought(json!({ "type": "reasoning.text", "text": "Check.", "signature": "u" })),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
+                "function": { "name": "get_project", "arguments": "{}" } }] } }],
+                "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    for text in ["cut it", "one more"] {
+        agent.send(message(text));
+        assert_eq!(edits_until_the_end(&events), (0, TurnEnd::Done));
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests[1].body["reasoning"], json!({ "effort": "low" }));
+    let sent = requests[1].body["messages"].as_array().unwrap();
+    let [.., answer, result] = sent.as_slice() else {
+        panic!("the result did not go back");
+    };
+    assert_eq!(
+        answer["reasoning_details"],
+        json!([
+            { "type": "reasoning.text", "index": 0, "text": "Look first.", "signature": "s" },
+            { "type": "reasoning.encrypted", "index": 1, "data": "e" },
+            { "type": "reasoning.text", "id": "a", "text": "Cut.", "signature": "t" },
+            { "type": "reasoning.text", "text": "Check.", "signature": "u" },
+        ])
+    );
+    assert_eq!(result["role"], "tool");
+    assert!(result["content"].as_str().unwrap().contains("budget left"));
+    assert!(!requests[2].body.to_string().contains("reasoning_details"));
+}
+
 // The same setting in several videos is no loop.
 // GIVEN a model that opens four videos in turn and turns the progress bar on in each
 // WHEN the person asks for it
@@ -1999,7 +2142,8 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
 
     let history = sent(3, "tool");
     assert_eq!(history.len(), 3);
-    assert_eq!(history[1]["content"], "three clips");
+    let looked = history[1]["content"].as_str().unwrap();
+    assert!(looked.starts_with("three clips"));
     for (result, call_id) in history.iter().zip(["call_0", "call_0", "call_1"]) {
         assert_eq!(result["tool_call_id"], call_id);
         assert!(

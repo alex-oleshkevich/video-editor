@@ -31,10 +31,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::filter::{FilterExt, LevelFilter, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, fmt, registry};
 
 use crate::app::Workspace;
 use crate::assets::Assets;
@@ -73,11 +73,23 @@ fn main() -> Result<()> {
         return result;
     }
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .finish()
-        .with(filter_fn(|record| !logs_messages(record.target())))
+    // Without a level of its own this filter would let every record of `log` through to the check.
+    let is_loggable =
+        filter_fn(|record| !logs_messages(record.target())).with_max_level_hint(LevelFilter::TRACE);
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("warn"))
+        .and(is_loggable);
+    let agent_log = files::AgentLog::start();
+    let agent_steps = fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || agent_log.clone())
+        .with_filter(EnvFilter::new(
+            "off,editor_agent::builtin=debug,editor_agent::openrouter=debug",
+        ));
+    // The file goes first: the fields of a span are formatted once, and it takes no colors.
+    registry()
+        .with(agent_steps)
+        .with(fmt::layer().with_filter(filter))
         .init();
 
     let project = std::env::args_os().nth(1).map(PathBuf::from);
