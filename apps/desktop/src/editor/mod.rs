@@ -269,7 +269,7 @@ pub struct EditorView {
     workspace: WeakEntity<Workspace>,
     session: Entity<Session>,
     focus: FocusHandle,
-    /// Takes a press beside the buttons of the agent's panel, so the panel keeps the keys.
+    /// The agent's panel itself, for a press there that no text field takes.
     chat_focus: FocusHandle,
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
@@ -1474,6 +1474,7 @@ impl Render for EditorView {
                         ),
                 )
                 .children(has_agent.then(|| {
+                    let chat = self.chat.clone();
                     let label = tr("Close the panel", "Закрыть панель");
                     let close = icon_button("close-agent", "close", label, theme::muted())
                         .on_click(|_, window, cx| {
@@ -1483,6 +1484,15 @@ impl Render for EditorView {
                     div()
                         .key_context(CHAT_CONTEXT)
                         .track_focus(&self.chat_focus)
+                        // A pressed button takes no focus, and a menu gives it back where it was.
+                        .capture_any_mouse_down(cx.listener(|editor, _, window, cx| {
+                            if !editor.chat_focus.contains_focused(window, cx) {
+                                window.focus(&editor.chat_focus, cx);
+                            }
+                        }))
+                        .on_action(move |_: &CloseTop, window, cx| {
+                            chat.update(cx, |chat, cx| chat.escape(window, cx));
+                        })
                         .absolute()
                         .top(TITLE_HEIGHT)
                         .bottom(STATUS_HEIGHT)

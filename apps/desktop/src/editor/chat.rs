@@ -32,7 +32,6 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Icon, Sizable, Size};
 
-use super::CloseTop;
 use super::created::{add_label, earlier_charge, may_stop_asking, show_clip, stop_asking_line};
 use super::history_text::EditKind;
 use super::status_bar::{Activity, activity};
@@ -515,7 +514,7 @@ impl ChatView {
         cx.notify();
     }
 
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.create.read(cx).making().is_some() {
             self.create.update(cx, |create, cx| create.close(cx));
             self.message
@@ -1970,9 +1969,8 @@ impl Render for ChatView {
             .pb(px(12.0))
             .text_size(px(12.0))
             .line_height(px(18.0))
-            // In the text field Escape comes as the field's own action, elsewhere as the editor's.
+            // In the text field Escape comes as the field's own action, elsewhere as `CloseTop`.
             .on_action(cx.listener(|chat, _: &Escape, window, cx| chat.escape(window, cx)))
-            .on_action(cx.listener(|chat, _: &CloseTop, window, cx| chat.escape(window, cx)))
             .child(
                 div()
                     .id("chat")
