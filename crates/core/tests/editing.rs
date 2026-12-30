@@ -101,7 +101,7 @@ fn taking_the_style_off_keeps_manual_changes_and_lets_a_later_style_apply() {
     assert_eq!(plain.clips[1].color, ColorAdjustment::default());
     assert_eq!(plain.clips[0].transition, None);
     assert_eq!(plain.clips[1].camera, None);
-    assert_eq!(plain.caption_style, Video::new("").caption_style);
+    assert_eq!(plain.caption_style, Video::vertical("").caption_style);
     assert!(plain.caption_look.is_empty());
     editor.undo(video_id);
     assert_eq!(editor.project(), &calm);
