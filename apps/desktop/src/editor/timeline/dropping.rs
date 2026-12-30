@@ -561,7 +561,9 @@ impl TimelineView {
             .when(!has_wave, |block| {
                 block.child(
                     div()
-                        .px(px(8.0))
+                        // A scrolled block starts behind the heads: its words stay in view.
+                        .pl(px((HEADS_WIDTH - left).max(0.0) + 8.0))
+                        .pr(px(8.0))
                         .h_full()
                         .flex()
                         .items_center()
