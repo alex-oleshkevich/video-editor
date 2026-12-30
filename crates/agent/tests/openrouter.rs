@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use editor_agent::{
     AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
     ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
-    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Submission,
+    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Shortfall, Submission,
     ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
 };
 use editor_core::MediaId;
@@ -1923,4 +1923,148 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
     );
     assert!(ledger.was_free(&call_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// The built-in agent says why a turn has no whole answer, and runs nothing of a cut one.
+// GIVEN answers that are empty, cut at the length limit with half a tool call, filtered or refused
+// WHEN the person sends a message
+// THEN the turn fails and says which of these it was
+// AND no edit reaches the app
+#[test]
+fn an_answer_that_is_not_whole_says_why() {
+    let cut_call = json!({ "index": 0, "id": "call_1",
+        "function": { "name": "delete_clips", "arguments": "{\"clip" } });
+    for (choice, expected) in [
+        (
+            json!({ "delta": {}, "finish_reason": "stop" }),
+            Shortfall::Silent,
+        ),
+        (
+            json!({ "delta": { "content": "I will", "tool_calls": [cut_call] },
+                "finish_reason": "length" }),
+            Shortfall::CutOff,
+        ),
+        (
+            json!({ "delta": {}, "finish_reason": "content_filter" }),
+            Shortfall::Filtered,
+        ),
+        (
+            json!({ "delta": { "refusal": "No." }, "finish_reason": "stop" }),
+            Shortfall::Refused,
+        ),
+    ] {
+        let folder = Folder::new();
+        let chunk = json!({ "choices": [choice] });
+        let server = Server::start(move |_, _| Answer::Events(vec![chunk.clone()]));
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut the start"));
+
+        let mut said = None;
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Halted(Halt::Unfinished(shortfall)) => said = Some(shortfall),
+                AgentEvent::Tool(_) => panic!("a call of a cut answer ran"),
+                AgentEvent::TurnEnded(end) => {
+                    assert_eq!(end, TurnEnd::Failed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(said, Some(expected));
+    }
+}
+
+// A turn is silent only when the person has nothing to read: suggestions show only under words.
+// GIVEN a model that calls a tool and then answers nothing: words with suggestions, suggestions
+//     alone, and a card of missing shots alone
+// WHEN the person sends a message
+// THEN the first and the third turn end well
+// AND the second fails as silent
+#[test]
+fn only_words_or_a_card_answer_a_turn() {
+    let shots = json!({ "shots": [{ "what": "Hands", "why": "No close shot", "seconds": 3 }] });
+    for (words, tool, arguments, expected) in [
+        ("Done.", "suggest", json!({ "suggestions": [] }), None),
+        (
+            "",
+            "suggest",
+            json!({ "suggestions": [] }),
+            Some(Shortfall::Silent),
+        ),
+        ("", "suggest_shots", shots, None),
+    ] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let call = json!({ "choices": [{ "delta": { "content": words, "tool_calls": [
+            { "index": 0, "id": "call_1",
+              "function": { "name": tool, "arguments": arguments.to_string() } }
+        ] } }], "usage": { "cost": 0.0 } });
+        let server = Server::start(move |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Answer::Events(vec![call.clone()])
+            } else {
+                Answer::Events(vec![json!({ "choices": [], "usage": { "cost": 0.0 } })])
+            }
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("what else"));
+        let mut said = None;
+
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Tool(call) => {
+                    let done = ToolReply::Done {
+                        text: "shown".into(),
+                        frames_png: Vec::new(),
+                    };
+                    call.reply.send(done).unwrap();
+                }
+                AgentEvent::Halted(Halt::Unfinished(shortfall)) => said = Some(shortfall),
+                AgentEvent::Halted(halt) => panic!("{halt:?}"),
+                AgentEvent::TurnEnded(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(said, expected, "{words} {tool}");
+    }
+}
+
+// A stream that brings no answer ends in words, not in a long wait.
+// GIVEN a server that sends only keep-alive lines, and one whose stream ends early
+// WHEN each gets a chat call with a wait of 500 ms
+// THEN the first fails as taking too long
+// AND the second fails as broken off, not as no connection
+#[tokio::test]
+async fn a_stream_without_an_answer_fails() {
+    let early = b"data: {\"choices\":[]}\n\n".to_vec();
+    for (answer, is_expected) in [
+        (
+            None,
+            (|error| matches!(error, ApiError::Timeout)) as fn(&ApiError) -> bool,
+        ),
+        (Some(early), |error| matches!(error, ApiError::BrokenStream)),
+    ] {
+        let folder = Folder::new();
+        let server =
+            Server::start(move |_, _| answer.clone().map_or(Answer::KeepAlive, Answer::Bytes));
+        let request = ChatRequest {
+            messages: &[],
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+        };
+        let reserved = folder
+            .ledger()
+            .reserve_for("task", "project", &chat_model(), request, None)
+            .unwrap();
+
+        let client = server.client();
+        let failed = tokio::time::timeout(WAIT, client.chat(checked(reserved), |_| {})).await;
+
+        let error = failed.expect("the call ends").unwrap_err();
+        assert!(is_expected(&error), "{error:?}");
+    }
 }

@@ -15,9 +15,9 @@ use editor_agent::{
     Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, AttachedFrame,
     BuiltinAgent, BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation,
     CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message,
-    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Submission,
-    Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work, Yes,
-    describe_catalog, describe_project, describe_view, read_key,
+    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Shortfall,
+    Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work,
+    Yes, describe_catalog, describe_project, describe_view, read_key,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
@@ -204,7 +204,7 @@ pub enum TurnState {
     Stopped(AgentFailure),
 }
 
-/// Why the built-in agent did not finish, and so what the person can do about it.
+/// Why the agent did not finish, and so what the person can do about it.
 #[derive(Clone)]
 pub enum Problem {
     NoKey,
@@ -219,6 +219,13 @@ pub enum Problem {
     NoProvider,
     ModelGone,
     TooManySteps,
+    /// The turn ended without a whole answer, of the built-in agent or an outside one.
+    Unfinished(Shortfall),
+    BrokenStream,
+    BadRequest,
+    Blocked,
+    TooLarge,
+    ServerError,
     /// The charge the task stopped on was accepted elsewhere; going on still takes a press.
     CostAccepted,
     NoBudget,
@@ -1544,6 +1551,7 @@ impl Assistant {
             AgentFailure::UnsafeConfiguration
             | AgentFailure::SlowConfiguration
             | AgentFailure::NotAsking
+            | AgentFailure::SlowStart
             | AgentFailure::Crashed => {}
         }
         self.drop_agent();
@@ -3619,8 +3627,14 @@ pub(crate) fn problem(halt: Halt) -> Problem {
         Halt::Api(ApiError::NoProvider) => Problem::NoProvider,
         Halt::Api(ApiError::Receipt) => Problem::NoBudget,
         Halt::Api(ApiError::ModelRefused(404)) => Problem::ModelGone,
+        Halt::Api(ApiError::ModelRefused(403)) => Problem::Blocked,
+        Halt::Api(ApiError::ModelRefused(413)) => Problem::TooLarge,
+        Halt::Api(ApiError::ModelRefused(400 | 422)) => Problem::BadRequest,
+        Halt::Api(ApiError::Server(500..)) => Problem::ServerError,
+        Halt::Api(ApiError::BrokenStream) => Problem::BrokenStream,
         Halt::Api(_) => Problem::Model,
         Halt::TooManySteps => Problem::TooManySteps,
+        Halt::Unfinished(shortfall) => Problem::Unfinished(shortfall),
     }
 }
 

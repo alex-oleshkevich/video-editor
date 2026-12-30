@@ -16,10 +16,11 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{Level, Span, instrument};
 use ulid::Ulid;
 
+use crate::Shortfall;
 use crate::key::ApiKey;
 use crate::ledger::{LedgerError, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
@@ -33,6 +34,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+// Keep-alive lines reset the idle timeout, so a chat also waits no longer than this for data.
+const DATA_TIMEOUT: Duration = Duration::from_secs(180);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_JOB_WAIT: Duration = Duration::from_secs(1800);
 const FIRST_POLL_DELAY: Duration = Duration::from_secs(1);
@@ -76,6 +79,8 @@ pub enum ApiError {
     JobFailed,
     #[error("the network failed")]
     Network,
+    #[error("the answer broke off before its end")]
+    BrokenStream,
     #[error("the answer took too long")]
     Timeout,
     #[error("the answer is larger than the app takes")]
@@ -172,6 +177,8 @@ pub struct ToolUse {
 pub struct Reply {
     pub text: String,
     pub tool_uses: Vec<ToolUse>,
+    /// Set when the provider says the answer is not a whole one.
+    pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
     pub cost_micro_dollars: Option<i64>,
 }
@@ -484,14 +491,22 @@ impl Client {
             MAX_CHAT_BYTES,
             &reservation,
             true,
+            DATA_TIMEOUT.min(self.request_timeout),
             &mut reply,
             &mut on_text,
         )
         .await?;
+        tracing::info!(
+            finish_reason = reply.finish_reason,
+            prompt_tokens = reply.prompt_tokens,
+            completion_tokens = reply.completion_tokens,
+            "chat answered"
+        );
 
         Ok(Reply {
             text: reply.text,
             tool_uses: reply.tool_uses.into_values().filter(is_call).collect(),
+            shortfall: reply.shortfall,
             cost_micro_dollars: reply.cost,
         })
     }
@@ -529,6 +544,7 @@ impl Client {
             MAX_MEDIA_BYTES,
             &reservation,
             false,
+            STREAM_TIMEOUT,
             &mut reply,
             &mut |_| {},
         )
@@ -817,6 +833,10 @@ struct Streamed {
     audio: Vec<u8>,
     cost: Option<i64>,
     generation_saved: bool,
+    shortfall: Option<Shortfall>,
+    finish_reason: Option<String>,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
 }
 
 fn generation_header(response: &Response) -> Option<&str> {
@@ -846,11 +866,13 @@ struct Chunk {
 struct Choice {
     #[serde(default)]
     delta: Delta,
+    finish_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 struct Delta {
     content: Option<String>,
+    refusal: Option<String>,
     tool_calls: Option<Vec<ToolDelta>>,
     audio: Option<AudioDelta>,
 }
@@ -877,6 +899,8 @@ struct AudioDelta {
 struct UsageBlock {
     cost: Option<Box<RawValue>>,
     total_tokens: Option<i64>,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
 }
 
 impl UsageBlock {
@@ -899,14 +923,16 @@ impl Streamed {
             self.generation_saved = reservation.save_generation(id).is_ok();
         }
         // Written at once: whatever happens to the stream later, the price is known.
-        if let Some(usage) = chunk.usage
-            && let Some(cost) = usage.cost()
-        {
-            self.cost = Some(cost);
-            if cost > 0 && record_cost {
-                reservation
-                    .record(cost, usage.total_tokens)
-                    .map_err(|_| ApiError::Receipt)?;
+        if let Some(usage) = chunk.usage {
+            self.prompt_tokens = usage.prompt_tokens;
+            self.completion_tokens = usage.completion_tokens;
+            if let Some(cost) = usage.cost() {
+                self.cost = Some(cost);
+                if cost > 0 && record_cost {
+                    reservation
+                        .record(cost, usage.total_tokens)
+                        .map_err(|_| ApiError::Receipt)?;
+                }
             }
         }
         if let Some(error) = chunk.error {
@@ -919,7 +945,24 @@ impl Streamed {
             };
             return Err(status_error(code.try_into().unwrap_or(0), false));
         }
-        for Choice { delta } in chunk.choices {
+        for Choice {
+            delta,
+            finish_reason,
+        } in chunk.choices
+        {
+            if delta.refusal.is_some_and(|refusal| !refusal.is_empty()) {
+                self.shortfall = Some(Shortfall::Refused);
+            }
+            if let Some(reason) = finish_reason.filter(|reason| is_code_word(reason)) {
+                let shortfall = match reason.as_str() {
+                    "length" => Some(Shortfall::CutOff),
+                    "content_filter" => Some(Shortfall::Filtered),
+                    "error" => Some(Shortfall::Failed),
+                    _ => None,
+                };
+                self.shortfall = self.shortfall.or(shortfall);
+                self.finish_reason = Some(reason);
+            }
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 on_text(&text);
                 self.text.push_str(&text);
@@ -958,12 +1001,18 @@ async fn read_stream(
     max_bytes: usize,
     reservation: &Reservation,
     record_cost: bool,
+    data_timeout: Duration,
     streamed: &mut Streamed,
     on_text: &mut impl FnMut(&str),
 ) -> Result<(), ApiError> {
     let mut waiting = Vec::new();
     let mut size = 0;
-    while let Some(piece) = response.chunk().await? {
+    let mut heard = Instant::now();
+    while let Some(piece) = timeout_at(heard + data_timeout, response.chunk())
+        .await
+        .map_err(|_| ApiError::Timeout)?
+        .map_err(broken_stream)?
+    {
         size += piece.len();
         if size > max_bytes {
             return Err(ApiError::TooLarge);
@@ -987,10 +1036,18 @@ async fn read_stream(
             }
             let chunk = serde_json::from_slice(data).map_err(|_| ApiError::Unreadable)?;
             streamed.take(chunk, reservation, record_cost, on_text)?;
+            heard = Instant::now();
         }
     }
 
-    Err(ApiError::Network)
+    Err(ApiError::BrokenStream)
+}
+
+fn broken_stream(error: reqwest::Error) -> ApiError {
+    match ApiError::from(error) {
+        ApiError::Network => ApiError::BrokenStream,
+        other => other,
+    }
 }
 
 #[derive(Deserialize)]

@@ -7,8 +7,9 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Message, Naming,
-    PermissionKind, Refused, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, Message, Naming,
+    PermissionKind, Refused, Shortfall, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd,
+    run_tools_bridge,
 };
 use serde_json::{Value, json};
 
@@ -164,6 +165,7 @@ fn main() {
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
             the_line_about_the_frame_goes_only_with_the_picture();
+            an_outside_turn_without_an_answer_says_why();
             a_question_about_an_edit_names_its_files_and_their_change();
             a_question_names_every_file_and_one_with_too_many_is_refused();
             a_question_shows_all_that_the_call_would_do();
@@ -385,6 +387,32 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
         }
     };
     assert_eq!(stopped, AgentFailure::Crashed);
+}
+
+// An outside agent that ends a turn without an answer does not end it silently.
+// GIVEN an agent that ends with no words, at its token limit, with a refusal or with an error
+// WHEN a message is sent for each
+// THEN each turn fails and says which of these it was
+fn an_outside_turn_without_an_answer_says_why() {
+    let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT]);
+
+    for (text, expected) in [
+        ("silent", Shortfall::Silent),
+        ("long", Shortfall::CutOff),
+        ("no", Shortfall::Refused),
+        ("fail", Shortfall::Failed),
+    ] {
+        agent.send(message(text));
+
+        let AgentEvent::Halted(Halt::Unfinished(shortfall)) = next(&events) else {
+            panic!("expected why the turn failed");
+        };
+        assert_eq!(shortfall, expected);
+        assert!(matches!(
+            next(&events),
+            AgentEvent::TurnEnded(TurnEnd::Failed)
+        ));
+    }
 }
 
 // An agent is not told of a picture it did not get.
@@ -1189,6 +1217,14 @@ fn fake_agent(mode: Option<&str>) {
                     "crash" => {
                         say("Looking.");
                         std::process::exit(3);
+                    }
+                    "silent" => "end_turn",
+                    "long" => "max_tokens",
+                    "no" => "refusal",
+                    "fail" => {
+                        let error = json!({ "code": -32603, "message": "Internal error" });
+                        write(&mut output, json!({ "id": id, "error": error }));
+                        continue;
                     }
                     _ => {
                         work(&mut input, &client, &session);

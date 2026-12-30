@@ -837,6 +837,11 @@ pub(crate) fn built_in(name: &str, arguments: &Map<String, Value>) -> Option<Res
         .then(|| parsed::<OpenSkill>(arguments.clone()).and_then(|request| request.text()))
 }
 
+// A card of these shows without words; suggestions do not.
+pub(crate) fn shows_card(name: &str) -> bool {
+    matches!(name, "propose_plan" | "suggest_shots")
+}
+
 pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option<ToolAction>> {
     let edit = |request| Ok(Some(ToolAction::Edit(request)));
     let create = |what, request: CreateRequest, is_estimate| {
@@ -1204,6 +1209,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
 struct EditorTools {
     events: Sender<AgentEvent>,
     is_open: Arc<AtomicBool>,
+    has_answered: Arc<AtomicBool>,
 }
 
 impl EditorTools {
@@ -1270,7 +1276,13 @@ impl ServerHandler for EditorTools {
         }
 
         let result = match action(&request.name, arguments) {
-            Ok(Some(action)) => self.ask_app(action).await,
+            Ok(Some(action)) => {
+                let result = self.ask_app(action).await;
+                if shows_card(&request.name) && result.is_error != Some(true) {
+                    self.has_answered.store(true, Ordering::Release);
+                }
+                result
+            }
             Ok(None) => return Err(ErrorData::invalid_params("unknown tool", None)),
             Err(error) => refused(error.to_string()),
         };
@@ -1285,6 +1297,8 @@ pub(crate) struct ToolServer {
     pub token: String,
     /// Tool calls are refused unless an [`OpenTools`] lives.
     pub is_open: Arc<AtomicBool>,
+    /// Set once the turn has words or a card for the person.
+    pub has_answered: Arc<AtomicBool>,
 }
 
 impl ToolServer {
@@ -1295,9 +1309,11 @@ impl ToolServer {
         let token = format!("{}{}", Ulid::generate(), Ulid::generate());
 
         let is_open = Arc::new(AtomicBool::new(false));
+        let has_answered = Arc::new(AtomicBool::new(false));
         let tools = EditorTools {
             events,
             is_open: Arc::clone(&is_open),
+            has_answered: Arc::clone(&has_answered),
         };
         let expected = format!("{token}\n");
         tokio::spawn(async move {
@@ -1310,6 +1326,7 @@ impl ToolServer {
             address,
             token,
             is_open,
+            has_answered,
         })
     }
 }
