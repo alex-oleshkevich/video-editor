@@ -15,6 +15,7 @@ use gpui_component::input::{InputEvent, InputState};
 
 use super::ProjectsView;
 use crate::app::open_error;
+use crate::creation;
 use crate::files;
 use crate::language::{Language, tr};
 use crate::media_library::{bar_frame, copy_end};
@@ -316,7 +317,10 @@ impl ProjectsView {
                 .background_spawn(async move { trash_project(&trashed) })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| match deleted {
-                Ok(()) => view.forget(&folder, window, cx),
+                Ok(()) => {
+                    creation::jobs(cx).update(cx, |jobs, cx| jobs.drop_waiting(&folder, cx));
+                    view.forget(&folder, window, cx);
+                }
                 Err(message) => {
                     view.message = Some(message.into());
                     cx.notify();

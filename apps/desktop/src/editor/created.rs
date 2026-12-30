@@ -99,6 +99,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
                 Access::Ready(catalog) if !needs_files => {
                     let chosen = &cx.global::<Settings>().models;
                     model_for(catalog, chosen, &job.order, job.thoroughness)
+                        .filter(|model| job.order.fits_frames(model))
                         .and_then(|model| job.order.quote(model))
                 }
                 _ => None,
@@ -126,7 +127,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
                     "Its frames or clip were not kept. Choose them again and create it anew",
                     "Кадры или клип не сохранены. Выберите их снова и создайте заново",
                 );
-                format!("{lost}: {}", job.order.prompt)
+                format!("{lost}\n{}", job.order.prompt)
             } else {
                 String::new()
             };
@@ -189,9 +190,11 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
 
-    let body = match text.trim_end_matches('.') {
-        "" => waits.to_owned(),
-        text => format!("{text}. {waits}"),
+    let body = match (&job.state, text.trim_end_matches('.')) {
+        // No answer is waited for, and the request's own words end the text.
+        (State::Restored { needs_files: true }, _) => text.clone(),
+        (_, "") => waits.to_owned(),
+        (_, text) => format!("{text}. {waits}"),
     };
 
     Some(card("warning", job.order.prompt.clone(), body, actions))

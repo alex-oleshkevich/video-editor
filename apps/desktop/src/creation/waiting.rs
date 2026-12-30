@@ -2,7 +2,8 @@
 //! restored from here buys nothing until the person presses its price.
 
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use editor_agent::Thoroughness;
 use editor_core::MessageId;
@@ -19,6 +20,10 @@ const MAX_TEXT_CHARS: usize = 4_000;
 const MAX_ID_CHARS: usize = 64;
 const MAX_SECONDS: u32 = 600;
 const MAX_VARIANTS: u32 = 3;
+
+// The newest list not on disk yet, and the lock of whoever writes it.
+static PENDING: Mutex<Option<Vec<Waiting>>> = Mutex::new(None);
+static WRITING: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Waiting {
@@ -75,18 +80,18 @@ impl Waiting {
 }
 
 // The file holds prompts: nothing of its content goes to the log.
-fn read() -> Vec<Waiting> {
-    let Some(folder) = settings_folder() else {
-        return Vec::new();
-    };
+// `None` when the file is there but cannot be read: writing would lose what it holds.
+fn read() -> Option<Vec<Waiting>> {
+    let folder = settings_folder()?;
     let mut content = Vec::new();
     let read = std::fs::File::open(folder.join(WAITING))
         .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut content));
     if let Err(error) = read {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(%error, "cannot read the waiting requests");
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Some(Vec::new());
         }
-        return Vec::new();
+        tracing::warn!(%error, "cannot read the waiting requests");
+        return None;
     }
 
     let entries = serde_json::from_slice::<Vec<Waiting>>(&content)
@@ -100,21 +105,43 @@ fn read() -> Vec<Waiting> {
         tracing::warn!(bytes = content.len(), "the waiting requests are not valid");
     }
 
-    entries.unwrap_or_default()
+    Some(entries.unwrap_or_default())
 }
 
 fn write(entries: &[Waiting]) -> std::io::Result<()> {
     let folder = settings_folder().ok_or_else(|| std::io::Error::other("no settings folder"))?;
     std::fs::create_dir_all(&folder)?;
 
-    write_private(&folder.join(WAITING), &serde_json::to_vec(entries)?)
+    let new = folder.join(format!("{WAITING}.new"));
+    write_private(&new, &serde_json::to_vec(entries)?)?;
+    std::fs::rename(new, folder.join(WAITING))?;
+    #[cfg(unix)]
+    std::fs::File::open(&folder)?.sync_all()?;
+
+    Ok(())
+}
+
+/// Writes what still waits for the disk, after a write under way. It blocks.
+pub fn flush() {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let entries = PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(entries) = entries
+        && let Err(error) = write(&entries)
+    {
+        tracing::warn!(%error, "cannot keep the waiting requests");
+    }
 }
 
 impl Jobs {
     pub(super) fn restore_waiting(&mut self, cx: &mut Context<Self>) {
         cx.observe_self(Self::save_waiting).detach();
         cx.spawn(async move |jobs, cx| {
-            let entries = cx.background_spawn(async { read() }).await;
+            let Some(entries) = cx.background_spawn(async { read() }).await else {
+                return;
+            };
             let _ = jobs.update(cx, |jobs, cx| {
                 for entry in &entries {
                     jobs.add_waiting(entry.clone());
@@ -168,16 +195,15 @@ impl Jobs {
         }
         self.saved_waiting = Some(entries.clone());
 
-        // One write after another, so an older list never lands last.
-        let previous = self.waiting_write.take();
-        self.waiting_write = Some(cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            if let Err(error) = write(&entries) {
-                tracing::warn!(%error, "cannot keep the waiting requests");
-            }
-        }));
+        *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(entries);
+        cx.background_spawn(async { flush() }).detach();
+    }
+
+    /// For a project that is deleted: what only waited goes with it.
+    pub fn drop_waiting(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        self.list
+            .retain(|job| job.folder != folder || Waiting::of(job).is_none());
+        cx.notify();
     }
 
     /// The person's press on the price of a restored card.

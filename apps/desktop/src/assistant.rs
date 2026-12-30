@@ -1060,17 +1060,20 @@ impl Assistant {
 
     fn stop_asking_about(&mut self, accepted: &str, cx: &mut Context<Self>) {
         let is_accepted = |problem: &Problem| matches!(problem, Problem::CostIncreased { call_id, .. } if call_id == accepted);
-        for exchange in &mut self.exchanges {
-            if exchange.problem.as_ref().is_some_and(is_accepted) {
-                exchange.problem = Some(Problem::CostAccepted);
-            }
-            if let Some(Watching::Short { offer, problem }) = &exchange.watching
-                && is_accepted(problem)
-            {
-                exchange.watching = Some(Watching::Offered(offer.clone()));
-            }
+        // Only the last exchange can go on; the cards of older ones have no buttons.
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        if exchange.problem.as_ref().is_some_and(is_accepted) {
+            exchange.problem = Some(Problem::CostAccepted);
+            cx.notify();
         }
-        cx.notify();
+        if let Some(Watching::Short { offer, problem }) = &exchange.watching
+            && is_accepted(problem)
+        {
+            exchange.watching = Some(Watching::Offered(offer.clone()));
+            cx.notify();
+        }
     }
 
     /// Raises the limit that stopped the task and goes on with it.

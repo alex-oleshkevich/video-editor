@@ -32,6 +32,8 @@ use crate::settings::{self, Settings, settings_folder};
 
 mod waiting;
 
+pub use waiting::flush as flush_waiting;
+
 const DOWNLOADS: &str = "creations";
 const RECORDS: &str = "creations.json";
 const CALL_ID_LENGTH: usize = 26;
@@ -432,6 +434,11 @@ impl Job {
     pub fn is_asked_by_agent(&self) -> bool {
         self.asked_by.is_some()
     }
+
+    /// A restored card outlives its project: a new one in the same folder is not the same.
+    pub fn belongs_to(&self, project_id: &str) -> bool {
+        !matches!(self.state, State::Restored { .. }) || self.project_id == project_id
+    }
 }
 
 pub struct Job {
@@ -622,7 +629,6 @@ pub struct Jobs {
     checking_payment: bool,
     /// What the file of waiting requests holds; none until it is read.
     saved_waiting: Option<Vec<waiting::Waiting>>,
-    waiting_write: Option<Task<()>>,
 }
 
 pub fn init(cx: &mut App) {
@@ -637,7 +643,6 @@ pub fn init(cx: &mut App) {
             payment_claimed: false,
             checking_payment: false,
             saved_waiting: None,
-            waiting_write: None,
         };
         jobs.restore_waiting(cx);
         jobs.take_up_unfinished(cx);
@@ -1283,6 +1288,9 @@ impl Jobs {
             .map(|job| {
                 let state = match &job.state {
                     State::Running => "running".to_owned(),
+                    State::Restored { needs_files: true } => {
+                        "the person must choose its frames or clip and create it anew".to_owned()
+                    }
                     State::Ask { .. } | State::Restored { .. } => {
                         "waits for the person's yes to the price".to_owned()
                     }

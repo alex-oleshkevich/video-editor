@@ -799,7 +799,10 @@ impl CreateTab {
         let jobs = self.jobs.clone();
         let jobs = jobs.read(cx);
         let video_id = self.session.read(cx).video_id();
-        let mine = |job: &&Job| job.folder == folder && self.shows(job.order.kind);
+        let project_id = self.session.read(cx).project().project_id.to_string();
+        let mine = |job: &&Job| {
+            job.folder == folder && job.belongs_to(&project_id) && self.shows(job.order.kind)
+        };
 
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut done: Vec<MediaId> = Vec::new();
