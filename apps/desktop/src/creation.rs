@@ -17,7 +17,10 @@ use editor_core::{
 use editor_engine::{ExportJob, ExportStatus, clean_video_pictures};
 use editor_library::{Library, NewItem, Origin};
 use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec, with_sound_of};
-use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Global, Task, WeakEntity, Window};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Context, Entity, EventEmitter, Global, Task, WeakEntity,
+    Window,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::account;
@@ -1094,6 +1097,11 @@ fn prepare_catalog() -> Result<Arc<Catalog>, Problem> {
         .ok_or(Problem::Offline)
 }
 
+/// A job of this request stopped spending: what the request cost can have changed.
+pub struct JobEnded(pub String);
+
+impl EventEmitter<JobEnded> for Jobs {}
+
 impl Jobs {
     pub fn refresh_payment(&mut self, cx: &mut Context<Self>) {
         self.check_payment(None, cx);
@@ -1599,6 +1607,9 @@ impl Jobs {
         if matches!(stop, Stop::Failed(..)) {
             self.refresh_payment(cx);
         }
+        if let Some(job) = self.job_mut(job_id) {
+            cx.emit(JobEnded(job.task_id.clone()));
+        }
         if matches!(stop, Stop::Gone) {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
@@ -1670,6 +1681,7 @@ impl Jobs {
         let Some(job) = self.job_mut(job_id) else {
             return;
         };
+        cx.emit(JobEnded(job.task_id.clone()));
         let project_id = job.project_id.clone();
         let mut change = job.order.change.clone();
         let mut place = job.order.place;
@@ -1944,6 +1956,9 @@ impl Jobs {
                 if let Some(call_id) = called(&job.call_id) {
                     placements.push(call_id);
                 }
+            }
+            if !is_sent {
+                cx.emit(JobEnded(job.task_id.clone()));
             }
             is_sent
         });

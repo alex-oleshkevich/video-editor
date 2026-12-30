@@ -419,6 +419,7 @@ pub struct Assistant {
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
     _settings: Subscription,
+    _spending: Subscription,
     _turns: Subscription,
 }
 
@@ -439,6 +440,11 @@ impl Assistant {
         );
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
+        // A job can be charged after its turn is over.
+        let spending = cx.subscribe(
+            &creation::jobs(cx),
+            |assistant, _, ended: &creation::JobEnded, cx| assistant.read_task_spent(&ended.0, cx),
+        );
         let agent = cx.global::<Settings>().agent.kind();
         let exchanges = saved
             .into_iter()
@@ -460,6 +466,7 @@ impl Assistant {
             chat_revision: Arc::default(),
             _exports: exports,
             _settings: settings,
+            _spending: spending,
             _turns: cx.observe_self(Self::save_chat),
         };
         assistant.saved_turns = assistant.turns();
@@ -1312,15 +1319,7 @@ impl Assistant {
                 micro_dollars,
             } => {
                 creation::jobs(cx).update(cx, Jobs::refresh_payment);
-                if let Some(exchange) = self
-                    .exchanges
-                    .iter_mut()
-                    .rev()
-                    .find(|exchange| exchange.task_id == task_id)
-                {
-                    exchange.spent_micro_dollars = micro_dollars;
-                    cx.notify();
-                }
+                self.set_task_spent(&task_id, micro_dollars, cx);
             }
             AgentEvent::Cost { micro_dollars } => {
                 if let Some(running) = &mut self.running {
@@ -1431,6 +1430,38 @@ impl Assistant {
                 }
             }
         }
+    }
+
+    fn set_task_spent(&mut self, task_id: &str, micro_dollars: i64, cx: &mut Context<Self>) {
+        if let Some(exchange) = self
+            .exchanges
+            .iter_mut()
+            .rev()
+            .find(|exchange| exchange.task_id == task_id)
+        {
+            exchange.spent_micro_dollars = micro_dollars;
+            cx.notify();
+        }
+    }
+
+    /// The same, with the sum as the ledger has it now.
+    fn read_task_spent(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if !self.exchanges.iter().any(|it| it.task_id == task_id) {
+            return;
+        }
+        let task_id = task_id.to_owned();
+        cx.spawn(async move |assistant, cx| {
+            let read = task_id.clone();
+            let spent = cx
+                .background_spawn(async move { account::ledger().ok()?.spent_on_task(&read).ok() })
+                .await;
+            if let Some(spent) = spent {
+                let _ = assistant.update(cx, |assistant, cx| {
+                    assistant.set_task_spent(&task_id, spent, cx)
+                });
+            }
+        })
+        .detach();
     }
 
     /// The built-in agent writes its own calls; an outside agent only says what it spent.
@@ -2685,8 +2716,9 @@ impl Assistant {
                 assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
                     // The line under the input counts the whole task, so the look too.
-                    exchange.spent_micro_dollars =
-                        exchange.spent_micro_dollars.saturating_add(spent);
+                    let task_id = exchange.task_id();
+                    assistant.read_task_spent(&task_id, cx);
+                    let exchange = &mut assistant.exchanges[exchange_index];
                     if !matches!(exchange.watching, Some(Watching::Looking(_))) {
                         cx.notify();
                         return;

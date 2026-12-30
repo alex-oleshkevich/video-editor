@@ -8,10 +8,10 @@ use std::sync::Arc;
 use editor_agent::{AgentCommand, AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
 use editor_core::{MediaId, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window,
-    div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -89,7 +89,7 @@ pub struct ChatView {
 }
 
 /// A message of the person, at the right edge.
-fn bubble(id: impl Into<ElementId>, text: SharedString) -> Div {
+fn bubble(id: impl Into<ElementId>, text: SharedString, color: Hsla) -> Div {
     div().flex().flex_none().justify_end().child(
         div()
             .id(id)
@@ -98,7 +98,7 @@ fn bubble(id: impl Into<ElementId>, text: SharedString) -> Div {
             .py(px(8.0))
             .rounded(px(12.0))
             .bg(theme::raised())
-            .child(selectable(text)),
+            .child(selectable(text).text_color(color)),
     )
 }
 
@@ -505,7 +505,11 @@ impl ChatView {
     }
 
     fn exchange(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Div {
-        let question = bubble(("question", index), exchange.question.clone());
+        let question = bubble(
+            ("question", index),
+            exchange.question.clone(),
+            theme::text(),
+        );
         let questions = self.questions(exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
@@ -1758,8 +1762,8 @@ impl Render for ChatView {
                     .track_scroll(&self.scroll)
                     .children(exchanges)
                     .children(self.waiting.as_ref().map(|waiting| {
-                        bubble("waiting-message", waiting.text.clone().into())
-                            .text_color(theme::muted())
+                        let text = waiting.text.clone().into();
+                        bubble("waiting-message", text, theme::muted())
                     }))
                     .children(super::created::unanswered_payment(cx)),
             )
