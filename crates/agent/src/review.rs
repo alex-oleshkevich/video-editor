@@ -77,12 +77,13 @@ pub fn describe_review(video: &Video, findings: &[Finding]) -> String {
                  60 is usual."
             ),
             Problem::QuietEnd => "The last 2 s are almost silent. Fix: set_audio the music \
-                 louder, or trim_clip or delete_clips the silent end."
+                 louder or to a later to_ms, or trim_clip or delete_clips the silent end."
                 .to_owned(),
             Problem::SpeechScrap { clip_id } => format!(
-                "Clip {clip_id} is under a second of speech cut off from both neighbours. Fix: \
-                 delete_clips if it is a piece of a sentence, else trim_clip so that it holds \
-                 the whole word."
+                "Clip {clip_id} is under a second of speech cut off from both neighbours. Read the \
+                 transcript around it first. delete_clips only if the sentence keeps its meaning \
+                 without it, else trim_clip it longer to give it its sentence back. A negation, a \
+                 number, a name or a condition is never a scrap."
             ),
             Problem::MusicPastEnd { music_id } => format!(
                 "Music {music_id} starts after the end of the video and is not heard. Fix: \

@@ -191,7 +191,8 @@ impl ChatView {
     }
 
     fn aside_notes(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let folder = self.session.read(cx).folder();
+        let session = self.session.read(cx);
+        let folder = session.folder();
         let task_id = exchange.task_id();
 
         self.jobs
@@ -203,7 +204,7 @@ impl ChatView {
                 State::Done { aside, .. } => aside.map(|aside| (job, aside)),
                 _ => None,
             })
-            .map(|(job, aside)| aside_note(&job.order.prompt, aside).mt(px(20.0)))
+            .map(|(job, aside)| aside_note(job, aside, session.project()).mt(px(20.0)))
             .collect()
     }
 
