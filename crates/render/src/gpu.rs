@@ -34,6 +34,8 @@ const CACHED_TARGETS: usize = 3;
 /// Two clips with a blurred backdrop of three draws and an effect of two, and a transition of two.
 const LAYER_LOOK: usize = 14;
 const MAX_LOOKS: usize = LAYER_LOOK + 2 * editor_core::MAX_ACTIVE_EFFECT_LAYERS;
+/// The uniform and the input of `fs_grade` in `picture.wgsl`.
+const GRADE_BINDINGS: [u32; 2] = [3, 6];
 const SCRATCH_PICTURES: usize = 4;
 /// A blurred backdrop has no detail to lose, so it is made at a part of the size.
 const BACKDROP_PART: u32 = 4;
@@ -154,6 +156,7 @@ struct Pipelines {
     picture: Pipeline,
     overlay: Pipeline,
     layer: Pipeline,
+    grade: Pipeline,
     bgra: Pipeline,
     nv12: [Pipeline; 2],
     p010: [Pipeline; 2],
@@ -169,6 +172,7 @@ pub(crate) struct Gpu {
     pipelines: Arc<Pipelines>,
     sampler: wgpu::Sampler,
     looks: [wgpu::Buffer; MAX_LOOKS],
+    grades: [wgpu::Buffer; editor_core::MAX_ACTIVE_EFFECT_LAYERS],
     encoding: wgpu::Buffer,
     areas: wgpu::Buffer,
     sources: [Option<Source>; CLIP_SOURCES + MAX_SHOWN_OVERLAYS],
@@ -190,12 +194,13 @@ impl Gpu {
     /// Builds all that the preview draws with on other threads. A frame waits only for the ones it
     /// needs, and playback does not stop at the first effect.
     pub(crate) fn build_ahead(&self) {
-        let needed: [fn(&Pipelines) -> &Pipeline; 5] = [
+        let needed: [fn(&Pipelines) -> &Pipeline; 6] = [
             |pipelines| &pipelines.picture,
             |pipelines| &pipelines.bgra,
             |pipelines| &pipelines.layer,
             |pipelines| &pipelines.look,
             |pipelines| &pipelines.overlay,
+            |pipelines| &pipelines.grade,
         ];
         for pipeline in needed {
             let pipelines = self.pipelines.clone();
@@ -248,6 +253,12 @@ impl Gpu {
         let looks = std::array::from_fn(|_| {
             buffer(size_of::<LookParams>() as u64, wgpu::BufferUsages::UNIFORM)
         });
+        let grades = std::array::from_fn(|_| {
+            buffer(
+                size_of::<PictureParams>() as u64,
+                wgpu::BufferUsages::UNIFORM,
+            )
+        });
         let encoding = buffer(ENCODING_BYTES, wgpu::BufferUsages::UNIFORM);
         let areas = buffer(
             AREA_BYTES * (MAX_GRAPHICS + MAX_SHOWN_OVERLAYS + CLIP_LAYERS) as u64,
@@ -272,6 +283,7 @@ impl Gpu {
             pipelines,
             sampler,
             looks,
+            grades,
             encoding,
             areas,
             sources: std::array::from_fn(|_| None),
@@ -383,10 +395,22 @@ impl Gpu {
                 looks: LAYER_LOOK,
             };
             let mut input = &targets.working;
-            let targets = [first_target, second_target];
-            for (index, &effect) in scene.effect_layers.iter().enumerate() {
-                let result = targets[index % targets.len()];
-                let (first, second) = look::effect(effect);
+            // Each draw reads what the one before it wrote, so the two take turns.
+            let mut results = [first_target, second_target];
+            for (index, layer) in scene.effect_layers.iter().enumerate() {
+                if layer.has_grade() {
+                    let grade = Grade {
+                        color: layer.color,
+                        filter: layer.filter,
+                    };
+                    self.add_grade(&mut frame, index, grade, input, results[0]);
+                    input = results[0];
+                    results.swap(0, 1);
+                }
+                let Some((first, second)) = layer.effect.map(look::effect) else {
+                    continue;
+                };
+                let result = results[0];
                 if let Some(second) = second {
                     self.add_look(&mut frame, (width, height), first, [input, input], spare);
                     self.add_look(&mut frame, (width, height), second, [input, spare], result);
@@ -394,6 +418,7 @@ impl Gpu {
                     self.add_look(&mut frame, (width, height), first, [input, input], result);
                 }
                 input = result;
+                results.swap(0, 1);
             }
             (frame.steps, input)
         });
@@ -608,9 +633,13 @@ impl Gpu {
                 let overlay = picture.overlay;
                 let frame = picture.frame;
                 let spot = overlay_spot(&picture.pose, picture::upright_size(frame), width, height);
+                let mut placement = overlay.placement.unwrap_or_default();
+                if let Some(sticker) = overlay.sticker {
+                    placement.has_shadow = sticker.has_shadow;
+                }
                 let mut drawing = layer::drawing(
                     spot,
-                    &overlay.placement.unwrap_or_default(),
+                    &placement,
                     &picture.pose,
                     overlay.green_screen,
                     picture.screen,
@@ -852,6 +881,46 @@ impl Gpu {
             clear: Some(wgpu::Color::BLACK),
             draw: Some(Draw {
                 pipeline: self.pipelines.look.clone(),
+                bind_group,
+                area: None,
+            }),
+            target: target.clone(),
+        });
+    }
+
+    /// The color and filter of effect layer number `layer`, over the whole picture.
+    fn add_grade(
+        &self,
+        frame: &mut StepWriter,
+        layer: usize,
+        grade: Grade,
+        input: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+    ) {
+        let params = &self.grades[layer];
+        self.queue
+            .write_buffer(params, 0, bytemuck::bytes_of(&picture::grade_params(grade)));
+
+        let [params_binding, input_binding] = GRADE_BINDINGS;
+        let bind_group = bind_entries(
+            &self.device,
+            &self.pipelines.grade,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: params_binding,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: input_binding,
+                    resource: view_resource(input),
+                },
+            ],
+        );
+
+        frame.steps.push(Step {
+            clear: Some(wgpu::Color::BLACK),
+            draw: Some(Draw {
+                pipeline: self.pipelines.grade.clone(),
                 bind_group,
                 area: None,
             }),
@@ -1258,6 +1327,16 @@ impl Pipelines {
                 WORKING_FORMAT.into(),
                 false,
             ),
+            grade: lazy_pipeline(
+                device,
+                concat!(
+                    include_str!("../../../shaders/color.wgsl"),
+                    include_str!("../../../shaders/picture.wgsl"),
+                ),
+                ("vs_fullscreen", "fs_grade"),
+                WORKING_FORMAT.into(),
+                false,
+            ),
             look: lazy_pipeline(
                 device,
                 concat!(
@@ -1410,10 +1489,18 @@ fn bind(
         })
         .collect();
 
+    bind_entries(device, pipeline, &entries)
+}
+
+fn bind_entries(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    entries: &[wgpu::BindGroupEntry],
+) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
+        entries,
     })
 }
 

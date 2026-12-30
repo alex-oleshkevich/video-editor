@@ -6,8 +6,8 @@ use editor_core::{
 };
 
 use crate::{
-    Backdrop, CaptionLayer, ClipLayout, FrameScene, Incoming, MAX_SHOWN_OVERLAYS, OverlayPicture,
-    Picture, ScreenColor,
+    Backdrop, CaptionLayer, ClipLayout, FrameScene, Incoming, LayerLook, MAX_SHOWN_OVERLAYS,
+    OverlayPicture, Picture, ScreenColor,
 };
 
 const MICROS_PER_SECOND: f32 = 1_000_000.0;
@@ -139,8 +139,14 @@ pub fn frame_scene<'a>(
             .iter()
             .take_while(|layer| !video.tracks.effects.is_hidden && layer.start <= frame)
             .filter(|layer| frame < layer.end())
-            .map(|layer| layer.effect_at(frame))
-            .filter(|effect| effect.strength_percent > 0)
+            .map(|layer| LayerLook {
+                color: layer.color,
+                filter: layer.filter,
+                effect: layer
+                    .effect_at(frame)
+                    .filter(|effect| effect.strength_percent > 0),
+            })
+            .filter(|look| look.effect.is_some() || look.has_grade())
             .collect(),
         progress_bar: video
             .progress_bar

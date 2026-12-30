@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use editor_core::{Operation, Project};
+use editor_core::{Keyframe, Operation, Project, Property};
 use gpui::accesskit::Toggled;
 use gpui::{
     App, ClickEvent, Context, Div, ElementId, Entity, IntoElement, ParentElement, Rgba, Stateful,
@@ -13,6 +13,18 @@ use crate::language::tr;
 use crate::parts::{button, icon, plain_button, switch};
 use crate::session::Session;
 use crate::theme;
+
+/// Volume points take the place of the one volume: this is shown instead of its slider.
+pub fn points_set_volume(keyframes: &[Keyframe]) -> Option<Div> {
+    keyframes
+        .iter()
+        .any(|keyframe| keyframe.property == Property::VolumePercent)
+        .then(|| {
+            div()
+                .text_color(theme::muted())
+                .child(tr("The points set the volume", "Громкость задают точки"))
+        })
+}
 
 /// Changes that come in a row under one key make one step of the history.
 pub struct History<Key> {
@@ -139,6 +151,23 @@ pub fn toggle(id: impl Into<ElementId>, name: &'static str, is_on: bool) -> Stat
         .size(px(FIELD_HEIGHT))
         .justify_center()
         .when(is_on, |toggle| toggle.bg(theme::track()))
+}
+
+/// Around a color circle: the chosen one has a ring.
+pub fn swatch_ring(is_current: bool) -> Div {
+    div()
+        .size(px(26.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(13.0))
+        .border_2()
+        .border_color(if is_current {
+            theme::white()
+        } else {
+            gpui::transparent_black()
+        })
 }
 
 pub fn color_circle(color: Rgba) -> Div {

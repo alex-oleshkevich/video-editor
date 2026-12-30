@@ -19,9 +19,34 @@ fn project_with_a_video() -> (Project, MediaId) {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
 
     (project, media_id)
+}
+
+// Only a new video takes variants, at most three.
+#[test]
+fn variant_count_is_checked() {
+    let (project, _) = project_with_a_video();
+    let cases = [
+        (Creation::Video, 1, true),
+        (Creation::Video, 3, true),
+        (Creation::Video, 0, false),
+        (Creation::Video, 4, false),
+        (Creation::Image, 2, false),
+    ];
+
+    for (what, variant_count, is_taken) in cases {
+        let arguments = json!({"prompt": "evening", "variant_count": variant_count});
+        let request: CreateRequest = serde_json::from_value(arguments).unwrap();
+
+        assert_eq!(
+            request.source(what, &project).is_ok(),
+            is_taken,
+            "{what:?} {variant_count}"
+        );
+    }
 }
 
 // The creation tools refuse what they must not send or spend on.

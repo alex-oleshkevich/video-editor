@@ -52,6 +52,9 @@ pub(crate) fn read_packet(
     packet: &mut ffmpeg::Packet,
     name: &str,
 ) -> Result<bool> {
+    // FFmpeg reads over the last packet without freeing it.
+    unsafe { ffi::av_packet_unref(packet::Mut::as_mut_ptr(packet)) };
+
     match packet.read(input) {
         Ok(()) => Ok(true),
         Err(ffmpeg::Error::Eof) => Ok(false),

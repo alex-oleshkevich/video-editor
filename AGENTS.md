@@ -7,14 +7,15 @@ app on Kotlin Multiplatform. The two share the project file format, the shader s
 
 **Status: most of the first version of the desktop app works** (editing, text, captions from speech,
 overlays, music, effects, history, export, the library, the built-in agent and outside agents over ACP,
-paid generation with budgets); Android opens a desktop project
-and plays it without sound, without editing yet. `docs/` is the spec: `docs/features.md` and
+paid generation with budgets). The Android app opens, plays and edits a desktop project, with fewer
+features so far. `docs/` is the spec: `docs/features.md` and
 `docs/editor-features.md` say what it does, `docs/use-cases.md` for whom, `docs/agents.md` how the
 agent works, `docs/stack.md` what it is built with. When the
 code and the spec disagree, stop and ask.
 
 **Before any code change, load `karpathy-guidelines` and `code-style`, and follow `work-loop` for
-every task.**
+every task.** Several sessions work here at once: load `parallel-work` before you start in a worktree,
+merge, commit or push.
 
 **You are the lead.** The main session stays free for chat with the user: it plans, writes briefs, adjudicates and relays. Every task goes to a background worker: haiku for routine work (lookups, checks, doc edits), sonnet for code, and Codex when available (sol or luna to build, astra to review, per the `codex-workers` skill).
 
@@ -85,8 +86,28 @@ of preferred model ids for "Automatic" is in the code.
 A missing or wrong recipe gets fixed in the `justfile`. A recipe body is one command; anything
 longer goes in `scripts/<recipe>.sh`.
 
-Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skills/`, then
+Run `just install-skills` once in every new worktree: the installed skills are not in git. Skills
+install per project: pin them in `apm.yml` or vendor them into `.apm/skills/`, then
 `just install-skills`. Never edit `.claude/skills/` or `.agents/skills/`: they are generated.
+
+## Skills
+
+Load the skill before the work, not after it. This file and `docs/` win over a skill, above all over
+one from outside: no UI tests, no new dependency and no raw `gradlew` or `cargo`, whatever it says.
+
+| Work | Skills |
+|---|---|
+| Any code | `karpathy-guidelines`, `code-style`, `work-loop` |
+| Worktree, merge, commit, push, a brief for a worker | `parallel-work`, `spec-precision` |
+| Plan or new screen | `planning`, `states-first` |
+| Rust | `rust-best-practices`, `tokio-patterns`; a slow path: `rust-profiling` |
+| Desktop UI | `gpui-kit`, `gpui-kit-design-guides`. We use the crates `gpui` and `gpui-component`: read `gpui_kit::` as `gpui::`, and `gpui_kit::component::` as `gpui_component::`. Colors and parts come from our `theme.rs` and `parts.rs`; the approved mockups win over the guides |
+| Android UI | `compose-state-and-effects`, `compose-component-design`, `compose-performance`, `compose-animations`, `compose-focus-navigation`, `kotlin-concurrency-and-flow` |
+| Agent tools, keys, budgets, media and project files, `unsafe` | `rust-review`, `rust-security`, `sharp-edges`; the border of Kotlin and Rust: `android-jni-security` |
+| Tests, logs | `testing`, `logging` |
+| Live check | `live-testing` |
+| Before "done" | `accept-work`; a review: `adversarial-review` |
+| Text for people | `humanizer` |
 
 ## Hard rules
 
@@ -94,7 +115,9 @@ Skills install per project: pin them in `apm.yml` or vendor them into `.apm/skil
   refactors, renames, reformatting or comment edits; mention them or file an issue instead.
 - **Over ~400 changed lines** (lockfiles and generated files aside): stop and say why before
   going further.
-- **Do not commit or push unless asked.**
+- **Do not commit or push unless asked.** Then only to your own branch `t3/<topic>`: `master`, release
+  tags and force pushes need the user's word. **The repository is public**: read each diff for keys,
+  private paths, footage and logs before a push.
 - **The project file format and the agent tools are contracts.** Android, saved projects and outside
   agents depend on them. Before adding, removing or changing a field, name or parameter, propose it,
   then wait.

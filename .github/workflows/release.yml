@@ -219,20 +219,25 @@ jobs:
   denrei:
     needs: publish
     runs-on: ubuntu-24.04
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install SOPS
+        run: bash scripts/ci-sops.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Record the release in Denrei
         env:
-          DENREI_API_KEY: ${{ secrets.DENREI_API_KEY }}
-          DENREI_WORKSPACE: ${{ vars.DENREI_WORKSPACE }}
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
         run: |
-          if [ -z "$DENREI_API_KEY" ] || [ -z "$DENREI_WORKSPACE" ]; then
-            echo "::notice::Set the secret DENREI_API_KEY and the variable DENREI_WORKSPACE to record releases."
-            exit 0
-          fi
           set -o pipefail
-          releases="https://denrei.dev/api/workspaces/$DENREI_WORKSPACE/projects/01a2ad3b-c67c-7052-91e9-4b13a2383f72/releases"
-          auth="Authorization: Bearer $DENREI_API_KEY"
+          key=$(sops --decrypt --extract '["api_key"]' .secrets/denrei.yaml)
+          echo "::add-mask::$key"
+          releases="https://denrei.dev/api/workspaces/alexo/projects/01a2ad3b-c67c-7052-91e9-4b13a2383f72/releases"
+          auth="Authorization: Bearer $key"
           tag=${GITHUB_REF_NAME#v}
           for version in "$tag" "$tag+android"; do
             id=$(curl --fail --silent --show-error --header "$auth" \

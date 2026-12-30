@@ -30,6 +30,8 @@ pub(crate) struct Stretched {
     hop: i64,
     previous: i64,
     ready: Vec<f32>,
+    /// Where the source ends, once it was read that far.
+    source_end: Option<i64>,
 }
 
 impl Stretched {
@@ -44,6 +46,7 @@ impl Stretched {
             hop: 0,
             previous: 0,
             ready: Vec::new(),
+            source_end: None,
         }))
     }
 
@@ -61,7 +64,10 @@ impl Stretched {
 
         let hop = position.div_euclid(HOP);
         let anchor = (hop - 1).div_euclid(ANCHOR_HOPS) * ANCHOR_HOPS;
-        self.input_start = self.nominal(anchor) - SEARCH;
+        // At the end of the source a window starts this much before its nominal place at most.
+        let held_back = self.nominal(anchor) - self.nominal(anchor - 1) + HOP;
+        self.input_start = self.nominal(anchor) - held_back - SEARCH;
+        self.source_end = None;
         self.reader.seek(self.input_start.max(0))?;
         self.input.clear();
         self.input
@@ -99,6 +105,16 @@ impl Stretched {
         (i128::from(hop + 1) * i128::from(HOP) * i128::from(self.speed_percent) / 100) as i64 - HOP
     }
 
+    /// The latest place for the window of a hop: as long as the source has sound for the hop,
+    /// neither the window nor the tail that fades out of it may run into the silence after it.
+    fn latest(&self, hop: i64) -> i64 {
+        let heard = self.nominal(hop - 1) + HOP;
+        match self.source_end {
+            Some(end) if heard < end => (end - 2 * HOP).max(0),
+            _ => i64::MAX,
+        }
+    }
+
     fn add_hop(&mut self) -> Result<()> {
         let current = self.place(self.hop)?;
         for pair in 0..HOP {
@@ -120,13 +136,12 @@ impl Stretched {
         let nominal = self.nominal(hop);
         if hop.rem_euclid(ANCHOR_HOPS) == 0 {
             self.load(nominal + 2 * HOP)?;
-            return Ok(nominal);
+            return Ok(nominal.min(self.latest(hop)));
         }
 
         // The last window before an anchor also has to lead into the anchor's window.
         let anchor = ((hop + 1).rem_euclid(ANCHOR_HOPS) == 0).then(|| self.nominal(hop + 1));
         let continuation = self.previous + HOP;
-        self.forget(continuation.min(nominal - SEARCH));
         self.load(
             anchor
                 .unwrap_or(0)
@@ -134,6 +149,11 @@ impl Stretched {
                 .max(continuation)
                 + HOP,
         )?;
+        let latest = self.latest(hop);
+        let nominal = nominal.min(latest);
+        let anchor = anchor.map(|anchor| anchor.min(self.latest(hop + 1)));
+        let end_of_search = (nominal + SEARCH).min(latest);
+        self.forget(continuation.min(nominal - SEARCH));
         let score = |start: i64| {
             let into_anchor = anchor.map_or(0.0, |anchor| self.likeness(start + HOP, anchor));
             self.likeness(start, continuation) + into_anchor
@@ -148,12 +168,12 @@ impl Stretched {
             best.1
         };
         let mut coarse = nominal;
-        for start in (nominal - SEARCH..=nominal + SEARCH).step_by(COARSE as usize) {
+        for start in (nominal - SEARCH..=end_of_search).step_by(COARSE as usize) {
             coarse = try_start(start);
         }
         let mut fine = coarse;
-        let around = (coarse - COARSE + 1).max(nominal - SEARCH)
-            ..(coarse + COARSE).min(nominal + SEARCH + 1);
+        let around =
+            (coarse - COARSE + 1).max(nominal - SEARCH)..(coarse + COARSE).min(end_of_search + 1);
         for start in around {
             fine = try_start(start);
         }
@@ -184,7 +204,11 @@ impl Stretched {
     /// Reads the source up to the sample pair `end`.
     fn load(&mut self, end: i64) -> Result<()> {
         while self.input_start + (self.input.len() as i64 / 2) < end {
-            self.reader.read(&mut self.chunk)?;
+            let count = self.reader.read(&mut self.chunk)?;
+            if count < CHUNK_PAIRS && self.source_end.is_none() {
+                let read = self.input.len() / 2 + count;
+                self.source_end = Some(self.input_start + read as i64);
+            }
             self.input.extend_from_slice(&self.chunk);
         }
 

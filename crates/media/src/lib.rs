@@ -9,6 +9,7 @@ mod denoise;
 mod duck;
 mod export;
 mod loudness;
+mod memory;
 mod mixer;
 mod part_file;
 mod picture;
@@ -29,9 +30,11 @@ pub use cutout::{CutOutProgress, MASK_SIDE, MaskCache, Matting, UsedRange, make_
 pub use decoder::Decoder;
 pub use export::{
     AudioCodec, Content, ExportFailure, ExportSettings, Exporter, VideoCodec, available_codecs,
-    can_encode_audio, can_encode_video, forget_failed_trials, save_still, tried_video,
+    can_encode_audio, can_encode_video, forget_failed_trials, is_software_av1, save_still,
+    tried_video,
 };
-pub use loudness::{Evened, Leveler, even_loudness, loudness, meme_volume};
+pub use loudness::{Balance, Evened, Leveler, balance, even_loudness, loudness, meme_volume};
+pub use memory::give_memory_back;
 pub use mixer::AudioMixer;
 pub use part_file::PartFile;
 pub use picture::{Thumbnail, thumbnails};

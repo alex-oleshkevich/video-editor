@@ -1,4 +1,5 @@
 use std::fs::{DirEntry, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
@@ -18,7 +19,7 @@ use image::{Frame, RgbaImage};
 const SOURCES: &str = "sources";
 const RENDERS: &str = "renders";
 const RENDER_COVER_HEIGHT: u32 = 256;
-const MAX_NAME_CHARS: usize = 60;
+pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;
@@ -39,7 +40,7 @@ pub struct ProjectCard {
     pub problem: Option<Problem>,
 }
 
-/// Why a remembered project cannot be shown.
+/// Why a project cannot be shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
     Missing,
@@ -186,38 +187,44 @@ pub fn save_to_library(
     Ok(())
 }
 
-/// Newest first. A folder of `root` that is not a project is passed over; a remembered one stays
+/// Newest first. A folder of `root` without a project file is passed over; a remembered one stays
 /// in the list whatever happened to it.
 pub fn list_projects(root: &Path, remembered: &[PathBuf]) -> Vec<ProjectCard> {
     let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
     let mut cards: Vec<ProjectCard> = entries
-        .filter_map(|entry| read_card(entry.path()).ok())
+        .map(|entry| entry.path())
+        // A stray file fails to open with another error than a folder without a project.
+        .filter(|path| path.is_dir())
+        .filter_map(|folder| match read_card(folder.clone()) {
+            Ok(card) => Some(card),
+            Err(StorageError::NotAProject) => None,
+            Err(error) => Some(problem_card(folder, &error)),
+        })
         .collect();
 
     for folder in remembered {
         if cards.iter().any(|card| &card.folder == folder) {
             continue;
         }
-        cards.push(read_card(folder.clone()).unwrap_or_else(|error| {
-            ProjectCard {
-                name: folder
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                folder: folder.clone(),
-                changed_at: SystemTime::UNIX_EPOCH,
-                cover: None,
-                problem: Some(match error {
-                    StorageError::NotAProject => Problem::Missing,
-                    _ => Problem::Unreadable,
-                }),
-            }
-        }));
+        let card = read_card(folder.clone());
+        cards.push(card.unwrap_or_else(|error| problem_card(folder.clone(), &error)));
     }
     cards.sort_by_key(|card| std::cmp::Reverse(card.changed_at));
 
     cards
+}
+
+fn problem_card(folder: PathBuf, error: &StorageError) -> ProjectCard {
+    ProjectCard {
+        name: file_name(&folder),
+        changed_at: changed_at(&folder),
+        cover: None,
+        problem: Some(match error {
+            StorageError::NotAProject => Problem::Missing,
+            _ => Problem::Unreadable,
+        }),
+        folder,
+    }
 }
 
 fn read_card(folder: PathBuf) -> Result<ProjectCard, StorageError> {
@@ -267,7 +274,7 @@ pub fn read_catalog(root: &Path, remembered: &[PathBuf]) -> Catalog {
 }
 
 fn add_originals(originals: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Project) {
-    for media in &project.media {
+    for media in project.listed_media() {
         let Some(path) = media_path(&card.folder, &media.file) else {
             continue;
         };
@@ -313,7 +320,7 @@ fn add_renders(finished: &mut Vec<LibraryItem>, card: &ProjectCard, project: &Pr
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let (video, platform) = stem.rsplit_once(", ").unwrap_or((&stem, ""));
         let detail = if project.videos.len() > 1 && !platform.is_empty() {
-            format!("{video}, {platform}")
+            format!("{platform}, {video}")
         } else {
             platform.to_owned()
         };
@@ -413,7 +420,7 @@ fn read_render(entry: &DirEntry) -> Option<RenderedFile> {
         name: path.file_stem()?.to_string_lossy().into_owned(),
         changed_at: metadata.modified().ok()?,
         bytes: metadata.len(),
-        seconds: (micros + MICROS_PER_SECOND / 2) / MICROS_PER_SECOND,
+        seconds: micros / MICROS_PER_SECOND,
         cover: picture(&path, 0, RENDER_COVER_HEIGHT),
         has_edit: path
             .with_extension("edit.json")
@@ -479,8 +486,6 @@ pub fn create_project(
     format: Option<((u32, u32), Option<Platform>)>,
 ) -> Result<(PathBuf, Project)> {
     let folder = free_path(root, &safe_name(name), "");
-    std::fs::create_dir_all(folder.join(SOURCES)).context("cannot create the project folder")?;
-
     let mut project = Project::new(name);
     if let Some(((width, height), platform)) = format {
         let video = &mut project.videos[0];
@@ -488,19 +493,29 @@ pub fn create_project(
         video.height = height;
         video.platform = platform;
     }
-    save_project(&folder, &project)?;
+    let made = std::fs::create_dir_all(folder.join(SOURCES))
+        .context("cannot create the project folder")
+        .and_then(|()| Ok(save_project(&folder, &project)?));
+    if made.is_err() {
+        // The name was free a moment ago, so only what was just made goes.
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    made?;
 
     Ok((folder, project))
 }
 
 /// Copies a file into the project. The original is never touched.
 pub fn import_media(folder: &Path, source: &Path, on_bytes: impl FnMut(u64)) -> Result<Media> {
-    let name = source
+    import_media_as(folder, source, stem(source)?, on_bytes)
+}
+
+/// The name of a file without its extension, as the project shows it.
+pub fn stem(source: &Path) -> Result<String> {
+    source
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned())
-        .context("the file has no name")?;
-
-    import_media_as(folder, source, name, on_bytes)
+        .context("the file has no name")
 }
 
 /// Whether an import of this file would be accepted.
@@ -538,7 +553,20 @@ pub fn import_media_as(
     folder: &Path,
     source: &Path,
     name: String,
-    on_bytes: impl FnMut(u64),
+    mut on_bytes: impl FnMut(u64),
+) -> Result<Media> {
+    import_media_while(folder, source, name, |count| {
+        on_bytes(count);
+        true
+    })
+}
+
+/// As `import_media_as`, with a copy that stops when `on_bytes` returns `false`.
+pub fn import_media_while(
+    folder: &Path,
+    source: &Path,
+    name: String,
+    on_bytes: impl FnMut(u64) -> bool,
 ) -> Result<Media> {
     let probed = probe_media(source)?;
 
@@ -566,6 +594,7 @@ pub fn import_media_as(
         has_audio: probed.has_audio,
         is_hdr: probed.is_hdr,
         is_generated: project_source_is_generated(source),
+        is_removed: false,
     })
 }
 
@@ -593,6 +622,7 @@ pub fn recorded_media(path: &Path, name: String) -> Option<Media> {
         has_audio: probed.has_audio,
         is_hdr: probed.is_hdr,
         is_generated: false,
+        is_removed: false,
     })
 }
 
@@ -637,6 +667,19 @@ pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf
         &safe_name(name),
         &format!(".{extension}"),
     ))
+}
+
+/// A new text file beside the exports; it never replaces one.
+pub fn write_beside_renders(
+    folder: &Path,
+    name: &str,
+    extension: &str,
+    text: &str,
+) -> Result<PathBuf> {
+    let path = render_path(folder, name, extension)?;
+    File::create_new(&path)?.write_all(text.as_bytes())?;
+
+    Ok(path)
 }
 
 pub fn renders_folder(folder: &Path) -> Result<PathBuf> {

@@ -1,3 +1,4 @@
+mod manage;
 mod new_project;
 
 use std::ops::Range;
@@ -11,8 +12,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Subscription, UniformListScrollHandle,
     WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder, px, uniform_list,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Escape, Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem, ShowContextMenu};
+use gpui_component::tooltip::Tooltip;
 
+use manage::{Renaming, copy_bar};
+pub use manage::{duplication, init};
 use new_project::NewProject;
 
 use crate::app::Workspace;
@@ -28,6 +33,8 @@ use crate::settings::Settings;
 use crate::theme;
 
 const COVER_HEIGHT: f32 = 317.0;
+const NAME_LINES: usize = 2;
+const NAME_LINE_HEIGHT: f32 = 18.0;
 const ROW_HEIGHT: f32 = 401.0;
 const ACTION_HEIGHT: f32 = 96.0;
 const ACTION_ICON_SIZE: f32 = 48.0;
@@ -35,6 +42,7 @@ const SEARCH_WIDTH: f32 = 320.0;
 const SECONDS_PER_DAY: u64 = 86_400;
 const DROP_RADIUS: f32 = 16.0;
 const DASH: f32 = 6.0;
+const DROP_TINT: f32 = 0.12;
 
 pub struct ProjectsView {
     workspace: WeakEntity<Workspace>,
@@ -44,14 +52,17 @@ pub struct ProjectsView {
     shown: Vec<usize>,
     cursor: Option<usize>,
     message: Option<String>,
+    renaming: Option<Renaming>,
     new_project: Option<NewProject>,
     search: Entity<InputState>,
     previews: Entity<Previews>,
     focus: FocusHandle,
+    /// Never focused: the current card carries it, so Shift+F10 reaches the menu of that card.
+    current_card: FocusHandle,
     /// Holds the keyboard when there is no list to hold it, so that Tab starts somewhere.
     page: FocusHandle,
     scroll: UniformListScrollHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl ProjectsView {
@@ -62,6 +73,12 @@ impl ProjectsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let copied = cx.observe(&copies(cx), |_, _, cx| cx.notify());
+        let duplicated = cx.observe_in(&duplication(cx), window, |view, _, window, cx| {
+            view.follow_duplication(window, cx);
+        });
+        // A copy that failed while the person was elsewhere still says why.
+        let failure = duplication(cx).update(cx, |duplication, _| duplication.take_failure());
+        let message = message.or_else(|| failure.map(str::to_owned));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search", "Поиск")));
         let searched = cx.subscribe(&search, |view, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -71,9 +88,32 @@ impl ProjectsView {
         let previews = cx.new(|_| Previews::default());
         let previewed = cx.observe(&previews, |_, _, cx| cx.notify());
         let focus = cx.focus_handle().tab_stop(true);
+        let current_card = cx.focus_handle();
         let page = cx.focus_handle();
         window.focus(&page, cx);
 
+        let mut view = Self {
+            workspace,
+            cards: None,
+            shown: Vec::new(),
+            cursor: None,
+            message,
+            renaming: None,
+            new_project: None,
+            search,
+            previews,
+            focus,
+            current_card,
+            page,
+            scroll: UniformListScrollHandle::new(),
+            _subscriptions: [searched, previewed, copied, duplicated],
+        };
+        view.load(window, cx);
+
+        view
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let remembered = cx.global::<Settings>().projects.clone();
         cx.spawn_in(window, async move |view, cx| {
             let cards = cx
@@ -82,8 +122,13 @@ impl ProjectsView {
                 })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| {
+                let pointed = view.cursor.and_then(|at| view.card_at(at));
+                let pointed = pointed.map(|card| card.folder.clone());
                 view.cards = Some(cards);
                 view.filter(cx);
+                if let Some(folder) = pointed {
+                    view.point_at(&folder);
+                }
                 // Unless the keyboard has moved on meanwhile.
                 if view.page.is_focused(window) {
                     view.focus_home(window, cx);
@@ -91,21 +136,16 @@ impl ProjectsView {
             });
         })
         .detach();
+    }
 
-        Self {
-            workspace,
-            cards: None,
-            shown: Vec::new(),
-            cursor: None,
-            message,
-            new_project: None,
-            search,
-            previews,
-            focus,
-            page,
-            scroll: UniformListScrollHandle::new(),
-            _subscriptions: [searched, previewed, copied],
-        }
+    fn card_at(&self, position: usize) -> Option<&ProjectCard> {
+        self.cards.as_ref()?.get(*self.shown.get(position)?)
+    }
+
+    /// Puts the ring on the card of a project.
+    fn point_at(&mut self, folder: &Path) {
+        self.cursor = (0..self.shown.len())
+            .find(|&at| self.card_at(at).is_some_and(|card| card.folder == folder));
     }
 
     /// The list of projects, or the page itself when there is none.
@@ -195,6 +235,10 @@ impl ProjectsView {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The keys go to the name being typed.
+        if self.renaming.is_some() {
+            return;
+        }
         let columns = grid::columns(window);
         // Before an arrow is pressed the ring is on the first.
         let current = self.shown.get(self.cursor.unwrap_or(0)).copied();
@@ -210,15 +254,22 @@ impl ProjectsView {
                 .scroll_to_item(at / columns, ScrollStrategy::Nearest);
             cx.notify();
         } else if let Some(index) = current {
+            let Some(card) = self.cards.as_ref().and_then(|cards| cards.get(index)) else {
+                return;
+            };
+            let (folder, is_broken) = (card.folder.clone(), card.problem.is_some());
+            let can_forget = can_forget(card);
             match event.keystroke.key.as_str() {
                 "enter" | "space" => self.open_card(index, window, cx),
-                "delete" => {
-                    let card = self.cards.as_ref().and_then(|cards| cards.get(index));
-                    let broken = card.filter(|card| card.problem.is_some());
-                    let Some(folder) = broken.map(|card| card.folder.clone()) else {
-                        return;
-                    };
-                    self.forget(&folder, window, cx);
+                "f10" if event.keystroke.modifiers.shift => {
+                    self.current_card
+                        .dispatch_action(&ShowContextMenu, window, cx);
+                }
+                "delete" | "backspace" if can_forget => self.forget(&folder, window, cx),
+                "delete" | "backspace" if !is_broken => self.ask_to_delete(folder, window, cx),
+                "f2" if !is_broken => self.rename_card(folder, window, cx),
+                "d" if !is_broken && event.keystroke.modifiers.secondary(cx) => {
+                    self.duplicate_card(folder, window, cx);
                 }
                 _ => return,
             }
@@ -295,6 +346,18 @@ impl ProjectsView {
 
         let folder = card.folder.clone();
         let broken = card.problem.map(|_| {
+            let forget = can_forget(card).then(|| {
+                quiet_button(
+                    ("forget", position),
+                    tr("Remove from list", "Убрать из списка"),
+                )
+                .mx_0()
+                .px(px(8.0))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.forget(&folder, window, cx);
+                }))
+            });
             div()
                 .size_full()
                 .flex()
@@ -303,18 +366,7 @@ impl ProjectsView {
                 .justify_center()
                 .gap(px(12.0))
                 .child(icon("warning", px(20.0), theme::text()))
-                .child(
-                    quiet_button(
-                        ("forget", position),
-                        tr("Remove from list", "Убрать из списка"),
-                    )
-                    .mx_0()
-                    .px(px(8.0))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.forget(&folder, window, cx);
-                    })),
-                )
+                .children(forget)
         });
         let cover = div()
             .w(px(CARD_WIDTH))
@@ -348,38 +400,84 @@ impl ProjectsView {
             })
             .children(broken);
 
-        Some(
-            div()
-                .id(("project", position))
-                .role(Role::ListBoxOption)
-                .aria_label(SharedString::from(format!("{}, {detail}", card.name)))
-                .aria_selected(has_cursor)
-                .w(px(CARD_WIDTH))
-                .flex_none()
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.85))
-                .on_click(cx.listener(move |view, _, window, cx| {
+        let renaming = self
+            .renaming
+            .as_ref()
+            .filter(|renaming| renaming.folder == card.folder);
+        let name = match renaming {
+            Some(renaming) => div()
+                .mt(px(8.0))
+                .on_action(cx.listener(|view, _: &Escape, window, cx| view.end_rename(window, cx)))
+                .child(Input::new(&renaming.input))
+                .into_any_element(),
+            None => {
+                let whole = SharedString::from(card.name.clone());
+                div()
+                    .id("project-name")
+                    .mt(px(8.0))
+                    .line_height(px(NAME_LINE_HEIGHT))
+                    .line_clamp(NAME_LINES)
+                    .text_ellipsis()
+                    .tooltip({
+                        let whole = whole.clone();
+                        move |window, cx| Tooltip::new(whole.clone()).build(window, cx)
+                    })
+                    .child(whole)
+                    .into_any_element()
+            }
+        };
+        let shown = div()
+            .id(("project", position))
+            .role(Role::ListBoxOption)
+            .aria_label(SharedString::from(format!("{}, {detail}", card.name)))
+            .aria_selected(has_cursor)
+            .w(px(CARD_WIDTH))
+            .flex_none()
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.85))
+            .when(renaming.is_none(), |shown| {
+                shown.on_click(cx.listener(move |view, _, window, cx| {
                     view.open_card(index, window, cx);
                 }))
-                .child(
-                    div()
-                        .relative()
-                        .child(cover)
-                        .children(has_cursor.then(|| ring(theme::accent()))),
-                )
-                .child(
-                    div()
-                        .mt(px(8.0))
-                        .truncate()
-                        .child(SharedString::from(card.name.clone())),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(theme::muted())
-                        .child(detail),
-                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .child(cover)
+                    .children(has_cursor.then(|| ring(theme::accent()))),
+            )
+            .child(name)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(theme::muted())
+                    .child(detail),
+            );
+        let is_current = position == self.cursor.unwrap_or(0);
+        let shown = shown.children(is_current.then(|| div().track_focus(&self.current_card)));
+        // A project that cannot be read has no menu.
+        if card.problem.is_some() {
+            return Some(shown.into_any_element());
+        }
+
+        let (view, folder) = (cx.weak_entity(), card.folder.clone());
+        Some(
+            shown
+                .context_menu(move |menu, _, _| {
+                    let item = |name: &'static str,
+                                act: fn(&mut Self, PathBuf, &mut Window, &mut Context<Self>)| {
+                        let (view, folder) = (view.clone(), folder.clone());
+                        PopupMenuItem::new(name).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                act(view, folder.clone(), window, cx);
+                            });
+                        })
+                    };
+                    menu.item(item(tr("Rename", "Переименовать"), Self::rename_card))
+                        .item(item(tr("Duplicate", "Дублировать"), Self::duplicate_card))
+                        .item(item(tr("Delete", "Удалить"), Self::ask_to_delete))
+                })
                 .into_any_element(),
         )
     }
@@ -497,6 +595,9 @@ impl Render for ProjectsView {
                 }
                 cx.stop_propagation();
             }))
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.bg(theme::accent().opacity(DROP_TINT))
+            })
             .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                 view.create(paths.paths().to_vec(), window, cx);
             }))
@@ -504,9 +605,21 @@ impl Render for ProjectsView {
             .child(self.actions(cx))
             .child(content)
             .children(message)
+            .children(copy_bar(cx))
             .children(notice_bar(&copies(cx), None, cx))
             .children(progress_bar(&copies(cx), cx))
             .children(self.new_project_dialog(cx))
+    }
+}
+
+/// A damaged project of the projects folder would be listed again, so it cannot be taken off.
+fn can_forget(card: &ProjectCard) -> bool {
+    match card.problem {
+        None => false,
+        Some(Problem::Missing) => true,
+        Some(Problem::Unreadable) => {
+            card.folder.parent() != Some(files::projects_folder().as_path())
+        }
     }
 }
 
@@ -679,7 +792,7 @@ pub fn message_bar(message: String, is_problem: bool) -> Div {
             px(20.0),
             theme::text(),
         ))
-        .child(div().flex_1().child(message))
+        .child(div().flex_1().min_w_0().whitespace_normal().child(message))
 }
 
 pub fn day_text(changed_at: SystemTime) -> String {

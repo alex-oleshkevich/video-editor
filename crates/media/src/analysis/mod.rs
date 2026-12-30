@@ -140,6 +140,8 @@ pub struct SpeechOptions<'a> {
     pub model: PathBuf,
     /// A two-letter code; `None` detects it.
     pub language: Option<String>,
+    /// The person's own language: when detecting, it wins a close call between near languages.
+    pub own_language: Option<String>,
     pub cache_folder: Option<PathBuf>,
     /// The source position and the piece's word times are in microseconds.
     pub on_piece: Option<&'a dyn Fn(i64, Vec<Word>)>,

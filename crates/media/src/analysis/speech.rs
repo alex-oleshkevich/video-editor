@@ -54,7 +54,11 @@ const CORES_LEFT_FREE: usize = 2;
 const MAX_BACKGROUND_THREADS: usize = 4;
 const MAX_THREADS: usize = 8;
 const MAX_CACHE_BYTES: u64 = 1024 * 1024;
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
+// Whisper mistakes these for one another.
+const NEAR_LANGUAGES: [&str; 3] = ["ru", "uk", "be"];
+// Measured: clear Ukrainian gives Russian at most 0.12 of its probability, Belarusian 0.31.
+const OWN_LANGUAGE_SHARE: f32 = 0.5;
 
 /// A word with its times in ticks of the analysis time base.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +152,7 @@ pub(super) struct Transcriber<'a> {
     model: PathBuf,
     cancel: &'a AtomicBool,
     language: Option<String>,
+    own_language: Option<String>,
     resampler: Option<Resampler>,
     stereo: Vec<f32>,
     /// Sound at 16 kHz not yet transcribed, starting at sample `offset`.
@@ -194,6 +199,7 @@ impl<'a> Transcriber<'a> {
             model: options.model.clone(),
             cancel,
             language: options.language.clone(),
+            own_language: options.own_language.clone(),
             resampler: None,
             stereo: Vec::new(),
             sound: Vec::new(),
@@ -274,6 +280,7 @@ impl<'a> Transcriber<'a> {
         let cache_path = self.cache.as_ref().map(|(folder, model_key)| {
             let mut key = model_key.clone();
             self.language.hash(&mut key);
+            self.own_language.hash(&mut key);
             piece.len().hash(&mut key);
             for sample in &piece {
                 sample.to_bits().hash(&mut key);
@@ -301,8 +308,12 @@ impl<'a> Transcriber<'a> {
                 self.gpu = gpu::Worker::start(&self.model, self.threads);
             }
             if let Some(worker) = &self.gpu
-                && let Some(result) =
-                    worker.recognise(&piece, self.language.as_deref(), self.cancel)
+                && let Some(result) = worker.recognise(
+                    &piece,
+                    self.language.as_deref(),
+                    self.own_language.as_deref(),
+                    self.cancel,
+                )
             {
                 self.save_piece(result, offset, cache_path.as_deref());
                 return check_cancel(self.cancel);
@@ -320,6 +331,7 @@ impl<'a> Transcriber<'a> {
             state,
             &piece,
             self.language.as_deref(),
+            self.own_language.as_deref(),
             self.threads,
             self.cancel,
         )?;
@@ -374,6 +386,7 @@ fn recognise_piece(
     state: &mut WhisperState,
     piece: &[f32],
     language: Option<&str>,
+    own_language: Option<&str>,
     threads: i32,
     cancel: &AtomicBool,
 ) -> Result<RecognisedPiece> {
@@ -387,9 +400,15 @@ fn recognise_piece(
     } else {
         piece
     };
+    let preferred = match (language, own_language) {
+        (None, Some(own)) if NEAR_LANGUAGES.contains(&own) => {
+            wins_close_call(state, piece, own, threads)?.then_some(own)
+        }
+        _ => None,
+    };
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_n_threads(threads);
-    params.set_language(Some(language.unwrap_or("auto")));
+    params.set_language(Some(language.or(preferred).unwrap_or("auto")));
     params.set_token_timestamps(true);
     params.set_suppress_blank(true);
     params.set_suppress_nst(true);
@@ -485,6 +504,27 @@ fn recognise_piece(
         language: language.map(str::to_owned),
         words,
     })
+}
+
+/// Whether the sound is in a near language and the person's own is not far behind it.
+fn wins_close_call(
+    state: &mut WhisperState,
+    piece: &[f32],
+    own: &str,
+    threads: i32,
+) -> Result<bool> {
+    let threads = threads as usize;
+    state
+        .pcm_to_mel(piece, threads)
+        .context("cannot prepare the sound")?;
+    let (top, probabilities) = state
+        .lang_detect(0, threads)
+        .context("cannot tell the language")?;
+    let is_near = whisper_rs::get_lang_str(top).is_some_and(|top| NEAR_LANGUAGES.contains(&top));
+    let probability = |id: i32| probabilities.get(id as usize).copied().unwrap_or_default();
+    let own = whisper_rs::get_lang_id(own).map_or(0.0, probability);
+
+    Ok(is_near && own >= probability(top) * OWN_LANGUAGE_SHARE)
 }
 
 fn prepare_cache(folder: &Path) -> Result<()> {

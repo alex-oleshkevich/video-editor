@@ -7,19 +7,21 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context, Result};
 use editor_agent::{Advice, AgentCommand, AgentModel};
-use editor_core::{Platform, PlatformTable, ProjectId};
+use editor_core::{Platform, PlatformTable, ProjectId, VideoId};
 use gpui::{
-    AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FontWeight, Global,
-    IntoElement, ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, accesskit::Toggled, div, prelude::*, px,
+    AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FocusHandle, FontWeight,
+    Global, IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, accesskit::Toggled, div,
+    prelude::*, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Escape, InputEvent, InputState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
+use crate::mac_menu;
 use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
 use crate::theme;
 
@@ -28,14 +30,14 @@ mod budget;
 mod key;
 mod models;
 
-pub use agents::{AgentStarts, LastStart, model_picker};
+pub use agents::{AgentStarts, LastStart, find_installed_agent, model_picker};
 
 use agents::Found;
 use budget::BudgetPage;
 use key::KeyField;
 use models::ModelsPage;
 
-const PAGE_BLEED: f32 = 6.0;
+const PAGE_BLEED: f32 = 16.0;
 static ADVICE: Mutex<Advice> = Mutex::new(Advice::new());
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -54,6 +56,8 @@ pub struct Settings {
     pub platforms: PlatformTable,
     /// Projects opened from outside the usual folder, the newest first.
     pub projects: Vec<PathBuf>,
+    /// The video the person had open last in a project.
+    pub last_videos: BTreeMap<ProjectId, VideoId>,
     /// Model ids chosen for a kind of work, by `Work::name`; none means automatic.
     pub models: BTreeMap<String, String>,
     /// The agent edits without showing a plan first.
@@ -79,10 +83,21 @@ impl Settings {
 
 impl Global for Settings {}
 
+fn cap_last_videos(last_videos: &mut BTreeMap<ProjectId, VideoId>) {
+    while last_videos.len() > MAX_REMEMBERED_PROJECTS {
+        last_videos.pop_first();
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentChoice {
-    pub kind: AgentKind,
+    /// None until the person picks one.
+    #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
+    chosen: Option<AgentKind>,
+    /// The one to use until then, by what is on this computer.
+    #[serde(skip)]
+    installed: AgentKind,
     /// The command line of the person's own agent, kept while Claude Code is chosen.
     pub command: String,
     pub models: BTreeMap<AgentKind, AgentModels>,
@@ -100,14 +115,16 @@ pub struct AgentModels {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
-    BuiltIn,
     #[default]
+    BuiltIn,
     ClaudeCode,
     Codex,
     Gemini,
     OpenCode,
     Goose,
     Cursor,
+    Antigravity,
+    Grok,
     Other,
 }
 
@@ -121,15 +138,22 @@ impl AgentKind {
             Self::OpenCode => "OpenCode",
             Self::Goose => "Goose",
             Self::Cursor => "Cursor",
+            Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok",
             Self::Other => tr("Own agent", "Свой агент"),
         }
     }
 }
 
 impl AgentChoice {
+    pub fn kind(&self) -> AgentKind {
+        self.chosen.unwrap_or(self.installed)
+    }
+
     /// The program is started directly: no shell ever reads the command line.
     pub fn command(&self) -> Option<AgentCommand> {
-        match self.kind {
+        let kind = self.kind();
+        match kind {
             AgentKind::BuiltIn => None,
             AgentKind::Codex => Some(AgentCommand::Codex {
                 program: if cfg!(windows) {
@@ -150,8 +174,13 @@ impl AgentChoice {
                     arguments: vec!["-y".into(), CLAUDE_PACKAGE.into()],
                 })
             }
-            AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Goose | AgentKind::Cursor => {
-                let setup = self.kind.setup()?;
+            AgentKind::Gemini
+            | AgentKind::OpenCode
+            | AgentKind::Goose
+            | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok => {
+                let setup = kind.setup()?;
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
                     arguments: split_command(setup.arguments),
@@ -191,7 +220,7 @@ impl Settings {
     /// Settings never stop the app. A missing file means the defaults; a file that cannot be read
     /// may have held "advice only", so that is on until the person says otherwise.
     pub fn load() -> Self {
-        let settings = match Self::read() {
+        let mut settings = match Self::read() {
             Ok(settings) => settings.unwrap_or_default(),
             Err(error) => {
                 tracing::warn!(error = format!("{error:#}"), "cannot read the settings");
@@ -202,6 +231,7 @@ impl Settings {
                 }
             }
         };
+        cap_last_videos(&mut settings.last_videos);
         set_advice(settings.advises_only);
 
         settings
@@ -237,6 +267,16 @@ impl Settings {
                 settings.projects.retain(|known| known != &folder);
                 settings.projects.insert(0, folder);
                 settings.projects.truncate(MAX_REMEMBERED_PROJECTS);
+            },
+            cx,
+        );
+    }
+
+    pub fn remember_video(project_id: ProjectId, video_id: VideoId, cx: &mut App) {
+        Self::change(
+            |settings| {
+                settings.last_videos.insert(project_id, video_id);
+                cap_last_videos(&mut settings.last_videos);
             },
             cx,
         );
@@ -377,6 +417,8 @@ pub enum Page {
 pub struct SettingsView {
     workspace: WeakEntity<Workspace>,
     page: Page,
+    /// Where the keyboard rests, so that Esc is heard.
+    focus: FocusHandle,
     command: Entity<InputState>,
     key: Entity<KeyField>,
     models: Option<Entity<ModelsPage>>,
@@ -423,10 +465,13 @@ impl SettingsView {
         let key_changed = cx.observe(&key, |_, _, cx| cx.notify());
         let started = cx.observe_global::<AgentStarts>(|_, cx| cx.notify());
         agents::look_for_programs(cx);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
 
-        Self {
+        let mut view = Self {
             workspace,
             page,
+            focus,
             command,
             key,
             models: None,
@@ -436,7 +481,18 @@ impl SettingsView {
             checked: None,
             is_copied: false,
             _subscriptions: [command_changed, key_changed, started],
-        }
+        };
+        // A page opened from outside has its parts only this way.
+        view.show_page(page, window, cx);
+
+        view
+    }
+
+    fn leave(&self, window: &mut Window, cx: &mut ViewContext<Self>) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.leave_settings(window, cx));
+        });
     }
 
     fn choose_language(
@@ -447,6 +503,9 @@ impl SettingsView {
     ) {
         language.use_everywhere();
         window.set_window_title(tr("Video Editor", "Видеоредактор"));
+        if cfg!(target_os = "macos") {
+            mac_menu::set_menus(cx);
+        }
         cx.refresh_windows();
         Settings::change(|settings| settings.language = language, cx);
     }
@@ -589,20 +648,23 @@ impl Render for SettingsView {
             Page::Models => div().children(self.models.clone()),
             Page::Budget => div().children(self.budget.clone()),
         };
-        let back = icon_button("back", "back", tr("Back", "Назад"), theme::text()).on_click(
-            cx.listener(|view, _, window, cx| {
-                let workspace = view.workspace.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ =
-                        workspace.update(cx, |workspace, cx| workspace.leave_settings(window, cx));
-                });
-            }),
-        );
+        let back = icon_button("back", "back", tr("Back", "Назад"), theme::text())
+            .on_click(cx.listener(|view, _, window, cx| view.leave(window, cx)));
 
         div()
             .size_full()
             .flex()
             .flex_col()
+            .track_focus(&self.focus)
+            // A field passes Esc on: it is left first, and the next Esc leaves the settings.
+            .on_action(cx.listener(|view, _: &Escape, window, cx| {
+                window.focus(&view.focus, cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    view.leave(window, cx);
+                }
+            }))
             .child(
                 window_bar().child(
                     div()
@@ -635,7 +697,7 @@ impl Render for SettingsView {
                         div()
                             .id("settings-pages")
                             .h_full()
-                            // Quiet buttons hang over the edge of the page by their padding.
+                            // Agent cards and quiet buttons hang over the edge of the page by their padding.
                             .px(px(PAGE_BLEED))
                             .overflow_y_scroll()
                             .child(content.w(px(520.0)).py(px(28.0))),
