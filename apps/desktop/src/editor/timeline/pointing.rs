@@ -1,11 +1,10 @@
 use editor_core::{Item, Operation, Overlay, TrackKind, Video};
-use gpui::{App, Bounds, Context, MouseDownEvent, Pixels, Point, Window};
+use gpui::{App, Context, MouseDownEvent, Window};
 
-use super::super::dragged::{DraggedFile, DraggedMedia};
 use super::drag::Dragged;
 use super::rows::Rows;
 use super::{Drag, ROWS_TOP, RULER_TOP, Scale, TimelineView};
-use crate::session::{DropPlace, Session};
+use crate::session::Session;
 
 /// How close an edge has to come to a cut to stick to it.
 pub(super) const SNAP_REACH: f32 = 8.0;
@@ -284,76 +283,5 @@ impl TimelineView {
             .collect();
 
         Operation::Batch { operations }
-    }
-
-    fn drop_place(&self, position: Point<Pixels>, cx: &App) -> DropPlace {
-        let (x, y) = self.place(position);
-        let video = self.session.read(cx).video();
-        let rows = Rows::of(video);
-        let y = self.content_y(y);
-
-        DropPlace {
-            frame: self.scale(video).frame(x).clamp(0, video.duration()),
-            is_over_the_video: y < rows.main_top(),
-            track: rows
-                .at(y)
-                .filter(|row| row.kind == TrackKind::Music)
-                .map(|row| row.track),
-        }
-    }
-
-    /// Shows where a dragged file would land.
-    pub(super) fn point_drop(
-        &mut self,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let dropping = bounds.contains(&position).then(|| self.place(position).0);
-        if dropping != self.dropping {
-            self.dropping = dropping;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn drop_media(
-        &mut self,
-        media: &DraggedMedia,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let place = self.drop_place(window.mouse_position(), cx);
-        let moment = media.1.clone();
-        let media = media.0.clone();
-        self.dropping = None;
-        self.session.update(cx, |session, cx| {
-            session.drop_media(media, moment, place, window, cx)
-        });
-    }
-
-    pub(super) fn drop_library_file(
-        &mut self,
-        file: &DraggedFile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let files = vec![(
-            file.path.clone(),
-            Some((file.name.clone(), file.is_generated)),
-        )];
-        self.drop_paths(files, window, cx);
-    }
-
-    pub(super) fn drop_paths(
-        &mut self,
-        files: Vec<(std::path::PathBuf, Option<(String, bool)>)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let place = self.drop_place(window.mouse_position(), cx);
-        self.dropping = None;
-        self.session.update(cx, |session, cx| {
-            session.drop_files(files, place, window, cx)
-        });
     }
 }

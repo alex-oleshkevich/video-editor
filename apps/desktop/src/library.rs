@@ -455,6 +455,8 @@ impl LibraryView {
                 path: entry.path.clone()?,
                 name: entry.item.name.clone(),
                 is_generated: matches!(entry.item.origin, Origin::Created { .. }),
+                kind: entry.item.kind,
+                micros: entry.item.duration_micros,
             })
         });
 

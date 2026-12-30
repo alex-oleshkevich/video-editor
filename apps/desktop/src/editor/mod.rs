@@ -69,7 +69,7 @@ use crate::settings::{Page, Settings};
 use crate::theme;
 use gpui_component::window_paddings;
 
-use captions_panel::CaptionsPanel;
+use captions_panel::{CaptionsPanel, import_subtitle_file, subtitle_file};
 use chat::ChatView;
 use color_panel::ColorPanel;
 use commands::Run;
@@ -674,6 +674,10 @@ impl EditorView {
     }
 
     fn close_top(&mut self, _: &CloseTop, window: &mut Window, cx: &mut Context<Self>) {
+        // Something held is let go first, and what is open stays.
+        if cx.stop_active_drag(window) {
+            return;
+        }
         if self.full_screen.is_some() {
             self.toggle_full_screen(window, cx);
             return;
@@ -1128,7 +1132,11 @@ impl Render for EditorView {
             .on_action(cx.listener(|editor, _: &ToggleProperties, _, cx| {
                 editor.toggle_left(LeftArea::toggled_properties, cx);
             }))
-            .on_action(cx.listener(|editor, _: &ToggleTimeline, _, cx| {
+            .on_action(cx.listener(|editor, _: &ToggleTimeline, window, cx| {
+                // It is not drawn while hidden, so a held target would wait in it.
+                editor
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.forget_drop(window, cx));
                 editor.change_areas(|settings| settings.is_timeline_hidden ^= true, cx);
             }))
             .on_action(cx.listener(|editor, _: &ToggleAgent, _, cx| {
@@ -1313,6 +1321,16 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::log_frame_times))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, window, cx| {
                 let paths = paths.paths().to_vec();
+                let position = window.mouse_position();
+                let preview = editor.preview.read(cx);
+                let is_on_video = preview.is_over_picture(position);
+                if let Some(path) = subtitle_file(&paths).filter(|_| is_on_video) {
+                    if preview.can_take_drop(position, cx) {
+                        let session = editor.session.clone();
+                        import_subtitle_file(session, path.clone(), window, cx);
+                    }
+                    return;
+                }
                 editor.session.update(cx, |session, cx| {
                     session.import(paths, AddTo::Media, window, cx)
                 });
