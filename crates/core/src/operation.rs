@@ -2,16 +2,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
-use crate::caption::{move_words, retimed_words};
+use crate::caption::{clamp_words, move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipId, ClipLayers, ColorAdjustment, Effect, EffectId,
-    EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay,
-    OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
+    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
+    Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip,
+    MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
+    Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
 use crate::storage::{MAX_FRAME_SIDE, MAX_FRAMES, MIN_FRAME_SIDE, validate};
@@ -975,10 +976,15 @@ impl Operation {
                     } else {
                         current.words.clone()
                     };
-                    // A start moved alone leaves the sound where it was.
-                    let end = |caption: &Caption| caption.start + caption.duration;
-                    if end(current) == end(caption) {
-                        move_words(&mut words, 1, 1, caption.start - current.start);
+                    // Words that came back with the old times are not new ones: they follow the
+                    // phrase. A caller's own times stand.
+                    let timing = |word: &CaptionWord| (word.start, word.duration);
+                    if words
+                        .iter()
+                        .map(timing)
+                        .eq(current.words.iter().map(timing))
+                    {
+                        current.follow_span(&mut words, caption.start, caption.duration);
                     }
                     words
                 } else if is_of_text {
@@ -1805,12 +1811,17 @@ fn edit_clips_with_head_trim(
 
     let end = video.duration();
     video.captions.retain_mut(|caption| {
+        let length = caption.duration;
         let Some((numerator, denominator, cut)) =
             move_span(moved, end, &mut caption.start, &mut caption.duration)
         else {
             return false;
         };
         move_words(&mut caption.words, numerator, denominator, cut);
+        // A caption this edit left as long keeps its words as they were.
+        if caption.duration != length {
+            clamp_words(&mut caption.words, caption.duration);
+        }
         true
     });
     video.captions.sort_by_key(|caption| caption.start);

@@ -1299,10 +1299,12 @@ impl Video {
             }
         }
         for caption in &mut self.captions {
+            let old_start = caption.start;
             move_span(&mut caption.start, &mut caption.duration);
+            // Each edge is rounded as a frame of the video, as the end of the caption is.
             for word in &mut caption.words {
-                let end = convert(word.start + word.duration);
-                word.start = convert(word.start);
+                let end = convert(old_start + word.start + word.duration) - caption.start;
+                word.start = convert(old_start + word.start) - caption.start;
                 word.duration = end - word.start;
             }
         }
