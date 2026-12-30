@@ -1087,10 +1087,7 @@ impl ExportDialog {
     fn blocker(&self, cx: &App) -> Option<SharedString> {
         if let Some((_, name)) = &self.lost {
             let lost = tr("A file is missing:", "Пропал файл:");
-            let next = tr(
-                "Put it back or remove it from the video",
-                "Верните его или уберите из видео",
-            );
+            let next = tr("Restore or remove it", "Верните или уберите его");
             return Some(format!("{lost} {name}. {next}").into());
         }
         let settings = self.settings(cx);
@@ -1102,13 +1099,16 @@ impl ExportDialog {
             return Some(cannot_write(&settings));
         }
         if settings.content.has_sound() && !editor_media::can_encode_audio(settings.audio_codec) {
-            return Some(
-                tr(
-                    "This computer cannot write this sound codec. Choose another one",
-                    "Этот компьютер не умеет записывать этот кодек звука. Выберите другой",
-                )
-                .into(),
+            let next = if self.is_custom {
+                tr("Choose another", "Выберите другой")
+            } else {
+                tr("Open Custom settings", "Откройте «Свои настройки»")
+            };
+            let refused = tr(
+                "Cannot write this sound codec",
+                "Этот кодек звука недоступен",
             );
+            return Some(format!("{refused}. {next}").into());
         }
 
         None
@@ -2020,10 +2020,7 @@ fn cannot_write(settings: &ExportSettings) -> SharedString {
     let range = if settings.is_hdr { " HDR" } else { "" };
     format!(
         "{} {name}{range} {} × {}. {}",
-        tr(
-            "This computer cannot write",
-            "Этот компьютер не умеет записывать"
-        ),
+        tr("Cannot write", "Не получится записать"),
         settings.width,
         settings.height,
         tr("Choose another format", "Выберите другой формат")

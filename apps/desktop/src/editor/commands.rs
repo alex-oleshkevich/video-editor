@@ -414,14 +414,10 @@ impl Command {
                     "Select a caption phrase first",
                     "Сначала выделите фразу субтитров",
                 ),
-                Some(phrase) if session.video().captions.last() == Some(phrase) => tr(
-                    "Choose an earlier phrase: this one is the last",
-                    "Это последняя фраза. Выберите одну из предыдущих",
-                ),
-                Some(_) => tr(
-                    "Shorten a phrase first: together they are too long",
-                    "Сначала сократите фразу: вместе они слишком длинные",
-                ),
+                Some(phrase) if session.video().captions.last() == Some(phrase) => {
+                    tr("Choose an earlier phrase", "Выберите фразу раньше")
+                }
+                Some(_) => tr("Shorten a phrase first", "Сначала сократите фразу"),
             },
             Need::Clips | Need::Splittable => tr(
                 "Add a clip to the video first",

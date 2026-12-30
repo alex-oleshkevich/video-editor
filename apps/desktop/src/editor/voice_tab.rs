@@ -442,8 +442,8 @@ fn still_quieter(numbers: &[usize]) -> String {
             tr("Clip", "Клип"),
             named[0],
             tr(
-                "is still quieter than the others. Turn its volume up",
-                "всё ещё тише остальных. Прибавьте ему громкость"
+                "is still quieter than the others. Turn the louder clips down",
+                "всё ещё тише остальных. Сделайте остальные тише"
             )
         ),
         count if count <= MAX_NAMED_CLIPS => format!(
@@ -451,8 +451,8 @@ fn still_quieter(numbers: &[usize]) -> String {
             tr("Clips", "Клипы"),
             named.join(", "),
             tr(
-                "are still quieter than the others. Turn their volume up",
-                "всё ещё тише остальных. Прибавьте им громкость"
+                "are still quieter than the others. Turn the louder clips down",
+                "всё ещё тише остальных. Сделайте остальные тише"
             )
         ),
         count => format!(
@@ -462,8 +462,8 @@ fn still_quieter(numbers: &[usize]) -> String {
                 plural(count as u64, ["клип", "клипа", "клипов"])
             ),
             tr(
-                "still quieter than the others. Turn their volume up",
-                "всё ещё тише остальных. Прибавьте им громкость"
+                "still quieter than the others. Turn the louder clips down",
+                "всё ещё тише остальных. Сделайте остальные тише"
             )
         ),
     }
