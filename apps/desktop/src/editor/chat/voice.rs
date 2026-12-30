@@ -206,8 +206,8 @@ impl ChatView {
     /// `false` when there is nothing left to follow.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Without the button nobody would see that the microphone is on.
-        let is_hidden = self.create.read(cx).making().is_some()
-            || cx.global::<Settings>().is_agent_hidden;
+        let is_hidden =
+            self.create.read(cx).making().is_some() || cx.global::<Settings>().is_agent_hidden;
         if is_hidden {
             self.drop_dictation(window, cx);
         } else if matches!(&self.dictation, Dictation::Listening(_, recording) if recording.is_over())
