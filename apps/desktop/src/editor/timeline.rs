@@ -2153,7 +2153,9 @@ impl Render for TimelineView {
         // A row that is there only while something is held does not count.
         if self.height > 0.0 && !cx.has_active_drag() {
             // A title held over the video stays a frame longer than the drag: only real rows count.
-            let real = Rows::of(video);
+            let is_held = self.room.is_some() || self.coming(session).is_some();
+            let without_it = is_held.then(|| Rows::of(video));
+            let real = without_it.as_ref().unwrap_or(&rows);
             if real.list.len() > self.rows_shown {
                 self.rows_scroll.offset.set(real.main_top());
             }

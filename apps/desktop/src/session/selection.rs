@@ -81,8 +81,16 @@ pub struct FileDropped {
     pub path: PathBuf,
     /// The name of a file of the library, and whether it was made.
     pub library: Option<(String, bool)>,
-    /// What the drop showed it to be. `None` for a file from outside, which is known once read.
-    pub dropped: Option<Dropped>,
+    /// `None` for a file from outside, which is known once read.
+    pub shown: Option<Shown>,
+}
+
+/// What the release showed of a file. Only to compare with: the place is asked again.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub dropped: Dropped,
+    /// The kind of track, and whether it covers a jump.
+    pub sort: (TrackKind, bool),
 }
 
 /// Where a drop was aimed, kept over a wait as a clip: an edit moves frames.
@@ -96,13 +104,17 @@ pub(super) struct Aim {
 enum AimedAt {
     /// A cut of the video track: trimming this clip does not move it.
     Before(ClipId),
-    /// So far into this clip, with the source start and speed it had.
+    /// So far into this clip, with the footage and speed it had.
     Inside {
         clip_id: ClipId,
+        media_id: MediaId,
         offset: i64,
         source_start: i64,
         speed_percent: u32,
     },
+    /// The video had no moment. Holds only while it has none.
+    Empty,
+    /// After the last cut.
     End,
 }
 
@@ -115,13 +127,15 @@ pub(super) fn place_changed() -> String {
 }
 
 impl Session {
-    /// The moment of a clip that `frame` is.
+    /// The moment of a clip that `frame` is. The last frame stands for the end.
     pub(super) fn aim_at(&self, frame: i64) -> Aim {
         let video = self.video();
+        let frame = frame.min(video.duration() - 1);
         let at = video
             .clip_at(frame)
-            .map_or(AimedAt::End, |placed| AimedAt::Inside {
+            .map_or(AimedAt::Empty, |placed| AimedAt::Inside {
                 clip_id: placed.clip.clip_id,
+                media_id: placed.clip.media_id,
                 offset: frame - placed.start,
                 source_start: placed.clip.source_start,
                 speed_percent: placed.clip.speed_percent,
@@ -157,6 +171,7 @@ impl Session {
             AimedAt::Before(clip_id) => video.placed_clip(clip_id).map(|placed| placed.start),
             AimedAt::Inside {
                 clip_id,
+                media_id,
                 offset,
                 source_start,
                 speed_percent,
@@ -165,9 +180,11 @@ impl Session {
                 .filter(|placed| {
                     let clip = placed.clip;
                     offset < clip.duration
-                        && (clip.source_start, clip.speed_percent) == (source_start, speed_percent)
+                        && (clip.media_id, clip.source_start, clip.speed_percent)
+                            == (media_id, source_start, speed_percent)
                 })
                 .map(|placed| placed.start + offset),
+            AimedAt::Empty => (video.duration() == 0).then_some(0),
             AimedAt::End => Some(video.duration()),
         }
     }
@@ -538,8 +555,11 @@ impl Session {
                 self.apply(Operation::AddMusic { video_id, music }, window, cx);
             }
             TrackKind::Overlays => {
-                let dropped = dropped.with_green_screen(self.green_screen(&media.file));
-                self.add_overlay_at(media, (dropped, place), source_start, true, window, cx);
+                let shown = Shown {
+                    dropped: dropped.with_green_screen(self.green_screen(&media.file)),
+                    sort: (landing.kind, landing.is_cover),
+                };
+                self.add_overlay_at(media, (shown, place), source_start, true, window, cx);
             }
             _ => {
                 let before = video.placed_clips();
@@ -579,7 +599,7 @@ impl Session {
             for FileDropped {
                 path,
                 library,
-                dropped,
+                shown,
             } in files_dropped
             {
                 if stop.load(Ordering::Relaxed) {
@@ -627,7 +647,7 @@ impl Session {
                                 .ok()
                             }
                         };
-                        files.push((media, has_screen, dropped));
+                        files.push((media, has_screen, shown));
                     }
                     Err(error) => {
                         tracing::info!(error = format!("{error:#}"), "import refused");
@@ -637,12 +657,8 @@ impl Session {
             }
 
             let _ = session.update_in(cx, |session, window, cx| {
-                session.place_files(files, aims, place, window, cx);
+                session.place_files(files, refused, aims, place, window, cx);
                 session.end_import(cx);
-                if !refused.is_empty() {
-                    session.message = Some(refused_text(&refused));
-                    cx.notify();
-                }
             });
         })
         .detach();
@@ -651,7 +667,8 @@ impl Session {
     /// The files join the media and go where they were dropped, all in one step of the history.
     fn place_files(
         &mut self,
-        mut files: Vec<(Media, Option<bool>, Option<Dropped>)>,
+        mut files: Vec<(Media, Option<bool>, Option<Shown>)>,
+        unread: Vec<String>,
         (cut, moment): (Aim, Aim),
         place: Pointed,
         window: &mut Window,
@@ -671,6 +688,8 @@ impl Session {
         // The pictures of the drop go on the same track as the first of them.
         let mut picture_over = place.over;
         let mut left_out = Vec::new();
+        // Said once after the loop: a later edit clears the message of an earlier one.
+        let mut reasons = Vec::new();
         for (media, has_screen, shown) in files {
             let rate = self.video().frame_rate;
             let is_sound = media.kind == MediaKind::Audio;
@@ -689,8 +708,7 @@ impl Session {
                 );
             let aimed = if is_on_video_row { cut } else { moment };
             let Some(frame) = end.or(aimed) else {
-                self.message = Some(place_changed());
-                cx.notify();
+                reasons.push(place_changed());
                 continue;
             };
             let at = Pointed {
@@ -698,10 +716,13 @@ impl Session {
                 over,
                 is_following: end.is_some(),
             };
-            let dropped = shown.unwrap_or_else(|| {
-                let (_, dropped) = Self::dropped(&media, rate, None);
-                dropped.with_green_screen(has_screen)
-            });
+            let dropped = shown.map_or_else(
+                || {
+                    let (_, dropped) = Self::dropped(&media, rate, None);
+                    dropped.with_green_screen(has_screen)
+                },
+                |shown| shown.dropped,
+            );
             let landing = match self.project().landing(self.video(), dropped, at) {
                 Ok(landing) => landing,
                 Err(Refused::NoRoom) => {
@@ -709,10 +730,14 @@ impl Session {
                     continue;
                 }
                 Err(refused) => {
-                    self.message = Some(self.refused_drop(refused));
+                    reasons.push(self.refused_drop(refused));
                     continue;
                 }
             };
+            if shown.is_some_and(|shown| shown.sort != (landing.kind, landing.is_cover)) {
+                reasons.push(place_changed());
+                continue;
+            }
             let is_placed = if landing.kind != TrackKind::Overlays {
                 self.join_step(&mut step, video_id, cx, |session, cx| {
                     session.drop_media(media, None, landing, at, window, cx)
@@ -725,6 +750,9 @@ impl Session {
                 left_out.push(media.name);
                 false
             };
+            if !is_placed {
+                reasons.extend(self.message.take());
+            }
             // The next file of its sort follows this one.
             if is_placed {
                 *end = Some(landing.start + landing.duration);
@@ -742,7 +770,14 @@ impl Session {
                 "In Media only, not added to the video",
                 "Только в «Медиа», на видео не добавлено",
             );
-            self.message = Some(format!("{reason}: {}", left_out.join(", ")));
+            reasons.push(format!("{reason}: {}", left_out.join(", ")));
+        }
+        if !unread.is_empty() {
+            reasons.push(refused_text(&unread));
+        }
+        if !reasons.is_empty() {
+            reasons.dedup();
+            self.message = Some(reasons.join(". "));
             cx.notify();
         }
     }

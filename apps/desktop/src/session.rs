@@ -44,7 +44,7 @@ pub use sticker::write_canvas;
 pub use left_area::LeftArea;
 pub use range::range_within;
 use selection::place_changed;
-pub use selection::{FileDropped, TITLE_CENTER, new_music, new_title, phrase_in_style};
+pub use selection::{FileDropped, Shown, TITLE_CENTER, new_music, new_title, phrase_in_style};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
@@ -213,7 +213,7 @@ pub enum ExportSummary {
 #[derive(Clone, Copy, PartialEq)]
 pub enum HeldOverVideo {
     Title(Landing),
-    Phrase(CaptionId),
+    Phrase(VideoId, CaptionId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1932,7 +1932,11 @@ impl Session {
             over: Over::Picture { center: None },
             is_following: false,
         };
-        self.add_overlay_at(media, (dropped, pointed), source_start, false, window, cx);
+        let shown = Shown {
+            dropped,
+            sort: (TrackKind::Overlays, false),
+        };
+        self.add_overlay_at(media, (shown, pointed), source_start, false, window, cx);
     }
 
     /// `is_dropped`: the person dragged it here. Without that it comes in as a meme does, with its
@@ -1941,7 +1945,7 @@ impl Session {
         &mut self,
         media: Media,
         // Asked once the file is read, at the moment it was aimed at: an edit moves frames.
-        (dropped, pointed): (Dropped, Pointed),
+        (shown, pointed): (Shown, Pointed),
         source_start: i64,
         is_dropped: bool,
         window: &mut Window,
@@ -1967,26 +1971,31 @@ impl Session {
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {
                 Ok(measured) => {
-                    let frame = session.aimed_at(aim);
-                    let Some(frame) = frame.filter(|_| session.video().duration() > 0) else {
-                        // A meme of the library is not among the sources yet.
-                        session.add_source(&media, window, cx);
-                        session.message = Some(place_changed());
-                        cx.notify();
-                        return;
-                    };
-                    let at = Pointed { frame, ..pointed };
-                    match session.project().landing(session.video(), dropped, at) {
-                        Ok(landing) => session.insert_overlay(
-                            &media,
-                            landing,
-                            source_start,
-                            measured,
-                            window,
-                            cx,
-                        ),
-                        Err(refused) => {
+                    let found = session.aimed_at(aim).map(|frame| {
+                        let at = Pointed { frame, ..pointed };
+                        session
+                            .project()
+                            .landing(session.video(), shown.dropped, at)
+                    });
+                    match found {
+                        Some(Ok(landing)) if (landing.kind, landing.is_cover) == shown.sort => {
+                            session.insert_overlay(
+                                &media,
+                                landing,
+                                source_start,
+                                measured,
+                                window,
+                                cx,
+                            );
+                        }
+                        Some(Err(refused)) => {
                             session.message = Some(session.refused_drop(refused));
+                            cx.notify();
+                        }
+                        _ => {
+                            // A meme of the library is not among the sources yet.
+                            session.add_source(&media, window, cx);
+                            session.message = Some(place_changed());
                             cx.notify();
                         }
                     }

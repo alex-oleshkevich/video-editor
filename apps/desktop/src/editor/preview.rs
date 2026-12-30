@@ -394,8 +394,10 @@ impl PreviewView {
                 let is_refused = is_over && (!can_take || refused.is_some());
                 let reason = refused.map(|refused| (position, refused));
                 self.refuse(is_refused, reason, window, cx);
+                let video_id = self.session.read(cx).video_id();
                 let phrase = target.and_then(Result::ok);
-                self.set_held_over(phrase.map(HeldOverVideo::Phrase), cx);
+                let held = phrase.map(|phrase| HeldOverVideo::Phrase(video_id, phrase));
+                self.set_held_over(held, cx);
             }
         }
     }
@@ -557,9 +559,11 @@ impl PreviewView {
         self.set_held_over(None, cx);
         // Asked again, as the video may have changed since the frame was drawn.
         let can_take = position.is_some_and(|position| self.can_take_drop(position, cx));
+        let video_id = self.session.read(cx).video_id();
         let now = self.visible_phrase(cx).ok().filter(|_| can_take);
-        let Some(phrase) = now.filter(|&phrase| shown == Some(HeldOverVideo::Phrase(phrase)))
-        else {
+        // A copy of a video keeps the ids of its phrases, so the video is compared too.
+        let is_shown = |phrase| shown == Some(HeldOverVideo::Phrase(video_id, phrase));
+        let Some(phrase) = now.filter(|&phrase| is_shown(phrase)) else {
             return;
         };
         self.session.update(cx, |session, cx| {

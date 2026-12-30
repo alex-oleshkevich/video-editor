@@ -20,7 +20,7 @@ use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
 use crate::parts::clock_text;
-use crate::session::{FileDropped, HeldOverVideo, Session, source_frames};
+use crate::session::{FileDropped, HeldOverVideo, Session, Shown, source_frames};
 use crate::theme;
 
 /// How close to a side of the timeline something held makes it scroll.
@@ -131,7 +131,7 @@ impl Dropping {
 
 impl TimelineView {
     /// Where what is held would go: over the timeline, or over the video.
-    fn coming(&self, session: &Session) -> Option<Landing> {
+    pub(super) fn coming(&self, session: &Session) -> Option<Landing> {
         match (&self.dropping, session.held_over_video) {
             (Some(dropping), _) => dropping.landed(),
             (None, Some(HeldOverVideo::Title(landing))) => Some(landing),
@@ -391,16 +391,21 @@ impl TimelineView {
         let Some(Dropping {
             held: Held::Source { dropped, .. },
             pointed,
+            landing: Some(Ok(landing)),
             ..
         }) = self.take_drop(cx)
         else {
             return;
         };
         let has_screen = self.session.read(cx).green_screen(&file.path);
+        let shown = Shown {
+            dropped: dropped.with_green_screen(has_screen),
+            sort: (landing.kind, landing.is_cover),
+        };
         let files = vec![FileDropped {
             path: file.path.clone(),
             library: Some((file.name.clone(), file.is_generated)),
-            dropped: Some(dropped.with_green_screen(has_screen)),
+            shown: Some(shown),
         }];
         self.session.update(cx, |session, cx| {
             session.drop_files(files, pointed, window, cx)
@@ -425,7 +430,7 @@ impl TimelineView {
             .map(|path| FileDropped {
                 path,
                 library: None,
-                dropped: None,
+                shown: None,
             })
             .collect();
         self.session.update(cx, |session, cx| {
@@ -491,7 +496,7 @@ impl TimelineView {
                 }
                 Held::Files | Held::Subtitles => None,
             },
-            (None, Some(HeldOverVideo::Phrase(_))) => {
+            (None, Some(HeldOverVideo::Phrase(..))) => {
                 drawn.extend(self.restyled(session, scale, rows));
                 None
             }
@@ -543,7 +548,7 @@ impl TimelineView {
         let phrase = match (&self.dropping, session.held_over_video) {
             (Some(dropping), _) if dropping.is_refused() => return Vec::new(),
             (Some(dropping), _) => dropping.phrase,
-            (None, Some(HeldOverVideo::Phrase(phrase))) => Some(phrase),
+            (None, Some(HeldOverVideo::Phrase(_, phrase))) => Some(phrase),
             (None, _) => None,
         };
         let Some(row) = rows.get(TrackKind::Captions, 0) else {
