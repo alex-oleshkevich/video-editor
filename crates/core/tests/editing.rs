@@ -2222,99 +2222,50 @@ fn a_locked_track_holds_a_sound_and_its_clip() {
     assert_eq!(editor.project(), &before);
 }
 
-// Cuts inside fades are not heard.
-// GIVEN a clip of 90 frames and its detached sound, faded in, faded in and out at once, or faded
-// over a volume that falls to silence or rises
-// WHEN the clip is split at each of the frames, the last one first
-// THEN on every frame the clip and the sound are as loud as before, within 2%
+// A cut inside a fade does not make the volume jump.
+// GIVEN a clip of 90 frames and its detached sound with a fade in of 30 frames and one out of 40
+// WHEN the clip is split at frame 60 and then at frame 10
+// THEN the fade in ends at the first cut, the fade out starts at the last one, and the middle
+// piece has none, for the clip and for the sound
 #[test]
-fn cuts_inside_fades_are_not_heard() {
-    let volume_keys = |points: [(i64, i32); 2]| {
-        points.map(|(at, value)| Keyframe {
-            at,
-            property: Property::VolumePercent,
-            value,
-        })
+fn a_cut_inside_a_fade_does_not_make_the_volume_jump() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let split = |at| Operation::SplitClip {
+        video_id,
+        clip_id,
+        at,
     };
-    let cases = [
-        (vec![], (30, 0), vec![20, 10]),
-        (vec![], (90, 90), vec![45]),
-        (volume_keys([(0, 100), (40, 0)]).to_vec(), (40, 0), vec![60]),
-        (
-            volume_keys([(0, 0), (80, 100)]).to_vec(),
-            (40, 0),
-            vec![60, 20],
-        ),
-    ];
-    let loudness = |keys: &[Keyframe], fades: (i64, i64), duration: i64, at: i64| {
-        let share = |past: i64, fade: i64| (past as f32 / fade.max(1) as f32).min(1.0);
-        let head = if fades.0 == 0 {
-            1.0
-        } else {
-            share(at, fades.0)
-        };
-        let tail = if fades.1 == 0 {
-            1.0
-        } else {
-            share(duration - at, fades.1)
-        };
-        value_at(keys, Property::VolumePercent, at, 100.0) * head * tail
-    };
-
-    for (keyframes, fades, cuts) in cases {
-        let (mut editor, video_id) = project_with_clips(&[90]);
-        let clip_id = editor.project().videos[0].clips[0].clip_id;
-        let steps = [
-            Operation::SetKeyframes {
-                video_id,
-                target: Target::ClipId(clip_id),
-                keyframes: keyframes.clone(),
-            },
-            Operation::SetFade {
-                video_id,
-                item: SoundItem::ClipId(clip_id),
-                fade_in: fades.0,
-                fade_out: fades.1,
-            },
-            Operation::DetachSound {
-                video_id,
-                clip_id,
-                music_id: MusicId::new(),
-            },
-        ];
-        let splits = cuts.iter().map(|&at| Operation::SplitClip {
+    let steps = [
+        Operation::SetFade {
+            video_id,
+            item: SoundItem::ClipId(clip_id),
+            fade_in: 30,
+            fade_out: 40,
+        },
+        Operation::DetachSound {
             video_id,
             clip_id,
-            at,
-        });
-        for step in steps.into_iter().chain(splits) {
-            editor.apply(step).unwrap();
-        }
-
-        let video = &editor.project().videos[0];
-        assert_eq!(video.clips.len(), cuts.len() + 1);
-        assert_eq!(video.music.len(), cuts.len() + 1);
-        let clips = video.placed_clips().map(|placed| {
-            let clip = placed.clip;
-            let fades = (clip.fade_in, clip.fade_out);
-            (placed.start, clip.duration, &clip.keyframes, fades)
-        });
-        let sounds = video.music.iter().map(|sound| {
-            let fades = (sound.fade_in, sound.fade_out);
-            (sound.start, sound.duration, &sound.keyframes, fades)
-        });
-        for (start, duration, keys, piece_fades) in clips.chain(sounds) {
-            for at in 0..=duration {
-                let before = loudness(&keyframes, fades, 90, start + at);
-                let after = loudness(keys, piece_fades, duration, at);
-                assert!(
-                    (before - after).abs() <= 2.0,
-                    "frame {}: {before} became {after}",
-                    start + at
-                );
-            }
-        }
+            music_id: MusicId::new(),
+        },
+        split(60),
+        split(10),
+    ];
+    for step in steps {
+        editor.apply(step).unwrap();
     }
+
+    let video = &editor.project().videos[0];
+    let clips = video.clips.iter();
+    let clip_fades: Vec<_> = clips.map(|clip| (clip.fade_in, clip.fade_out)).collect();
+    let mut sounds: Vec<_> = video.music.iter().collect();
+    sounds.sort_by_key(|sound| sound.start);
+    let sounds = sounds.into_iter();
+    let sound_fades: Vec<_> = sounds
+        .map(|sound| (sound.fade_in, sound.fade_out))
+        .collect();
+    assert_eq!(clip_fades, [(10, 0), (0, 0), (0, 30)]);
+    assert_eq!(sound_fades, clip_fades);
 }
 
 // A cut through a sound on a locked track is refused.

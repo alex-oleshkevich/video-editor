@@ -1,9 +1,7 @@
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::animation::{Camera, Keyframe, Property, value_at};
+use crate::animation::{Camera, Keyframe, Property};
 use crate::caption::{move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
@@ -42,8 +40,6 @@ pub(crate) const MAX_WORDS_PER_LINE: u32 = 20;
 pub(crate) const MAX_KEYFRAMES: usize = 500;
 /// The beats of the longest music a person cuts to, with room.
 const MAX_SHAKES: usize = 2000;
-/// Eight keep the volume within 2% of the straight line of a fade.
-const FADE_STEPS: i64 = 8;
 /// A day at 60 frames a second, to either side of the start.
 pub(crate) const MAX_KEYFRAME_AT: u64 = 24 * 60 * 60 * 60;
 const MIN_OVERLAY_SCALE_PERCENT: u32 = 10;
@@ -1336,17 +1332,10 @@ fn split_clip(
     clip_id: ClipId,
     at: i64,
 ) -> Result<(), OperationError> {
-    let (index, mut clip) = find_clip(project, video_id, clip_id)?;
+    let (index, clip) = find_clip(project, video_id, clip_id)?;
     if at < 1 || at >= clip.duration {
         return Err(OperationError::OutOfRange("split position"));
     }
-    keep_fades(
-        &mut clip.keyframes,
-        (&mut clip.fade_in, &mut clip.fade_out),
-        clip.volume_percent,
-        clip.duration,
-        at,
-    );
 
     let time_base = media(project, clip.media_id)?.time_base;
     let video = video_mut(project, video_id)?;
@@ -1360,6 +1349,7 @@ fn split_clip(
         source_start: clip.source_ticks_at(at, video.frame_rate, time_base),
         duration: clip.duration - at,
         fade_in: 0,
+        fade_out: clip.fade_out.min(clip.duration - at),
         camera: camera.clone(),
         ..clip.clone()
     };
@@ -1369,9 +1359,9 @@ fn split_clip(
     }
 
     video.clips[index].camera = camera;
-    video.clips[index].keyframes.clone_from(&clip.keyframes);
-    video.clips[index].fade_in = clip.fade_in;
     video.clips[index].duration = at;
+    // A fade ends at the cut at the latest, so the volume does not jump there.
+    video.clips[index].fade_in = clip.fade_in.min(at);
     video.clips[index].fade_out = 0;
     video.clips[index].transition = None;
     if let Some(custom) = video.style_overrides.get(&clip_id).copied() {
@@ -1390,13 +1380,6 @@ fn split_clip(
             if video.tracks.get(TrackKind::Music, music.track).is_locked {
                 return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
             }
-            keep_fades(
-                &mut music.keyframes,
-                (&mut music.fade_in, &mut music.fade_out),
-                music.volume_percent,
-                music.duration,
-                head,
-            );
             let mut second =
                 sound_piece(music, (head, music.duration), time_base, video.frame_rate);
             second.music_id = MusicId::new();
@@ -1961,67 +1944,6 @@ pub(crate) fn bad_camera(camera: &Camera) -> bool {
         !times.contains(&timing.offset) || !(1..=MAX_FRAMES).contains(&timing.length)
     }) || camera.shakes.len() > MAX_SHAKES
         || camera.shakes.iter().any(|shake| !times.contains(shake))
-}
-
-/// A cut inside a fade turns the volume into keyframes, which all pieces keep, so it does not jump.
-/// Next to other volume keyframes a fade turns at any cut: a later one would change only its piece.
-fn keep_fades(
-    keyframes: &mut Vec<Keyframe>,
-    (fade_in, fade_out): (&mut i64, &mut i64),
-    volume_percent: u32,
-    duration: i64,
-    cut: i64,
-) {
-    let is_volume = |keyframe: &Keyframe| keyframe.property == Property::VolumePercent;
-    let mut times: BTreeSet<i64> = keyframes
-        .iter()
-        .filter(|keyframe| is_volume(keyframe))
-        .map(|keyframe| keyframe.at)
-        .collect();
-    let is_set = !times.is_empty();
-    let is_cut = cut < *fade_in || duration - cut < *fade_out;
-    let has_fade = *fade_in > 0 || *fade_out > 0;
-    let is_silent = volume_percent == 0 && !is_set;
-    if is_silent || !has_fade || !(is_cut || is_set) {
-        return;
-    }
-
-    let full = (*fade_in).min(duration);
-    let falls = (duration - *fade_out).max(0);
-    times.extend([0, full, falls, duration]);
-    // Close points follow the curve of the fades and of the volume that was set next to them.
-    let stops: Vec<i64> = times.iter().copied().collect();
-    for pair in stops.windows(2) {
-        let (from, to) = (pair[0], pair[1]);
-        let is_faded = from < full || to > falls;
-        let is_next_to_fade = from == full || to == falls;
-        if is_faded || (is_set && is_next_to_fade) {
-            times.extend((1..FADE_STEPS).map(|step| from + (to - from) * step / FADE_STEPS));
-        }
-    }
-
-    let faded = times.into_iter().map(|at| {
-        let volume = value_at(
-            keyframes,
-            Property::VolumePercent,
-            at,
-            volume_percent as f32,
-        );
-        let share = |past: i64, fade: i64| match fade {
-            0 => 1.0,
-            _ => (past as f32 / fade as f32).clamp(0.0, 1.0),
-        };
-        let faded = volume * share(at, *fade_in) * share(duration - at, *fade_out);
-        Keyframe {
-            at,
-            property: Property::VolumePercent,
-            value: faded.round() as i32,
-        }
-    });
-    let faded: Vec<Keyframe> = faded.collect();
-    keyframes.retain(|keyframe| !is_volume(keyframe));
-    keyframes.extend(faded);
-    (*fade_in, *fade_out) = (0, 0);
 }
 
 /// Times inside an item are stretched with it, and then lose what was cut off its head.

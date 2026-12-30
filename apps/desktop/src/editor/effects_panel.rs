@@ -342,7 +342,8 @@ impl EffectsPanel {
             layer.filter.is_some() || layer.color != ColorAdjustment::default()
         });
         let session = self.session.read(cx);
-        let is_shared = session.clips_share(&targets, |clip| clip.effect.map(|effect| effect.kind));
+        let is_shared = layer.is_some()
+            || session.clips_share(&targets, |clip| clip.effect.map(|effect| effect.kind));
         let tiles = (0..).zip(EFFECTS).map(|(index, (kind, name))| {
             let is_current = is_shared && current.is_some_and(|effect| effect.kind == kind);
             let effect = (!is_current).then_some(Effect {
