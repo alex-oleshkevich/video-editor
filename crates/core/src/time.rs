@@ -60,6 +60,15 @@ impl TimeBase {
         )
     }
 
+    /// The frames that hold all of `ticks`: a part of a frame takes a whole one.
+    pub fn frames_covering(self, ticks: i64, frame_rate: FrameRate) -> i64 {
+        let numerator =
+            i128::from(ticks) * i128::from(self.numerator) * i128::from(frame_rate.numerator);
+        let denominator = i128::from(self.denominator) * i128::from(frame_rate.denominator);
+
+        (numerator + denominator - 1).div_euclid(denominator) as i64
+    }
+
     /// The length of `frames` played at `speed_percent`, to the nearest tick: a file rounds its
     /// time stamps that way, so rounding down would show the frame before.
     pub fn ticks_of_frames(self, frames: i64, frame_rate: FrameRate, speed_percent: u32) -> i64 {

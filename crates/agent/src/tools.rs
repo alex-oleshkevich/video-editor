@@ -81,6 +81,8 @@ pub(crate) fn reply_timeout(action: &ToolAction) -> Duration {
         | ToolAction::EvenLoudness { .. }
         | ToolAction::GetTranscript { .. }
         | ToolAction::Review
+        // This one waits for the person's press on its card.
+        | ToolAction::Export { .. }
         // These wait while files nobody has described are watched.
         | ToolAction::ViewMedia { .. }
         | ToolAction::GetScenes { .. }
@@ -656,7 +658,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         single_result(
             "generate_sound",
-            "Starts making a sound effect with a paid model; duration_ms is its length.",
+            "Starts making a voiceover or a sound with a paid model; duration_ms is its length. It \
+             lands at the playhead: to start it elsewhere, call show with at_ms first.",
         ),
         tool::<SetFormat>(
             "set_format",
