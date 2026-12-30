@@ -32,7 +32,7 @@ use image::{ImageFormat, RgbaImage};
 use crate::account;
 use crate::color_match;
 use crate::creation::{
-    self, Asked, AskedBy, Job, Jobs, Kind, Place, Quote, order_of, started, total_price,
+    self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started, total_price,
 };
 use crate::cut;
 use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
@@ -243,6 +243,14 @@ pub enum Problem {
     },
 }
 
+/// One run of a reply. What a run started is dropped once it is over, also when the reply
+/// goes on since: `message_id` alone does not tell the runs apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TurnId {
+    message_id: MessageId,
+    run: u32,
+}
+
 pub struct Exchange {
     message_id: MessageId,
     /// One request of the person: a plan and its go-ahead, or a message sent again, share it.
@@ -264,8 +272,7 @@ pub struct Exchange {
     pub pause: Option<Pause>,
     /// The person edited while a question about money was open.
     is_stale: bool,
-    /// How many times it went on after a stop: what was asked for before buys nothing.
-    resumes: u32,
+    run: u32,
     pub reply: String,
     pub steps: Vec<Step>,
     pub permissions: Vec<PermissionRequest>,
@@ -313,6 +320,13 @@ impl Exchange {
 
     pub fn task_id(&self) -> String {
         self.task_id.clone()
+    }
+
+    fn turn(&self) -> TurnId {
+        TurnId {
+            message_id: self.message_id,
+            run: self.run,
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -626,15 +640,11 @@ impl Assistant {
     /// work is applied: the person, the plan or the open video can change in between.
     fn barred(
         &self,
-        message_id: MessageId,
+        turn: TurnId,
         edited_video: Option<VideoId>,
         cx: &App,
     ) -> Option<&'static str> {
-        let Some(exchange) = self
-            .exchanges
-            .last()
-            .filter(|_| self.is_running(message_id))
-        else {
+        let Some(exchange) = self.exchanges.last().filter(|_| self.is_running(turn)) else {
             return Some(STOPPED);
         };
         if self.is_advice_only() {
@@ -883,7 +893,7 @@ impl Assistant {
             worked_seconds: 0,
             pause: None,
             is_stale: false,
-            resumes: 0,
+            run: 0,
             question: question.into(),
             reply: String::new(),
             steps: Vec::new(),
@@ -967,7 +977,7 @@ impl Assistant {
         exchange.problem = None;
         exchange.refused = None;
         exchange.is_stale = false;
-        exchange.resumes += 1;
+        exchange.run += 1;
         exchange.is_writing = false;
         exchange.is_slow = false;
         exchange.screen = screen;
@@ -990,13 +1000,6 @@ impl Assistant {
         if self.is_advice_only() {
             return;
         }
-        let folder = self.session.read(cx).folder();
-        let has_job_question = self.exchanges.last().is_some_and(|exchange| {
-            creation::jobs(cx)
-                .read(cx)
-                .of_task(folder, &exchange.task_id())
-                .any(Job::asks)
-        });
         let Some(exchange) = self
             .exchanges
             .last_mut()
@@ -1004,16 +1007,11 @@ impl Assistant {
         else {
             return;
         };
-        let is_running = exchange.state == TurnState::Running;
-        let asks_about_watching = matches!(
-            exchange.watching,
-            Some(Watching::Offered(_) | Watching::Short { .. })
-        );
-        if exchange.has_question() || is_running && (has_job_question || asks_about_watching) {
-            exchange.is_stale = true;
-        } else if is_running {
+        if exchange.state == TurnState::Running {
             exchange.pause = Some(Pause::Asked);
             self.cancel(cx);
+        } else if exchange.state == TurnState::Failed && exchange.has_question() {
+            exchange.is_stale = true;
         }
     }
 
@@ -1179,7 +1177,8 @@ impl Assistant {
                         | Watching::Short { .. }
                 )
             ) {
-                exchange.watching = Some(Watching::Declined);
+                // Not "declined": the agent may ask again when the reply goes on.
+                exchange.watching = None;
             }
         }
         let Some(exchange) = self.exchanges.last_mut() else {
@@ -1187,6 +1186,10 @@ impl Assistant {
         };
         for request in exchange.permissions.drain(..) {
             let _ = request.reply.send(false);
+        }
+        // A halt just before the stop: its buttons would have nothing to answer to.
+        if exchange.is_busy() && exchange.has_question() {
+            exchange.problem = None;
         }
         for step in &mut exchange.steps {
             step.is_cut |= step.running > 0;
@@ -1812,14 +1815,10 @@ impl Assistant {
             .filter(|exchange| exchange.state == state)
     }
 
-    fn is_running(&self, message_id: MessageId) -> bool {
-        self.exchanges.last().is_some_and(|exchange| {
-            exchange.message_id == message_id && exchange.state == TurnState::Running
-        })
-    }
-
-    fn resumes(&self) -> u32 {
-        self.exchanges.last().map_or(0, |exchange| exchange.resumes)
+    fn is_running(&self, turn: TurnId) -> bool {
+        self.exchanges
+            .last()
+            .is_some_and(|exchange| exchange.turn() == turn && exchange.state == TurnState::Running)
     }
 
     /// The message goes on in another video, with no consent carried over.
@@ -1839,14 +1838,15 @@ impl Assistant {
             let _ = reply.send(ToolReply::Refused(STOPPED.into()));
             return;
         };
-        let (message_id, video_id) = (exchange.message_id, exchange.video_id);
+        let (turn, video_id) = (exchange.turn(), exchange.video_id);
+        let message_id = turn.message_id;
         let task_id = exchange.task_id();
         let is_outside = exchange.agent != AgentKind::BuiltIn;
         let (is_agreed, changes) = (exchange.is_agreed, exchange.changes.of(video_id));
         exchange.is_writing = false;
         let is_stale = action.changes_something() && std::mem::take(&mut exchange.is_stale);
         if action.changes_something()
-            && let Some(refusal) = self.barred(message_id, Some(video_id), cx)
+            && let Some(refusal) = self.barred(turn, Some(video_id), cx)
         {
             let _ = reply.send(ToolReply::Refused(refusal.into()));
             return;
@@ -2091,14 +2091,11 @@ impl Assistant {
                     chosen: cx.global::<Settings>().models.clone(),
                 };
                 let project_id = project.project_id.to_string();
-                let resumes = self.resumes();
                 cx.spawn(async move |assistant, cx| {
                     let planned = cx.background_spawn(async move { order_of(asked) }).await;
                     let _ = assistant.update(cx, |assistant, cx| match planned {
                         // A stopped turn buys nothing.
-                        _ if !assistant.is_running(message_id)
-                            || assistant.resumes() != resumes =>
-                        {
+                        _ if !assistant.is_running(turn) => {
                             let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         }
                         Ok((_, quote)) if is_estimate => {
@@ -2117,8 +2114,8 @@ impl Assistant {
                             }
                             assistant.answer(StepKind::Project, text, Vec::new(), reply, cx);
                         }
-                        Ok(_) if assistant.barred(message_id, Some(video_id), cx).is_some() => {
-                            let why = assistant.barred(message_id, Some(video_id), cx);
+                        Ok(_) if assistant.barred(turn, Some(video_id), cx).is_some() => {
+                            let why = assistant.barred(turn, Some(video_id), cx);
                             let _ = reply.send(ToolReply::Refused(why.unwrap_or(STOPPED).into()));
                         }
                         Ok((mut order, quote)) => {
@@ -2163,7 +2160,7 @@ impl Assistant {
                                 }
                                 text
                             };
-                            assistant.report_creation(job_id, message_id, describe, reply, cx);
+                            assistant.report_creation(job_id, turn, describe, reply, cx);
                         }
                         Err(why) => {
                             let _ = reply.send(ToolReply::Refused(why));
@@ -2173,7 +2170,7 @@ impl Assistant {
                 .detach();
             }
             ToolAction::GetTranscript { media_id, range } => {
-                self.get_transcript(message_id, media_id, range, reply, cx);
+                self.get_transcript(turn, media_id, range, reply, cx);
             }
             ToolAction::GetBeats { music_id } => {
                 let folder = session.read(cx).folder().to_owned();
@@ -2217,8 +2214,7 @@ impl Assistant {
                             .video(video_id)
                             .and_then(|video| video.placed_clip(clip_id));
                         if current.is_some_and(|placed| *placed.clip == clip) {
-                            assistant
-                                .insert(message_id, video_id, prepared, true, reply, window, cx);
+                            assistant.insert(turn, video_id, prepared, true, reply, window, cx);
                         } else {
                             let _ = reply.send(ToolReply::Refused(
                                 "The clip changed during measurement".into(),
@@ -2248,7 +2244,6 @@ impl Assistant {
                 }
                 let chosen = cx.global::<Settings>().models.clone();
                 let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
-                let resumes = self.resumes();
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -2261,7 +2256,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update(cx, |assistant, cx| {
-                        if !assistant.is_running(message_id) || assistant.resumes() != resumes {
+                        if !assistant.is_running(turn) {
                             let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                             return;
                         }
@@ -2409,7 +2404,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(message_id, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2425,7 +2420,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.evened(message_id, video_id, project, evened, reply, window, cx);
+                        assistant.evened(turn, video_id, project, evened, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2435,16 +2430,16 @@ impl Assistant {
                 language,
             } => {
                 let speech = (media_ids, language);
-                self.make_captions(message_id, video_id, speech, reply, window, cx);
+                self.make_captions(turn, video_id, speech, reply, window, cx);
             }
-            ToolAction::Review => self.review(message_id, project, video_id, reply, cx),
+            ToolAction::Review => self.review(turn, project, video_id, reply, cx),
             ToolAction::Export {
                 platforms,
                 is_youtube,
                 options,
             } => {
                 let targets = (platforms, is_youtube);
-                self.export(message_id, project, video_id, (targets, options), reply, cx);
+                self.export(turn, project, video_id, (targets, options), reply, cx);
             }
             ToolAction::CancelExport => {
                 let stopped =
@@ -2559,7 +2554,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(message_id, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2575,7 +2570,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(message_id, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2599,7 +2594,7 @@ impl Assistant {
                                 )
                             });
                         // No frame: at its first moment a sticker is not drawn yet.
-                        assistant.insert(message_id, video_id, prepared, false, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, false, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2664,7 +2659,7 @@ impl Assistant {
     #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
-        message_id: MessageId,
+        turn: TurnId,
         video_id: VideoId,
         prepared: Result<(Operation, Option<String>)>,
         shows_frame: bool,
@@ -2672,10 +2667,11 @@ impl Assistant {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(refusal) = self.barred(message_id, Some(video_id), cx) {
+        if let Some(refusal) = self.barred(turn, Some(video_id), cx) {
             let _ = reply.send(ToolReply::Refused(refusal.into()));
             return;
         }
+        let message_id = turn.message_id;
         let plans_first = cx.global::<Settings>().plans_first;
         let gate = self
             .exchanges
@@ -2726,7 +2722,7 @@ impl Assistant {
     #[allow(clippy::too_many_arguments)]
     fn evened(
         &mut self,
-        message_id: MessageId,
+        turn: TurnId,
         video_id: VideoId,
         project: Arc<Project>,
         evened: Result<Evened>,
@@ -2734,10 +2730,11 @@ impl Assistant {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(refusal) = self.barred(message_id, Some(video_id), cx) {
+        if let Some(refusal) = self.barred(turn, Some(video_id), cx) {
             let _ = reply.send(ToolReply::Refused(refusal.into()));
             return;
         }
+        let message_id = turn.message_id;
         let evened = match evened {
             Ok(evened) => evened,
             Err(error) => {
@@ -2846,13 +2843,12 @@ impl Assistant {
             return;
         };
         self.exchanges[exchange_index].steps[step_index].running += 1;
-        let message_id = self.exchanges[exchange_index].message_id;
+        let turn = self.exchanges[exchange_index].turn();
         let folder = self.session.read(cx).folder().to_owned();
         let chosen = cx.global::<Settings>().models.clone();
         let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
         let run = Arc::new(run);
 
-        let resumes = self.resumes();
         cx.spawn(async move |assistant, cx| {
             let first_run = Arc::clone(&run);
             let mut found = cx.background_spawn(async move { first_run() }).await;
@@ -2869,10 +2865,7 @@ impl Assistant {
                     _ => break None,
                 };
                 let next = assistant.update(cx, |assistant, cx| {
-                    if assistant.resumes() != resumes {
-                        return NextWatch::Stopped;
-                    }
-                    assistant.next_watch(exchange_index, message_id, has_watched, has_waited, cx)
+                    assistant.next_watch(exchange_index, turn, has_watched, has_waited, cx)
                 });
                 match next.unwrap_or(NextWatch::Stopped) {
                     NextWatch::Stopped => {
@@ -2901,9 +2894,7 @@ impl Assistant {
                             })
                             .await;
                         let _ = assistant.update(cx, |assistant, cx| {
-                            if assistant.resumes() == resumes {
-                                assistant.watch_prepared(exchange_index, message_id, offer, cx);
-                            }
+                            assistant.watch_prepared(exchange_index, turn, offer, cx);
                         });
                     }
                     NextWatch::Watched => break None,
@@ -2934,12 +2925,12 @@ impl Assistant {
     fn next_watch(
         &mut self,
         exchange_index: usize,
-        message_id: MessageId,
+        turn: TurnId,
         has_watched: bool,
         has_waited: bool,
         cx: &mut Context<Self>,
     ) -> NextWatch {
-        if !self.is_running(message_id) {
+        if !self.is_running(turn) {
             return NextWatch::Stopped;
         }
         let watching = &mut self.exchanges[exchange_index].watching;
@@ -2986,11 +2977,11 @@ impl Assistant {
     fn watch_prepared(
         &mut self,
         exchange_index: usize,
-        message_id: MessageId,
+        turn: TurnId,
         offer: Option<Offer>,
         cx: &mut Context<Self>,
     ) {
-        let is_running = self.is_running(message_id);
+        let is_running = self.is_running(turn);
         let watching = &mut self.exchanges[exchange_index].watching;
         // Stop or a new message can come while the files are read.
         if !matches!(watching, Some(Watching::Preparing)) {
@@ -3110,6 +3101,7 @@ impl Assistant {
             yes: pressed.or(exchange.yes),
             questions_off: exchange.skips_questions,
         };
+        let turn = exchange.turn();
         let submission = Submission::default();
         exchange.watching = Some(Watching::Looking(submission.clone()));
         cx.notify();
@@ -3131,7 +3123,9 @@ impl Assistant {
                     let task_id = exchange.task_id();
                     assistant.read_task_spent(&task_id, cx);
                     let exchange = &mut assistant.exchanges[exchange_index];
-                    if !matches!(exchange.watching, Some(Watching::Looking(_))) {
+                    if exchange.turn() != turn
+                        || !matches!(exchange.watching, Some(Watching::Looking(_)))
+                    {
                         cx.notify();
                         return;
                     }
@@ -3239,7 +3233,7 @@ impl Assistant {
     fn report_creation(
         &mut self,
         job_id: u64,
-        message_id: MessageId,
+        turn: TurnId,
         describe: impl Fn(Option<i64>) -> String + 'static,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
@@ -3252,7 +3246,7 @@ impl Assistant {
                     let jobs = creation::jobs(cx);
                     let outcome = jobs.read(cx).outcome(job_id);
                     let text = describe(jobs.read(cx).order_price(job_id));
-                    if !assistant.is_running(message_id) {
+                    if !assistant.is_running(turn) {
                         let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         return true;
                     }

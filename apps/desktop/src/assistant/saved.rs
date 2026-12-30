@@ -43,7 +43,7 @@ impl Exchange {
             worked_seconds: 0,
             pause: None,
             is_stale: false,
-            resumes: 0,
+            run: 0,
             reply: saved.reply,
             steps: Vec::new(),
             permissions: Vec::new(),
