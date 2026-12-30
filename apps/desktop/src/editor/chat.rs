@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use editor_agent::{AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
-use editor_core::MediaId;
+use editor_core::{MediaId, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, Entity, FontWeight, ImageSource,
+    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, ImageSource,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
     Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window,
     div, img, prelude::FluentBuilder as _, px,
@@ -22,12 +22,15 @@ use gpui_component::{Sizable, Size};
 
 use super::create_tab::problem_text as creation_problem_text;
 use super::created::{
-    act_button, add_label, aside_note, earlier_charge, may_stop_asking, question, show_clip,
-    show_version, stop_asking_line, use_variant, variant_picture,
+    act_button, add_label, aside_note, earlier_charge, may_stop_asking, show_clip, show_version,
+    stop_asking_line, task_questions, use_variant, variant_picture,
 };
 use super::history_text::EditKind;
+use super::right_panel::{Activity, activity};
 use crate::app::Workspace;
-use crate::assistant::{Assistant, Exchange, Problem, StepKind, THOROUGHNESS, TurnState, Watching};
+use crate::assistant::{
+    Assistant, Exchange, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+};
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
@@ -63,6 +66,8 @@ pub struct ChatView {
     message: Entity<TextareaState>,
     scroll: ScrollHandle,
     jobs: Entity<Jobs>,
+    /// Sent when the turn ends well, and the video it was typed for.
+    waiting: Option<(VideoId, String)>,
     /// The variant the person marked in the row under a reply.
     chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
@@ -70,6 +75,20 @@ pub struct ChatView {
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
     _subscriptions: [Subscription; 4],
+}
+
+/// A message of the person, at the right edge.
+fn bubble(id: impl Into<ElementId>, text: SharedString) -> Div {
+    div().flex().flex_none().justify_end().child(
+        div()
+            .id(id)
+            .min_w_0()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(12.0))
+            .bg(theme::raised())
+            .child(selectable(text)),
+    )
 }
 
 impl ChatView {
@@ -101,8 +120,14 @@ impl ChatView {
                 chat.compare_newest(window, cx);
                 cx.notify();
             }),
-            cx.observe(&assistant, |_, _, cx| cx.notify()),
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe_in(&assistant, window, |chat, _, window, cx| {
+                chat.settle(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&session, window, |chat, _, window, cx| {
+                chat.settle(window, cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     chat.send(window, cx);
@@ -117,6 +142,7 @@ impl ChatView {
             message,
             scroll: ScrollHandle::new(),
             jobs,
+            waiting: None,
             chosen: None,
             unfolded: HashSet::new(),
             compared: None,
@@ -243,14 +269,9 @@ impl ChatView {
     /// The questions about a price that the jobs of this message wait on.
     fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
         let folder = self.session.read(cx).folder();
-        let task_id = exchange.task_id();
 
-        self.jobs
-            .read(cx)
-            .list
-            .iter()
-            .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| question(job, &self.jobs, cx))
+        task_questions(folder, &exchange.task_id(), cx)
+            .into_iter()
             .map(|card| card.mt(px(20.0)))
             .collect()
     }
@@ -371,29 +392,96 @@ impl ChatView {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A turn can have ended with its news not heard yet: what waited goes first.
+        self.settle(window, cx);
         let text = self.message.read(cx).value().trim().to_owned();
-        if text.is_empty() || self.assistant.read(cx).is_busy() {
+        let assistant = self.assistant.read(cx);
+        let is_stopping = assistant
+            .exchanges
+            .last()
+            .is_some_and(|exchange| exchange.state == TurnState::Cancelling);
+        if text.is_empty() || is_stopping {
             return;
         }
+        let is_busy = assistant.is_busy();
 
         self.message
             .update(cx, |message, cx| message.set_value("", window, cx));
         self.scroll.scroll_to_bottom();
+        if is_busy {
+            let video_id = self.session.read(cx).video_id();
+            let waiting = self.waiting.get_or_insert((video_id, String::new()));
+            if !waiting.1.is_empty() {
+                waiting.1.push('\n');
+            }
+            waiting.1.push_str(&text);
+            cx.notify();
+        } else {
+            self.assistant
+                .update(cx, |assistant, cx| assistant.send(text, window, cx));
+        }
+    }
+
+    /// Sends the waiting message after a turn that ended well, or gives it back.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(video_id, _)) = self.waiting.as_ref() else {
+            return;
+        };
+        let session = self.session.read(cx);
+        let assistant = self.assistant.read(cx);
+        let is_same_video = video_id == session.video_id();
+        if is_same_video && assistant.is_busy() {
+            return;
+        }
+        let agent = cx.global::<Settings>().agent.kind;
+        // A shown plan is a question too: words typed before it must not agree to it.
+        let is_sent = is_same_video
+            && !matches!(
+                activity(assistant, session.folder(), cx),
+                Some(Activity::Waiting)
+            )
+            && assistant.exchanges.last().is_some_and(|last| {
+                last.state == TurnState::Done
+                    && last.problem.is_none()
+                    && last.agent == agent
+                    && last
+                        .plan
+                        .as_ref()
+                        .is_none_or(|plan| plan.state != PlanState::Shown)
+            });
+        if !is_sent {
+            self.give_back(window, cx);
+        } else if let Some((_, text)) = self.waiting.take() {
+            self.scroll.scroll_to_bottom();
+            self.assistant
+                .update(cx, |assistant, cx| assistant.send(text, window, cx));
+        }
+    }
+
+    /// Puts the waiting message back into the input, before what is typed there.
+    fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, mut text)) = self.waiting.take() else {
+            return;
+        };
+        let typed = self.message.read(cx).value();
+        if !typed.is_empty() {
+            text.push('\n');
+            text.push_str(&typed);
+        }
+        self.message
+            .update(cx, |message, cx| message.set_value(text, window, cx));
+        cx.notify();
+    }
+
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Before the cancel: a stopped turn can still end as done.
+        self.give_back(window, cx);
         self.assistant
-            .update(cx, |assistant, cx| assistant.send(text, window, cx));
+            .update(cx, |assistant, cx| assistant.cancel(cx));
     }
 
     fn exchange(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Div {
-        let question = div().flex().justify_end().child(
-            div()
-                .id(("question", index))
-                .min_w_0()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .bg(theme::raised())
-                .child(selectable(exchange.question.clone())),
-        );
+        let question = bubble(("question", index), exchange.question.clone());
         let questions = self.questions(exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
@@ -1019,8 +1107,7 @@ impl ChatView {
             .hover(|style| style.bg(theme::white().opacity(0.9)))
             .on_click(cx.listener(move |chat, _, window, cx| {
                 if is_busy {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.cancel(cx));
+                    chat.stop(window, cx);
                 } else {
                     chat.send(window, cx);
                 }
@@ -1582,10 +1669,9 @@ impl Render for ChatView {
             .pb(px(26.0))
             .text_size(px(15.0))
             .line_height(px(22.0))
-            .on_action(cx.listener(|chat, _: &Escape, _, cx| {
+            .on_action(cx.listener(|chat, _: &Escape, window, cx| {
                 if chat.assistant.read(cx).is_busy() {
-                    chat.assistant
-                        .update(cx, |assistant, cx| assistant.cancel(cx));
+                    chat.stop(window, cx);
                 } else {
                     cx.propagate();
                 }
@@ -1601,6 +1687,9 @@ impl Render for ChatView {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(exchanges)
+                    .children(self.waiting.as_ref().map(|(_, text)| {
+                        bubble("waiting-message", text.clone().into()).text_color(theme::muted())
+                    }))
                     .children(super::created::unanswered_payment(cx)),
             )
             .child(self.input(is_busy, cx))

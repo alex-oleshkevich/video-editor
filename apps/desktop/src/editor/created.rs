@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use editor_agent::{Scope, Thoroughness, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
 use gpui::{
@@ -7,7 +9,7 @@ use gpui::{
 
 use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
-use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
+use crate::creation::{self, Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
@@ -153,6 +155,18 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
         format!("{}. {waits}", text.trim_end_matches('.')),
         actions,
     ))
+}
+
+/// The cards of one request: what its jobs ask the person.
+pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<Div> {
+    let jobs = creation::jobs(cx);
+
+    jobs.read(cx)
+        .list
+        .iter()
+        .filter(|job| job.folder == folder && job.task_id == task_id)
+        .filter_map(|job| question(job, &jobs, cx))
+        .collect()
 }
 
 /// What keeps spending stopped: a charge of before, not the request that shows it.
