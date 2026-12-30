@@ -4,7 +4,6 @@ mod clip_properties;
 mod color_panel;
 mod commands;
 mod compare;
-mod create_tab;
 mod created;
 mod crop;
 mod dragged;
@@ -70,7 +69,7 @@ use crate::theme;
 use gpui_component::window_paddings;
 
 use captions_panel::{CaptionsPanel, import_subtitle_file, subtitle_file};
-use chat::ChatView;
+use chat::{ChatView, Making};
 use color_panel::ColorPanel;
 use commands::Run;
 pub use crop::is_cropping;
@@ -564,6 +563,13 @@ impl EditorView {
                 workspace.show_settings_page(page, window, cx);
             });
         });
+    }
+
+    /// Shows the agent and turns its input into the form.
+    fn create(&mut self, making: Making, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_areas(|settings| settings.is_agent_hidden = false, cx);
+        self.chat
+            .update(cx, |chat, cx| chat.open_form(making, window, cx));
     }
 
     pub fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
