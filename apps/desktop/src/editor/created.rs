@@ -201,12 +201,12 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
 }
 
 /// The cards of one request: what its jobs ask the person.
-pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<Div> {
+pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<(u64, Div)> {
     let jobs = creation::jobs(cx);
 
     jobs.read(cx)
         .of_task(folder, task_id)
-        .filter_map(|job| question(job, &jobs, cx))
+        .filter_map(|job| Some((job.job_id, question(job, &jobs, cx)?)))
         .collect()
 }
 

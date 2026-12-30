@@ -1,19 +1,21 @@
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use editor_core::{FrameRate, Media, MediaKind};
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClickEvent, Decorations, Div, ElementId, Entity,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce,
-    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
-    Styled, StyledImage, Svg, Transformation, Window, WindowControlArea,
+    Animation, AnimationElement, AnimationExt, AnyElement, App, ClickEvent, Decorations, Div,
+    ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, RenderImage,
+    RenderOnce, ScrollHandle, SharedString, Size, SpringAnimation, SpringConfig, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, Svg, Transformation, Window,
+    WindowControlArea,
     accesskit::{Role, Toggled},
     canvas, div, img, percentage, point,
     prelude::*,
-    px, size, svg,
+    px, relative, size, svg,
 };
+use gpui_component::animation::ease_out_cubic;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{TITLE_BAR_HEIGHT, TitleBar, window_paddings};
 
@@ -33,6 +35,13 @@ const SEEK_TRACK: f32 = 4.0;
 const CUT_GAP: f32 = 4.0;
 const SLIDER_STEP: f32 = 0.05;
 const SPIN_MILLIS: u64 = 1000;
+/// How long something takes to appear, and how far it moves: the numbers of the library's popups.
+const APPEAR: Duration = Duration::from_millis(150);
+const TRAVEL: Pixels = px(8.0);
+/// Critically damped, at rest after about `APPEAR`.
+const SLIDE_SPRING: SpringConfig = SpringConfig::new(1600.0, 80.0, 1.0);
+/// In shares of the way to go.
+const SLIDE_SETTLED: f32 = 0.005;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const MICROS_PER_HUNDREDTH: i64 = 10_000;
 pub const TILE_WIDTH: f32 = 126.0;
@@ -64,6 +73,57 @@ pub fn spinner(id: impl Into<ElementId>) -> Div {
                     |arc, turn| arc.with_transformation(Transformation::rotate(percentage(turn))),
                 ),
         )
+}
+
+fn appear() -> Animation {
+    Animation::new(APPEAR).with_easing(ease_out_cubic)
+}
+
+pub fn fade_in<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    element: E,
+) -> AnimationElement<E> {
+    element.with_animation(id, appear(), |element, delta| element.opacity(delta))
+}
+
+/// Fades in while it moves to `top` from `from` pixels below it.
+fn slide_in<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    top: Pixels,
+    from: Pixels,
+    element: E,
+) -> AnimationElement<E> {
+    element.with_animation(id, appear(), move |element, delta| {
+        element.top(top + from * (1.0 - delta)).opacity(delta)
+    })
+}
+
+/// A popup comes down into place, as the library's own do.
+pub fn drop_in<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    top: Pixels,
+    popup: E,
+) -> AnimationElement<E> {
+    slide_in(id, top, -TRAVEL, popup)
+}
+
+/// Clears from over an area that changed at `since`. Fading the area itself would redraw its cached
+/// view on every frame; the veil takes no clicks.
+pub fn veil(id: impl Into<ElementId>, since: Instant) -> Option<AnimationElement<Div>> {
+    (since.elapsed() < APPEAR).then(|| {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(theme::background())
+            .with_animation(id, appear(), |veil, delta| veil.opacity(1.0 - delta))
+    })
+}
+
+/// Goes to a new target from where it is; drawn for the first time, it stands there.
+fn slide_to(target: f32) -> SpringAnimation<f32> {
+    SpringAnimation::new(SLIDE_SPRING)
+        .to(target)
+        .with_epsilon(SLIDE_SETTLED)
 }
 
 pub fn window_room(window: &Window) -> Size<Pixels> {
@@ -228,10 +288,10 @@ pub fn switch(
     label: impl Into<SharedString>,
     is_on: bool,
 ) -> Stateful<Div> {
-    let (track, knob, knob_left) = if is_on {
-        (theme::text(), theme::background(), 18.0)
+    let (track, knob, place) = if is_on {
+        (theme::text(), theme::background(), 1.0)
     } else {
-        (theme::track(), theme::text(), 2.0)
+        (theme::track(), theme::text(), 0.0)
     };
 
     plain_button(id, label)
@@ -246,11 +306,13 @@ pub fn switch(
         .child(
             div()
                 .absolute()
-                .left(px(knob_left))
                 .top(px(2.0))
                 .size(px(16.0))
                 .rounded(px(8.0))
-                .bg(knob),
+                .bg(knob)
+                .with_spring("knob", slide_to(place), |knob, place| {
+                    knob.left(px(2.0 + 16.0 * place))
+                }),
         )
 }
 
@@ -282,15 +344,25 @@ impl Segmented {
 
 impl RenderOnce for Segmented {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let count = self.options.len();
+        // The options are of one width. A caller with nothing chosen gives an index past the last.
+        let pill = (self.selected < count).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(relative(1.0 / count as f32))
+                .rounded(px(8.0))
+                .bg(theme::track())
+                .with_spring(
+                    "pill",
+                    slide_to(self.selected as f32),
+                    move |pill, place| pill.left(relative(place / count as f32)),
+                )
+        });
         let options = self.options.into_iter().enumerate().map(|(index, label)| {
             let is_selected = index == self.selected;
             let on_choose = self.on_choose.clone();
-
-            let hover = if is_selected {
-                theme::track()
-            } else {
-                theme::raised()
-            };
 
             plain_button((self.id, index), label.clone())
                 .aria_selected(is_selected)
@@ -304,8 +376,6 @@ impl RenderOnce for Segmented {
                 } else {
                     theme::muted()
                 })
-                .hover(move |style| style.bg(hover))
-                .when(is_selected, |option| option.bg(theme::track()))
                 .on_click(move |_, window, cx| on_choose(index, window, cx))
                 .child(label)
         });
@@ -317,6 +387,7 @@ impl RenderOnce for Segmented {
             .h(BUTTON_SIZE)
             .rounded(px(8.0))
             .bg(theme::raised())
+            .children(pill)
             .children(options)
     }
 }
@@ -578,7 +649,7 @@ impl RenderOnce for TitleShade {
             _ => TITLE_BAR_HEIGHT * buttons as f32,
         };
 
-        div()
+        let shade = div()
             .absolute()
             .top(-TITLE_HEIGHT)
             .h(TITLE_HEIGHT)
@@ -602,12 +673,16 @@ impl RenderOnce for TitleShade {
                             window.zoom_window();
                         }
                     }),
-            )
+            );
+
+        fade_in("title-shade-in", shade)
     }
 }
 
-/// Covers the window behind a dialog. A click on it closes the dialog.
+/// Covers the window behind a dialog. A click on it closes the dialog. The names differ, or
+/// a dialog that takes the place of another one would appear with no motion.
 pub fn dialog_shade(
+    name: &'static str,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     dialog: AnyElement,
 ) -> Stateful<Div> {
@@ -622,16 +697,23 @@ pub fn dialog_shade(
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme::shade())
         .on_click(on_close)
+        // A child, so that the shade fades and the dialog over it does not fade twice.
+        .child(fade_in(
+            "shade-in",
+            div().absolute().inset_0().bg(theme::shade()),
+        ))
         .child(TitleShade)
-        .child(
+        .child(slide_in(
+            name,
+            px(0.0),
+            TRAVEL,
             div()
                 .id("dialog")
                 .role(Role::Dialog)
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(dialog),
-        )
+        ))
 }
 
 /// A full width button of a panel.

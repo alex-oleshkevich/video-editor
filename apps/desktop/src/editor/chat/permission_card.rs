@@ -1,13 +1,13 @@
 use editor_agent::{FOLDED_LINES, FilePlace, PermissionFile, PermissionKind, PermissionRequest};
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnimationElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::{ChatView, choice, stop_asking_line};
 use crate::assistant::Exchange;
 use crate::language::{Language, tr};
-use crate::parts::{icon, plain_button, quiet_button};
+use crate::parts::{fade_in, icon, plain_button, quiet_button};
 use crate::projects::plural;
 use crate::settings::Settings;
 use crate::theme;
@@ -20,7 +20,11 @@ const DETAILS_BLOCK: usize = 996;
 const TURNED_DOWN_BLOCK: usize = 995;
 
 impl ChatView {
-    pub(super) fn permissions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
+    pub(super) fn permissions(
+        &self,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Vec<AnimationElement<Div>> {
         exchange
             .permissions
             .iter()
@@ -59,9 +63,12 @@ impl ChatView {
                     ))
                 });
 
-                self.permission_facts(request, cx)
+                let question = self
+                    .permission_facts(request, cx)
                     .children(buttons)
-                    .children(stop_asking)
+                    .children(stop_asking);
+
+                fade_in(("permission-in", card), question)
             })
             .collect()
     }
