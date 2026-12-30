@@ -376,11 +376,8 @@ impl ChatView {
         }
         let is_busy = assistant.is_busy() || self.first.is_some();
 
-        self.message.update(cx, |message, cx| {
-            message.set_value("", window, cx);
-            // A press with the mouse left the focus on the button: letters would edit the video.
-            message.focus(window, cx);
-        });
+        self.message
+            .update(cx, |message, cx| message.set_value("", window, cx));
         self.scroll.scroll_to_bottom();
         if is_busy {
             let video_id = self.session.read(cx).video_id();
@@ -1379,6 +1376,9 @@ impl ChatView {
             .bg(ground)
             .hover(|style| style.opacity(0.9))
             .on_click(cx.listener(|chat, event: &ClickEvent, window, cx| {
+                // The press took the focus: the next letters would edit the video.
+                chat.message
+                    .update(cx, |message, cx| message.focus(window, cx));
                 // The second press of a double click that bought must not send.
                 if event.click_count() <= 1 {
                     chat.send(window, cx);
