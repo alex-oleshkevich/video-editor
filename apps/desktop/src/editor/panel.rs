@@ -51,11 +51,12 @@ pub fn panel_header(title: &'static str, session: &Entity<Session>) -> Div {
         .child(close)
 }
 
-/// The header and the scrolled content that most left panels have.
+/// The header, what stays in sight under it and the scrolled content of most left panels.
 pub fn panel_shell(
     title: &'static str,
     session: &Entity<Session>,
     scroll: &ScrollHandle,
+    pinned: Option<Div>,
     content: impl IntoElement,
 ) -> Div {
     div()
@@ -63,11 +64,17 @@ pub fn panel_shell(
         .flex()
         .flex_col()
         .child(panel_header(title, session))
+        .children(pinned.map(|pinned| pinned.flex_none().px(px(20.0)).pt(px(16.0))))
         .child(div().flex_1().min_h_0().child(scrolled(
             title,
             scroll,
             div().px(px(20.0)).pt(px(16.0)).pb(px(20.0)).child(content),
         )))
+}
+
+/// What stays in sight under the scrolled content.
+pub fn panel_footer(content: impl IntoElement) -> Div {
+    div().flex_none().px(px(20.0)).py(px(12.0)).child(content)
 }
 
 pub fn scrolled(id: &'static str, scroll: &ScrollHandle, content: impl IntoElement) -> Div {
