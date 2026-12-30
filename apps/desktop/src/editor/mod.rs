@@ -445,6 +445,10 @@ impl EditorView {
         &self.session
     }
 
+    pub fn take_first_request(&self, cx: &mut App) -> Option<String> {
+        self.chat.update(cx, |chat, _| chat.take_first())
+    }
+
     pub fn show_projects(&self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {

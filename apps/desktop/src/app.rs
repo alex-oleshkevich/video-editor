@@ -313,6 +313,13 @@ impl Workspace {
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.close_question.take().map(|question| question.reason) {
             Some(CloseReason::Busy(Some(session), true)) => {
+                if let Screen::Editor(editor) = &self.screen
+                    && let Some(text) =
+                        editor.update(cx, |editor, cx| editor.take_first_request(cx))
+                {
+                    self.request_form
+                        .update(cx, |form, cx| form.set_text(text, window, cx));
+                }
                 self.closing = Some(session.update(cx, |session, cx| session.close(cx)));
                 self.open_projects(window, cx);
             }

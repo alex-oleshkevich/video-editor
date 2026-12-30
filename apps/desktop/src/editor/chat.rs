@@ -543,9 +543,6 @@ impl ChatView {
             .assistant
             .update(cx, |assistant, _| assistant.unsent.take());
         if let Some(text) = unsent {
-            if self.assistant.read(cx).exchanges.is_empty() {
-                self.first_files.clear();
-            }
             self.put_back(text, window, cx);
         }
     }
@@ -592,12 +589,22 @@ impl ChatView {
         }
     }
 
-    fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_held(&mut self) -> Option<String> {
         let first = self.first.take().map(|first| first.text);
         let waiting = self.waiting.take().map(|waiting| waiting.text);
         let texts: Vec<String> = first.into_iter().chain(waiting).collect();
-        if !texts.is_empty() {
-            self.put_back(texts.join("\n"), window, cx);
+
+        (!texts.is_empty()).then(|| texts.join("\n"))
+    }
+
+    /// The first request, when the person leaves before its files are copied.
+    pub fn take_first(&mut self) -> Option<String> {
+        self.first.is_some().then(|| self.take_held()).flatten()
+    }
+
+    fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.take_held() {
+            self.put_back(text, window, cx);
         }
     }
 

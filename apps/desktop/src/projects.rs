@@ -247,7 +247,7 @@ impl ProjectsView {
         ) {
             self.cursor = Some(at);
             self.scroll
-                .scroll_to_item(at / columns, ScrollStrategy::Nearest);
+                .scroll_to_item(at / columns, ScrollStrategy::Top);
             cx.notify();
         } else if let Some(index) = current {
             let Some(card) = self.cards.as_ref().and_then(|cards| cards.get(index)) else {

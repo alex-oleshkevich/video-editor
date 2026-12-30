@@ -39,7 +39,7 @@ const TILE_GAP: f32 = 8.0;
 const PICTURE_HEIGHT: u32 = 144;
 const SHAPE_SIZE: f32 = 13.0;
 // What the window keeps under the form for the projects; the form is centered in the rest.
-const PROJECTS_ROOM: f32 = 364.0;
+const PROJECTS_ROOM: f32 = 388.0;
 const DESTINATIONS: [Destination; 4] = [
     Destination {
         frame: TALL_FRAME,
@@ -390,8 +390,12 @@ impl RequestForm {
         }
         self.chosen = None;
         self.reading = Task::ready(());
+        self.set_text(String::new(), window, cx);
+    }
+
+    pub fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.text
-            .update(cx, |text, cx| text.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_value(text, window, cx));
         cx.notify();
     }
 
@@ -422,6 +426,10 @@ impl RequestForm {
                 return;
             };
             let paths: Vec<PathBuf> = picked.iter().map(|file| file.path().to_owned()).collect();
+            // Some file windows answer Cancel with an empty choice.
+            if paths.is_empty() {
+                return;
+            }
             let _ = form.update_in(cx, |form, window, cx| {
                 if replaces_unreadable {
                     form.files
@@ -503,14 +511,19 @@ impl RequestForm {
             .filter(|file| !to_agent || !matches!(file.picture, Picture::Unreadable))
             .map(|file| file.path.clone())
             .collect();
-        let format = self.destination().map(|index| DESTINATIONS[index].format());
         let has_answer = self.chosen.is_some() || self.video_frame().is_some();
-        let unread = self
+        let unread: Vec<PathBuf> = self
             .files
             .iter()
             .filter(|file| !has_answer && matches!(file.picture, Picture::Reading))
             .map(|file| file.path.clone())
             .collect();
+        // The menu shows the first destination then, and the agent has to know of it.
+        let is_default = to_agent && !has_answer && unread.is_empty();
+        let format = self
+            .destination()
+            .or(is_default.then_some(0))
+            .map(|index| DESTINATIONS[index].format());
         let request = StartingRequest { text, agent };
 
         // The workspace is drawn around this form, so it changes after the event.
@@ -597,7 +610,7 @@ impl RequestForm {
                 "{}: {name}",
                 tr("Where the video goes", "Куда пойдёт видео")
             ))
-            .child(outline(frame))
+            .child(outline(frame).mr(px(6.0)))
             .child(name)
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
