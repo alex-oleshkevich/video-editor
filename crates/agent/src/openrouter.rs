@@ -58,6 +58,8 @@ pub enum ApiError {
     Receipt,
     #[error(transparent)]
     Budget(LedgerError),
+    #[error("the person allows no such request now")]
+    Barred,
     #[error("the person stopped the request before it was sent")]
     Stopped,
     #[error("OpenRouter refused the key")]
@@ -348,6 +350,14 @@ impl Client {
                     | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
                     _ => ApiError::Receipt,
                 });
+            }
+            if reservation
+                .is_allowed
+                .as_ref()
+                .is_some_and(|is_allowed| !is_allowed())
+            {
+                reservation.release();
+                return Err(ApiError::Barred);
             }
             if reservation
                 .submission

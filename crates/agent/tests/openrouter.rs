@@ -8,10 +8,10 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
-    AgentEvent, ApiError, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog, ChatRequest,
-    Checked, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger, LedgerError, Limits,
-    Message, Model, Price, Reserved, Scope, Searchable, Submission, ToolAction, ToolReply, TurnEnd,
-    Usage, VideoRequest, Work, in_background, search,
+    AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
+    ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
+    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Submission,
+    ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
 };
 use editor_core::MediaId;
 use serde_json::json;
@@ -1889,4 +1889,42 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
         .filter_map(|m| m["tool_calls"][0]["id"].as_str())
         .collect();
     assert_eq!(called, ["call_0", "call_1"]);
+}
+
+// A switch that goes on between two attempts stops the second.
+// GIVEN a chat allowed for one attempt only, and a server nobody listens on
+// WHEN the connection fails and it is to be sent again
+// THEN it is not sent again, and its money is given back
+#[tokio::test]
+async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let request = ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &chat_model(), request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let asked = AtomicUsize::new(0);
+    let once = move || asked.fetch_add(1, Ordering::SeqCst) == 0;
+
+    let result = client
+        .chat(checked(reserved).only_while(once), |_| {})
+        .await;
+
+    assert!(
+        matches!(result, Err(ApiError::Barred)),
+        "{:?}",
+        result.err()
+    );
+    assert!(ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
 }

@@ -100,7 +100,9 @@ impl ChatView {
                 "It cannot be created now: the price is unknown",
                 "Сейчас создать нельзя: цена неизвестна",
             )),
-            (None, Price::Known(_)) if card.is_ordering => muted(tr("Creating", "Создаётся")),
+            (None, Price::Known(_)) if card.ordering.is_some() => {
+                muted(tr("Creating", "Создаётся"))
+            }
             (None, Price::Known(quote)) => {
                 let create = tr("Create for", "Создать за");
                 let label = format!("{create} {}", price_up(quote.estimate));

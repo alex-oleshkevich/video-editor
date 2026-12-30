@@ -890,13 +890,17 @@ pub async fn watch(
                 return Err(ask(left));
             }
             let estimate = reserved.estimate_micro_dollars();
+            let yes = consent.yes;
+            let checked = reserved
+                .checked(submission.clone(), offer.catalog_fetched_at)
+                .only_while(move || !settings::advice().refuses(yes));
             let reply = client
-                .chat(
-                    reserved.checked(submission.clone(), offer.catalog_fetched_at),
-                    |_| {},
-                )
+                .chat(checked, |_| {})
                 .await
-                .map_err(|error| asked_of_all(problem(error.into())))?;
+                .map_err(|error| match error {
+                    ApiError::Barred => ask(left),
+                    error => asked_of_all(problem(error.into())),
+                })?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
 

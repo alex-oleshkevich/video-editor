@@ -16,7 +16,8 @@ pub struct ShotCard {
     pub price: Price,
     /// Set once the person has asked to have it made.
     pub job_id: Option<u64>,
-    pub is_ordering: bool,
+    /// Set from the press until the job exists, so that Stop reaches the request.
+    pub ordering: Option<Submission>,
 }
 
 const MS_PER_SECOND: i64 = 1000;
@@ -54,7 +55,7 @@ impl Assistant {
                 shot: shot.clone(),
                 price: Price::Loading,
                 job_id: None,
-                is_ordering: false,
+                ordering: None,
             })
             .collect();
         let _ = reply.send(ToolReply::Done {
@@ -101,18 +102,27 @@ impl Assistant {
         let Price::Known(shown) = card.price.clone() else {
             return;
         };
-        if card.is_ordering {
+        if card.ordering.is_some() {
             return;
         }
-        card.is_ordering = true;
+        let submission = Submission::default();
+        card.ordering = Some(submission.clone());
         let shot = card.shot.clone();
         let asked = self.asked_for(&shot, project, video_id, cx);
+        if let Some(exchange) = self
+            .exchanges
+            .iter_mut()
+            .find(|exchange| exchange.message_id == message_id)
+        {
+            exchange.creations.push(submission.clone());
+        }
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
             let planned = cx.background_spawn(async move { order_of(asked) }).await;
             let _ = assistant.update(cx, |assistant, cx| {
-                let job = planned.ok().map(|planned| {
+                let is_stopped = submission.is_stopped();
+                let job = planned.ok().filter(|_| !is_stopped).map(|planned| {
                     let asked_by = AskedBy {
                         message_id,
                         yes: Some(settings::advice().yes()),
@@ -120,7 +130,7 @@ impl Assistant {
                         skips_questions: None,
                     };
                     creation::jobs(cx).update(cx, |jobs, cx| {
-                        let job_id = jobs.start_for_task(
+                        jobs.start_for_task(
                             planned,
                             Some(&shown),
                             folder,
@@ -128,9 +138,9 @@ impl Assistant {
                             task_id,
                             1,
                             Some(asked_by),
+                            submission,
                             cx,
-                        );
-                        (job_id, jobs.submission(job_id))
+                        )
                     })
                 });
                 let Some(exchange) = assistant
@@ -143,12 +153,10 @@ impl Assistant {
                 let Some(card) = exchange.shots.get_mut(index) else {
                     return;
                 };
-                card.is_ordering = false;
+                card.ordering = None;
                 match job {
-                    Some((job_id, submission)) => {
-                        card.job_id = Some(job_id);
-                        exchange.creations.extend(submission);
-                    }
+                    Some(job_id) => card.job_id = Some(job_id),
+                    None if is_stopped => {}
                     None => card.price = Price::Unknown,
                 }
                 cx.notify();

@@ -941,6 +941,16 @@ impl Assistant {
             let _ = request.reply.send(false);
         }
         let task_id = exchange.task_id();
+        // A shot that is still being prepared has no job yet for the line below to stop.
+        for ordering in self
+            .exchanges
+            .iter()
+            .filter(|exchange| exchange.task_id == task_id)
+            .flat_map(|exchange| &exchange.shots)
+            .filter_map(|card| card.ordering.as_ref())
+        {
+            ordering.stop();
+        }
         if let Some(saved) =
             creation::jobs(cx).update(cx, |jobs, cx| jobs.stop_request(&task_id, cx))
         {
@@ -1804,6 +1814,7 @@ impl Assistant {
                                     task_id,
                                     variants,
                                     asked_by,
+                                    Submission::default(),
                                     cx,
                                 );
                                 (job_id, jobs.submission(job_id))

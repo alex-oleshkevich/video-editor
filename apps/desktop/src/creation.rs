@@ -344,6 +344,7 @@ impl From<ApiError> for Problem {
             ApiError::NoMoney => Self::NoMoney,
             ApiError::PriceExpired => Self::NoPrice,
             ApiError::Receipt => Self::NoBudget,
+            ApiError::Barred => Self::AdviceOnly,
             _ => Self::Refused,
         }
     }
@@ -1294,6 +1295,7 @@ impl Jobs {
             task_id,
             variants,
             None,
+            Submission::default(),
             cx,
         )
     }
@@ -1309,6 +1311,7 @@ impl Jobs {
         task_id: String,
         variants: u32,
         asked_by: Option<AskedBy>,
+        submission: Submission,
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
@@ -1319,6 +1322,7 @@ impl Jobs {
             });
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
+            job.submission = submission;
             job.variants = variants;
             if needs_approval {
                 job.state = quote.ask(previous, variants);
@@ -2391,7 +2395,10 @@ impl Call {
             return Err(Stop::Ask(estimate));
         }
         set_called(&self.call_id, call_id);
-        Ok(reserved.checked(self.submission.clone(), prices_fetched_at))
+        let asked_by = self.asked_by;
+        Ok(reserved
+            .checked(self.submission.clone(), prices_fetched_at)
+            .only_while(move || !is_held_by_advice(asked_by)))
     }
 }
 
