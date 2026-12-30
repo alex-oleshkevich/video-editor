@@ -82,9 +82,17 @@ fn destination_of((width, height): (u32, u32)) -> Option<usize> {
 }
 
 /// What the first readable video among these files suggests. Not for the UI thread.
-pub fn suggested_format(paths: &[PathBuf]) -> Option<((u32, u32), Option<Platform>)> {
-    let frame = paths.iter().find_map(|path| read_file(path).frame)?;
-    destination_of(frame).map(|index| DESTINATIONS[index].format())
+/// `None` leaves the frame to the first video that is placed.
+pub fn suggested_format(
+    paths: &[PathBuf],
+    is_for_agent: bool,
+) -> Option<((u32, u32), Option<Platform>)> {
+    let index = match paths.iter().find_map(|path| read_file(path).frame) {
+        Some(frame) => destination_of(frame),
+        // The menu shows the first destination then, and the agent has to know of it.
+        None => is_for_agent.then_some(0),
+    };
+    index.map(|index| DESTINATIONS[index].format())
 }
 
 /// The request of the first screen: the files, the text and the destination.
@@ -512,18 +520,14 @@ impl RequestForm {
             .map(|file| file.path.clone())
             .collect();
         let has_answer = self.chosen.is_some() || self.video_frame().is_some();
-        let unread: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter(|file| !has_answer && matches!(file.picture, Picture::Reading))
-            .map(|file| file.path.clone())
-            .collect();
-        // The menu shows the first destination then, and the agent has to know of it.
-        let is_default = to_agent && !has_answer && unread.is_empty();
-        let format = self
-            .destination()
-            .or(is_default.then_some(0))
-            .map(|index| DESTINATIONS[index].format());
+        let unread = (!has_answer).then(|| {
+            self.files
+                .iter()
+                .filter(|file| matches!(file.picture, Picture::Reading))
+                .map(|file| file.path.clone())
+                .collect()
+        });
+        let format = self.destination().map(|index| DESTINATIONS[index].format());
         let request = StartingRequest { text, agent };
 
         // The workspace is drawn around this form, so it changes after the event.

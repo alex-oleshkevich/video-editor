@@ -510,20 +510,23 @@ impl Workspace {
     }
 
     pub fn create(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_video(paths, None, Vec::new(), None, window, cx);
+        self.create_video(paths, None, None, None, window, cx);
     }
 
     pub fn create_video(
         &mut self,
         paths: Vec<PathBuf>,
         format: Option<((u32, u32), Option<Platform>)>,
-        // Files not looked at yet, which can still suggest a format.
-        unread: Vec<PathBuf>,
+        // Files not looked at yet, when nothing has settled the format.
+        unread: Option<Vec<PathBuf>>,
         request: Option<StartingRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let offered = paths.clone();
+        let is_for_agent = request
+            .as_ref()
+            .is_some_and(|request| request.agent.is_some());
         let load = move || {
             let first = offered.iter().find(|path| files::is_importable(path));
             // A project is not made for files that would all be refused.
@@ -545,7 +548,7 @@ impl Workspace {
                     name.to_string_lossy().into_owned()
                 });
 
-            let format = format.or_else(|| suggested_format(&unread));
+            let format = format.or_else(|| suggested_format(&unread?, is_for_agent));
             files::create_project(&files::projects_folder(), &name, format)
                 .and_then(|(folder, _)| {
                     let folder = folder.canonicalize()?;
