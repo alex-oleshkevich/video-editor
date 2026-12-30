@@ -797,22 +797,14 @@ impl EditorView {
 
     fn overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.overlay.as_ref()? {
-            Overlay::Export(dialog) => {
-                // The top stays where it is while the check and the sizes make the dialog grow.
-                let room = window_room(window).height - TITLE_HEIGHT;
-                let top = ((room - px(export_dialog::DIALOG_HEIGHT)) / 2.0).max(px(0.0));
-
-                Some(
-                    crate::parts::dialog_shade(
-                        "export-in",
-                        cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                        dialog.clone().into_any_element(),
-                    )
-                    .items_start()
-                    .pt(top)
-                    .into_any_element(),
+            Overlay::Export(dialog) => Some(
+                crate::parts::dialog_shade(
+                    "export-in",
+                    cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                    dialog.clone().into_any_element(),
                 )
-            }
+                .into_any_element(),
+            ),
             Overlay::Result(dialog) => Some(
                 crate::parts::dialog_shade(
                     "result-in",

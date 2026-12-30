@@ -44,6 +44,7 @@ use crate::files::{self, render_image};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
     Slider, clock_text, icon, icon_button, popover_surface, quiet_button, raised_button, switch,
+    window_room,
 };
 use crate::projects::plural;
 use crate::review::{self, Remark};
@@ -51,39 +52,23 @@ use crate::session::{ExportFiles, ExportState, Session, lost_source};
 use crate::settings::Settings;
 use crate::theme;
 
-const DIALOG_WIDTH: f32 = 800.0;
-pub(super) const DIALOG_HEIGHT: f32 = 576.0;
-const PLATFORM_WIDTH: f32 = 560.0;
-const PLATFORM_CONTENT_WIDTH: f32 = 512.0;
+const DIALOG_WIDTH: f32 = 560.0;
+const WINDOW_MARGIN: f32 = 80.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const REMARK_HEIGHT: f32 = 32.0;
-// With more, the open list would push the export button below the smallest window.
 const MAX_REMARKS_VISIBLE: f32 = 3.5;
 const SMALL_BUTTON_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 8.0;
-const COVER_BUTTON_TOP: f32 = 24.0;
 const MAX_REMARKS_SHOWN: usize = 3;
-// Positions are measured inside the one pixel border.
 const EDGE: f32 = 23.0;
-const CONTENT_WIDTH: f32 = 752.0;
-const TABS_TOP: f32 = 76.0;
-const COLUMNS_TOP: f32 = 126.0;
-const COLUMN_WIDTH: f32 = 352.0;
-const DIVIDER_TOP: f32 = 488.0;
-const FOOTER_TOP: f32 = 508.0;
 const BUTTON_HEIGHT: f32 = 40.0;
 const FIELD_WIDTH: f32 = 232.0;
-const PLATFORM_ROW_HEIGHT: f32 = 52.0;
-/// Room for the parts of a long video and the button under them, which come and go.
-const STORIES_PARTS_ROW_HEIGHT: f32 = 78.0;
-const PLATFORM_DETAIL_WIDTH: f32 = 290.0;
+const PLATFORM_ROW_HEIGHT: f32 = 36.0;
 const PLATFORM_LABEL_INSET: f32 = 24.0;
 const SECONDS_PER_MINUTE: u32 = 60;
 const MICROS_PER_MILLISECOND: i64 = 1_000;
 const COVER_WIDTH: f32 = 52.0;
 const COVER_HEIGHT: f32 = 56.0;
-const COVER_TOP: f32 = 12.0;
-const COVER_RIGHT: f32 = 56.0;
 const COVER_GAP: f32 = 8.0;
 const QUEUE_WIDTH: f32 = 316.0;
 const BYTES_PER_MEGABYTE: u64 = 1_000_000;
@@ -303,11 +288,8 @@ impl ExportDialog {
         }));
     }
 
-    /// The remarks that concern a ticked platform and that the export does not solve by itself.
+    /// General remarks and platform warnings for the selected presets.
     fn shown_remarks(&self, cx: &App) -> Vec<&Remark> {
-        if self.is_custom {
-            return Vec::new();
-        }
         let chosen: Vec<_> = self.selected_platforms(cx).collect();
         self.remarks
             .iter()
@@ -316,7 +298,7 @@ impl ExportDialog {
                 | Problem::CaptionsCovered { platforms, .. }
                 | Problem::StickerPlaceTaken { platforms, .. } => platforms
                     .iter()
-                    .any(|(platform, _)| chosen.contains(platform)),
+                    .any(|(platform, _)| !self.is_custom && chosen.contains(platform)),
                 // The export evens the loudness, and a row already says a video is too long.
                 Problem::Quiet { .. } | Problem::Loud { .. } | Problem::TooLong { .. } => false,
                 _ => true,
@@ -559,9 +541,6 @@ impl ExportDialog {
             .map(|media| (media.media_id, media.name.clone()))
             .collect();
         popover_surface()
-            .absolute()
-            .top(px(COVER_TOP + COVER_HEIGHT))
-            .right(px(COVER_RIGHT))
             .w(px(LIST_WIDTH))
             .max_h(px(240.0))
             .id("cover-picker")
@@ -599,12 +578,6 @@ impl ExportDialog {
                     )
                 },
             )
-            .when(self.cover_refused, |list| {
-                list.child(tr(
-                    "Could not open the image. Choose another one.",
-                    "Не удалось открыть картинку. Выберите другую.",
-                ))
-            })
             .children(
                 media
                     .into_iter()
@@ -1327,12 +1300,11 @@ impl ExportDialog {
         )
     }
 
-    fn video_column(&self, cx: &mut Context<Self>) -> Div {
-        let choice = self.choice.clone();
+    fn basic_fields(&self, cx: &mut Context<Self>) -> Div {
+        let choice = &self.choice;
         let settings = self.settings(cx);
         let content = choice.content;
         let video = self.session.read(cx).video();
-        let project_rate = video.frame_rate.numerator / video.frame_rate.denominator.max(1);
         let sizes = SHORT_SIDES.map(|short_side| size(video, short_side));
         let has_video = content.has_video();
         let is_picture = content != Content::SoundOnly;
@@ -1357,6 +1329,43 @@ impl ExportDialog {
                 ..Default::default()
             })
             .collect();
+        let (width, height) = (settings.width, settings.height);
+
+        div()
+            .flex()
+            .flex_col()
+            .child(row(
+                tr("What to save", "Что сохранить"),
+                true,
+                self.field(
+                    Field::Content,
+                    tr("What to save", "Что сохранить"),
+                    content_name.into(),
+                    contents,
+                    true,
+                    cx,
+                ),
+            ))
+            .child(row(
+                tr("Resolution", "Разрешение"),
+                is_picture,
+                self.field(
+                    Field::Size,
+                    tr("Resolution", "Разрешение"),
+                    format!("{width} × {height}").into(),
+                    size_choices,
+                    is_picture,
+                    cx,
+                ),
+            ))
+    }
+
+    fn video_options(&self, cx: &mut Context<Self>) -> Div {
+        let choice = &self.choice;
+        let settings = self.settings(cx);
+        let has_video = choice.content.has_video();
+        let rate = self.session.read(cx).video().frame_rate;
+        let project_rate = rate.numerator / rate.denominator.max(1);
         let rates = FRAME_RATES
             .into_iter()
             .map(|rate| {
@@ -1411,34 +1420,11 @@ impl ExportDialog {
             .map(|megabits| plain(bit_rate_text(megabits), megabits == choice.video_megabits))
             .into();
 
-        let (width, height) = (settings.width, settings.height);
         let rate = choice.frames_per_second.unwrap_or(project_rate);
 
-        let mut column = column(tr("Video", "Видео"))
-            .child(row(
-                tr("What to save", "Что сохранить"),
-                true,
-                self.field(
-                    Field::Content,
-                    tr("What to save", "Что сохранить"),
-                    content_name.into(),
-                    contents,
-                    true,
-                    cx,
-                ),
-            ))
-            .child(row(
-                tr("Resolution", "Разрешение"),
-                is_picture,
-                self.field(
-                    Field::Size,
-                    tr("Resolution", "Разрешение"),
-                    format!("{width} × {height}").into(),
-                    size_choices,
-                    is_picture,
-                    cx,
-                ),
-            ))
+        let mut column = div()
+            .flex()
+            .flex_col()
             .child(row(
                 tr("Frames per second", "Кадров в секунду"),
                 has_video,
@@ -1452,11 +1438,11 @@ impl ExportDialog {
                 ),
             ))
             .child(row(
-                tr("Codec", "Кодек"),
+                tr("Video codec", "Кодек видео"),
                 has_video,
                 self.field(
                     Field::Codec,
-                    tr("Codec", "Кодек"),
+                    tr("Video codec", "Кодек видео"),
                     (*codec_name).into(),
                     codecs,
                     has_video,
@@ -1464,16 +1450,16 @@ impl ExportDialog {
                 ),
             ))
             .child(row(
-                tr("Quality", "Качество"),
+                tr("Video quality", "Качество видео"),
                 has_video,
                 self.quality(has_video, cx),
             ))
             .child(row(
-                tr("Bitrate", "Битрейт"),
+                tr("Video bitrate", "Битрейт видео"),
                 has_video,
                 self.field(
                     Field::BitRate,
-                    tr("Bitrate", "Битрейт"),
+                    tr("Video bitrate", "Битрейт видео"),
                     bit_rate_text(choice.video_megabits),
                     bit_rates,
                     has_video,
@@ -1482,7 +1468,8 @@ impl ExportDialog {
             ));
 
         if self.can_export_hdr(cx) {
-            let toggle = switch("hdr", "HDR", settings.is_hdr);
+            let hdr = tr("HDR", "HDR");
+            let toggle = switch("hdr", hdr, settings.is_hdr);
             let toggle = if has_video {
                 toggle.on_click(
                     cx.listener(|dialog, _, _, cx| dialog.set_hdr(!dialog.choice.is_hdr, cx)),
@@ -1490,13 +1477,7 @@ impl ExportDialog {
             } else {
                 toggle.tab_stop(false)
             };
-            column = column.child(row("HDR", has_video, toggle));
-        } else if self.has_hdr_source(cx) {
-            let note = div().text_color(theme::muted()).child(tr(
-                "This computer cannot encode 10-bit HDR",
-                "Этот компьютер не кодирует HDR (10 бит)",
-            ));
-            column = column.child(row("HDR", has_video, note));
+            column = column.child(row(hdr, has_video, toggle));
         }
 
         column
@@ -1576,9 +1557,11 @@ impl ExportDialog {
             even.tab_stop(false)
         };
 
-        column(tr("Sound", "Звук"))
+        div()
+            .flex()
+            .flex_col()
             .child(row(
-                tr("Codec", "Кодек"),
+                tr("Sound codec", "Кодек звука"),
                 has_sound,
                 self.field(
                     Field::AudioCodec,
@@ -1590,7 +1573,7 @@ impl ExportDialog {
                 ),
             ))
             .child(row(
-                tr("Quality", "Качество"),
+                tr("Sound quality", "Качество звука"),
                 has_sound,
                 self.field(
                     Field::AudioBitRate,
@@ -1608,7 +1591,7 @@ impl ExportDialog {
             ))
     }
 
-    fn file_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn name_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let is_typing = self.name.focus_handle(cx).is_focused(window);
         let ring = if is_typing {
             theme::accent()
@@ -1641,23 +1624,12 @@ impl ExportDialog {
                 .text_size(px(11.0))
                 .child(icon("warning", px(14.0), theme::text()))
                 .child(text)
-                .into_any_element()
         };
         let problem = name_problem(&self.name.read(cx).value());
 
-        let mut rows = vec![
-            div()
-                .h(px(44.0))
-                .pt(px(16.0))
-                .text_color(theme::muted())
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(tr("File", "Файл"))
-                .into_any_element(),
-            row(tr("Name", "Имя"), true, name).into_any_element(),
-        ];
-        rows.extend(problem.map(|(english, russian)| error(tr(english, russian))));
-
-        rows
+        div()
+            .child(row(tr("Name", "Имя"), true, name))
+            .children(problem.map(|(english, russian)| error(tr(english, russian))))
     }
 
     fn destination_row(&self, cx: &mut Context<Self>) -> Div {
@@ -1714,57 +1686,52 @@ impl ExportDialog {
             })
     }
 
-    fn custom_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let at = |left: f32| {
-            div()
-                .absolute()
-                .top(px(COLUMNS_TOP))
-                .left(px(left))
-                .w(px(COLUMN_WIDTH))
-        };
-
+    fn custom_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         div()
-            .child(at(EDGE).child(self.video_column(cx)))
-            .child(
-                at(EDGE + CONTENT_WIDTH - COLUMN_WIDTH).child(
-                    self.sound_column(cx)
-                        .children(self.file_rows(window, cx))
-                        .child(self.destination_row(cx)),
-                ),
+            .flex()
+            .flex_none()
+            .flex_col()
+            .child(self.basic_fields(cx))
+            .child(self.name_field(window, cx))
+            .child(self.destination_row(cx))
+            .children(self.length_warning(cx))
+            .when(
+                self.has_hdr_source(cx) && !self.can_export_hdr(cx),
+                |page| {
+                    page.child(tr(
+                        "This computer cannot encode 10-bit HDR",
+                        "Этот компьютер не кодирует HDR (10 бит)",
+                    ))
+                },
             )
-            .into_any_element()
     }
 
-    fn platform_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn platform_page(&self, show_details: bool, cx: &mut Context<Self>) -> Div {
         let stories = self.stories_detail(cx);
         let mut by_time = self.by_time_button(cx);
-        let takes_parts = self.takes_parts(cx);
-        let settings = self.settings(cx);
         let video = self.session.read(cx).video();
         let limits = &cx.global::<Settings>().platforms;
-        let micros = video.frame_rate.frames_to_micros(video.duration());
-        let duration = clock_text(micros / MICROS_PER_SECOND);
-        let resolution = format!("{} × {}", settings.width, settings.height);
-        let frames = settings.frame_rate.micros_to_frames(micros);
-        let megabytes = if self.is_measuring(&settings, cx) {
-            "…".to_owned()
-        } else {
-            let bytes = self.estimated_bytes(&settings, frames);
-            bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
-        };
-        let size = format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"));
+        let figures = show_details.then(|| {
+            let settings = self.settings(cx);
+            let micros = video.frame_rate.frames_to_micros(video.duration());
+            let frames = settings.frame_rate.micros_to_frames(micros);
+            let megabytes = if self.is_measuring(&settings, cx) {
+                "…".to_owned()
+            } else {
+                let bytes = self.estimated_bytes(&settings, frames);
+                bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
+            };
+            format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"))
+        });
         let refusals = Platform::ALL.map(|platform| limits.exceeded_export_limit(platform, video));
         let is_wide = video.is_wide();
-        let figures = |size: Option<String>| {
-            div()
-                .w(px(PLATFORM_DETAIL_WIDTH))
-                .flex()
-                .gap(px(12.0))
-                .text_sm()
-                .text_color(theme::muted())
-                .child(resolution.clone())
-                .child(duration.clone())
-                .children(size)
+        let size = || {
+            figures.as_ref().map(|text| {
+                div()
+                    .text_sm()
+                    .text_color(theme::muted())
+                    .child(text.clone())
+            })
         };
         let youtube = is_wide.then(|| {
             div()
@@ -1772,8 +1739,8 @@ impl ExportDialog {
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(div().flex_1().child("YouTube"))
-                .child(figures(Some(size.clone())))
+                .child(div().flex_1().child(tr("YouTube", "YouTube")))
+                .children(size())
         });
         let rows = Platform::ALL
             .into_iter()
@@ -1804,13 +1771,8 @@ impl ExportDialog {
                     .as_ref()
                     .map_or_else(|| name.to_owned(), |detail| format!("{name}, {detail}"));
                 let dialog = cx.weak_entity();
-                let height = if platform == Platform::Stories && takes_parts {
-                    STORIES_PARTS_ROW_HEIGHT
-                } else {
-                    PLATFORM_ROW_HEIGHT
-                };
                 div()
-                    .min_h(px(height))
+                    .min_h(px(PLATFORM_ROW_HEIGHT))
                     .py(px(4.0))
                     .flex()
                     .items_center()
@@ -1848,30 +1810,14 @@ impl ExportDialog {
                                     }),
                             ),
                     )
-                    .child(figures(enabled.then(|| size.clone())))
+                    .when(enabled, |row| row.children(size()))
             });
 
-        let custom = tr("Custom settings", "Свои настройки");
         div()
-            .mx(px(EDGE))
-            .w(px(PLATFORM_CONTENT_WIDTH))
+            .flex_none()
             .children(rows)
             .children(youtube)
-            .child(
-                div().flex().py(px(SECTION_GAP)).child(
-                    raised_button("export-custom", custom)
-                        .gap(px(6.0))
-                        .child(icon("chevron-right", px(14.0), theme::muted()))
-                        .on_click(cx.listener(|dialog, _, window, cx| {
-                            dialog.is_custom = true;
-                            window.focus(&dialog.focus, cx);
-                            dialog.try_encoders(cx);
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(div().pb(px(SECTION_GAP)).child(self.destination_row(cx)))
-            .into_any_element()
+            .child(self.destination_row(cx))
     }
 
     /// Length, expected size and where the format fits.
@@ -1923,7 +1869,10 @@ impl ExportDialog {
                 let good = tr("Good for YouTube", "Подходит для YouTube");
                 return format!("{length}, {size}. {good}");
             }
-            (_, _, VideoCodec::H264) => tr("Fits every platform", "Подходит для всех площадок"),
+            (_, _, VideoCodec::H264) => tr(
+                "Format accepted by every platform",
+                "Формат подходит для всех площадок",
+            ),
             (_, _, VideoCodec::Hevc) => tr(
                 "Good for Reels, TikTok and YouTube",
                 "Подходит для Reels, TikTok и YouTube",
@@ -1934,24 +1883,94 @@ impl ExportDialog {
             ),
         };
 
+        format!("{length}, {size}. {fits}")
+    }
+
+    fn length_warning(&self, cx: &App) -> Option<String> {
+        let video = self.session.read(cx).video();
+        if video.is_wide() || !self.choice.content.has_video() {
+            return None;
+        }
+
+        let micros = video.frame_rate.frames_to_micros(video.duration());
         // This file is the whole video, Stories too, so each platform's limit counts.
         let limits = &cx.global::<Settings>().platforms;
         let too_long: Vec<_> = Platform::ALL
             .into_iter()
             .filter(|&platform| {
                 let longest = i64::from(limits.rules(platform).max_seconds) * MICROS_PER_SECOND;
-                !video.is_wide() && micros > longest
+                micros > longest
             })
             .map(|platform| platform.name())
             .collect();
-        if too_long.is_empty() {
-            return format!("{length}, {size}. {fits}");
-        }
         let refused = tr("Too long for", "Слишком длинное для");
-        format!("{length}, {size}. {refused}: {}", too_long.join(", "))
+        (!too_long.is_empty()).then(|| format!("{refused}: {}", too_long.join(", ")))
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> Div {
+    fn details(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme::line())
+            .pt(px(SECTION_GAP))
+            .gap(px(SECTION_GAP))
+            .when(self.is_custom, |details| {
+                details
+                    .child(self.video_options(cx))
+                    .child(self.sound_column(cx))
+                    .child(div().text_color(theme::muted()).child(self.summary(cx)))
+            })
+            .when(!self.is_custom, |details| {
+                let settings = self.settings(cx);
+                let video = self.session.read(cx).video();
+                let micros = video.frame_rate.frames_to_micros(video.duration());
+                let duration = clock_text(micros / MICROS_PER_SECOND);
+                details.child(div().text_color(theme::muted()).child(format!(
+                    "{} × {}, {duration}",
+                    settings.width, settings.height
+                )))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(COVER_GAP))
+                    .children(self.cover.as_ref().map(|cover| {
+                        img(cover.clone())
+                            .w(px(COVER_WIDTH))
+                            .h(px(COVER_HEIGHT))
+                            .object_fit(ObjectFit::Contain)
+                    }))
+                    .child(
+                        raised_button("choose-cover", tr("Cover image", "Картинка обложки"))
+                            .on_click(cx.listener(|dialog, _, _, cx| {
+                                dialog.choosing_cover = !dialog.choosing_cover;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.choosing_cover, |details| {
+                details.child(self.cover_picker(cx))
+            })
+            .when(!self.is_custom, |details| {
+                details.child(
+                    raised_button("export-custom", tr("Custom settings", "Свои настройки"))
+                        .self_start()
+                        .gap(px(6.0))
+                        .child(icon("chevron-right", px(14.0), theme::muted()))
+                        .on_click(cx.listener(|dialog, _, window, cx| {
+                            dialog.is_custom = true;
+                            window.focus(&dialog.focus, cx);
+                            dialog.try_encoders(cx);
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn footer(&self, show_details: bool, cx: &mut Context<Self>) -> Div {
         // How many files Stories become is not known while its pauses are not.
         let count = if self.waits_for_sound(cx) {
             0
@@ -1967,41 +1986,33 @@ impl ExportDialog {
         };
         let can_start = self.can_start(cx);
         let blocker = self.blocker(cx);
-        let is_blocked = blocker.is_some();
-        let warning = blocker.or_else(|| self.correction.map(|text| text.text().into()));
-        let row = div()
-            .w_full()
-            .h(px(BUTTON_HEIGHT))
+        let show = self.lost.as_ref().map(|&(frame, _)| {
+            raised_button("show-lost", tr("Show", "Показать"))
+                .h(px(SMALL_BUTTON_HEIGHT))
+                .on_click(cx.listener(move |dialog, _, window, cx| dialog.show(frame, window, cx)))
+        });
+
+        div()
+            .flex_none()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .child(
+            .flex_col()
+            .items_end()
+            .border_t_1()
+            .border_color(theme::line())
+            .pt(px(SECTION_GAP))
+            .children(blocker.map(|warning| {
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .line_height(px(18.0))
-                    .children(warning.map(|warning| {
-                        let show = self.lost.as_ref().map(|&(frame, _)| {
-                            raised_button("show-lost", tr("Show", "Показать"))
-                                .h(px(SMALL_BUTTON_HEIGHT))
-                                .on_click(cx.listener(move |dialog, _, window, cx| {
-                                    dialog.show(frame, window, cx);
-                                }))
-                        });
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon("warning", px(14.0), theme::text()))
-                            .child(div().min_w_0().line_clamp(2).text_ellipsis().child(warning))
-                            .children(show)
-                    }))
-                    // A blocker may take both lines, and there is nothing to say about the file.
-                    .children(
-                        (!is_blocked && self.is_custom)
-                            .then(|| div().text_color(theme::muted()).child(self.summary(cx))),
-                    ),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon("warning", px(14.0), theme::text()))
+                    .child(div().min_w_0().line_clamp(2).text_ellipsis().child(warning))
+                    .children(show)
+            }))
+            .children(
+                self.correction
+                    .map(|text| div().w_full().child(text.text())),
             )
             .child(
                 Button::new("start-export")
@@ -2011,43 +2022,26 @@ impl ExportDialog {
                     .px(px(36.0))
                     .disabled(!can_start)
                     .on_click(cx.listener(|dialog, _, window, cx| dialog.start(window, cx))),
-            );
-
-        if self.is_custom {
-            div()
-                .absolute()
-                .left(px(EDGE))
-                .top(px(DIVIDER_TOP))
-                .w(px(CONTENT_WIDTH))
-                .h(px(1.0))
-                .bg(theme::line())
-                .child(row.absolute().top(px(FOOTER_TOP - DIVIDER_TOP)))
-        } else {
-            div()
-                .mx(px(EDGE))
-                .border_t_1()
-                .border_color(theme::line())
-                .py(px(EDGE - SECTION_GAP / 2.0))
-                .child(row)
-        }
+            )
+            .child(
+                export_details_button(show_details)
+                    .self_start()
+                    .on_click(cx.listener(move |dialog, _, _, cx| {
+                        Settings::change(
+                            |settings| settings.show_export_details = !show_details,
+                            cx,
+                        );
+                        dialog.open = None;
+                        dialog.choosing_cover = false;
+                        cx.notify();
+                    })),
+            )
     }
 }
 
 /// A chosen bit rate says the size by itself, and a sample in SVT-AV1 takes gigabytes.
 fn is_sampled(settings: &ExportSettings) -> bool {
     settings.video_bit_rate.is_none() && !is_software_av1(settings)
-}
-
-fn column(title: &'static str) -> Div {
-    div().flex().flex_col().child(
-        div()
-            .h(px(31.0))
-            .flex_none()
-            .pt(px(6.0))
-            .text_color(theme::muted())
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(title),
-    )
 }
 
 fn plain(label: impl Into<SharedString>, is_selected: bool) -> Choice {
@@ -2113,17 +2107,44 @@ pub(super) fn path_label(id: impl Into<ElementId>, label: String, path: &Path) -
         .child(label)
 }
 
+pub(super) fn export_details_button(is_open: bool) -> Stateful<Div> {
+    let label = if is_open {
+        tr("Show less", "Свернуть")
+    } else {
+        tr("Show more", "Показать больше")
+    };
+
+    quiet_button("export-details", label)
+        .aria_expanded(is_open)
+        .gap(px(6.0))
+        .text_color(theme::muted())
+        .child(icon("chevron-down", px(14.0), theme::muted()))
+}
+
 impl Render for ExportDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sample_size(cx);
+        let show_details = cx.global::<Settings>().show_export_details;
+        if show_details {
+            self.sample_size(cx);
+        }
         let page = if self.is_custom {
             self.custom_page(window, cx)
         } else {
-            self.platform_page(cx)
+            self.platform_page(show_details, cx)
         };
-        let remarks = (!self.is_custom).then(|| self.remark_list(cx)).flatten();
+        let room = window_room(window);
+        let title = if self.is_custom {
+            tr("Custom settings", "Свои настройки")
+        } else {
+            tr("Export", "Экспорт")
+        };
 
         popover_surface()
+            .id(if self.is_custom {
+                "custom-export"
+            } else {
+                "platform-export"
+            })
             .track_focus(&self.focus)
             .key_context(DIALOG_KEY_CONTEXT)
             .on_action(cx.listener(|dialog, _: &NextControl, window, cx| {
@@ -2140,60 +2161,44 @@ impl Render for ExportDialog {
                     cx.propagate();
                 }
             }))
-            .relative()
-            .w(px(if self.is_custom {
-                DIALOG_WIDTH
-            } else {
-                PLATFORM_WIDTH
-            }))
-            // The platform page is as tall as what it shows; the header lies over its top.
-            .map(|dialog| match self.is_custom {
-                true => dialog.h(px(DIALOG_HEIGHT)),
-                false => dialog.child(div().h(px(TABS_TOP))),
-            })
+            .w(px(DIALOG_WIDTH).min(room.width - px(EDGE * 2.0)))
+            .max_h(room.height - px(WINDOW_MARGIN))
+            .overflow_y_scroll()
+            .px(px(EDGE))
+            .py(px(SECTION_GAP * 2.0))
+            .flex()
+            .flex_col()
+            .gap(px(SECTION_GAP))
             .child(
                 div()
-                    .absolute()
-                    .left(px(EDGE))
-                    .top(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .text_size(px(14.0))
-                    .line_height(px(32.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("Export", "Экспорт")),
-            )
-            .children(self.cover.as_ref().map(|cover| {
-                img(cover.clone())
-                    .absolute()
-                    .right(px(COVER_RIGHT))
-                    .top(px(COVER_TOP))
-                    .w(px(COVER_WIDTH))
-                    .h(px(COVER_HEIGHT))
-                    .object_fit(ObjectFit::Contain)
-            }))
-            .child(
-                icon_button(
-                    "close-export",
-                    "close",
-                    tr("Close", "Закрыть"),
-                    theme::muted(),
-                )
-                .absolute()
-                .right(px(19.0))
-                .top(px(24.0))
-                .on_click(cx.listener(|dialog, _, window, cx| {
-                    let editor = dialog.editor.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
-                    });
-                })),
+                    .child(title)
+                    .child(
+                        icon_button(
+                            "close-export",
+                            "close",
+                            tr("Close", "Закрыть"),
+                            theme::muted(),
+                        )
+                        .on_click(cx.listener(|dialog, _, window, cx| {
+                            let editor = dialog.editor.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = editor
+                                    .update(cx, |editor, cx| editor.close_overlay(window, cx));
+                            });
+                        })),
+                    ),
             )
             .when(self.is_custom, |dialog| {
                 let platforms = tr("Platforms", "Площадки");
                 dialog.child(
                     raised_button("export-platforms", platforms)
-                        .absolute()
-                        .left(px(EDGE))
-                        .top(px(TABS_TOP))
+                        .self_start()
                         .flex_row_reverse()
                         .gap(px(6.0))
                         .child(icon("back", px(14.0), theme::muted()))
@@ -2208,24 +2213,15 @@ impl Render for ExportDialog {
                 )
             })
             .child(page)
-            .child(self.footer(cx))
-            // Below the button, so that what the check finds never moves it.
-            .children(
-                remarks.map(|remarks| div().mx(px(EDGE)).pb(px(SECTION_GAP * 2.0)).child(remarks)),
-            )
-            .child(
-                raised_button("choose-cover", tr("Cover image", "Картинка обложки"))
-                    .absolute()
-                    .top(px(COVER_BUTTON_TOP))
-                    .right(px(COVER_RIGHT + COVER_WIDTH + COVER_GAP))
-                    .on_click(cx.listener(|dialog, _, _, cx| {
-                        dialog.choosing_cover = !dialog.choosing_cover;
-                        cx.notify();
-                    })),
-            )
-            .when(self.choosing_cover, |dialog| {
-                dialog.child(self.cover_picker(cx))
+            .when(self.cover_refused, |dialog| {
+                dialog.child(tr(
+                    "Could not open the image. Choose another one.",
+                    "Не удалось открыть картинку. Выберите другую.",
+                ))
             })
+            .children(self.remark_list(cx))
+            .child(self.footer(show_details, cx))
+            .when(show_details, |dialog| dialog.child(self.details(cx)))
     }
 }
 

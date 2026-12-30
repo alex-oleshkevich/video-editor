@@ -7,7 +7,7 @@ use editor_core::{
 };
 use editor_engine::{cover_picture, video_pictures};
 use gpui::{
-    App, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
+    App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, WeakEntity, Window, div, img,
     prelude::FluentBuilder as _, px,
@@ -16,7 +16,7 @@ use gpui_component::input::{
     IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
 };
 
-use super::export_dialog::{path_label, short_path};
+use super::export_dialog::{export_details_button, path_label, short_path};
 use super::{
     DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, export_choice, move_dialog_focus,
 };
@@ -34,7 +34,7 @@ const COVER_COUNT: i64 = 8;
 const COVER_SHORT_SIDE: u32 = 200;
 const MICROS_PER_MILLI: i64 = 1000;
 const MILLIS_PER_SECOND: i64 = 1000;
-const DIALOG_WIDTH: f32 = 800.0;
+const DIALOG_WIDTH: f32 = 560.0;
 const COVER_WIDTH: f32 = 216.0;
 const COVER_HEIGHT: f32 = 332.0;
 const SHOWN_TAG_CHARS: usize = 16;
@@ -54,6 +54,7 @@ pub struct ExportResult {
     sizes: Vec<Option<u64>>,
     copied: bool,
     refusal: Option<String>,
+    show_details: bool,
     _changed: [Subscription; 2],
 }
 
@@ -199,6 +200,7 @@ impl ExportResult {
             sizes: Vec::new(),
             copied: false,
             refusal: None,
+            show_details: cx.global::<Settings>().show_export_details,
             _changed: changed,
         }
     }
@@ -222,6 +224,7 @@ impl ExportResult {
         let tags = hashtags(&self.tags.read(cx).value());
         if check_post(&text, &tags).is_err() {
             self.refusal = Some(passed_limit(&text, &tags));
+            self.show_details = true;
             cx.notify();
             return false;
         }
@@ -301,8 +304,8 @@ fn cover_ms(video: Option<&Video>, last: i64) -> i64 {
         .clamp(0, last)
 }
 
-impl Render for ExportResult {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ExportResult {
+    fn details(&self, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
         let video_id = self.video_id;
         let at_ms = cover_ms(session.project().video(video_id), self.last_cover_ms);
@@ -327,20 +330,6 @@ impl Render for ExportResult {
             .platforms
             .rules(Platform::Reels)
             .profile_grid;
-        let editor = self.editor.clone();
-        let close = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
-        };
-        // Done stays open on a refused post; X and Escape close whatever was typed.
-        let done = cx.listener(|result, _: &ClickEvent, window, cx| {
-            if !result.save(false, window, cx) {
-                return;
-            }
-            let editor = result.editor.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
-            });
-        });
         let cover = div()
             .w(px(COVER_WIDTH))
             .flex_none()
@@ -477,24 +466,12 @@ impl Render for ExportResult {
             .flex_col()
             .gap(px(10.0))
             .child(tr("Post text and hashtags", "Текст поста и хештеги"))
-            .when(
-                self.edit.video(video_id).is_some_and(|video| {
-                    crate::review::first_generated(&self.edit, video).is_some()
-                }),
-                |post| {
-                    post.child(tr(
-                        "Turn on the platform's AI label when publishing",
-                        "Включите отметку об ИИ при публикации на площадке",
-                    ))
-                },
-            )
             .child(
                 Textarea::new(&self.text)
                     .h(px(132.0))
                     .aria_label(tr("Post text", "Текст поста")),
             )
             .child(Input::new(&self.tags).aria_label(tr("Hashtags", "Хештеги")))
-            .children(self.refusal.clone())
             .child(
                 raised_button(
                     "copy-post",
@@ -521,7 +498,6 @@ impl Render for ExportResult {
                     copy.tab_stop(false).cursor_default().opacity(0.5)
                 }),
             )
-            .child(div().mt(px(8.0)).child(tr("Files", "Файлы")))
             .child(
                 raised_button(
                     "open-version",
@@ -542,18 +518,25 @@ impl Render for ExportResult {
                         });
                     }
                 })),
-            )
-            .children(
-                self.files
-                    .iter()
-                    .filter_map(|path| path.parent())
-                    .collect::<BTreeSet<&Path>>()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, folder)| {
-                        path_label(("result-destination", index), short_path(folder), folder)
-                    }),
-            )
+            );
+
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(24.0))
+            .border_t_1()
+            .border_color(theme::line())
+            .pt(px(16.0))
+            .child(post)
+            .child(cover)
+    }
+
+    fn files(&self) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(8.0))
             .child(
                 div()
                     .id("result-files")
@@ -584,14 +567,40 @@ impl Render for ExportResult {
                             }))
                     })),
             )
-            .children(self.files.last().cloned().map(|path| {
-                raised_button("show-folder", tr("Show in folder", "Показать в папке"))
-                    .self_start()
-                    .flex_row_reverse()
-                    .gap(px(6.0))
-                    .child(icon("folder", px(14.0), theme::text()))
-                    .on_click(move |_, _, cx| cx.reveal_path(&path))
-            }));
+            .children(
+                self.files
+                    .iter()
+                    .filter_map(|path| path.parent())
+                    .collect::<BTreeSet<&Path>>()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, folder)| {
+                        path_label(("result-destination", index), short_path(folder), folder)
+                    }),
+            )
+    }
+}
+
+impl Render for ExportResult {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.editor.clone();
+        let close = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
+        };
+        // Done stays open on a refused post; X and Escape close whatever was typed.
+        let done = cx.listener(|result, _: &ClickEvent, window, cx| {
+            if !result.save(false, window, cx) {
+                return;
+            }
+            let editor = result.editor.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
+            });
+        });
+        let has_generated = self
+            .edit
+            .video(self.video_id)
+            .is_some_and(|video| crate::review::first_generated(&self.edit, video).is_some());
 
         div()
             .id("export-result")
@@ -622,6 +631,7 @@ impl Render for ExportResult {
             .gap(px(16.0))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -638,15 +648,59 @@ impl Render for ExportResult {
                             tr("Close", "Закрыть"),
                             theme::muted(),
                         )
-                        .on_click(close.clone()),
+                        .on_click(close),
                     ),
             )
-            .child(div().flex().gap(px(24.0)).child(cover).child(post))
-            .child(
-                primary_button("done-result", tr("Done", "Готово"))
-                    .self_end()
-                    .on_click(done),
+            .child(self.files())
+            .when(has_generated, |dialog| {
+                dialog.child(div().flex_none().child(tr(
+                    "Turn on the platform's AI label when publishing",
+                    "Включите отметку об ИИ при публикации на площадке",
+                )))
+            })
+            .children(
+                self.refusal
+                    .clone()
+                    .map(|reason| div().flex_none().child(reason)),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                raised_button("done-result", tr("Done", "Готово")).on_click(done),
+                            )
+                            .children(self.files.last().cloned().map(|path| {
+                                primary_button(
+                                    "show-folder",
+                                    tr("Show in folder", "Показать в папке"),
+                                )
+                                .flex_row_reverse()
+                                .gap(px(6.0))
+                                .child(icon("folder", px(14.0), theme::black()))
+                                .on_click(move |_, _, cx| cx.reveal_path(&path))
+                            })),
+                    )
+                    .child(
+                        export_details_button(self.show_details)
+                            .self_start()
+                            .on_click(cx.listener(|result, _, _, cx| {
+                                result.show_details = !result.show_details;
+                                Settings::change(
+                                    |settings| settings.show_export_details = result.show_details,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.show_details, |dialog| dialog.child(self.details(cx)))
     }
 }
 

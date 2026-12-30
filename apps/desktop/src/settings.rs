@@ -53,6 +53,7 @@ pub struct Settings {
     pub language: Language,
     pub agent: AgentChoice,
     pub export: ExportChoice,
+    pub show_export_details: bool,
     /// The platforms the person ticked at the last export of a project.
     pub export_platforms: BTreeMap<ProjectId, Vec<Platform>>,
     pub export_folders: BTreeMap<ProjectId, PathBuf>,
