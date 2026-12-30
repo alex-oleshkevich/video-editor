@@ -165,6 +165,8 @@ pub enum Price {
         request: Pico,
         /// From this many input tokens on, the two prices are these.
         long: Vec<(u64, Pico, Pico)>,
+        /// From this many input tokens on, a write to the cache costs this for each token.
+        cache_writes: Vec<(u64, Pico)>,
     },
     Song(Pico),
     AudioSecond(Pico),
@@ -316,13 +318,25 @@ impl Model {
         let times = |count: u64, price: Pico| u128::from(count) * u128::from(price);
         let pico = match (&self.price, usage) {
             (
-                Price::Tokens { request, .. },
+                Price::Tokens {
+                    request,
+                    cache_writes,
+                    ..
+                },
                 Usage::Tokens {
                     input: input_tokens,
                     output: output_tokens,
                 },
             ) => {
                 let (input, output) = per_token(self, input_tokens)?;
+                // A call may write its whole input to the cache, at any provider it may reach.
+                let input = cache_writes
+                    .iter()
+                    .filter(|(from, _)| input_tokens >= *from)
+                    .try_fold(input, |most, (from, write)| {
+                        let (listed, _) = self.token_prices(*from)?;
+                        Some(most.max(as_cache_write(input, *write, listed)?))
+                    })?;
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),
@@ -378,6 +392,19 @@ impl Model {
             },
         })
     }
+}
+
+/// `None`: a write that costs money where plain input is free has no price to scale by.
+fn as_cache_write(input: Pico, write: Pico, listed: Pico) -> Option<Pico> {
+    if write <= listed {
+        return Some(input);
+    }
+    if listed == 0 {
+        return None;
+    }
+    let scaled = (u128::from(input) * u128::from(write)).div_ceil(u128::from(listed));
+
+    Pico::try_from(scaled).ok()
 }
 
 fn video_pico(
@@ -716,12 +743,26 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
             Some((from, at("prompt", input)?, at("completion", output)?))
         })
         .collect::<Option<_>>()?;
+    let base_write = listed
+        .pricing
+        .get("input_cache_write")
+        .map(|write| (0, write));
+    let long_writes = overrides.iter().filter_map(|more| {
+        let from = more.get("min_prompt_tokens").and_then(Value::as_u64);
+        Some((from.unwrap_or(0), more.get("input_cache_write")?))
+    });
+    let cache_writes = base_write
+        .into_iter()
+        .chain(long_writes)
+        .map(|(from, write)| Some((from, price(write)?)))
+        .collect::<Option<_>>()?;
 
     Some(Price::Tokens {
         input,
         output,
         request,
         long,
+        cache_writes,
     })
 }
 

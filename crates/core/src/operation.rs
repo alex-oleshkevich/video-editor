@@ -2170,7 +2170,7 @@ pub(crate) fn checked_filter(filter: Option<Filter>) -> Result<(), OperationErro
     Ok(())
 }
 
-fn checked_effect(effect: Option<Effect>) -> Result<(), OperationError> {
+pub(crate) fn checked_effect(effect: Option<Effect>) -> Result<(), OperationError> {
     if effect.is_some_and(|effect| effect.strength_percent > MAX_STRENGTH_PERCENT) {
         return Err(OperationError::OutOfRange("effect strength"));
     }

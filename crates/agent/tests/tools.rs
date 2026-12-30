@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use editor_agent::{
     AddClip, AddMeme, AddSound, AddSticker, AddText, AlreadyOnBeat, Animate, CUT_MARGIN_MICROS,
     CatalogKind, CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay,
-    DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip,
+    DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, OpenSkill,
     ReturnToStep, SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions,
     SetColor, SetEffect, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
     SplitClip, Spoken, TrimClip, beat_cut, correct_note, cut_said, cut_waste, describe_catalog,
@@ -1226,6 +1226,26 @@ fn a_cut_leaves_no_piece_that_would_jump() {
         panic!("not a cut");
     };
     assert_eq!(ranges, vec![(75, 147)]);
+}
+
+// A skill built into the app opens by its name, and nothing else opens.
+// GIVEN the skills of the app
+// WHEN the agent opens viral-hooks and then its file hook-checklist
+// THEN it gets the text of each
+// AND an unknown skill, an unknown file and a path are errors
+#[test]
+fn a_skill_opens_only_by_a_built_in_name() {
+    let open =
+        |value| -> anyhow::Result<&str> { serde_json::from_value::<OpenSkill>(value)?.text() };
+
+    let skill = open(json!({ "skill": "viral-hooks" })).unwrap();
+    assert!(skill.contains("# Viral hooks"));
+    let file = open(json!({ "skill": "viral-hooks", "reference": "hook-checklist" })).unwrap();
+    assert!(file.contains("# Hook checklist"));
+
+    assert!(open(json!({ "skill": "color" })).is_err());
+    assert!(open(json!({ "skill": "viral-hooks", "reference": "catalog" })).is_err());
+    assert!(open(json!({ "skill": "viral-hooks", "reference": "../SKILL" })).is_err());
 }
 
 // "Remove these" after Ctrl+A reaches every selected item, and "what is there?" a file.

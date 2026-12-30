@@ -29,6 +29,7 @@ cp -a "$prefix/include/AMF" "$stage/$sources/AMF"
 cp scripts/ffmpeg-linux.sh "$stage/$sources/build-ffmpeg.sh"
 printf 'Corresponding sources are in %s.tar.gz beside this app archive.\n' "$sources" \
     > "$stage/$name/licenses/sources.txt"
+for skill in crates/agent/skills/*; do cp "$skill/LICENSE" "$stage/$name/licenses/skill-${skill##*/}.txt"; done
 
 glibc_baseline=2.36
 for binary in "$stage/$name/video-editor" "$stage/$name/lib/"*.so.*; do
