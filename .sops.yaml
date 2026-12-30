@@ -1,0 +1,16 @@
+# The repository is public: a leaked age key opens every committed version of a file.
+keys:
+  - &alex age1u7yj3etxy9qg4flxzppqf5v0eu39hxxf4nrd99x7mmn8a9z5lfwq5hctt5
+  - &actions age1sy4fs2cqnkgduswm9sa3mzy52687zh4pzm5779anunlvveg3q9nscxn3xt
+
+creation_rules:
+  # GitHub Actions opens only what a release needs, with the repository secret SOPS_AGE_KEY.
+  - path_regex: ^\.secrets/(android|denrei)\.yaml$
+    key_groups:
+      - age:
+          - *alex
+          - *actions
+  - path_regex: ^\.secrets/.*$
+    key_groups:
+      - age:
+          - *alex

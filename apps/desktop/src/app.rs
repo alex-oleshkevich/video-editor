@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use editor_core::{OpenedProject, Platform, StorageError, read_chat};
+use editor_core::{MediaKind, OpenedProject, Platform, StorageError, read_chat};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
@@ -513,7 +513,12 @@ impl Workspace {
                     .collect();
                 return Err(refused_text(&names));
             }
-            let name = first
+            // A song names the project only when there is no video or photo.
+            let seen = offered.iter().find(|path| {
+                files::probe_media(path).is_ok_and(|probed| probed.kind != MediaKind::Audio)
+            });
+            let name = seen
+                .or(first)
                 .and_then(|path| path.file_stem())
                 .map_or(tr("New video", "Новое видео").into(), |name| {
                     name.to_string_lossy().into_owned()
@@ -549,11 +554,13 @@ impl Workspace {
         self.screen = Screen::Starting;
         cx.notify();
 
+        let last_videos = cx.global::<Settings>().last_videos.clone();
         self.opening = Some(cx.spawn_in(window, async move |workspace, cx| {
             let loaded = cx
                 .background_spawn(async move {
                     let (folder, opened, is_outside) = load()?;
-                    let video_id = opened.project.videos[0].video_id;
+                    let last = last_videos.get(&opened.project.project_id).copied();
+                    let video_id = opened.project.video_or_first(last).video_id;
                     let project = Arc::new(opened.project.clone());
                     let playback =
                         Playback::new(folder.clone(), project, video_id).map_err(|error| {
@@ -565,16 +572,16 @@ impl Workspace {
                             .to_owned()
                         })?;
                     let chat = read_chat(&folder);
-                    Ok::<_, String>((folder, opened, is_outside, playback, chat))
+                    Ok::<_, String>((folder, opened, is_outside, video_id, playback, chat))
                 })
                 .await;
 
             let _ = workspace.update_in(cx, |workspace, window, cx| match loaded {
-                Ok((folder, opened, is_outside, playback, chat)) => {
+                Ok((folder, opened, is_outside, video_id, playback, chat)) => {
                     if is_outside {
                         Settings::remember_project(folder.clone(), cx);
                     }
-                    let session = Session::open(folder, opened, playback, cx);
+                    let session = Session::open(folder, opened, video_id, playback, cx);
                     session.update(cx, |session, cx| {
                         session.starting_idea = idea;
                         session.restored_chat = chat;

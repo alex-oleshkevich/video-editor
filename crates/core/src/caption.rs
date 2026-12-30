@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use crate::operation::Operation;
+use crate::operation::{Operation, checked_text};
 use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video, VideoId};
 
 pub(crate) const MAX_PAUSE_MICROS: i64 = 600_000;
@@ -66,6 +66,82 @@ impl Caption {
             words: retimed_words(&self.words, text),
             ..self.clone()
         }
+    }
+
+    /// The phrase as two, cut between the words nearest to the frame `at` of the video.
+    pub fn split(&self, at: i64) -> Option<(Self, Self)> {
+        let offset = at - self.start;
+        if offset <= 0 || offset >= self.duration {
+            return None;
+        }
+        let text = self.text.trim();
+        // Where every word but the first starts in `text`.
+        let borders: Vec<usize> = text
+            .char_indices()
+            .filter(|&(byte, letter)| {
+                !letter.is_whitespace() && text[..byte].ends_with(char::is_whitespace)
+            })
+            .map(|(byte, _)| byte)
+            .collect();
+        // A project file may carry words that are not those of the text.
+        let is_timed = self.words.len() == borders.len() + 1;
+        let length = text.chars().count() as i64;
+        let distance = |&index: &usize| {
+            if is_timed {
+                (self.words[index + 1].start - offset).abs()
+            } else {
+                let space = text[..borders[index]].trim_end().chars().count() as i64;
+                (space * self.duration - offset * length).abs()
+            }
+        };
+        let index = (0..borders.len()).min_by_key(distance)?;
+        let (first_text, second_text) = text.split_at(borders[index]);
+
+        let (mut first_words, mut second_words) = (Vec::new(), Vec::new());
+        let mut cut = offset;
+        if is_timed {
+            first_words = self.words[..=index].to_vec();
+            second_words = self.words[index + 1..].to_vec();
+            cut = second_words[0].start.clamp(1, self.duration - 1);
+            move_words(&mut second_words, 1, 1, cut);
+        }
+        let first = Self {
+            duration: cut,
+            text: first_text.trim_end().to_owned(),
+            words: first_words,
+            ..self.clone()
+        };
+        let second = Self {
+            caption_id: CaptionId::new(),
+            start: self.start + cut,
+            duration: self.duration - cut,
+            text: second_text.to_owned(),
+            words: second_words,
+            ..self.clone()
+        };
+
+        Some((first, second))
+    }
+
+    /// The phrase with `next` added to it; `None` when the two texts are too long for one.
+    pub fn joined(&self, next: &Self) -> Option<Self> {
+        let text = checked_text(&format!("{} {}", self.text.trim(), next.text.trim())).ok()?;
+        let mut words = Vec::new();
+        if !self.words.is_empty() || !next.words.is_empty() {
+            let gap = next.start - self.start;
+            words = self.timed_words();
+            words.extend(next.timed_words().into_iter().map(|word| CaptionWord {
+                start: word.start + gap,
+                ..word
+            }));
+        }
+
+        Some(Self {
+            duration: next.start + next.duration - self.start,
+            text,
+            words,
+            ..self.clone()
+        })
     }
 
     pub fn with_key_words(&self, keys: &[usize]) -> Self {
@@ -230,20 +306,7 @@ pub fn add_caption(video: &Video, start: i64, text: &str) -> Option<(CaptionId, 
         return None;
     }
 
-    let caption_id = caption.caption_id;
-    let added = Operation::AddCaption {
-        video_id: video.video_id,
-        caption,
-    };
-    let placed = video.captions.is_empty().then(|| place_captions(video));
-    let operation = match placed.flatten() {
-        Some(place) => Operation::Batch {
-            operations: vec![added, place],
-        },
-        None => added,
-    };
-
-    Some((caption_id, operation))
+    Some((caption.caption_id, video.add_caption(caption)))
 }
 
 /// The first captions of a tall video keep off the buttons of the platforms.

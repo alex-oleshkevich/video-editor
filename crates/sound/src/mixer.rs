@@ -38,9 +38,11 @@ struct Track<F: SoundFile> {
 
 /// What a sound is to the music that gets quieter under a voice.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub enum Role {
     Voice,
     Ducked,
+    /// Music that is not ducked.
+    Music,
     Other,
 }
 
@@ -71,8 +73,10 @@ impl Envelope {
     fn at(&self, at: i64, length: i64, frame_rate: FrameRate) -> f32 {
         let mut gain = self.gain;
         if !self.keyframes.is_empty() {
-            let samples_per_frame = samples_at(frame_rate, 1).max(1);
-            let frame = at / samples_per_frame;
+            // A frame is not a whole number of samples at 29.97 fps.
+            let frames = at as f64 * f64::from(frame_rate.numerator)
+                / (f64::from(SAMPLE_RATE) * f64::from(frame_rate.denominator));
+            let frame = frames.floor() as i64;
             let value = |frame| {
                 value_at(
                     &self.keyframes,
@@ -81,7 +85,7 @@ impl Envelope {
                     self.gain * 100.0,
                 ) / 100.0
             };
-            let past = (at % samples_per_frame) as f32 / samples_per_frame as f32;
+            let past = frames.fract() as f32;
             gain = value(frame) + (value(frame + 1) - value(frame)) * past;
         }
         if at < self.fade_in {
@@ -149,7 +153,7 @@ impl<F: SoundFile> AudioMixer<F> {
                     match (music.is_voice, music.is_ducked) {
                         (true, _) => Role::Voice,
                         (false, true) => Role::Ducked,
-                        (false, false) => Role::Other,
+                        (false, false) => Role::Music,
                     },
                     music.is_denoised,
                 ),
@@ -317,6 +321,12 @@ impl<F: SoundFile> AudioMixer<F> {
             position: 0,
             scratch: Vec::new(),
         }
+    }
+
+    /// Leaves only the sounds of these roles. The music is still ducked under a voice left out.
+    pub fn keep(&mut self, roles: &[Role]) {
+        self.tracks.retain(|track| roles.contains(&track.role));
+        self.swooshes.clear();
     }
 
     pub fn seek(&mut self, frame: i64) -> Result<()> {

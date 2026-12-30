@@ -4,10 +4,13 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
-use editor_agent::{CREATION_TIMEOUT, ToolReply, describe_review, describe_transcript};
+use editor_agent::{
+    CREATION_TIMEOUT, ExportOptions, SpeechLanguage, SubtitleKind, ToolReply, describe_review,
+    describe_transcript,
+};
 use editor_core::{
     MediaId, MessageId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech,
-    media_path, replace_captions,
+    media_path, replace_captions, write_subtitles,
 };
 use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
@@ -159,7 +162,7 @@ impl Assistant {
         message_id: MessageId,
         project: Arc<Project>,
         video_id: VideoId,
-        (platforms, is_youtube): (Vec<Platform>, bool),
+        ((platforms, is_youtube), options): ((Vec<Platform>, bool), ExportOptions),
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
@@ -177,7 +180,23 @@ impl Assistant {
             let _ = reply.send(ToolReply::Refused(reason));
             return;
         }
-        let settings = ExportChoice::for_platforms().settings(video, false, 0);
+        if options.subtitles.is_some() && video.captions.is_empty() {
+            let why = "The video has no captions for a subtitle file; nothing was queued";
+            let _ = reply.send(ToolReply::Refused(why.into()));
+            return;
+        }
+        // The person's saved export choice stays as it is: this one is made for the call.
+        let mut choice = ExportChoice::for_platforms();
+        choice.short_side = options.height.unwrap_or(choice.short_side);
+        choice.frames_per_second = options.frame_rate;
+        choice.quality_percent = options.quality_percent.unwrap_or(choice.quality_percent);
+        let settings = choice.settings(video, false, 0);
+        let subtitles = options.subtitles.map(|kind| {
+            let is_vtt = kind == SubtitleKind::Vtt;
+            let extension = if is_vtt { "vtt" } else { "srt" };
+            let text = write_subtitles(&video.captions, video.frame_rate, is_vtt);
+            (video.name.clone(), extension, text)
+        });
         let seconds = limits.rules(Platform::Stories).max_seconds;
         let splits = platforms.contains(&Platform::Stories)
             && video.frame_rate.frames_to_micros(video.duration())
@@ -195,19 +214,46 @@ impl Assistant {
             }
             let mut parts = VideoParts::default();
             if splits {
-                let source = project.clone();
+                // The parts are cut on the frame grid of the export.
+                let source = project.with_frame_rate(video_id, settings.frame_rate);
+                let folder = folder.clone();
                 parts = cx
                     .background_spawn(
                         async move { video_parts(&folder, &source, video_id, seconds) },
                     )
                     .await;
             }
+            let written = match subtitles {
+                Some((name, extension, text)) => {
+                    let written = cx
+                        .background_spawn(async move {
+                            files::write_beside_renders(&folder, &name, extension, &text)
+                        })
+                        .await;
+                    let Ok(path) = written else {
+                        let why = "The subtitle file could not be written; nothing was queued";
+                        let _ = reply.send(ToolReply::Refused(why.into()));
+                        return;
+                    };
+                    Some(path)
+                }
+                None => None,
+            };
             let _ = assistant.update(cx, |assistant, cx| {
                 // The export is of the video it was asked for, whatever is open by now.
                 if let Some(refusal) = assistant.barred(message_id, None, cx) {
+                    if let Some(path) = written {
+                        cx.background_spawn(async move { std::fs::remove_file(path) })
+                            .detach();
+                    }
                     let _ = reply.send(ToolReply::Refused(refusal.into()));
                     return;
                 }
+                let subtitled = written
+                    .as_deref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| format!(" Subtitles are in {:?}.", name.to_string_lossy()))
+                    .unwrap_or_default();
                 let is_held = assistant.session.read(cx).is_analysing(&parts.unheard);
                 let frames = if is_held { &[][..] } else { &parts.frames };
                 let mut files = platform_files(platforms, frames);
@@ -236,7 +282,7 @@ impl Assistant {
                 let names: Vec<_> = files.iter().map(|(name, _)| name.as_ref()).collect();
                 let _ = reply.send(ToolReply::Done {
                     text: format!(
-                        "Queued {}. The chat will show the result.{held}",
+                        "Queued {}. The chat will show the result.{held}{subtitled}",
                         names.join(", ")
                     ),
                     frames_png: Vec::new(),
@@ -250,7 +296,7 @@ impl Assistant {
         &mut self,
         message_id: MessageId,
         video_id: VideoId,
-        media_ids: Vec<MediaId>,
+        (media_ids, language): (Vec<MediaId>, Option<SpeechLanguage>),
         reply: Sender<ToolReply>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -286,7 +332,8 @@ impl Assistant {
                         .map(|(media_id, file)| Some((media_id, media_path(&folder, &file)?)))
                         .collect::<Option<Vec<_>>>()
                         .ok_or("A media file is outside the project")?;
-                    Ok::<_, &'static str>(recognise(folder, sources, model, None))
+                    let language = language.map(SpeechLanguage::code);
+                    Ok::<_, &'static str>(recognise(folder, sources, model, language))
                 })
                 .await;
             let job = match prepared {

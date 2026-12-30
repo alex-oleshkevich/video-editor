@@ -67,6 +67,8 @@ impl Exchange {
                 selected: Selected::Items(Vec::new()),
                 playhead: 0,
                 left_panel: None,
+                chosen_media_id: None,
+                previewed: None,
                 open: None,
             },
         }

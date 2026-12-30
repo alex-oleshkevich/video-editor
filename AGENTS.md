@@ -121,7 +121,8 @@ one from outside: no UI tests, no new dependency and no raw `gradlew` or `cargo`
 - **The project file format and the agent tools are contracts.** Android, saved projects and outside
   agents depend on them. Before adding, removing or changing a field, name or parameter, propose it,
   then wait.
-- No secrets in the repo, logs or tests.
+- No plain secrets in the repo, logs or tests. A project secret lives in `.secrets/`, encrypted with sops
+  for the recipients in `.sops.yaml`; the keys of the app's users stay in the system keychain.
 - Code, commits, `AGENTS.md` and skills are in US STE English. The spec in `docs/` is in Russian.
 - The UI is in English by default, and the person picks another language in the settings. Every label
   goes through `tr` with its English and Russian text side by side.
@@ -147,6 +148,17 @@ one from outside: no UI tests, no new dependency and no raw `gradlew` or `cargo`
 3. Run the change live in the real app (skill `live-testing`), then remove what the run created.
 4. File issues for remaining work; update the status of what was worked on.
 5. Hand off: changed files, what was verified, issue status, git commands left for the user.
+
+## Pull requests and releases
+
+- A branch is `t3/<topic>`; its pull request goes to `master`, titled `VID-12 What changes`.
+  The author merges it when a reviewer approved its current commit and the checks are green.
+- CI runs Linux on every push. A Mac runs only for `master`, for the merge train `t3/train` and by
+  hand (`gh workflow run ci.yml --ref <branch>`).
+- A tag `v<version in Cargo.toml>`, with an optional `-suffix`, runs `release.yml`: it builds
+  macOS, Linux and Android, publishes them and ships the `VID` release of the same version, and
+  `<version>+android` if there is one. Create the Denrei release before the tag. A tag needs the
+  user's word.
 
 ## Tracking
 

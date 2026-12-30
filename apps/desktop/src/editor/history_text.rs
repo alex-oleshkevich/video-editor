@@ -177,6 +177,9 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::SetProgressBar { .. } => {
             tr("Set the progress bar", "Настроена полоса прогресса")
         }
+        Operation::SetLook { range: Some(_), .. } => {
+            tr("Styled a range", "Применён стиль к отрезку")
+        }
         Operation::SetLook { .. } => tr("Styled the whole video", "Применён стиль ко всему видео"),
         Operation::AddEffectLayer { .. } => tr("Added an effect layer", "Добавлен слой эффекта"),
         Operation::SetEffectLayer { .. } => tr("Changed an effect layer", "Изменён слой эффекта"),
@@ -238,6 +241,14 @@ pub fn sentence(operation: &Operation) -> String {
             | [last] => {
                 return sentence(last);
             }
+            [
+                Operation::UpdateCaption { .. },
+                Operation::AddCaption { .. },
+            ] => tr("Split a phrase", "Фраза разделена"),
+            [
+                Operation::UpdateCaption { .. },
+                Operation::DeleteCaption { .. },
+            ] => tr("Joined two phrases", "Фразы соединены"),
             _ => return batch_sentence(operations),
         },
     };

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use editor_core::{FrameRate, Project, VideoId, project_json};
 use editor_media::{
     AudioMixer, Content, ExportFailure, ExportSettings, Exporter, Leveler, PartFile, SAMPLE_RATE,
-    SourceReadError, save_still,
+    SourceReadError, give_memory_back, save_still,
 };
 use editor_render::{Output, RenderedFrame};
 
@@ -222,6 +222,7 @@ impl ExportJob {
             let path = path.clone();
             move || {
                 let worked = work(&shared);
+                give_memory_back();
                 let lock = || shared.result.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut result = lock();
                 if shared.is_cancelled.load(Ordering::Relaxed) {
@@ -375,9 +376,10 @@ fn write(
 
     let mut leveler = None;
     if let Some(mixer) = mixer.as_mut().filter(|_| settings.is_loudness_even) {
-        let pairs = samples_before(frames.end, settings)? / CHANNELS;
-        match Leveler::measure(mixer, pairs, &shared.is_cancelled) {
-            Ok(measured) => leveler = measured,
+        let first = samples_before(frames.start, settings)?;
+        let pairs = (samples_before(frames.end, settings)? - first) / CHANNELS;
+        match Leveler::measure(mixer, frames.start, pairs, &shared.is_cancelled) {
+            Ok(measured) => leveler = Some(measured),
             Err(_) if shared.is_cancelled.load(Ordering::Relaxed) => return Ok(false),
             Err(error) => return Err(source_at(error, None, rate)),
         }

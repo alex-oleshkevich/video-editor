@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::animation::{Camera, Keyframe, Property};
+use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::caption::{move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
@@ -25,11 +27,11 @@ pub(crate) const MAX_VOLUME_PERCENT: u32 = 200;
 const MAX_STRENGTH_PERCENT: u32 = 100;
 const MAX_TRANSITION_MICROS: i64 = 3_000_000;
 const COLOR_LIMIT: i32 = 100;
-const MAX_MARKERS: usize = 1000;
+pub(crate) const MAX_MARKERS: usize = 1000;
 const MAX_TRACK_NAME_CHARS: usize = 40;
 pub(crate) const MAX_TEXT_CHARS: usize = 500;
-const MAX_POST_CHARS: usize = 2200;
-const MAX_HASHTAGS: usize = 30;
+pub const MAX_POST_CHARS: usize = 2200;
+pub const MAX_HASHTAGS: usize = 30;
 const MAX_HASHTAG_CHARS: usize = 64;
 pub(crate) const MAX_COVER_MS: i64 = 24 * 60 * 60 * 1000;
 const MICROS_PER_MILLI: i64 = 1000;
@@ -40,6 +42,8 @@ pub(crate) const MAX_WORDS_PER_LINE: u32 = 20;
 pub(crate) const MAX_KEYFRAMES: usize = 500;
 /// The beats of the longest music a person cuts to, with room.
 const MAX_SHAKES: usize = 2000;
+/// Eight keep the volume within 2% of the straight line of a fade.
+const FADE_STEPS: i64 = 8;
 /// A day at 60 frames a second, to either side of the start.
 pub(crate) const MAX_KEYFRAME_AT: u64 = 24 * 60 * 60 * 60;
 const MIN_OVERLAY_SCALE_PERCENT: u32 = 10;
@@ -256,6 +260,9 @@ pub enum Operation {
     SetLook {
         video_id: VideoId,
         style: VideoStyle,
+        /// Frames of the video, the end left out. The clips are cut at its edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<(i64, i64)>,
     },
     AddTitle {
         video_id: VideoId,
@@ -562,11 +569,15 @@ impl Operation {
                         | Self::DeleteClip { .. }
                         | Self::TrimClip { .. }
                         | Self::SetClipSpeed { .. }
-                ) && [&video.tracks.captions, &video.tracks.overlays]
-                    .into_iter()
-                    .chain(&video.tracks.text)
-                    .chain(&video.tracks.music)
-                    .any(|track| track.is_locked)
+                ) && [
+                    &video.tracks.captions,
+                    &video.tracks.overlays,
+                    &video.tracks.effects,
+                ]
+                .into_iter()
+                .chain(&video.tracks.text)
+                .chain(&video.tracks.music)
+                .any(|track| track.is_locked)
             })
             .cloned();
 
@@ -582,11 +593,15 @@ impl Operation {
                 )
             })
             .and_then(|video_id| project.video(video_id))
-            .map(|video| (video.video_id, video.duration(), music_at_end(video)));
+            .map(|video| {
+                let end = video.duration();
+                (video.video_id, end, music_at_end(video), heard_music(video))
+            });
 
         self.apply_edit(project)?;
-        if let Some((video_id, end, music_ids)) = ending {
-            end_with_video(project, video_id, end, &music_ids)?;
+        if let Some((video_id, end, ending_ids, heard_ids)) = ending {
+            keep_music_in_video(project, video_id, end, &heard_ids)?;
+            end_with_video(project, video_id, end, &ending_ids)?;
         }
         if let Some(before) = before {
             let after = video(project, before.video_id)?;
@@ -658,8 +673,7 @@ impl Operation {
                         if track.is_locked
                             && (track != video.tracks.get(kind, index)
                                 || current.frame_rate != video.frame_rate
-                                || kind == TrackKind::Main && current.clips != video.clips
-                                || kind == TrackKind::Effects && current.effects != video.effects)
+                                || kind == TrackKind::Main && current.clips != video.clips)
                         {
                             return Err(OperationError::LockedTrack(kind, index));
                         }
@@ -991,13 +1005,35 @@ impl Operation {
                 }
                 video_mut(project, *video_id)?.progress_bar = *bar;
             }
-            Self::SetLook { video_id, style } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: None,
+            } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: Some((from, to)),
+            } => {
+                let current = video(project, *video_id)?;
+                if *from < 0 || from >= to || *to > current.duration() {
+                    return Err(OperationError::OutOfRange("range"));
+                }
+                if let Some(cuts) = current.split_at_edges(*from, *to) {
+                    cuts.apply_edit(project)?;
+                }
+                style.apply_to_range(video_mut(project, *video_id)?, *from, *to);
+            }
             Self::AddEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let index = effects.partition_point(|other| other.start <= layer.start);
                 effects.insert(index, layer.clone());
             }
             Self::SetEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let existing = effects
                     .iter_mut()
@@ -1220,6 +1256,9 @@ fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32
     if before.tracks.overlays.is_locked && before.overlays != after.overlays {
         return Some((TrackKind::Overlays, 0));
     }
+    if before.tracks.effects.is_locked && before.effects != after.effects {
+        return Some((TrackKind::Effects, 0));
+    }
     for index in 0..MAX_TRACKS {
         let title_at = |title: &&Title| title.track == index;
         if before.tracks.get(TrackKind::Text, index).is_locked
@@ -1297,10 +1336,17 @@ fn split_clip(
     clip_id: ClipId,
     at: i64,
 ) -> Result<(), OperationError> {
-    let (index, clip) = find_clip(project, video_id, clip_id)?;
+    let (index, mut clip) = find_clip(project, video_id, clip_id)?;
     if at < 1 || at >= clip.duration {
         return Err(OperationError::OutOfRange("split position"));
     }
+    keep_fades(
+        &mut clip.keyframes,
+        (&mut clip.fade_in, &mut clip.fade_out),
+        clip.volume_percent,
+        clip.duration,
+        at,
+    );
 
     let time_base = media(project, clip.media_id)?.time_base;
     let video = video_mut(project, video_id)?;
@@ -1323,6 +1369,8 @@ fn split_clip(
     }
 
     video.clips[index].camera = camera;
+    video.clips[index].keyframes.clone_from(&clip.keyframes);
+    video.clips[index].fade_in = clip.fade_in;
     video.clips[index].duration = at;
     video.clips[index].fade_out = 0;
     video.clips[index].transition = None;
@@ -1339,6 +1387,16 @@ fn split_clip(
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
         if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+            if video.tracks.get(TrackKind::Music, music.track).is_locked {
+                return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
+            }
+            keep_fades(
+                &mut music.keyframes,
+                (&mut music.fade_in, &mut music.fade_out),
+                music.volume_percent,
+                music.duration,
+                head,
+            );
             let mut second =
                 sound_piece(music, (head, music.duration), time_base, video.frame_rate);
             second.music_id = MusicId::new();
@@ -1618,8 +1676,8 @@ fn edit_clips(video: &mut Video, edit: impl FnOnce(&mut Vec<Clip>)) {
     edit_clips_with_head_trim(video, None, edit);
 }
 
-/// Captions, titles and overlays stay on the picture they were put on: they move with their clip and go
-/// away with it.
+/// Captions, titles, overlays and effects stay on the picture they were put on: they move with their
+/// clip and go away with it.
 fn edit_clips_with_head_trim(
     video: &mut Video,
     head_trim: Option<(ClipId, i64)>,
@@ -1683,7 +1741,74 @@ fn edit_clips_with_head_trim(
         move_keyframes(&mut overlay.keyframes, (numerator, denominator), cut);
         true
     });
+    move_effects(video, &before, &after, head_trim);
     move_anchored(video, &before, &after, head_trim);
+}
+
+/// An effect can lie on several clips. It keeps all their pictures that are left, so when the clips
+/// are moved apart it covers what is between them too.
+fn move_effects(
+    video: &mut Video,
+    before: &[ClipSpan],
+    after: &[ClipSpan],
+    head_trim: Option<(ClipId, i64)>,
+) {
+    let landed = |old: &ClipSpan, new: &ClipSpan, frame: i64| {
+        let mut offset = frame - old.start;
+        if old.speed_percent != new.speed_percent {
+            offset = offset * new.duration / old.duration;
+        }
+        if let Some((_, by)) = head_trim.filter(|(clip_id, _)| *clip_id == old.clip_id) {
+            offset -= by;
+        }
+
+        new.start + offset.clamp(0, new.duration)
+    };
+
+    video.effects.retain_mut(|layer| {
+        let under: Vec<(&ClipSpan, &ClipSpan)> = before
+            .iter()
+            .filter(|old| layer.start < old.end() && old.start < layer.end())
+            .filter_map(|old| {
+                let new = after.iter().find(|new| new.clip_id == old.clip_id)?;
+                Some((old, new))
+            })
+            .collect();
+        let spans = under.iter().map(|(old, new)| {
+            let start = landed(old, new, layer.start);
+            let end = landed(old, new, layer.end());
+            let shortest = i64::from(old.speed_percent != new.speed_percent);
+            (start, end.max(start + shortest))
+        });
+        let Some((start, end)) = spans
+            .filter(|(start, end)| start < end)
+            .reduce(|all, span| (all.0.min(span.0), all.1.max(span.1)))
+        else {
+            return false;
+        };
+
+        let duration = end - start;
+        for point in &mut layer.keyframes {
+            // A split leaves keys before and after the layer, and they shape its strength too.
+            if point.at < 0 {
+                continue;
+            }
+            if point.at > layer.duration {
+                point.at += duration - layer.duration;
+                continue;
+            }
+
+            let frame = layer.start + point.at;
+            let clip = under.iter().find(|(old, _)| frame < old.end());
+            if let Some((old, new)) = clip.or(under.last()) {
+                point.at = landed(old, new, frame) - start;
+            }
+        }
+        layer.start = start;
+        layer.duration = duration;
+        true
+    });
+    video.effects.sort_by_key(|layer| layer.start);
 }
 
 /// An anchored sound keeps its length and its distance from the start of its clip.
@@ -1838,6 +1963,67 @@ pub(crate) fn bad_camera(camera: &Camera) -> bool {
         || camera.shakes.iter().any(|shake| !times.contains(shake))
 }
 
+/// A cut inside a fade turns the volume into keyframes, which all pieces keep, so it does not jump.
+/// Next to other volume keyframes a fade turns at any cut: a later one would change only its piece.
+fn keep_fades(
+    keyframes: &mut Vec<Keyframe>,
+    (fade_in, fade_out): (&mut i64, &mut i64),
+    volume_percent: u32,
+    duration: i64,
+    cut: i64,
+) {
+    let is_volume = |keyframe: &Keyframe| keyframe.property == Property::VolumePercent;
+    let mut times: BTreeSet<i64> = keyframes
+        .iter()
+        .filter(|keyframe| is_volume(keyframe))
+        .map(|keyframe| keyframe.at)
+        .collect();
+    let is_set = !times.is_empty();
+    let is_cut = cut < *fade_in || duration - cut < *fade_out;
+    let has_fade = *fade_in > 0 || *fade_out > 0;
+    let is_silent = volume_percent == 0 && !is_set;
+    if is_silent || !has_fade || !(is_cut || is_set) {
+        return;
+    }
+
+    let full = (*fade_in).min(duration);
+    let falls = (duration - *fade_out).max(0);
+    times.extend([0, full, falls, duration]);
+    // Close points follow the curve of the fades and of the volume that was set next to them.
+    let stops: Vec<i64> = times.iter().copied().collect();
+    for pair in stops.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let is_faded = from < full || to > falls;
+        let is_next_to_fade = from == full || to == falls;
+        if is_faded || (is_set && is_next_to_fade) {
+            times.extend((1..FADE_STEPS).map(|step| from + (to - from) * step / FADE_STEPS));
+        }
+    }
+
+    let faded = times.into_iter().map(|at| {
+        let volume = value_at(
+            keyframes,
+            Property::VolumePercent,
+            at,
+            volume_percent as f32,
+        );
+        let share = |past: i64, fade: i64| match fade {
+            0 => 1.0,
+            _ => (past as f32 / fade as f32).clamp(0.0, 1.0),
+        };
+        let faded = volume * share(at, *fade_in) * share(duration - at, *fade_out);
+        Keyframe {
+            at,
+            property: Property::VolumePercent,
+            value: faded.round() as i32,
+        }
+    });
+    let faded: Vec<Keyframe> = faded.collect();
+    keyframes.retain(|keyframe| !is_volume(keyframe));
+    keyframes.extend(faded);
+    (*fade_in, *fade_out) = (0, 0);
+}
+
 /// Times inside an item are stretched with it, and then lose what was cut off its head.
 fn move_keyframes(keyframes: &mut [Keyframe], (numerator, denominator): (i64, i64), cut: i64) {
     for keyframe in keyframes {
@@ -1875,8 +2061,12 @@ struct ClipSpan {
 }
 
 impl ClipSpan {
+    fn end(&self) -> i64 {
+        self.start + self.duration
+    }
+
     fn contains(&self, frame: i64) -> bool {
-        (self.start..self.start + self.duration).contains(&frame)
+        (self.start..self.end()).contains(&frame)
     }
 }
 
@@ -2011,7 +2201,7 @@ fn checked_volume(volume_percent: u32) -> Result<u32, OperationError> {
     Ok(volume_percent)
 }
 
-fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
+pub(crate) fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
     let values = [
         color.brightness,
         color.contrast,
@@ -2026,13 +2216,17 @@ fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationErr
         color.vibrance,
         color.fade,
     ];
-    if values.iter().any(|value| value.abs() > COLOR_LIMIT) {
+    // Not `abs`: a project file can hold `i32::MIN`.
+    if values
+        .iter()
+        .any(|value| value.unsigned_abs() > COLOR_LIMIT.unsigned_abs())
+    {
         return Err(OperationError::OutOfRange("color"));
     }
     Ok(color)
 }
 
-fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
+pub(crate) fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
     if filter.is_some_and(|filter| filter.strength_percent > MAX_STRENGTH_PERCENT) {
         return Err(OperationError::OutOfRange("filter strength"));
     }
@@ -2057,7 +2251,7 @@ fn checked_transition(
     Ok(())
 }
 
-fn checked_text(text: &str) -> Result<String, OperationError> {
+pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err(OperationError::OutOfRange("text"));
@@ -2216,20 +2410,85 @@ pub(crate) fn bad_volume_points(points: &[Keyframe]) -> Option<&'static str> {
     (!points.iter().all(fits)).then_some("volume point")
 }
 
-/// Music that stops where the video stops, on a track that can change.
-fn music_at_end(video: &Video) -> Vec<MusicId> {
-    let end = video.duration();
-
+/// Music an edit of the video may move: not the sound of a clip, not on a locked track.
+fn free_music(video: &Video) -> impl Iterator<Item = &MusicClip> {
     video
         .music
         .iter()
-        .filter(|music| music.anchor_clip_id.is_none() && music.start + music.duration == end)
+        .filter(|music| music.anchor_clip_id.is_none())
         .filter(|music| {
             let track = video.tracks.music.get(music.track as usize);
             !track.is_some_and(|track| track.is_locked)
         })
+}
+
+fn music_at_end(video: &Video) -> Vec<MusicId> {
+    let end = video.duration();
+
+    free_music(video)
+        .filter(|music| music.start + music.duration == end)
         .map(|music| music.music_id)
         .collect()
+}
+
+/// Music that starts inside the video, the earliest first.
+fn heard_music(video: &Video) -> Vec<MusicId> {
+    let end = video.duration();
+    let mut heard: Vec<_> = free_music(video)
+        .filter(|music| music.start < end)
+        .collect();
+    heard.sort_by_key(|music| music.start);
+
+    heard.iter().map(|music| music.music_id).collect()
+}
+
+/// Heard music that a shorter video leaves past its end moves back by what the video lost, or to
+/// the nearest free place of its track.
+fn keep_music_in_video(
+    project: &mut Project,
+    video_id: VideoId,
+    old_end: i64,
+    music_ids: &[MusicId],
+) -> Result<(), OperationError> {
+    let video = video_mut(project, video_id)?;
+    let end = video.duration();
+
+    for &music_id in music_ids {
+        let Some(index) = video
+            .music
+            .iter()
+            .position(|music| music.music_id == music_id && end < old_end && music.start >= end)
+        else {
+            continue;
+        };
+        let music = &video.music[index];
+        let (length, wanted) = (music.duration, (music.start - (old_end - end)).max(0));
+
+        let mut taken: Vec<_> = video
+            .music
+            .iter()
+            .filter(|other| other.track == music.track && other.music_id != music_id)
+            .map(|other| (other.start, other.start + other.duration))
+            .collect();
+        taken.sort_unstable();
+        let froms = std::iter::once(0).chain(taken.iter().map(|&(_, to)| to));
+        let tos = taken.iter().map(|&(from, _)| from).chain([i64::MAX]);
+        let place = froms
+            .zip(tos)
+            .filter(|&(from, to)| from < to && from < end)
+            .map(|(from, to)| (wanted.min(to - length).max(from), to))
+            .min_by_key(|&(start, to)| (to - start < length, start.abs_diff(wanted)));
+
+        if let Some((start, to)) = place {
+            let music = &mut video.music[index];
+            music.start = start;
+            music.duration = length.min(to - start);
+            music.fade_in = music.fade_in.min(music.duration);
+            music.fade_out = music.fade_out.min(music.duration);
+        }
+    }
+
+    Ok(())
 }
 
 /// After the length of the video changed, the music that ended with it ends with it again, with

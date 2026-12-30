@@ -28,7 +28,7 @@ ffmpeg-next = "9.1.0"
 gpui = "0.3.0"
 image = { version = "0.25.10", default-features = false }
 gpui-component = "1.1.0"
-gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
 icu_properties = "2.4.0"
 pollster = "1.0.3"
 keyring = "4.2.0"

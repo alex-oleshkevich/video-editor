@@ -1,10 +1,11 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use editor_core::{
     Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Edge, Item, Media, MediaKind, MusicClip,
-    MusicId, Operation, Split, TrackKind, split_screen,
+    MusicId, Operation, Split, TrackKind, VideoId, split_screen,
 };
 use gpui::{Context, Window};
 
@@ -38,6 +39,16 @@ impl Session {
         primary
             .into_iter()
             .chain(self.also.iter().copied())
+            .collect()
+    }
+
+    pub fn picked_clips(&self) -> Vec<ClipId> {
+        self.picked()
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Clip(clip_id) => Some(clip_id),
+                _ => None,
+            })
             .collect()
     }
 
@@ -99,15 +110,7 @@ impl Session {
     }
 
     fn split_operation(&self, split: Split) -> Option<Operation> {
-        let clip_ids: Vec<ClipId> = self
-            .picked()
-            .iter()
-            .filter_map(|item| match item {
-                Item::Clip(clip_id) => Some(*clip_id),
-                _ => None,
-            })
-            .collect();
-        let pair = clip_ids.try_into().ok()?;
+        let pair = self.picked_clips().try_into().ok()?;
 
         split_screen(self.project(), self.video_id, pair, split).ok()
     }
@@ -324,11 +327,18 @@ impl Session {
         let folder = self.folder.clone();
         self.message = None;
         let stop = self.start_import(cx);
+        // The person may open another video while the files are copied.
+        let video_id = self.video_id;
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
             let mut place = place;
+            // The first sound starts where the files were dropped, not after the pictures.
+            let mut sound_place = place;
             let mut step = None;
+            // Music is cut to the length of the video, so sounds wait for the pictures.
+            let mut sounds = Vec::new();
+            let mut is_left_in_media = false;
             for (path, name) in files_dropped {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -349,19 +359,22 @@ impl Session {
                 match imported {
                     Ok(mut media) => {
                         media.is_generated |= is_generated;
+                        if media.kind == MediaKind::Audio {
+                            sounds.push(media);
+                            continue;
+                        }
                         let _ = session.update_in(cx, |session, window, cx| {
-                            session.add_source(&media, window, cx);
-                            let length = media_frames(&media, session.video().frame_rate);
                             // A library meme lies over the video, as its insert button does.
                             let landing = DropPlace {
                                 is_over_the_video: place.is_over_the_video || is_from_library,
                                 ..place
                             };
-                            session.join_step(&mut step, cx, |session, cx| {
-                                session.drop_media(media, None, landing, window, cx);
-                            });
-                            // The next file follows this one.
-                            place.frame += length;
+                            match session.drop_file(media, video_id, landing, &mut step, window, cx)
+                            {
+                                // The next file follows this one.
+                                Some(length) => place.frame += length,
+                                None => is_left_in_media = true,
+                            }
                         });
                     }
                     Err(error) => {
@@ -371,14 +384,54 @@ impl Session {
                 }
             }
 
+            let _ = session.update_in(cx, |session, window, cx| {
+                for media in sounds {
+                    match session.drop_file(media, video_id, sound_place, &mut step, window, cx) {
+                        Some(length) => sound_place.frame += length,
+                        None => is_left_in_media = true,
+                    }
+                }
+            });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
                 if !refused.is_empty() {
                     session.message = Some(refused_text(&refused));
                     cx.notify();
+                } else if is_left_in_media {
+                    session.message = Some(
+                        tr(
+                            "Another video was opened, so the files are in Media",
+                            "Открыто другое видео, поэтому файлы лежат в «Медиа»",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// The file joins the media and goes where it was dropped. Returns its length in frames, or
+    /// `None` when another video is open now and the file stays in the media only.
+    fn drop_file(
+        &mut self,
+        media: Media,
+        video_id: VideoId,
+        place: DropPlace,
+        step: &mut Option<SystemTime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
+        self.add_source(&media, window, cx);
+        if self.video_id != video_id {
+            return None;
+        }
+        let length = media_frames(&media, self.video().frame_rate);
+        self.join_step(step, video_id, cx, |session, cx| {
+            session.drop_media(media, None, place, window, cx);
+        });
+
+        Some(length)
     }
 }

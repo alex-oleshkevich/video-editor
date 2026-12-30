@@ -14,10 +14,14 @@ use crate::openrouter::{ApiError, Client, block_on};
 const MICRO_DIGITS: u32 = 6;
 const PICO_DIGITS: u32 = 12;
 const PICO_DIGITS_OF_A_CENT: u32 = 10;
-const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
+pub(crate) const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 // $1,000,000: no real call costs more, and sums of such values stay far from overflow.
 pub(crate) const MAX_CALL_MICRO_DOLLARS: i64 = 1_000_000_000_000;
 const PICO_PER_MICRO: u128 = 1_000_000;
+// The listed price is the cheapest provider's: a cap at it leaves no other one to fall back on.
+const CEILING_FACTOR: u64 = 2;
+const MIN_INPUT_CEILING: u64 = 300_000;
+const MIN_OUTPUT_CEILING: u64 = 1_200_000;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 // Upper bounds of one picture, for models that do not price a picture as a whole.
 const MAX_IMAGE_TOKENS: u64 = 8_192;
@@ -77,6 +81,17 @@ pub(crate) fn micro_from_text(text: &str) -> Option<i64> {
 
 pub(crate) fn micro_dollars(number: &RawValue) -> Option<i64> {
     micro_from_text(number.get())
+}
+
+/// Whether a charge shows as more than its estimate. Both are shown rounded up to cents.
+pub fn reads_higher(cost_micro_dollars: i64, estimate_micro_dollars: i64) -> bool {
+    let cents = |micro_dollars: i64| {
+        micro_dollars
+            .saturating_add(MICRO_DOLLARS_PER_CENT - 1)
+            .div_euclid(MICRO_DOLLARS_PER_CENT)
+    };
+
+    cents(cost_micro_dollars) > cents(estimate_micro_dollars)
 }
 
 /// For the person, in whole cents, rounded down.
@@ -238,7 +253,7 @@ impl Model {
         }
     }
 
-    /// The most the call can cost by the listed price. `None`: no price, so no call.
+    /// The most the call can cost. `None`: no price, so no call.
     pub fn estimate(&self, usage: Usage) -> Option<i64> {
         let is_made = match usage {
             Usage::Video { seconds, .. } => {
@@ -248,31 +263,66 @@ impl Model {
             _ => true,
         };
 
-        is_made.then(|| self.price_of(usage)).flatten()
+        is_made
+            .then(|| self.priced(usage, Self::token_ceiling))
+            .flatten()
+    }
+
+    /// What one token may cost at any provider the call is allowed to reach.
+    pub(crate) fn token_ceiling(&self, input_tokens: u64) -> Option<(Pico, Pico)> {
+        let (input, output) = self.token_prices(input_tokens)?;
+        if input == 0 && output == 0 {
+            return Some((0, 0));
+        }
+
+        Some((
+            input.saturating_mul(CEILING_FACTOR).max(MIN_INPUT_CEILING),
+            output
+                .saturating_mul(CEILING_FACTOR)
+                .max(MIN_OUTPUT_CEILING),
+        ))
+    }
+
+    fn token_prices(&self, input_tokens: u64) -> Option<(Pico, Pico)> {
+        let Price::Tokens {
+            input,
+            output,
+            long,
+            ..
+        } = &self.price
+        else {
+            return None;
+        };
+
+        Some(
+            long.iter()
+                .filter(|(from, ..)| input_tokens >= *from)
+                .fold((*input, *output), |(input, output), (_, more, most)| {
+                    (input.max(*more), output.max(*most))
+                }),
+        )
     }
 
     // Also for a length the model does not list: the picker compares all models on one.
     pub fn price_of(&self, usage: Usage) -> Option<i64> {
+        self.priced(usage, Self::token_prices)
+    }
+
+    fn priced(
+        &self,
+        usage: Usage,
+        per_token: fn(&Self, u64) -> Option<(Pico, Pico)>,
+    ) -> Option<i64> {
         let times = |count: u64, price: Pico| u128::from(count) * u128::from(price);
         let pico = match (&self.price, usage) {
             (
-                Price::Tokens {
-                    input,
-                    output,
-                    request,
-                    long,
-                },
+                Price::Tokens { request, .. },
                 Usage::Tokens {
                     input: input_tokens,
                     output: output_tokens,
                 },
             ) => {
-                let (input, output) = long
-                    .iter()
-                    .filter(|(from, ..)| input_tokens >= *from)
-                    .fold((*input, *output), |(input, output), (_, more, most)| {
-                        (input.max(*more), output.max(*most))
-                    });
+                let (input, output) = per_token(self, input_tokens)?;
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),

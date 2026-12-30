@@ -4,7 +4,7 @@ use gpui::{App, Bounds, Context, MouseDownEvent, Pixels, Point, Window};
 use super::super::dragged::{DraggedFile, DraggedMedia};
 use super::drag::Dragged;
 use super::rows::Rows;
-use super::{Drag, ROWS_TOP, Scale, TimelineView};
+use super::{Drag, ROWS_TOP, RULER_TOP, Scale, TimelineView};
 use crate::session::{DropPlace, Session};
 
 /// How close an edge has to come to a cut to stick to it.
@@ -17,7 +17,9 @@ impl TimelineView {
             return None;
         }
         let video = session.video();
-        let row = Rows::of(video).at(self.content_y(y))?;
+        let rows = Rows::of(video);
+        let y = self.content_y(y);
+        let row = rows.at(y)?;
         let frame = self.scale(video).frame(x);
         let is_on = |start: i64, duration: i64| (start..start + duration).contains(&frame);
 
@@ -34,8 +36,13 @@ impl TimelineView {
             TrackKind::Overlays => video
                 .overlays
                 .iter()
-                .rev()
-                .find(|overlay| is_on(overlay.start, overlay.duration))
+                .find(|overlay| {
+                    let item = Item::Overlay(overlay.overlay_id);
+                    is_on(overlay.start, overlay.duration)
+                        && rows
+                            .of_item(video, item)
+                            .is_some_and(|lane| lane.contains(y))
+                })
                 .map(|overlay| Item::Overlay(overlay.overlay_id)),
             TrackKind::Captions => video
                 .caption_at(frame)
@@ -200,6 +207,14 @@ impl TimelineView {
     ) {
         let (x, y) = self.place(event.position);
         let session = self.session.read(cx);
+        let frame = self.scale(session.video()).frame(x);
+        let is_in_range = session
+            .range()
+            .is_some_and(|(from, to)| (from..to).contains(&frame));
+        // The menu is then about the range.
+        if y >= RULER_TOP && is_in_range {
+            return;
+        }
         match self.item_at((x, y), session) {
             Some(item) if !session.picked().contains(&item) => {
                 self.session

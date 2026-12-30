@@ -28,11 +28,11 @@ use crate::account::KEY_CHANGES;
 use crate::assistant::frames_png;
 use crate::creation::{
     self, Access, Change, Job, Jobs, Kind, Order, Problem, SOURCE_EDGE, State, aspect_ratio,
-    model_for,
+    model_for, total_price,
 };
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, switch,
+    Segmented, button, clock_text, field_ring, icon, plain_button, primary_button, spinner, switch,
     wide_button,
 };
 use crate::playback::Listening;
@@ -91,6 +91,8 @@ pub struct CreateTab {
     has_voice: bool,
     first_frame: Option<Frame>,
     last_frame: Option<Frame>,
+    // Indexed by `FrameSlot`: that frame is being drawn.
+    is_taking: [bool; 2],
     selected: Option<MediaId>,
     /// The job whose cancel waits for the person's yes.
     cancelling: Option<u64>,
@@ -165,6 +167,7 @@ impl CreateTab {
             has_voice: false,
             first_frame: None,
             last_frame: None,
+            is_taking: [false; 2],
             selected: None,
             cancelling: None,
             listening: Listening::default(),
@@ -317,7 +320,7 @@ impl CreateTab {
         cx: &mut Context<Self>,
     ) {
         let order = self.order(cx);
-        if self.is_change() && order.change.is_none() {
+        if self.is_waiting_for_frame() || (self.is_change() && order.change.is_none()) {
             return;
         }
         if order.prompt.is_empty() {
@@ -331,6 +334,11 @@ impl CreateTab {
             return;
         }
         self.start(order, quote, cx);
+    }
+
+    // A frame on its way belongs to the order: without it another video would be bought.
+    fn is_waiting_for_frame(&self) -> bool {
+        !self.is_change() && self.is_taking.contains(&true)
     }
 
     // Only a new video comes in variants.
@@ -391,6 +399,10 @@ impl CreateTab {
 
     /// Takes the frame under the playhead, as the person sees it, or gives the taken one up.
     fn toggle_frame(&mut self, slot: FrameSlot, cx: &mut Context<Self>) {
+        if self.is_taking[slot as usize] {
+            return;
+        }
+
         let frame = match slot {
             FrameSlot::First => &mut self.first_frame,
             FrameSlot::Last => &mut self.last_frame,
@@ -413,6 +425,8 @@ impl CreateTab {
             session.project().clone(),
             session.video_id(),
         );
+        self.is_taking[slot as usize] = true;
+        cx.notify();
 
         cx.spawn(async move |tab, cx| {
             let png = cx
@@ -439,6 +453,7 @@ impl CreateTab {
                     FrameSlot::First => tab.first_frame = frame,
                     FrameSlot::Last => tab.last_frame = frame,
                 }
+                tab.is_taking[slot as usize] = false;
                 cx.notify();
             });
         })
@@ -458,8 +473,10 @@ impl CreateTab {
                 &self.last_frame,
             ),
         };
+        let is_taking = self.is_taking[slot as usize];
         // A second click gives the taken frame up.
         let label = match frame {
+            None if is_taking => format!("{name}. {}", tr("Taking the frame", "Снимаю кадр")),
             Some(frame) => format!(
                 "{name} {}. {}",
                 clock_text(frame.seconds),
@@ -468,6 +485,7 @@ impl CreateTab {
             None => format!("{name}. {}", tr("Take the one on screen", "Взять с экрана")),
         };
         let lead = match frame {
+            None if is_taking => spinner(id).into_any_element(),
             Some(frame) => img(frame.picture.clone())
                 .w(px(THUMB_WIDTH))
                 .h(px(THUMB_HEIGHT))
@@ -673,15 +691,37 @@ impl CreateTab {
 
     fn price_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let order = self.order(cx);
-        let price = match &self.jobs.read(cx).access {
+        let model = match &self.jobs.read(cx).access {
             Access::Ready(catalog) => {
                 let chosen = &cx.global::<Settings>().models;
                 model_for(catalog, chosen, &order, Thoroughness::Normal)
-                    .and_then(|model| order.quote(model))
             }
             _ => None,
         };
-        let Some(price) = price else {
+        // Said before the press: what the chosen model cannot start without, or cannot take.
+        if let Some(model) = model.filter(|model| !order.fits_frames(model)) {
+            let name = &model.name;
+            let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+            let text = match (has_no_frame, Language::current()) {
+                (true, Language::English) => format!(
+                    "{name} needs a first frame. Add one, or choose another model in Settings"
+                ),
+                (true, Language::Russian) => format!(
+                    "Модели {name} нужен первый кадр. Добавьте его или выберите другую модель \
+                     в настройках"
+                ),
+                (false, Language::English) => format!(
+                    "{name} does not take these frames. Remove one, or choose another model in \
+                     Settings"
+                ),
+                (false, Language::Russian) => format!(
+                    "Модель {name} не принимает такие кадры. Уберите лишний или выберите другую \
+                     модель в настройках"
+                ),
+            };
+            return muted(text).into_any_element();
+        }
+        let Some(price) = model.and_then(|model| order.quote(model)) else {
             let text = match &order.change {
                 Some(change) if !change.is_extension => tr(
                     "No model can change this clip. A shorter clip may work",
@@ -695,13 +735,16 @@ impl CreateTab {
             return muted(text).into_any_element();
         };
         let variants = self.variants_of(&order);
-        let label = create_label(variants, price.estimate * i64::from(variants));
+        let label = create_label(variants, total_price(price.estimate, variants));
+        let is_waiting = self.is_waiting_for_frame();
 
         primary_button("create", label)
             .w_full()
             .h(px(40.0))
             .text_size(px(15.0))
-            .when(order.prompt.is_empty(), |button| button.opacity(0.4))
+            .when(order.prompt.is_empty() || is_waiting, |button| {
+                button.opacity(0.4)
+            })
             .on_click(cx.listener(move |tab, event: &ClickEvent, window, cx| {
                 if event.click_count() <= 1 {
                     tab.create(price.clone(), window, cx);
@@ -755,6 +798,7 @@ impl CreateTab {
         let folder: PathBuf = self.session.read(cx).folder().to_owned();
         let jobs = self.jobs.clone();
         let jobs = jobs.read(cx);
+        let video_id = self.session.read(cx).video_id();
         let mine = |job: &&Job| job.folder == folder && self.shows(job.order.kind);
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -801,7 +845,7 @@ impl CreateTab {
                     let change = job.order.change.clone();
                     changes.extend(
                         change
-                            .filter(|change| change.is_placed)
+                            .filter(|change| change.is_placed && change.video_id == video_id)
                             .map(|change| (*media_id, change)),
                     );
                 }
@@ -929,14 +973,22 @@ impl CreateTab {
                 is_kept,
             } => {
                 let is_kept = *is_kept;
-                let quote = match &self.jobs.read(cx).access {
+                let model = match &self.jobs.read(cx).access {
                     Access::Ready(catalog) if !is_kept => {
                         let chosen = &cx.global::<Settings>().models;
                         model_for(catalog, chosen, &job.order, job.thoroughness)
-                            .and_then(|model| job.order.quote(model))
                     }
                     _ => None,
                 };
+                // Money that may be gone is said first, whatever the model can start from.
+                let misfit = model.filter(|model| {
+                    !matches!(problem, Problem::Lost) && !job.order.fits_frames(model)
+                });
+                let quote = model.and_then(|model| job.order.quote(model));
+                let other = quote
+                    .as_ref()
+                    .and_then(|quote| job.other_model(quote))
+                    .map(str::to_owned);
                 // A retry that buys anew says what it costs.
                 let again = quote.as_ref().map_or_else(
                     || tr("Retry", "Повторить").to_owned(),
@@ -944,11 +996,11 @@ impl CreateTab {
                         format!(
                             "{} · {}",
                             tr("Retry", "Повторить"),
-                            price_up(quote.estimate * i64::from(job.variants))
+                            price_up(total_price(quote.estimate, job.variants))
                         )
                     },
                 );
-                let kept = if is_kept {
+                let kept = if is_kept && !matches!(problem, Problem::Lost) {
                     tr(
                         ". Retry will only try to recover this result",
                         ". Повтор попробует восстановить этот результат",
@@ -970,7 +1022,7 @@ impl CreateTab {
                 } else {
                     remove()
                 }];
-                if !matches!(problem, Problem::Lost) {
+                if !matches!(problem, Problem::Lost) && misfit.is_none() {
                     actions.insert(
                         0,
                         act_button(("job-retry", job_id as usize), again).on_click(cx.listener(
@@ -983,17 +1035,26 @@ impl CreateTab {
                         )),
                     );
                 }
-                if matches!(
-                    problem,
-                    Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
-                ) {
+                if misfit.is_some()
+                    || matches!(
+                        problem,
+                        Problem::NoKey | Problem::KeyRefused | Problem::NoMoney
+                    )
+                {
                     actions.push(self.settings_button(("job-settings", job_id as usize), cx));
                 }
-                (
-                    "warning",
-                    format!("{}{cost}{kept}", problem_text(*problem)),
-                    actions,
-                )
+                let text = match (misfit, other) {
+                    (Some(model), _) => {
+                        format!("{}{cost}", frames_needed(&job.order, &model.name))
+                    }
+                    (None, Some(model)) => format!(
+                        "{}{cost}{kept}\n{} {model}",
+                        problem_text(*problem),
+                        tr("Another model now:", "Теперь другая модель:")
+                    ),
+                    (None, None) => format!("{}{cost}{kept}", problem_text(*problem)),
+                };
+                ("warning", text, actions)
             }
             State::Ask { .. }
             | State::OverLimit { .. }
@@ -1415,7 +1476,10 @@ fn problem_text(problem: Problem) -> &'static str {
             "OpenRouter refused the key. Check it in Settings",
             "OpenRouter не принял ключ. Проверьте его в настройках",
         ),
-        Problem::Offline => tr("No network", "Нет сети"),
+        Problem::Offline => tr(
+            "No network. Check the connection and retry",
+            "Нет сети. Проверьте подключение и повторите",
+        ),
         Problem::Timeout => tr("The model took too long", "Модель отвечала слишком долго"),
         Problem::RateLimit => tr(
             "Too many requests, try in a minute",
@@ -1466,6 +1530,28 @@ fn problem_text(problem: Problem) -> &'static str {
         Problem::Lost => tr(
             "The result cannot be fetched and may have been charged. Check OpenRouter before creating it again",
             "Результат недоступен. Деньги могли списаться. Проверьте расходы в OpenRouter перед новым запросом",
+        ),
+    }
+}
+
+/// Why a failed job cannot be bought again from the model that would take it now.
+fn frames_needed(order: &Order, model_name: &str) -> String {
+    let has_no_frame = order.first_frame.is_none() && order.last_frame.is_none();
+    match (has_no_frame, Language::current()) {
+        (true, Language::English) => format!(
+            "{model_name} needs a first frame, and this request has none. Choose another video \
+             model in Settings"
+        ),
+        (true, Language::Russian) => format!(
+            "Модели {model_name} нужен первый кадр, а в этом запросе его нет. Выберите другую \
+             модель видео в настройках"
+        ),
+        (false, Language::English) => format!(
+            "{model_name} does not take these frames. Choose another video model in Settings"
+        ),
+        (false, Language::Russian) => format!(
+            "Модель {model_name} не принимает такие кадры. Выберите другую модель видео в \
+             настройках"
         ),
     }
 }

@@ -5,6 +5,7 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
+use editor_agent::SpeechLanguage;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Operation, SubtitleError, SubtitleFormat, TextLook, VideoId,
     add_caption, captions_from_speech, read_subtitles, replace_captions, write_subtitles,
@@ -42,10 +43,10 @@ const BYTES_PER_MB: u64 = 1_000_000;
 /// The codes Whisper knows, with names short enough for one row.
 const LANGUAGES: [(Option<&str>, Label); 5] = [
     (None, Label("Auto", "Авто")),
-    (Some("ru"), Label("Рус", "Рус")),
-    (Some("uk"), Label("Укр", "Укр")),
-    (Some("be"), Label("Бел", "Бел")),
-    (Some("en"), Label("Eng", "Eng")),
+    (Some(SpeechLanguage::Ru.code()), Label("Рус", "Рус")),
+    (Some(SpeechLanguage::Uk.code()), Label("Укр", "Укр")),
+    (Some(SpeechLanguage::Be.code()), Label("Бел", "Бел")),
+    (Some(SpeechLanguage::En.code()), Label("Eng", "Eng")),
 ];
 /// In the order of the grid. The last one is offered only while the video has it.
 const STYLES: [(CaptionStyle, Label); 9] = [

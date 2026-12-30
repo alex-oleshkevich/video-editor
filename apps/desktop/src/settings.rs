@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context, Result};
 use editor_agent::{Advice, AgentCommand, AgentModel};
-use editor_core::{Platform, PlatformTable, ProjectId};
+use editor_core::{Platform, PlatformTable, ProjectId, VideoId};
 use gpui::{
     AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FocusHandle, FontWeight,
     Global, IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString, Stateful,
@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
+use crate::mac_menu;
 use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
 use crate::theme;
 
@@ -36,7 +37,7 @@ use budget::BudgetPage;
 use key::KeyField;
 use models::ModelsPage;
 
-const PAGE_BLEED: f32 = 6.0;
+const PAGE_BLEED: f32 = 16.0;
 static ADVICE: Mutex<Advice> = Mutex::new(Advice::new());
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -55,6 +56,8 @@ pub struct Settings {
     pub platforms: PlatformTable,
     /// Projects opened from outside the usual folder, the newest first.
     pub projects: Vec<PathBuf>,
+    /// The video the person had open last in a project.
+    pub last_videos: BTreeMap<ProjectId, VideoId>,
     /// Model ids chosen for a kind of work, by `Work::name`; none means automatic.
     pub models: BTreeMap<String, String>,
     /// The agent edits without showing a plan first.
@@ -79,6 +82,12 @@ impl Settings {
 }
 
 impl Global for Settings {}
+
+fn cap_last_videos(last_videos: &mut BTreeMap<ProjectId, VideoId>) {
+    while last_videos.len() > MAX_REMEMBERED_PROJECTS {
+        last_videos.pop_first();
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,6 +123,8 @@ pub enum AgentKind {
     OpenCode,
     Goose,
     Cursor,
+    Antigravity,
+    Grok,
     Other,
 }
 
@@ -127,6 +138,8 @@ impl AgentKind {
             Self::OpenCode => "OpenCode",
             Self::Goose => "Goose",
             Self::Cursor => "Cursor",
+            Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok",
             Self::Other => tr("Own agent", "Свой агент"),
         }
     }
@@ -161,7 +174,12 @@ impl AgentChoice {
                     arguments: vec!["-y".into(), CLAUDE_PACKAGE.into()],
                 })
             }
-            AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Goose | AgentKind::Cursor => {
+            AgentKind::Gemini
+            | AgentKind::OpenCode
+            | AgentKind::Goose
+            | AgentKind::Cursor
+            | AgentKind::Antigravity
+            | AgentKind::Grok => {
                 let setup = kind.setup()?;
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
@@ -202,7 +220,7 @@ impl Settings {
     /// Settings never stop the app. A missing file means the defaults; a file that cannot be read
     /// may have held "advice only", so that is on until the person says otherwise.
     pub fn load() -> Self {
-        let settings = match Self::read() {
+        let mut settings = match Self::read() {
             Ok(settings) => settings.unwrap_or_default(),
             Err(error) => {
                 tracing::warn!(error = format!("{error:#}"), "cannot read the settings");
@@ -213,6 +231,7 @@ impl Settings {
                 }
             }
         };
+        cap_last_videos(&mut settings.last_videos);
         set_advice(settings.advises_only);
 
         settings
@@ -248,6 +267,16 @@ impl Settings {
                 settings.projects.retain(|known| known != &folder);
                 settings.projects.insert(0, folder);
                 settings.projects.truncate(MAX_REMEMBERED_PROJECTS);
+            },
+            cx,
+        );
+    }
+
+    pub fn remember_video(project_id: ProjectId, video_id: VideoId, cx: &mut App) {
+        Self::change(
+            |settings| {
+                settings.last_videos.insert(project_id, video_id);
+                cap_last_videos(&mut settings.last_videos);
             },
             cx,
         );
@@ -439,7 +468,7 @@ impl SettingsView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        Self {
+        let mut view = Self {
             workspace,
             page,
             focus,
@@ -452,7 +481,11 @@ impl SettingsView {
             checked: None,
             is_copied: false,
             _subscriptions: [command_changed, key_changed, started],
-        }
+        };
+        // A page opened from outside has its parts only this way.
+        view.show_page(page, window, cx);
+
+        view
     }
 
     fn leave(&self, window: &mut Window, cx: &mut ViewContext<Self>) {
@@ -470,6 +503,9 @@ impl SettingsView {
     ) {
         language.use_everywhere();
         window.set_window_title(tr("Video Editor", "Видеоредактор"));
+        if cfg!(target_os = "macos") {
+            mac_menu::set_menus(cx);
+        }
         cx.refresh_windows();
         Settings::change(|settings| settings.language = language, cx);
     }
@@ -661,7 +697,7 @@ impl Render for SettingsView {
                         div()
                             .id("settings-pages")
                             .h_full()
-                            // Quiet buttons hang over the edge of the page by their padding.
+                            // Agent cards and quiet buttons hang over the edge of the page by their padding.
                             .px(px(PAGE_BLEED))
                             .overflow_y_scroll()
                             .child(content.w(px(520.0)).py(px(28.0))),

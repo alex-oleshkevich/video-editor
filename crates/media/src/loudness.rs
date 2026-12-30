@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context as _, Result, bail};
 use ebur128::{EbuR128, Mode};
 use editor_core::{Clip, ClipId, Operation, Project, Property, Tracks, VideoId};
+use editor_sound::Role;
 
 use crate::audio::SAMPLE_RATE;
 use crate::mixer::AudioMixer;
@@ -24,6 +25,11 @@ const MEME_PERCENT: u32 = 50;
 const MEASURED_PAIRS: i64 = SAMPLE_RATE as i64 * 30;
 // Five milliseconds of sample pairs share one limiter step.
 const BLOCK_PAIRS: usize = SAMPLE_RATE as usize / 200;
+// Speech and the music under it are compared piece by piece of this length.
+const PIECE_PAIRS: usize = SAMPLE_RATE as usize * 2 / 5;
+// -35 dB of full scale, as a mean square: below it nobody speaks.
+const SPOKEN_POWER: f64 = 3e-4;
+const END_MICROS: i64 = 2_000_000;
 // Gain change per block: a fall takes 10 ms, a recovery 100 ms.
 const ATTACK_STEP: f32 = 0.5;
 const RELEASE_STEP: f32 = 0.05;
@@ -35,12 +41,86 @@ pub fn loudness(
     is_cancelled: &AtomicBool,
 ) -> Result<Option<f64>> {
     let mut meter = meter(Mode::I)?;
-    for_each_block(mixer, pairs, is_cancelled, |block| {
+    for_each_block(mixer, 0, pairs, is_cancelled, |block| {
         Ok(meter.add_frames_f32(block)?)
     })?;
     let loudness = meter.loudness_global()?;
 
     Ok(loudness.is_finite().then_some(loudness))
+}
+
+/// What the check before export hears beside the loudness of the whole.
+pub struct Balance {
+    /// How far the music is under the speech while both are heard, in dB.
+    pub music_under_voice_db: Option<f64>,
+    /// How far the last two seconds are under the whole, in LU; infinite for silence.
+    pub end_under_lu: Option<f64>,
+}
+
+/// Slow: it decodes the sound again. `whole_lufs` is the loudness of the whole mix.
+pub fn balance(
+    project_dir: &Path,
+    project: &Arc<Project>,
+    video_id: VideoId,
+    whole_lufs: Option<f64>,
+) -> Result<Balance> {
+    let video = project
+        .video(video_id)
+        .context("the video does not exist")?;
+    let micros = video.frame_rate.frames_to_micros(video.duration());
+    let mixer = || AudioMixer::new(project_dir, project.clone(), video_id);
+
+    let mut music_under_voice_db = None;
+    if video.music.iter().any(|music| !music.is_voice) {
+        let (mut voice, mut music) = (mixer()?, mixer()?);
+        voice.keep(&[Role::Voice]);
+        music.keep(&[Role::Ducked, Role::Music]);
+        let pairs = micros.saturating_mul(i64::from(SAMPLE_RATE)) / 1_000_000;
+        music_under_voice_db = under_voice(&mut voice, &mut music, pairs)?;
+    }
+
+    let mut end_under_lu = None;
+    // A video not much longer than its end is all end.
+    if let Some(whole) = whole_lufs.filter(|_| micros >= END_MICROS * 2) {
+        let mut mixer = mixer()?;
+        mixer.seek(video.frame_rate.micros_to_frames(micros - END_MICROS))?;
+        let mut end = vec![0.0; (END_MICROS * i64::from(SAMPLE_RATE) / 1_000_000) as usize * 2];
+        mixer.fill(&mut end)?;
+        let mut meter = meter(Mode::I)?;
+        meter.add_frames_f32(&end)?;
+        end_under_lu = Some(whole - meter.loudness_global()?);
+    }
+
+    Ok(Balance {
+        music_under_voice_db,
+        end_under_lu,
+    })
+}
+
+/// `None` when music never plays while somebody speaks.
+fn under_voice(voice: &mut AudioMixer, music: &mut AudioMixer, pairs: i64) -> Result<Option<f64>> {
+    let power = |samples: &[f32]| {
+        let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        sum / samples.len() as f64
+    };
+    let mut said = vec![0.0; PIECE_PAIRS * 2];
+    let mut played = vec![0.0; PIECE_PAIRS * 2];
+    let (mut speech, mut under) = (0.0, 0.0);
+    let mut left = usize::try_from(pairs)?;
+
+    while left > 0 {
+        let count = left.min(PIECE_PAIRS) * 2;
+        voice.fill(&mut said[..count])?;
+        music.fill(&mut played[..count])?;
+        let (spoken, heard) = (power(&said[..count]), power(&played[..count]));
+        if spoken > SPOKEN_POWER && heard > 0.0 {
+            speech += spoken;
+            under += heard;
+        }
+        left -= count / 2;
+    }
+
+    Ok((under > 0.0).then(|| 10.0 * (speech / under).log10()))
 }
 
 /// The volume at which a meme of this file is heard under a voice. A quiet one is not made louder.
@@ -68,16 +148,17 @@ pub struct Leveler {
 }
 
 impl Leveler {
-    /// Mixes the first `pairs` sample pairs to measure them and leaves the mixer at the start.
-    /// `None` for silence, which has no loudness to change.
+    /// Mixes `pairs` sample pairs from the frame `start` to measure them and leaves the mixer
+    /// there. Silence and a part too short to measure keep their loudness, with the peaks limited.
     pub fn measure(
         mixer: &mut AudioMixer,
+        start: i64,
         pairs: i64,
         is_cancelled: &AtomicBool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         let mut meter = meter(Mode::I | Mode::TRUE_PEAK)?;
         let mut peaks = Vec::new();
-        for_each_block(mixer, pairs, is_cancelled, |block| {
+        for_each_block(mixer, start, pairs, is_cancelled, |block| {
             meter.add_frames_f32(block)?;
             let peak = meter.prev_true_peak(0)?.max(meter.prev_true_peak(1)?);
             peaks.push(peak as f32);
@@ -85,19 +166,19 @@ impl Leveler {
         })?;
         let loudness = meter.loudness_global()?;
         if !loudness.is_finite() {
-            return Ok(None);
+            return Ok(Self::new(1.0, &peaks));
         }
 
         let gain_db = (TARGET_LUFS - loudness).min(MAX_GAIN_DB);
         let mut leveler = Self::new(decibels(gain_db), &peaks);
         if leveler.envelope.iter().all(|&gain| gain >= 1.0) {
-            return Ok(Some(leveler));
+            return Ok(leveler);
         }
 
         // The limiter takes some loudness away: measure what is left and make up for it.
         let mut meter = self::meter(Mode::I)?;
         let mut limited = Vec::new();
-        for_each_block(mixer, pairs, is_cancelled, |block| {
+        for_each_block(mixer, start, pairs, is_cancelled, |block| {
             limited.clear();
             limited.extend_from_slice(block);
             leveler.apply(&mut limited);
@@ -107,7 +188,7 @@ impl Leveler {
         let lost = TARGET_LUFS - meter.loudness_global()?;
         let gain_db = (gain_db + lost.max(0.0)).min(MAX_GAIN_DB);
 
-        Ok(Some(Self::new(decibels(gain_db), &peaks)))
+        Ok(Self::new(decibels(gain_db), &peaks))
     }
 
     fn new(gain: f32, peaks: &[f32]) -> Self {
@@ -165,6 +246,7 @@ fn decibels(value: f64) -> f32 {
 
 fn for_each_block(
     mixer: &mut AudioMixer,
+    start: i64,
     pairs: i64,
     is_cancelled: &AtomicBool,
     mut read: impl FnMut(&[f32]) -> Result<()>,
@@ -172,7 +254,7 @@ fn for_each_block(
     let mut block = vec![0.0; BLOCK_PAIRS * 2];
     let mut left = usize::try_from(pairs)?;
 
-    mixer.seek(0)?;
+    mixer.seek(start)?;
     while left > 0 {
         if is_cancelled.load(Ordering::Relaxed) {
             bail!("the export was cancelled");
@@ -182,7 +264,7 @@ fn for_each_block(
         read(&block[..count * 2])?;
         left -= count;
     }
-    mixer.seek(0)
+    mixer.seek(start)
 }
 
 /// What brings the quiet clips up to the loudest of them.

@@ -3,12 +3,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use editor_agent::{CopyClipSettings, EditRequest, same_media};
 use editor_core::{
-    Author, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
+    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
     DEFAULT_PICTURE_MICROS, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS,
     Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
     OperationError, Overlay, OverlayId, PlacedClip, Project, ProjectHold, SaveQueue, StorageError,
@@ -33,9 +33,12 @@ use crate::language::{Language, tr};
 use crate::playback::Playback;
 use crate::settings::Settings;
 
+mod range;
 mod selection;
 mod sticker;
+pub use sticker::write_canvas;
 
+pub use range::range_within;
 pub use selection::DropPlace;
 
 // A shot dropped over a jump lasts this long around it.
@@ -44,11 +47,14 @@ const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
 const MIN_THUMBNAIL_MICROS: i64 = 500_000;
 const QUIETEST_PEAK: u8 = 12;
+const NAMED_REFUSED_FILES: usize = 3;
 const EXPORT_POLL_MILLIS: u64 = 100;
 const IMPORT_POLL_MILLIS: u64 = 100;
 const FREEZE_MICROS: i64 = 1_000_000;
 const RECORDING_VOLUME_PERCENT: u32 = 100;
 const SPEECH_PREFETCH_POLL: Duration = Duration::from_secs(1);
+const SAVE_PAUSE: Duration = Duration::from_millis(300);
+const LONGEST_SAVE_WAIT: Duration = Duration::from_secs(2);
 
 static SAVES: SaveQueue = SaveQueue::new();
 
@@ -131,6 +137,12 @@ impl Filmstrip {
         let earlier = self.pictures.iter().take(index + 1).rev().flatten().next();
         earlier.or_else(|| self.pictures.iter().skip(index).flatten().next())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySave {
+    Saving,
+    Saved,
 }
 
 pub struct Export {
@@ -224,6 +236,8 @@ pub struct Session {
     copied: Copied,
     selected_music: Option<MusicId>,
     selected_effect: Option<EffectId>,
+    /// Frames of the video, the end left out. Never there together with a selected item.
+    range: Option<(i64, i64)>,
     /// The project before an AI change, while the preview shows it beside the current one.
     pub compare: Option<Arc<Project>>,
     pub panel: Option<Panel>,
@@ -249,12 +263,17 @@ pub struct Session {
     pub analysis_progress: Option<(i64, i64)>,
     pub has_speech_model: Option<bool>,
     pub source_picture: Option<Arc<RenderImage>>,
+    /// The file and the source time of `source_picture`.
+    pub source_moment: Option<(MediaId, i64)>,
+    pub chosen_media_id: Option<MediaId>,
+    /// The files of the project that went to the library since it was opened.
+    pub library_saves: HashMap<MediaId, LibrarySave>,
     /// What the person asked for when making the project, for the chat to take.
     pub starting_idea: String,
     /// The chat saved with the project, for the chat to take.
     pub restored_chat: Vec<ChatMessage>,
-    /// The clip whose screen color the next click on the source picture gives.
-    pub screen_pick: Option<ClipId>,
+    /// Whose screen color the next click on the source picture gives.
+    pub screen_pick: Option<Target>,
     source_picture_job: Option<Task<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
@@ -269,24 +288,26 @@ pub struct Session {
     /// Set to end the copies under way, each of which holds it.
     import_stop: Arc<AtomicBool>,
     saving: Option<Task<()>>,
+    /// When the oldest edit that is not written must be.
+    save_due: Option<Instant>,
     exporting: Option<Task<()>>,
 }
 
 impl Session {
-    /// `playback` shows the first video. The caller makes it away from the UI thread.
+    /// `playback` shows `video_id`. The caller makes it away from the UI thread.
     pub fn open(
         folder: PathBuf,
         opened: OpenedProject,
+        video_id: VideoId,
         playback: Playback,
         cx: &mut App,
     ) -> Entity<Self> {
         let OpenedProject {
-            project,
             editor,
             hold,
             is_saved,
+            ..
         } = opened;
-        let video_id = project.videos[0].video_id;
         let playback = cx.new(|_| playback);
 
         let swept = folder.clone();
@@ -308,6 +329,7 @@ impl Session {
                 copied: Copied::default(),
                 selected_music: None,
                 selected_effect: None,
+                range: None,
                 compare: None,
                 panel: None,
                 hatched: None,
@@ -330,6 +352,9 @@ impl Session {
                 analysis_progress: None,
                 has_speech_model: None,
                 source_picture: None,
+                source_moment: None,
+                chosen_media_id: None,
+                library_saves: HashMap::new(),
                 starting_idea: String::new(),
                 restored_chat: Vec::new(),
                 screen_pick: None,
@@ -342,6 +367,7 @@ impl Session {
                 running_imports: 0,
                 import_stop: Arc::default(),
                 saving: None,
+                save_due: None,
                 exporting: None,
             };
             for media in &session.project().clone().media {
@@ -379,6 +405,12 @@ impl Session {
     }
 
     pub fn select(&mut self, clip_id: Option<ClipId>, cx: &mut Context<Self>) {
+        if self.range.take().is_some() {
+            cx.notify();
+        }
+        if self.chosen_media_id.take().is_some() {
+            cx.notify();
+        }
         if !self.also.is_empty() {
             self.also.clear();
             cx.notify();
@@ -409,6 +441,41 @@ impl Session {
         self.selected_captions
     }
 
+    pub fn selected_phrase(&self) -> Option<&Caption> {
+        let Some(CaptionSelection::Phrase(selected)) = self.selected_captions else {
+            return None;
+        };
+        self.video()
+            .captions
+            .iter()
+            .find(|caption| caption.caption_id == selected)
+    }
+
+    /// The selected phrase with the next one added, and the id of the one that goes away.
+    pub fn joined_phrase(&self) -> Option<(Caption, CaptionId)> {
+        let phrase = self.selected_phrase()?;
+        let mut captions = self.video().captions.iter();
+        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
+        let next = captions.next()?;
+
+        Some((phrase.joined(next)?, next.caption_id))
+    }
+
+    pub fn join_phrases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((caption, caption_id)) = self.joined_phrase() else {
+            return;
+        };
+        let video_id = self.video_id;
+        let operations = vec![
+            Operation::UpdateCaption { video_id, caption },
+            Operation::DeleteCaption {
+                video_id,
+                caption_id,
+            },
+        ];
+        self.apply(Operation::Batch { operations }, window, cx);
+    }
+
     pub fn selected_music(&self) -> Option<&MusicClip> {
         let music_id = self.selected_music?;
         self.video()
@@ -435,7 +502,10 @@ impl Session {
     pub fn select_effect(&mut self, effect_id: EffectId, cx: &mut Context<Self>) {
         self.select(None, cx);
         self.selected_effect = Some(effect_id);
-        self.panel = Some(Panel::Effects);
+        // The color panel edits a layer too.
+        if self.panel != Some(Panel::Color) {
+            self.panel = Some(Panel::Effects);
+        }
         cx.notify();
     }
 
@@ -456,6 +526,8 @@ impl Session {
 
     pub fn select_overlay(&mut self, overlay_id: OverlayId, cx: &mut Context<Self>) {
         self.also.clear();
+        self.range = None;
+        self.chosen_media_id = None;
         self.selected_overlay = Some(overlay_id);
         self.selected_clip = None;
         self.selected_title = None;
@@ -476,6 +548,8 @@ impl Session {
 
     pub fn select_title(&mut self, title_id: TitleId, cx: &mut Context<Self>) {
         self.also.clear();
+        self.range = None;
+        self.chosen_media_id = None;
         self.selected_title = Some(title_id);
         self.selected_clip = None;
         self.selected_overlay = None;
@@ -490,14 +564,98 @@ impl Session {
         &self.folder
     }
 
+    /// Copies a file of the project into the library; the task says whether it is there. `None`
+    /// when it is there or on its way already.
+    pub fn save_to_library(
+        &mut self,
+        media: &Media,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
+        let media_id = media.media_id;
+        let name = media.name.clone();
+        let is_generated = media.is_generated;
+        if self.library_saves.contains_key(&media_id) {
+            return None;
+        }
+        self.library_saves.insert(media_id, LibrarySave::Saving);
+        cx.notify();
+
+        Some(cx.spawn(async move |session, cx| {
+            let saved = cx
+                .background_spawn(async move {
+                    files::save_to_library(&path, name, false, is_generated)
+                })
+                .await;
+            let is_saved = saved.is_ok();
+            let _ = session.update(cx, |session, cx| {
+                if is_saved {
+                    session.library_saves.insert(media_id, LibrarySave::Saved);
+                } else {
+                    tracing::warn!(%media_id, "cannot save to the library");
+                    session.library_saves.remove(&media_id);
+                    session.message = Some(
+                        tr(
+                            "Could not save to the library. Check the free disk space",
+                            "Не удалось сохранить в библиотеку. Проверьте место на диске",
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+            });
+            is_saved
+        }))
+    }
+
     pub fn media_file(&self, media: &Media) -> Option<PathBuf> {
         media_path(&self.folder, &media.file)
     }
 
-    /// The clip the color panel changes: the selected one, or the one on the screen.
+    /// The clips a color, a filter or an effect goes to: the selected ones, or the one on the screen.
+    pub fn look_targets(&self, cx: &App) -> Vec<ClipId> {
+        let picked = self.picked_clips();
+        if !picked.is_empty() {
+            return picked;
+        }
+        let under = self.video().clip_at(self.playback.read(cx).frame());
+
+        under
+            .map(|placed| placed.clip.clip_id)
+            .into_iter()
+            .collect()
+    }
+
+    /// The first of them, whose values the panels show.
     pub fn current_clip(&self, cx: &App) -> Option<PlacedClip<'_>> {
-        self.selected_clip()
-            .or_else(|| self.video().clip_at(self.playback.read(cx).frame()))
+        self.video().placed_clip(*self.look_targets(cx).first()?)
+    }
+
+    /// `change` made to each of the clips, as one step of the history.
+    pub fn for_clips(
+        &self,
+        clip_ids: &[ClipId],
+        change: impl Fn(&Clip) -> Option<Operation>,
+    ) -> Option<Operation> {
+        let clips = self.video().clips.iter();
+        let chosen = clips.filter(|clip| clip_ids.contains(&clip.clip_id));
+
+        one_step(chosen.filter_map(change).collect())
+    }
+
+    /// Whether the clips have the same value, so it can show as the current choice.
+    pub fn clips_share<T: PartialEq>(
+        &self,
+        clip_ids: &[ClipId],
+        value: impl Fn(&Clip) -> T,
+    ) -> bool {
+        let clips = self.video().clips.iter();
+        let mut values = clips
+            .filter(|clip| clip_ids.contains(&clip.clip_id))
+            .map(value);
+        let first = values.next();
+
+        values.all(|value| Some(value) == first)
     }
 
     /// The two clips at the cut that is closest to the playhead.
@@ -621,13 +779,10 @@ impl Session {
     /// The selected clips other than the one whose properties are shown.
     pub fn settings_targets(&self) -> Vec<ClipId> {
         let from = self.selected_clip().map(|placed| placed.clip.clip_id);
-        self.picked()
-            .into_iter()
-            .filter_map(|item| match item {
-                Item::Clip(clip_id) if Some(clip_id) != from => Some(clip_id),
-                _ => None,
-            })
-            .collect()
+        let mut targets = self.picked_clips();
+        targets.retain(|clip_id| Some(*clip_id) != from);
+
+        targets
     }
 
     /// Colour, frame and effects of the shown clip go to the other selected clips in one step.
@@ -707,13 +862,33 @@ impl Session {
     }
 
     pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.go_to(self.video_id, applied);
+        self.go_to_video(self.video_id, applied, window, cx);
+    }
+
+    pub fn go_to_video(
+        &mut self,
+        video_id: VideoId,
+        applied: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.go_to(video_id, applied);
         self.finish_edit(Ok(()), window, cx);
     }
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let number = self.project().videos.len() + 1;
-        let video = Video::vertical(format!("{} {number}", tr("Video", "Видео")));
+        let name = format!("{} {number}", tr("Video", "Видео"));
+        self.add_named_video(name, window, cx);
+    }
+
+    pub fn add_named_video(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> VideoId {
+        let video = Video::vertical(name);
         let video_id = video.video_id;
 
         self.apply(
@@ -725,6 +900,32 @@ impl Session {
             cx,
         );
         self.open_video(video_id, window, cx);
+        video_id
+    }
+
+    pub fn show(
+        &mut self,
+        items: Vec<Item>,
+        frame: Option<i64>,
+        is_playing: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_source_preview(cx);
+        if !items.is_empty() {
+            // A pick opens the properties; the person asked in the chat and stays there.
+            let tab = self.tab;
+            self.pick(items, cx);
+            self.tab = tab;
+        }
+        self.playback.update(cx, |playback, cx| {
+            if let Some(frame) = frame {
+                playback.seek(frame, window, cx);
+            }
+            if is_playing.is_some_and(|wanted| wanted != playback.is_playing()) {
+                playback.toggle(window, cx);
+            }
+        });
     }
 
     /// The copy lands after its original and opens.
@@ -774,12 +975,15 @@ impl Session {
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
         self.video_id = video_id;
+        Settings::remember_video(self.project().project_id, video_id, cx);
         self.selected_clip = None;
         self.selected_title = None;
         self.selected_captions = None;
         self.selected_music = None;
         self.selected_overlay = None;
         self.selected_effect = None;
+        self.also.clear();
+        self.range = None;
         self.tab = RightTab::Agent;
 
         let project = self.project().clone();
@@ -791,7 +995,29 @@ impl Session {
     }
 
     pub fn split_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.range.is_some() {
+            self.split_range(window, cx);
+            return;
+        }
         let frame = self.playback.read(cx).frame();
+        // A selected phrase never falls back to cutting the video.
+        if let Some(phrase) = self.selected_phrase() {
+            if let Some((first, second)) = phrase.split(frame) {
+                let video_id = self.video_id;
+                let operations = vec![
+                    Operation::UpdateCaption {
+                        video_id,
+                        caption: first,
+                    },
+                    Operation::AddCaption {
+                        video_id,
+                        caption: second,
+                    },
+                ];
+                self.apply(Operation::Batch { operations }, window, cx);
+            }
+            return;
+        }
         if let Some(layer) = self.selected_effect() {
             if layer.start < frame && frame < layer.end() {
                 let video_id = self.video_id;
@@ -940,6 +1166,9 @@ impl Session {
         }
 
         self.done_message = None;
+        // What was refused before this edit is old news.
+        self.message = None;
+
         let had_selection = self.has_selection();
         if !self.also.is_empty() {
             let mut also = std::mem::take(&mut self.also);
@@ -973,6 +1202,11 @@ impl Session {
         if had_selection && !self.has_selection() {
             self.tab = RightTab::Agent;
         }
+        let duration = self.video().duration();
+        self.range = self.range.and_then(|(from, to)| {
+            let to = to.min(duration);
+            (from < to).then_some((from, to))
+        });
         let project = self.project().clone();
         let video_id = self.video_id;
         self.playback.update(cx, |playback, cx| {
@@ -982,15 +1216,25 @@ impl Session {
         cx.notify();
     }
 
-    /// A newer edit replaces the waiting save, so a drag writes the file once.
+    /// A newer edit replaces the waiting save, so a drag writes the file once. Edits that keep
+    /// coming are still written after `LONGEST_SAVE_WAIT`.
     fn save_soon(&mut self, cx: &mut Context<Self>) {
         SAVES.put_editor(self.folder.clone(), self.editor.clone());
 
+        let now = Instant::now();
+        let due = *self.save_due.get_or_insert(now + LONGEST_SAVE_WAIT);
+        // The waiting task is about to fire.
+        if due <= now {
+            return;
+        }
+        let wait = SAVE_PAUSE.min(due - now);
         self.saving = Some(cx.spawn(async move |session, cx| {
-            let executor = cx.background_executor().clone();
-            executor.timer(std::time::Duration::from_millis(300)).await;
-            let failed = executor.spawn(async { write_waiting() }).await;
-            let _ = session.update(cx, |session, cx| session.is_written(&failed, cx));
+            cx.background_executor().timer(wait).await;
+            // The write is detached: the next edit drops this task.
+            let _ = session.update(cx, |session, cx| {
+                session.save_due = None;
+                session.save_again(cx);
+            });
         }));
     }
 
@@ -1033,6 +1277,7 @@ impl Session {
         }
         self.exporting = None;
         self.saving = None;
+        self.save_due = None;
         self.import_stop.store(true, Ordering::Relaxed);
         // A later addition, if the person stays after all, is not stopped.
         self.import_stop = Arc::default();
@@ -1094,6 +1339,8 @@ impl Session {
         // What the last import could not do is old news now.
         self.message = None;
         let stop = self.start_import(cx);
+        // The person may open another video while the files are copied.
+        let video_id = self.video_id;
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
@@ -1104,6 +1351,8 @@ impl Session {
                 AddTo::Media => None,
             };
             let mut has_added_media = false;
+            // Music is cut to the length of the video, so sounds wait for the pictures.
+            let mut sounds = Vec::new();
             for path in paths {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -1117,15 +1366,22 @@ impl Session {
                     copy_into_project(&session, folder, path, None, stop.clone(), cx).await;
 
                 match imported {
+                    Ok(media)
+                        if matches!(to, AddTo::Video(_)) && media.kind == MediaKind::Audio =>
+                    {
+                        sounds.push(media);
+                    }
                     Ok(media) => {
                         let _ = session.update_in(cx, |session, window, cx| match to {
                             AddTo::Media => {
                                 session.add_source(&media, window, cx);
                                 has_added_media = true;
                             }
-                            AddTo::Video(_) => session.join_step(&mut step, cx, |session, cx| {
-                                after = session.add_media(media, after, window, cx);
-                            }),
+                            AddTo::Video(_) => {
+                                session.join_step(&mut step, video_id, cx, |session, cx| {
+                                    after = session.add_media(video_id, media, after, window, cx);
+                                });
+                            }
                         });
                     }
                     Err(error) => {
@@ -1139,6 +1395,13 @@ impl Session {
                 }
             }
 
+            let _ = session.update_in(cx, |session, window, cx| {
+                for media in sounds {
+                    session.join_step(&mut step, video_id, cx, |session, cx| {
+                        session.add_media(video_id, media, after, window, cx);
+                    });
+                }
+            });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
                 if has_added_media {
@@ -1190,26 +1453,27 @@ impl Session {
     fn join_step(
         &mut self,
         step: &mut Option<SystemTime>,
+        video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
     ) {
-        let before = self.newest_step();
+        let before = self.newest_step(video_id);
         add(self, cx);
-        let added = self.newest_step();
+        let added = self.newest_step(video_id);
         if added == before {
             return;
         }
         // An edit the person made while the files were copied stays a step of its own.
         if step.is_some() && *step == before {
-            self.editor.join_last_step(self.video_id);
+            self.editor.join_last_step(video_id);
             self.save_soon(cx);
         }
         *step = added;
     }
 
-    fn newest_step(&self) -> Option<SystemTime> {
-        let last = self.editor.applied(self.video_id).checked_sub(1)?;
-        let entry = self.editor.entries(self.video_id).get(last)?;
+    fn newest_step(&self, video_id: VideoId) -> Option<SystemTime> {
+        let last = self.editor.applied(video_id).checked_sub(1)?;
+        let entry = self.editor.entries(video_id).get(last)?;
 
         Some(entry.at)
     }
@@ -1324,19 +1588,31 @@ impl Session {
     /// Returns the clip the next file of the same import goes after.
     fn add_media(
         &mut self,
+        video_id: VideoId,
         media: Media,
         after: Option<ClipId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ClipId> {
         self.add_source(&media, window, cx);
-        let clips = &self.video().clips;
+        // A video deleted while the files were copied leaves the file in the media.
+        let video = self.project().video(video_id)?;
         let index = after
-            .and_then(|after| clips.iter().position(|clip| clip.clip_id == after))
-            .map_or(clips.len(), |before| before + 1);
-        self.add_to_timeline(&media, index, window, cx);
+            .and_then(|after| video.clips.iter().position(|clip| clip.clip_id == after))
+            .map_or(video.clips.len(), |before| before + 1);
+        // The playhead belongs to the open video; another one takes music from its start.
+        let playhead = if video_id == self.video_id {
+            self.playback.read(cx).frame()
+        } else {
+            0
+        };
+        let operation = Self::placement(video, &media, index, None, playhead);
+        self.apply(operation, window, cx);
 
-        after.and_then(|_| self.video().clips.get(index).map(|clip| clip.clip_id))
+        after.and_then(|_| {
+            let clips = &self.project().video(video_id)?.clips;
+            clips.get(index).map(|clip| clip.clip_id)
+        })
     }
 
     /// A recorded voice goes on a sound track of its own, from where it was started.
@@ -1418,13 +1694,27 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let video = self.video();
-        let video_id = self.video_id;
+        let playhead = self.playback.read(cx).frame();
+        let operation = Self::placement(self.video(), media, index, range, playhead);
+        self.apply(operation, window, cx);
+    }
+
+    /// Sound becomes music at `playhead`, anything else a clip at `index`.
+    fn placement(
+        video: &Video,
+        media: &Media,
+        index: usize,
+        range: Option<&Range<i64>>,
+        playhead: i64,
+    ) -> Operation {
+        let video_id = video.video_id;
         let (source_start, length) = Self::source_range(media, video.frame_rate, range);
 
-        let operation = if media.kind == MediaKind::Audio {
-            let playhead = self.playback.read(cx).frame();
-            let (start, duration, track) = video.place_for_music(playhead, length);
+        if media.kind == MediaKind::Audio {
+            // At the very end one frame of it would be left.
+            let shortest = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
+            let from = playhead.min(video.duration() - length.min(shortest));
+            let (start, duration, track) = video.place_for_music(from, length);
             Operation::AddMusic {
                 video_id,
                 music: MusicClip {
@@ -1450,9 +1740,7 @@ impl Session {
                 index,
                 clip: Clip::new(media.media_id, source_start, length),
             }
-        };
-
-        self.apply(operation, window, cx);
+        }
     }
 
     /// Puts a video or a picture of the project above the video, at the playhead.
@@ -1473,7 +1761,7 @@ impl Session {
         let Some(path) = self.media_file(&media) else {
             return;
         };
-        // Only a meme comes in without a drag.
+        // Without a drag it comes in as a meme does, with its sound under the voice.
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
 
@@ -1515,12 +1803,18 @@ impl Session {
             return;
         }
 
-        let start = playhead.clamp(0, end - 1);
         // An animation loops, so it stays as long as a picture does.
+        let picture_length = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
         let length = if media.is_loop() {
-            video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS)
+            picture_length
         } else {
             media_frames(media, video.frame_rate)
+        };
+        let start = if is_dropped {
+            playhead.clamp(0, end - 1)
+        } else {
+            // At the very end it starts earlier, long enough to be seen and grabbed.
+            playhead.min(end - length.min(picture_length)).max(0)
         };
         let mut overlay = Overlay::new(media.media_id, start, length.min(end - start), has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
@@ -1682,6 +1976,7 @@ impl Session {
             return;
         };
         let (folder, file) = (self.folder.clone(), media.file.clone());
+        self.source_moment = Some((media_id, ticks));
         self.source_picture = None;
         self.source_picture_job = Some(cx.spawn(async move |session, cx| {
             let picture = cx
@@ -1735,7 +2030,10 @@ impl Session {
     fn make_filmstrip(&mut self, media: &Media, path: PathBuf, cx: &mut Context<Self>) {
         let media_id = media.media_id;
         let time_base = media.time_base;
-        let length = time_base.ticks_to_micros(media.duration).max(1);
+        let length = match media.kind {
+            MediaKind::Image => 1,
+            _ => time_base.ticks_to_micros(media.duration).max(1),
+        };
         let step_micros = MIN_THUMBNAIL_MICROS.max(length / MAX_THUMBNAILS);
         let count = (length + step_micros - 1) / step_micros;
         self.filmstrips.insert(
@@ -1874,9 +2172,10 @@ impl Session {
             move || video_parts(&folder, &project, video_id, max_seconds),
             |session, index, parts| {
                 let held = session.exports.remove(index);
+                let count = parts.frames.len();
                 for (number, frames) in parts.frames.into_iter().enumerate().rev() {
                     let part = Export {
-                        name: format!("{} {}", held.name, number + 1).into(),
+                        name: part_name(&held.name, number + 1, count),
                         frames: Some(frames),
                         target: held.target.clone(),
                         settings: held.settings.clone(),
@@ -2151,6 +2450,23 @@ impl Session {
         }
     }
 
+    pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
+        let before = self.exports.len();
+        // From the end, so that what is removed moves nothing still to be looked at.
+        for index in (0..before).rev() {
+            let export = &self.exports[index];
+            let is_over = matches!(
+                export.state,
+                ExportState::Done(_) | ExportState::Failed { .. } | ExportState::CopyFailed { .. }
+            );
+            if export.video_id == video_id && !is_over {
+                self.cancel_export(index, cx);
+            }
+        }
+
+        before - self.exports.len()
+    }
+
     pub fn cancel_export(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.exports.len() {
             if let ExportState::Running(job) | ExportState::Copying { job, .. } =
@@ -2257,7 +2573,13 @@ impl Export {
             .map_or(tr("Video", "Видео"), |video| video.name.as_str());
         match self.target {
             Some(_) => self.name.to_string(),
-            None => format!("{video_name}, {}", self.name),
+            None => {
+                // `safe_name` cuts the end, and the platform and the part must stay.
+                let room =
+                    files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
+                let video_name: String = video_name.chars().take(room).collect();
+                format!("{}, {}", video_name.trim_end(), self.name)
+            }
         }
     }
 
@@ -2282,6 +2604,14 @@ impl Export {
     }
 }
 
+pub fn one_step(mut operations: Vec<Operation>) -> Option<Operation> {
+    if operations.len() < 2 {
+        return operations.pop();
+    }
+
+    Some(Operation::Batch { operations })
+}
+
 fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
     let micros = match media.kind {
         MediaKind::Image => DEFAULT_PICTURE_MICROS,
@@ -2290,17 +2620,34 @@ fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
     frame_rate.micros_to_frames(micros).max(1)
 }
 
+/// The place among all, so a part is not taken for a copy of an older file.
+pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
+    format!("{platform} {number} {} {count}", tr("of", "из")).into()
+}
+
 pub fn refused_text(refused: &[String]) -> String {
     match refused {
         [name] => match Language::current() {
             Language::English => format!("Could not open “{name}”. The file may be damaged"),
             Language::Russian => format!("Не удалось открыть «{name}». Возможно, файл повреждён"),
         },
-        [name, rest @ ..] => match Language::current() {
-            Language::English => format!("Could not open “{name}” and {} more", rest.len()),
-            Language::Russian => format!("Не удалось открыть «{name}» и ещё {}", rest.len()),
-        },
         [] => String::new(),
+        names => {
+            let (named, rest) = names.split_at(names.len().min(NAMED_REFUSED_FILES));
+            let rest = rest.len();
+            match Language::current() {
+                Language::English => {
+                    let named = named.join("”, “");
+                    let more = (rest > 0).then(|| format!(" and {rest} more"));
+                    format!("Could not open “{named}”{}", more.unwrap_or_default())
+                }
+                Language::Russian => {
+                    let named = named.join("», «");
+                    let more = (rest > 0).then(|| format!(" и ещё {rest}"));
+                    format!("Не удалось открыть «{named}»{}", more.unwrap_or_default())
+                }
+            }
+        }
     }
 }
 

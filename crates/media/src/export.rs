@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::audio::SAMPLE_RATE;
+use crate::memory::give_memory_back;
 use crate::picture::to_ffmpeg;
 use crate::probe;
 use crate::raw::{self, HwFrames, Scaler, Shape};
@@ -212,15 +213,33 @@ pub fn available_codecs(is_hdr: bool) -> Vec<VideoCodec> {
 }
 
 type Trial = (VideoCodec, u32, u32, bool);
-static TRIED: OnceLock<Mutex<HashMap<Trial, bool>>> = OnceLock::new();
+/// The encoder that opened in each trial.
+static TRIED: OnceLock<Mutex<HashMap<Trial, Option<&'static str>>>> = OnceLock::new();
 
 /// What an earlier trial found, without trying; safe for the UI thread.
 pub fn tried_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr: bool) -> Option<bool> {
+    tried_encoder((video_codec, width, height, is_hdr)).map(|encoder| encoder.is_some())
+}
+
+/// An earlier trial found that only the software AV1 encoder writes these settings here.
+pub fn is_software_av1(settings: &ExportSettings) -> bool {
+    let ExportSettings {
+        video_codec,
+        width,
+        height,
+        is_hdr,
+        ..
+    } = *settings;
+
+    tried_encoder((video_codec, width, height, is_hdr)) == Some(Some("libsvtav1"))
+}
+
+fn tried_encoder(trial: Trial) -> Option<Option<&'static str>> {
     let tried = TRIED.get_or_init(Mutex::default);
     tried
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&(video_codec, width, height, is_hdr))
+        .get(&trial)
         .copied()
 }
 
@@ -228,7 +247,7 @@ pub fn tried_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr: boo
 pub fn forget_failed_trials() {
     if let Some(tried) = TRIED.get() {
         let mut tried = tried.lock().unwrap_or_else(PoisonError::into_inner);
-        tried.retain(|_, can| *can);
+        tried.retain(|_, encoder| encoder.is_some());
     }
 }
 
@@ -306,15 +325,28 @@ pub fn can_encode_video(video_codec: VideoCodec, width: u32, height: u32, is_hdr
             is_loudness_even: false,
             still_frame: 0,
         };
-        let can = encoder_names(video_codec, is_hdr)
-            .iter()
-            .any(|name| try_encoder(name, &settings, false).is_ok());
+        let small = ExportSettings {
+            width: TRIAL_WIDTH,
+            height: TRIAL_HEIGHT,
+            ..settings.clone()
+        };
+        let mut names = encoder_names(video_codec, is_hdr).iter().copied();
+        let opened = names.find(|&name| {
+            // SVT-AV1 takes every size of the export list, and its trial at 4K holds gigabytes.
+            let settings = if name == "libsvtav1" {
+                &small
+            } else {
+                &settings
+            };
+            try_encoder(name, settings, false).is_ok()
+        });
+        give_memory_back();
         TRIED
             .get_or_init(Mutex::default)
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert((video_codec, width, height, is_hdr), can);
-        can
+            .insert((video_codec, width, height, is_hdr), opened);
+        opened.is_some()
     })
 }
 
@@ -498,8 +530,10 @@ impl VideoEncoder {
         video.set_bit_rate(bit_rate);
         if !is_software {
             // A peak above the average asks the driver for a variable bit rate, which spends
-            // less on a still picture. A chosen rate is held to.
+            // less on a still picture. A chosen rate is held to. VideoToolbox takes the peak as a
+            // hard limit for each second and falls far below the average, so it gets none.
             let peak = match settings.video_bit_rate {
+                Some(_) if name.ends_with("_videotoolbox") => 0,
                 Some(_) => bit_rate,
                 None => bit_rate + bit_rate / 2,
             };

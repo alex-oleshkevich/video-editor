@@ -7,7 +7,7 @@ mod swoosh;
 mod waveform;
 
 pub use buffer::SoundBuffer;
-pub use mixer::AudioMixer;
+pub use mixer::{AudioMixer, Role};
 pub use source::{Denoise, SoundFile};
 pub use waveform::{PEAKS_PER_SECOND, waveform};
 

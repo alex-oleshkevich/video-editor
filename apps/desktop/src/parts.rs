@@ -1,15 +1,16 @@
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use editor_core::{Media, MediaKind};
+use editor_core::{FrameRate, Media, MediaKind};
 use gpui::{
-    AnyElement, App, ClickEvent, Decorations, Div, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce, ScrollHandle, SharedString, Size,
-    Stateful, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, Svg, Window,
-    WindowControlArea,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Decorations, Div, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce,
+    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
+    Styled, StyledImage, Svg, Transformation, Window, WindowControlArea,
     accesskit::{Role, Toggled},
-    canvas, div, img, point,
+    canvas, div, img, percentage, point,
     prelude::*,
     px, size, svg,
 };
@@ -28,6 +29,9 @@ const CLOSE_WIDTH: Pixels = px(40.0);
 const KNOB_SIZE: f32 = 12.0;
 const SLIDER_HEIGHT: Pixels = px(28.0);
 const SLIDER_STEP: f32 = 0.05;
+const SPIN_MILLIS: u64 = 1000;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_HUNDREDTH: i64 = 10_000;
 pub const TILE_WIDTH: f32 = 126.0;
 pub const TILE_HEIGHT: f32 = 96.0;
 
@@ -37,6 +41,26 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
         .size(size)
         .flex_none()
         .text_color(color)
+}
+
+/// The mark of work that goes on. The id is that of its turn, so it is unique among its neighbors.
+pub fn spinner(id: impl Into<ElementId>) -> Div {
+    div()
+        .relative()
+        .size(px(16.0))
+        .flex_none()
+        .child(icon("spinner-track", px(16.0), theme::track()))
+        .child(
+            icon("spinner", px(16.0), theme::text())
+                .absolute()
+                .top_0()
+                .left_0()
+                .with_animation(
+                    id,
+                    Animation::new(Duration::from_millis(SPIN_MILLIS)).repeat(),
+                    |arc, turn| arc.with_transformation(Transformation::rotate(percentage(turn))),
+                ),
+        )
 }
 
 pub fn window_room(window: &Window) -> Size<Pixels> {
@@ -635,6 +659,23 @@ pub fn clock_text(seconds: i64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// `0:05 – 0:09`, from one frame of the video to another; `0:05.20 – 0:05.70` inside one second.
+pub fn span_text(frame_rate: FrameRate, from: i64, to: i64) -> String {
+    let [from, to] = [from, to].map(|frame| frame_rate.frames_to_micros(frame));
+    let is_inside_second = from / MICROS_PER_SECOND == to / MICROS_PER_SECOND;
+    let time = |micros: i64| {
+        let clock = clock_text(micros / MICROS_PER_SECOND);
+        if is_inside_second {
+            let hundredths = micros % MICROS_PER_SECOND / MICROS_PER_HUNDREDTH;
+            format!("{clock}.{hundredths:02}")
+        } else {
+            clock
+        }
+    };
+
+    format!("{} – {}", time(from), time(to))
 }
 
 pub fn search_field(input: &Entity<InputState>, width: f32) -> Div {
