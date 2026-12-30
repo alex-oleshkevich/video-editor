@@ -39,8 +39,8 @@ pub use edit::{
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
     FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
     SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
-    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, ToolKeyframe, TrimClip,
-    freeze_frame,
+    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice, ToolKeyframe,
+    TrimClip, freeze_frame,
 };
 pub use edit::{
     AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,

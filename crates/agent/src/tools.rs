@@ -517,7 +517,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Applies one style to the whole video and keeps the clip settings that were changed by hand. \
              With from_ms and to_ms it styles that range only: clips are cut at its edges, and inside \
              it the style replaces color, camera moves, transitions between its clips and the look of \
-             its captions.",
+             its captions. The style none takes the whole video's style off.",
         ),
         tool::<AddEffectLayer>(
             "add_effect_layer",

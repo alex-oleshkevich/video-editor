@@ -35,7 +35,7 @@ fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
     editor
         .apply(Operation::SetLook {
             video_id,
-            style: VideoStyle::Calm,
+            style: Some(VideoStyle::Calm),
             range: None,
         })
         .unwrap();
@@ -51,7 +51,7 @@ fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
     editor
         .apply(Operation::SetLook {
             video_id,
-            style: VideoStyle::Film,
+            style: Some(VideoStyle::Film),
             range: None,
         })
         .unwrap();
@@ -62,6 +62,55 @@ fn applying_a_style_keeps_a_manual_clip_grade_and_undoes_in_one_step() {
     assert_eq!(film.clips[1].camera, None);
     editor.undo(video_id);
     assert_eq!(editor.project(), &calm);
+}
+
+// Taking the style off keeps what was set by hand, and a later style applies to the rest.
+// GIVEN two clips under Calm, with a manual grade on the first clip
+// WHEN the style is taken off and then Film is applied
+// THEN taking it off leaves the grade, makes the second clip plain and resets the captions
+// AND Film then gives the second clip its color
+// AND one undo of taking it off returns the Calm project exactly
+#[test]
+fn taking_the_style_off_keeps_manual_changes_and_lets_a_later_style_apply() {
+    let (mut editor, video_id) = project_with_clips(&[30, 30]);
+    let style = |style| Operation::SetLook {
+        video_id,
+        style,
+        range: None,
+    };
+    editor.apply(style(Some(VideoStyle::Calm))).unwrap();
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    let color = ColorAdjustment {
+        contrast: 25,
+        ..ColorAdjustment::default()
+    };
+    editor
+        .apply(Operation::SetClipColor {
+            video_id,
+            clip_id,
+            color,
+        })
+        .unwrap();
+    let calm = editor.project().clone();
+
+    editor.apply(style(None)).unwrap();
+
+    let plain = &editor.project().videos[0];
+    assert_eq!(plain.style, None);
+    assert_eq!(plain.clips[0].color, color);
+    assert_eq!(plain.clips[1].color, ColorAdjustment::default());
+    assert_eq!(plain.clips[0].transition, None);
+    assert_eq!(plain.clips[1].camera, None);
+    assert_eq!(plain.caption_style, Video::new("").caption_style);
+    assert!(plain.caption_look.is_empty());
+    editor.undo(video_id);
+    assert_eq!(editor.project(), &calm);
+
+    editor.apply(style(None)).unwrap();
+    editor.apply(style(Some(VideoStyle::Film))).unwrap();
+    let film = &editor.project().videos[0];
+    assert_eq!(film.clips[0].color, color);
+    assert_ne!(film.clips[1].color, ColorAdjustment::default());
 }
 
 // A style on a range changes only what is inside it.
@@ -79,7 +128,7 @@ fn a_style_on_a_range_over_a_cut_changes_only_what_is_inside() {
     editor
         .apply(Operation::SetLook {
             video_id,
-            style: VideoStyle::Film,
+            style: Some(VideoStyle::Film),
             range: Some((20, 45)),
         })
         .unwrap();

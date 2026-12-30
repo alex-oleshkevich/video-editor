@@ -255,7 +255,8 @@ pub enum Operation {
     },
     SetLook {
         video_id: VideoId,
-        style: VideoStyle,
+        /// `None` takes the style of the whole video off.
+        style: Option<VideoStyle>,
         /// Frames of the video, the end left out. The clips are cut at its edges.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range: Option<(i64, i64)>,
@@ -1005,12 +1006,19 @@ impl Operation {
                 video_id,
                 style,
                 range: None,
-            } => style.apply(video_mut(project, *video_id)?),
+            } => {
+                let video = video_mut(project, *video_id)?;
+                match style {
+                    Some(style) => style.apply(video),
+                    None => VideoStyle::remove(video),
+                }
+            }
             Self::SetLook {
                 video_id,
                 style,
                 range: Some((from, to)),
             } => {
+                let style = style.ok_or(OperationError::OutOfRange("style of a range"))?;
                 let current = video(project, *video_id)?;
                 if *from < 0 || from >= to || *to > current.duration() {
                     return Err(OperationError::OutOfRange("range"));
