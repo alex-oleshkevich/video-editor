@@ -542,9 +542,14 @@ impl Session {
             .map_err(|_| "the editor is closed")?;
         match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
             Ok(Ok(ToolReply::Done { text, frames_png })) => Ok((text, frames_png)),
-            Ok(Ok(ToolReply::Refused(reason))) => Err(reason),
-            _ => Err("the editor did not answer".to_owned()),
+            Ok(Ok(ToolReply::Refused(reason))) => Err(self.failed(reason)),
+            _ => Err(self.failed("the editor did not answer".to_owned())),
         }
+    }
+
+    fn failed(&self, reason: String) -> String {
+        let _ = self.events.send(AgentEvent::ToolFailed);
+        reason
     }
 }
 

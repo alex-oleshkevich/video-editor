@@ -39,7 +39,8 @@ use super::status_bar::{Activity, activity};
 use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, Pause, PlanState, Problem, Step, StepKind, THOROUGHNESS, TurnState,
+    Watching,
 };
 use crate::creation::{self, Job, Jobs, State};
 use crate::language::{Language, tr};
@@ -733,8 +734,8 @@ impl ChatView {
             && !exchange.is_restored;
         let is_open_ended = exchange.is_busy() || is_stopped_last;
         let is_blank = |from: usize, to: usize| exchange.reply[from..to].trim().is_empty();
-        let mut groups: Vec<(usize, Vec<AnyElement>)> = Vec::new();
-        for (reply_len, row) in step_rows(exchange) {
+        let mut groups: Vec<(usize, Vec<Row>)> = Vec::new();
+        for (reply_len, row) in work_rows(exchange) {
             match groups.last_mut() {
                 Some((start, rows)) if is_blank(*start, reply_len) => rows.push(row),
                 _ => groups.push((reply_len, vec![row])),
@@ -758,6 +759,8 @@ impl ChatView {
         };
         let mut shown = Vec::new();
         let mut from = 0;
+        // Rows are numbered over the whole reply: their spinners need ids of their own.
+        let mut first = 0;
         let group_count = groups.len();
         for (number, (start, mut rows)) in groups.into_iter().enumerate() {
             shown.extend(text(from, start));
@@ -765,11 +768,13 @@ impl ChatView {
             let is_last = number + 1 == group_count;
             let current = (is_open_ended && is_blank(start, exchange.reply.len()))
                 .then(|| rows.pop())
-                .flatten();
+                .flatten()
+                .map(|row| row_element(first + rows.len(), row));
             // The time of the whole turn, on its last row.
             let seconds = (is_last && !is_open_ended).then_some(exchange.worked_seconds);
-            let folded =
-                (!rows.is_empty()).then(|| self.folded_steps((index, start), rows, seconds, cx));
+            let folded = (!rows.is_empty())
+                .then(|| self.folded_steps((index, start), &rows, first, seconds, cx));
+            first += rows.len() + usize::from(current.is_some());
             shown.push(
                 div()
                     .mt(px(16.0))
@@ -785,23 +790,32 @@ impl ChatView {
         shown
     }
 
-    /// "N steps": the rows under it show once the person opens it.
+    /// "N steps": the rows under it are built once the person opens it.
     fn folded_steps(
         &self,
         group: (usize, usize),
-        rows: Vec<AnyElement>,
+        rows: &[Row],
+        first: usize,
         seconds: Option<u64>,
         cx: &Context<Self>,
     ) -> Div {
         let count = rows.len() as u64;
-        let label: SharedString = match Language::current() {
-            Language::English if count == 1 => "1 step".into(),
-            Language::English => format!("{count} steps").into(),
+        let mut label = match Language::current() {
+            Language::English if count == 1 => "1 step".to_owned(),
+            Language::English => format!("{count} steps"),
             Language::Russian => {
                 let unit = plural(count, ["шаг", "шага", "шагов"]);
-                format!("{count} {unit}").into()
+                format!("{count} {unit}")
             }
         };
+        let failed_count = rows.iter().filter(|row| row.is_failed()).count();
+        let mark = if failed_count > 0 {
+            label = format!("{label} · {}: {failed_count}", tr("failed", "не вышло"));
+            icon("warning", px(16.0), theme::text())
+        } else {
+            icon("check", px(16.0), theme::muted())
+        };
+        let label = SharedString::from(label);
         let is_opened = self.opened_steps.contains(&group);
         let chevron = if is_opened {
             "chevron-down"
@@ -822,7 +836,7 @@ impl ChatView {
                 }
                 cx.notify();
             }))
-            .child(icon("check", px(16.0), theme::muted()))
+            .child(mark)
             .child(
                 div()
                     .flex()
@@ -838,7 +852,13 @@ impl ChatView {
             .flex()
             .flex_col()
             .child(row)
-            .children(rows.into_iter().filter(|_| is_opened))
+            .children(is_opened.then(|| {
+                let rows = rows.iter().enumerate();
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(rows.map(|(number, row)| row_element(first + number, *row)))
+            }))
     }
 
     fn plan(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
@@ -1791,53 +1811,76 @@ fn formatted(index: usize, from: usize, text: SharedString) -> TextView {
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-/// Each row with the length of the reply when its step began.
-fn step_rows(exchange: &Exchange) -> Vec<(usize, AnyElement)> {
-    let mut rows: Vec<(usize, AnyElement)> = exchange
+/// A line of the work on a reply. Its element is built only when it shows.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Step(&'a Step),
+    Watching { is_running: bool },
+    Paused,
+}
+
+impl Row<'_> {
+    fn is_failed(self) -> bool {
+        matches!(self, Self::Step(step) if step.is_failed && step.running == 0)
+    }
+}
+
+/// Each row with the length of the reply when it began.
+fn work_rows(exchange: &Exchange) -> Vec<(usize, Row<'_>)> {
+    let mut rows: Vec<(usize, Row)> = exchange
         .steps
         .iter()
         // A step that a stop cut off was not done.
         .filter(|step| !step.is_cut)
-        .enumerate()
-        .map(|(index, step)| {
+        .map(|step| (step.reply_len, Row::Step(step)))
+        .collect();
+
+    if let Some(is_running) = watching_state(exchange) {
+        let began = exchange.watch_reply_len;
+        // A watch that ended goes before the steps of its place, so it never stands as current.
+        let position = rows.partition_point(|&(reply_len, _)| {
+            reply_len < began || (is_running && reply_len == began)
+        });
+        rows.insert(position, (began, Row::Watching { is_running }));
+    }
+    if is_pause_shown(exchange) {
+        rows.push((exchange.reply.len(), Row::Paused));
+    }
+
+    rows
+}
+
+fn row_element(number: usize, row: Row) -> AnyElement {
+    match row {
+        Row::Step(step) => {
             let is_running = step.running > 0;
             let label = step_text(step.kind, is_running);
+            if row.is_failed() {
+                let text = format!("{label} · {}", tr("failed", "не вышло"));
+                let mark = icon("warning", px(16.0), theme::text()).into_any_element();
+
+                return marked_row(mark, text.into(), theme::text());
+            }
             let text = match step.percent.filter(|_| is_running) {
                 Some(percent) => format!("{label} · {percent}%").into(),
                 None => SharedString::from(label),
             };
-            (step.reply_len, step_row(index, text, is_running))
-        })
-        .collect();
 
-    if let Some(is_running) = watching_state(exchange) {
-        let text = watching_text(is_running).into();
-        let row = step_row(rows.len(), text, is_running);
-        let reply_len = rows
-            .last()
-            .map_or(exchange.reply.len(), |(reply_len, _)| *reply_len);
-        // A watch that ended came before the newest step, so it must not stand as the current one.
-        let position = if is_running {
-            rows.len()
-        } else {
-            rows.len().saturating_sub(1)
-        };
-        rows.insert(position, (reply_len, row));
-    }
-    if is_pause_shown(exchange) {
-        let text = tr(
-            "Paused: you are changing the video",
-            "Пауза: вы меняете ролик",
-        );
-        let row = marked_row(
-            icon("pause", px(16.0), theme::text()).into_any_element(),
-            text.into(),
-            theme::text(),
-        );
-        rows.push((exchange.reply.len(), row));
-    }
+            step_row(number, text, is_running)
+        }
+        Row::Watching { is_running } => {
+            step_row(number, watching_text(is_running).into(), is_running)
+        }
+        Row::Paused => {
+            let text = tr(
+                "Paused: you are changing the video",
+                "Пауза: вы меняете ролик",
+            );
+            let mark = icon("pause", px(16.0), theme::text()).into_any_element();
 
-    rows
+            marked_row(mark, text.into(), theme::text())
+        }
+    }
 }
 
 /// `Some(true)` while the files are watched, `Some(false)` when they were.
@@ -1935,6 +1978,7 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
             tr("Saving to the library", "Сохраняет в библиотеку"),
             tr("Saved to the library", "Сохранено в библиотеку"),
         ),
+        StepKind::Action => (tr("Action", "Действие"), tr("Action", "Действие")),
         StepKind::Undo => (
             tr("Undoing", "Отменяет правку"),
             tr("Undid a change", "Правка отменена"),

@@ -120,8 +120,9 @@ A call to action names the action and the place, using what the person said abou
 account; if nothing is known, \"write to us in direct\" in the video's language. After the \
 last word hold the picture 2 s (trim_clip into silent footage, else freeze_frame) and show the call \
 there, size 32, clear of the face. Music does not follow a longer video: set_audio its to_ms.\n\
-Keep what the person made by hand and what is locked. Do not shrink the work to avoid approval: \
-propose_plan the whole pass, then finish all of it. Send independent edits together. Use \
+Keep what the person made by hand and what is locked. Do not shrink the work to avoid approval. \
+If the view says that no approval is needed, write the plan of the whole pass in the chat and go \
+on at once; else propose_plan the whole pass. Then finish all of it. Send independent edits together. Use \
 existing media and the library, within paid limits. Ask only if the answer changes the result. A \
 question or feedback request gets timed findings and no edit.\n\
 Asked what is missing or what to shoot (\"чего не хватает?\"), answer with footage, not edits: \
@@ -1237,8 +1238,13 @@ impl EditorTools {
                     .collect();
                 CallToolResult::success(content)
             }
-            Ok(Ok(ToolReply::Refused(reason))) => refused(reason),
-            _ => refused("the editor did not answer"),
+            failed => {
+                let _ = self.events.send(AgentEvent::ToolFailed);
+                match failed {
+                    Ok(Ok(ToolReply::Refused(reason))) => refused(reason),
+                    _ => refused("the editor did not answer"),
+                }
+            }
         }
     }
 }
