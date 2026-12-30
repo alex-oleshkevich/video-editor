@@ -563,6 +563,11 @@ impl Operation {
     }
 
     pub(crate) fn apply_checked(&self, project: &mut Project) -> Result<(), OperationError> {
+        self.apply_unvalidated(project)?;
+        validated(project)
+    }
+
+    fn apply_unvalidated(&self, project: &mut Project) -> Result<(), OperationError> {
         let before = self
             .video_id()?
             .and_then(|video_id| project.video(video_id));
@@ -621,7 +626,8 @@ impl Operation {
                 return Err(OperationError::LockedTrack(kind, index));
             }
         }
-        validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
+
+        Ok(())
     }
 
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
@@ -943,10 +949,8 @@ impl Operation {
                 remove_first(music, "music", |music| music.music_id == *music_id)?;
             }
             Self::AddCaption { video_id, caption } => {
-                checked_text(&caption.text)?;
-                caption.look.as_ref().map_or(Ok(()), checked_look)?;
                 let video = video_mut(project, *video_id)?;
-                checked_span(video, caption.start, caption.duration)?;
+                video.check_caption(caption)?;
 
                 let index = video
                     .captions
@@ -1293,14 +1297,32 @@ impl Operation {
                 *video_mut(project, *video_id)? = changed;
             }
             Self::Batch { operations } => {
+                // These check their own input and read nothing another one leaves unchecked, so
+                // their batch is validated once: a check per operation is quadratic.
+                let is_captions_only = operations.iter().all(|operation| {
+                    matches!(
+                        operation,
+                        Self::AddCaption { .. }
+                            | Self::DeleteCaption { .. }
+                            | Self::SetCaptionSettings { .. }
+                    )
+                });
                 for operation in operations {
-                    operation.apply_checked(project)?;
+                    if is_captions_only {
+                        operation.apply_unvalidated(project)?;
+                    } else {
+                        operation.apply_checked(project)?;
+                    }
                 }
             }
         }
 
         Ok(())
     }
+}
+
+fn validated(project: &Project) -> Result<(), OperationError> {
+    validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
 }
 
 fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32)> {
@@ -2300,14 +2322,14 @@ pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     Ok(text.to_owned())
 }
 
-fn checked_look(look: &TextLook) -> Result<(), OperationError> {
+pub(crate) fn checked_look(look: &TextLook) -> Result<(), OperationError> {
     match look.bad_value() {
         Some(name) => Err(OperationError::OutOfRange(name)),
         None => Ok(()),
     }
 }
 
-fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
+pub(crate) fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
     if start < 0 || duration < 1 || start.saturating_add(duration) > video.duration() {
         return Err(OperationError::OutOfRange("position"));
     }

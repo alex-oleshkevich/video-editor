@@ -59,14 +59,16 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
                            with suggest, with its time and the reason.";
-const ACTS_AT_ONCE_NOTE: &str = "\nPlans are off: apply the edits, and call propose_plan only if \
-                                 the person asks for a plan.";
+const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: apply the edits, and call propose_plan \
+                                 only if the person asks for a plan.";
 const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
                                    creation only when they asked in this request to create \
                                    something. Put your own idea in suggest, with its price in \
                                    the text.";
 const OTHER_VIDEO: &str = "The person opened another video: nothing was changed. Stop now.";
 const PLAN_WAITS: &str = "The plan waits for the person: nothing was changed. Stop now.";
+const PLAN_ALREADY_AGREED: &str = "The person already approved the plan. Do not ask again: \
+                                   go on with it now.";
 const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. Call undo, then \
                                   propose_plan with every step, the undone ones too.";
 const PERSONS_STEP: &str = "The last change is the person's own and was left as it is. They can \
@@ -116,6 +118,8 @@ pub enum StepKind {
     Show,
     Stop,
     SaveToLibrary,
+    /// A call that failed before it had a step of its own.
+    Action,
 }
 
 /// What a look that lacks descriptions does next.
@@ -184,6 +188,9 @@ pub struct Step {
     pub percent: Option<u32>,
     /// A stop came before it ended.
     pub is_cut: bool,
+    pub is_failed: bool,
+    /// How long the reply was when the step began, in bytes: the chat shows it there.
+    pub reply_len: usize,
 }
 
 /// A manual edit stopped the turn.
@@ -283,6 +290,8 @@ pub struct Exchange {
     run: u32,
     pub reply: String,
     pub steps: Vec<Step>,
+    /// Failures that a step shows already, so their `ToolFailed` adds none.
+    shown_failures: u32,
     pub permissions: Vec<PermissionRequest>,
     /// Why the app said no to a request of the agent by itself.
     pub refused: Option<Refused>,
@@ -305,6 +314,8 @@ pub struct Exchange {
     /// Nothing has come from the agent for a while.
     pub is_slow: bool,
     pub watching: Option<Watching>,
+    /// How long the reply was when the newest watch began.
+    pub watch_reply_len: usize,
     pub plan: Option<Plan>,
     pub suggestions: Vec<Suggestion>,
     pub shots: Vec<ShotCard>,
@@ -919,6 +930,7 @@ impl Assistant {
             question: question.into(),
             reply: String::new(),
             steps: Vec::new(),
+            shown_failures: 0,
             permissions: Vec::new(),
             refused: None,
             skips_questions: settings::questions_off_now()
@@ -935,6 +947,7 @@ impl Assistant {
             is_writing: false,
             is_slow: false,
             watching: None,
+            watch_reply_len: 0,
             plan: None,
             suggestions: Vec::new(),
             shots: Vec::new(),
@@ -1006,6 +1019,7 @@ impl Assistant {
             .as_ref()
             .is_some_and(|plan| plan.state == PlanState::Shown);
         exchange.run += 1;
+        exchange.shown_failures = 0;
         exchange.is_writing = false;
         exchange.is_slow = false;
         exchange.screen = screen;
@@ -1108,7 +1122,11 @@ impl Assistant {
 
         let needs_start = self.running.is_none();
         let advises_only = self.is_advice_only();
-        let plans_first = cx.global::<Settings>().plans_first;
+        let needs_approval = cx.global::<Settings>().plans_first
+            && !self
+                .exchanges
+                .last()
+                .is_some_and(|exchange| exchange.is_agreed);
         let spends_unasked = self
             .exchanges
             .last()
@@ -1145,7 +1163,7 @@ impl Assistant {
                 });
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
-                } else if !plans_first {
+                } else if !needs_approval {
                     view.push_str(ACTS_AT_ONCE_NOTE);
                 }
                 if spends_unasked {
@@ -1710,6 +1728,7 @@ impl Assistant {
                 }
             }
             AgentEvent::Tool(call) => self.run_tool(*call, window, cx),
+            AgentEvent::ToolFailed => self.tool_failed(cx),
             // Starting an agent changes nothing, so advice may still be asked of it.
             AgentEvent::Permission(request)
                 if self.is_advice_only() && request.kind != PermissionKind::StartWithoutAsking =>
@@ -2299,6 +2318,13 @@ impl Assistant {
                 steps,
                 estimated_cost_cents,
             } => {
+                if is_agreed && !self.is_advice_only() {
+                    let _ = reply.send(ToolReply::Done {
+                        text: PLAN_ALREADY_AGREED.into(),
+                        frames_png: Vec::new(),
+                    });
+                    return;
+                }
                 // A plan is for the open video: edits of another one do not stand in its way.
                 let editor = session.read(cx).editor();
                 let top = editor.entries(video_id)[..editor.applied(video_id)].last();
@@ -2898,21 +2924,51 @@ impl Assistant {
 
     fn step(&mut self, kind: StepKind, cx: &mut Context<Self>) -> Option<(usize, usize)> {
         let exchange_index = self.exchanges.len().checked_sub(1)?;
-        let steps = &mut self.exchanges[exchange_index].steps;
-        if steps
-            .last()
-            .is_none_or(|step| step.kind != kind || step.is_cut)
-        {
+        let exchange = &mut self.exchanges[exchange_index];
+        let reply_len = exchange.reply.len();
+        let steps = &mut exchange.steps;
+        if steps.last().is_none_or(|step| {
+            step.kind != kind || step.is_cut || step.is_failed || step.reply_len != reply_len
+        }) {
             steps.push(Step {
                 kind,
                 running: 0,
                 percent: None,
                 is_cut: false,
+                is_failed: false,
+                reply_len,
             });
         }
         cx.notify();
 
         Some((exchange_index, steps.len() - 1))
+    }
+
+    /// The call of this step failed: the row says so.
+    fn fail_step(&mut self, exchange_index: usize, step_index: usize, cx: &mut Context<Self>) {
+        let exchange = &mut self.exchanges[exchange_index];
+        exchange.steps[step_index].is_failed = true;
+        exchange.shown_failures += 1;
+        cx.notify();
+    }
+
+    fn tool_failed(&mut self, cx: &mut Context<Self>) {
+        let Some(exchange) = self.exchange_in(TurnState::Running) else {
+            return;
+        };
+        if exchange.shown_failures > 0 {
+            exchange.shown_failures -= 1;
+            return;
+        }
+        exchange.steps.push(Step {
+            kind: StepKind::Action,
+            running: 0,
+            percent: None,
+            is_cut: false,
+            is_failed: true,
+            reply_len: exchange.reply.len(),
+        });
+        cx.notify();
     }
 
     /// Runs a look at the source files in the background. When it finds files that nobody has
@@ -2990,7 +3046,12 @@ impl Assistant {
                 }
             };
 
-            let _ = assistant.update(cx, release);
+            let _ = assistant.update(cx, |assistant, cx| {
+                release(assistant, cx);
+                if found.is_err() {
+                    assistant.fail_step(exchange_index, step_index, cx);
+                }
+            });
             let _ = reply.send(match found {
                 Ok((mut text, frames_png, _)) => {
                     if let Some(why) = missing {
@@ -3022,7 +3083,8 @@ impl Assistant {
         if !self.is_running(turn) {
             return NextWatch::Stopped;
         }
-        let watching = &mut self.exchanges[exchange_index].watching;
+        let exchange = &mut self.exchanges[exchange_index];
+        let watching = &mut exchange.watching;
         let is_under_way = matches!(
             watching,
             Some(
@@ -3038,6 +3100,7 @@ impl Assistant {
         match watching {
             None | Some(Watching::Seen) if !has_watched => {
                 *watching = Some(Watching::Preparing);
+                exchange.watch_reply_len = exchange.reply.len();
                 cx.notify();
                 NextWatch::Start
             }
@@ -3432,18 +3495,22 @@ impl Assistant {
                     )
                 })
                 .await;
-            let _ = reply.send(match drawn {
+            let answer = match drawn {
                 Ok(frames_png) => ToolReply::Done { text, frames_png },
                 Err(error) => {
                     tracing::warn!(error = format!("{error:#}"), "cannot draw for the agent");
                     ToolReply::Refused(format!("{text}. The frames could not be drawn"))
                 }
-            });
+            };
 
             let _ = assistant.update(cx, |assistant, cx| {
                 assistant.exchanges[exchange_index].steps[step_index].running -= 1;
+                if matches!(answer, ToolReply::Refused(_)) {
+                    assistant.fail_step(exchange_index, step_index, cx);
+                }
                 cx.notify();
             });
+            let _ = reply.send(answer);
         })
         .detach();
     }

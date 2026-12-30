@@ -101,7 +101,8 @@ within them:
 
 - A button is a verb with its object. A state says what is true now. No "please", no "successfully".
 - Russian text is about a third longer than English: draw with the Russian text, check both.
-- What the agent did is said without "I": "Паузы вырезаны".
+- A step or a status says what was done without "I": "Паузы вырезаны". In its chat text the agent
+  speaks for itself (`docs/agents.md`).
 
 ## Mockups
 

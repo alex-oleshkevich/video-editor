@@ -39,10 +39,10 @@ pub use describe::{
 pub use edit::{
     AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
-    FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
-    SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
-    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice, ToolKeyframe,
-    TrimClip, freeze_frame,
+    FrameFormat, FreezeFrame, MatchColor, MoveClip, ReplaceCaptions, SetAudio, SetBackground,
+    SetCaption, SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay,
+    SetPlacement, SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice,
+    ToolKeyframe, TrimClip, freeze_frame,
 };
 pub use edit::{
     AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
@@ -134,6 +134,8 @@ pub enum AgentEvent {
     /// The agent began a call of one of its tools.
     ToolStarted,
     Tool(Box<ToolCall>),
+    /// A call of an editor tool came to nothing.
+    ToolFailed,
     /// The agent wants to use a tool of its own.
     Permission(PermissionRequest),
     /// What the agent says it spent since it started.

@@ -18,9 +18,7 @@ use gpui::{AppContext, AsyncApp, Context, WeakEntity, Window};
 
 use super::{ADVICE_ONLY, Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
 use crate::cut;
-use crate::editor::speech_job::{
-    audible, installed_model, recognise, recognise_with, replace_captions,
-};
+use crate::editor::speech_job::{audible, installed_model, recognise, recognise_with};
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
 use crate::files;
 use crate::language::tr;
@@ -156,6 +154,7 @@ impl Assistant {
                         });
                     }
                     Err(reason) => {
+                        assistant.fail_step(exchange_index, step_index, cx);
                         let _ = reply.send(ToolReply::Refused(reason.into()));
                     }
                 }
@@ -386,11 +385,11 @@ impl Assistant {
             let job = match prepared {
                 Ok(job) => job,
                 Err(reason) => {
-                    let _ = reply.send(ToolReply::Refused(String::from(reason)));
                     let _ = assistant.update(cx, |assistant, cx| {
                         assistant.exchanges[exchange_index].steps[step_index].running -= 1;
-                        cx.notify();
+                        assistant.fail_step(exchange_index, step_index, cx);
                     });
+                    let _ = reply.send(ToolReply::Refused(String::from(reason)));
                     return;
                 }
             };
@@ -429,18 +428,21 @@ impl Assistant {
                         .map_err(|_| anyhow!("The speech of a file could not be recognised"))
                         .and_then(|heard| {
                             let project = assistant.session.read(cx).project();
-                            let video = project.video(video_id);
-                            let captions = video.map_or_else(Vec::new, |video| {
-                                captions_from_speech(project, video, &heard)
-                            });
+                            let video = project
+                                .video(video_id)
+                                .ok_or_else(|| anyhow!("The video is not in the project"))?;
+                            let captions = captions_from_speech(project, video, &heard);
                             ensure!(!captions.is_empty(), "No speech was heard in these files");
                             let note = format!(
                                 "{} captions are on the video. Mark their key words with set_caption key_word_indices",
                                 captions.len()
                             );
-                            let operation = replace_captions(project, video_id, captions);
+                            let operation = video.replace_captions(captions);
                             Ok((operation, Some(note)))
                         });
+                    if prepared.is_err() {
+                        assistant.fail_step(exchange_index, step_index, cx);
+                    }
                     assistant.insert(
                         turn,
                         video_id,

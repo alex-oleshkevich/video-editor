@@ -7,7 +7,7 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
-use crate::operation::Operation;
+use crate::operation::{Operation, OperationError, checked_look, checked_span, checked_text};
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
 use crate::sticker::Sticker;
@@ -1492,6 +1492,40 @@ impl Video {
             },
             _ => added,
         }
+    }
+
+    /// New captions in place of the old ones, as one step of the history.
+    pub fn replace_captions(&self, captions: Vec<Caption>) -> Operation {
+        let video_id = self.video_id;
+        let deleted = self
+            .captions
+            .iter()
+            .map(|caption| Operation::DeleteCaption {
+                video_id,
+                caption_id: caption.caption_id,
+            });
+        let added = captions
+            .into_iter()
+            .map(|caption| Operation::AddCaption { video_id, caption });
+        let placed =
+            self.default_caption_center_y()
+                .map(|center_y| Operation::SetCaptionSettings {
+                    video_id,
+                    words_per_line: self.words_per_line,
+                    center_y: Some(center_y),
+                    key_look: self.caption_key_look.clone(),
+                });
+
+        Operation::Batch {
+            operations: deleted.chain(added).chain(placed).collect(),
+        }
+    }
+
+    /// Whether the video can take this phrase: its words, its look and its time.
+    pub fn check_caption(&self, caption: &Caption) -> Result<(), OperationError> {
+        checked_text(&caption.text)?;
+        caption.look.as_ref().map_or(Ok(()), checked_look)?;
+        checked_span(self, caption.start, caption.duration)
     }
 
     pub fn shown_key_look(&self) -> TextLook {
