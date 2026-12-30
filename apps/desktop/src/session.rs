@@ -185,6 +185,11 @@ pub struct PersonEdited(pub VideoId);
 
 impl EventEmitter<PersonEdited> for Session {}
 
+/// Another video is open. An event, not a look at the state: a switch there and back counts.
+pub struct VideoSwitched;
+
+impl EventEmitter<VideoSwitched> for Session {}
+
 pub enum ExportState {
     /// A video for a platform that takes parts, held until the pauses of these media are known.
     WaitingForSound {
@@ -1191,6 +1196,7 @@ impl Session {
         // Before and after belongs to the video it was started on.
         if self.video_id != video_id {
             self.compare = None;
+            cx.emit(VideoSwitched);
         }
         self.video_id = video_id;
         if self.has_selection() {

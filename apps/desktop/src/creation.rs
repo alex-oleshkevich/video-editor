@@ -409,6 +409,8 @@ pub enum Aside {
     /// The video was closed or deleted when the result arrived.
     NotOpen,
     AdviceOnly,
+    /// The sound is longer than the video has left from its place.
+    NoRoom,
 }
 
 impl Aside {
@@ -1068,14 +1070,18 @@ fn holds_variant(project: &Project, change: &Change) -> bool {
         })
 }
 
-/// A sound effect on the timeline where it was asked for. It does not get quieter under a voice.
+/// A generated sound is speech: it goes on the timeline as voice, whole or not at all.
 fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
-    let video = project
-        .video(place.video_id)
-        .filter(|video| video.duration() > 0)?;
-    let micros = media.time_base.ticks_to_micros(media.duration);
-    let length = video.frame_rate.micros_to_frames(micros).max(1);
+    let video = project.video(place.video_id)?;
+    let length = media
+        .time_base
+        .frames_covering(media.duration, video.frame_rate)
+        .max(1);
     let (start, duration, track) = video.place_for_music(place.frame, length);
+    // Speech cut at the end of the video would lose its last words.
+    if duration < length {
+        return None;
+    }
 
     Some(Operation::AddMusic {
         video_id: place.video_id,
@@ -1092,14 +1098,14 @@ fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation>
             keyframes: Vec::new(),
             anchor_clip_id: None,
             is_ducked: false,
-            is_voice: false,
+            is_voice: true,
             is_denoised: false,
         },
     })
 }
 
 /// What a finished file does to the project: it is added, a change takes its place and a sound
-/// effect goes to the timeline. With it, why a change did not take its place.
+/// goes to the timeline. With it, why the file did not take its place.
 pub fn arrival(
     project: &Project,
     change: Option<&Change>,
@@ -1112,14 +1118,19 @@ pub fn arrival(
     // A variant of a stopped order would be a step of the history after the stop.
     let change = change.filter(|change| !change.is_stopped);
     let Some(change) = change.filter(|change| project.video(change.video_id).is_some()) else {
-        let operation = match place.and_then(|place| sound_at(project, place, &media)) {
+        let sound = place.and_then(|place| sound_at(project, place, &media));
+        let is_left_out = place.is_some() && sound.is_none();
+        let operation = match sound {
             Some(sound) => Operation::Batch {
                 operations: vec![added, sound],
             },
             None => added,
         };
         let is_placed = change.is_some_and(|change| change.is_placed);
-        return (operation, is_placed.then_some(Aside::NotOpen));
+        let aside = is_placed
+            .then_some(Aside::NotOpen)
+            .or(is_left_out.then_some(Aside::NoRoom));
+        return (operation, aside);
     };
     let added = Operation::Batch {
         operations: vec![
@@ -1362,6 +1373,15 @@ impl Jobs {
                         ..
                     } => format!(
                         "done, media_id {media_id}. The clip changed, so it was not replaced"
+                    ),
+                    State::Done {
+                        media_id,
+                        aside: Some(Aside::NoRoom),
+                        ..
+                    } => format!(
+                        "done, media_id {media_id}. It is longer than the video has left from the \
+                         playhead, so it was not cut and is only in the media. Tell the person. \
+                         add_sound places it, then set_audio with is_voice marks it as voice"
                     ),
                 };
                 format!("job {}: {state}", job.job_id)
@@ -2964,8 +2984,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use editor_agent::{Catalog, Model, Price, Thoroughness, Work};
+    use editor_core::{
+        Clip, Media, MediaId, MediaKind, Operation, Project, TimeBase, Video, VideoId,
+    };
 
-    use super::{Kind, Order, Quote, Record, State, cheaper_quote, is_cheaper_and_fits, model_for};
+    use super::{
+        Aside, Kind, Order, Place, Quote, Record, State, arrival, cheaper_quote,
+        is_cheaper_and_fits, model_for,
+    };
 
     const CHEAP_PICO_PER_SECOND: u64 = 10_000_000_000;
     const DEAR_PICO_PER_SECOND: u64 = 100_000_000_000;
@@ -3083,5 +3109,74 @@ mod tests {
         )
         .expect("a record without who asked, with a field this version does not know");
         assert!(record.asked_by.is_none());
+    }
+
+    // A project with a 3 s video, and a generated sound of the given length for its second second.
+    fn a_sound_for_a_short_video(micros: i64) -> (Project, VideoId, Place, Media) {
+        let sound = Media {
+            media_id: MediaId::new(),
+            kind: MediaKind::Audio,
+            name: "voice".into(),
+            file: "voice.mp3".into(),
+            time_base: TimeBase::MICROS,
+            duration: micros,
+            width: 0,
+            height: 0,
+            has_audio: true,
+            is_hdr: false,
+            is_generated: true,
+            is_removed: false,
+        };
+        let footage = Media {
+            media_id: MediaId::new(),
+            kind: MediaKind::Video,
+            file: "footage.mp4".into(),
+            duration: 3_000_000,
+            width: 1080,
+            height: 1920,
+            ..sound.clone()
+        };
+        let mut project = Project::new("Voice");
+        let video: &mut Video = &mut project.videos[0];
+        video.clips.push(Clip::new(footage.media_id, 0, 90));
+        let (video_id, frame) = (video.video_id, 30);
+        project.media.push(footage);
+
+        (project, video_id, Place { video_id, frame }, sound)
+    }
+
+    // A generated sound that fits lands whole, as voice.
+    // GIVEN a 3 s video and a 2 s sound ordered at 1 s
+    // WHEN the file arrives
+    // THEN it is on the sound track from frame 30 for 60 frames, marked as voice
+    #[test]
+    fn a_generated_sound_that_fits_lands_as_voice() {
+        let (mut project, video_id, place, media) = a_sound_for_a_short_video(2_000_000);
+
+        let (operation, aside) = arrival(&project, None, Some(place), media);
+        operation.apply(&mut project).expect("the sound is placed");
+
+        let video = project.video(video_id).expect("the video");
+        let music = &video.music[0];
+        assert_eq!(
+            (music.start, music.duration, music.is_voice),
+            (30, 60, true)
+        );
+        assert_eq!(aside, None);
+    }
+
+    // A generated sound that does not fit is not cut.
+    // GIVEN a 3 s video and a sound 1 µs longer than 2 s ordered at 1 s
+    // WHEN the file arrives
+    // THEN it only joins the media
+    // AND the reason is that there is no room
+    #[test]
+    fn a_generated_sound_that_does_not_fit_stays_in_the_media() {
+        let (project, _, place, media) = a_sound_for_a_short_video(2_000_001);
+
+        let (operation, aside) = arrival(&project, None, Some(place), media.clone());
+
+        assert_eq!(operation, Operation::AddMedia { media });
+        assert_eq!(aside, Some(Aside::NoRoom));
     }
 }

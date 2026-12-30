@@ -30,16 +30,19 @@ impl ChatView {
             .iter()
             .map(|request| {
                 // The yes to an agent that never asks holds until it stops, so it is not "once".
-                let answers = if request.kind == PermissionKind::StartWithoutAsking {
-                    [
+                let answers = match request.kind {
+                    PermissionKind::StartWithoutAsking => [
                         (true, tr("Use it", "Работать с ним")),
                         (false, tr("Don't use it", "Не работать")),
-                    ]
-                } else {
-                    [
+                    ],
+                    PermissionKind::Export => [
+                        (true, tr("Export", "Экспортировать")),
+                        (false, tr("Don't export", "Не экспортировать")),
+                    ],
+                    _ => [
                         (true, tr("Allow once", "Разрешить один раз")),
                         (false, tr("Don't allow", "Не разрешать")),
-                    ]
+                    ],
                 };
                 let card = request.request_id as usize;
                 let buttons = answers.map(|(is_allowed, label)| {
@@ -52,8 +55,11 @@ impl ChatView {
                         }))
                         .child(label)
                 });
-                let can_stop_asking = request.kind != PermissionKind::StartWithoutAsking
-                    && !cx.global::<Settings>().skips_questions;
+                // These two are asked whatever the switch says.
+                let can_stop_asking = !matches!(
+                    request.kind,
+                    PermissionKind::StartWithoutAsking | PermissionKind::Export
+                ) && !cx.global::<Settings>().skips_questions;
                 let stop_asking = can_stop_asking.then(|| {
                     stop_asking_line(("stop-asking", card)).on_click(cx.listener(
                         |chat, _, _, cx| {
@@ -311,6 +317,7 @@ fn heading(request: &PermissionRequest) -> Option<&'static str> {
             "This agent does not ask before it acts. Use it anyway?",
             "Этот агент не спрашивает перед действиями. Всё равно работать с ним?",
         ),
+        PermissionKind::Export => tr("Export this video?", "Экспортировать этот ролик?"),
         PermissionKind::Other => return None,
     })
 }
