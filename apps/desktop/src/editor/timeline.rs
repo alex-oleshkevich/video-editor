@@ -31,7 +31,7 @@ use gpui_component::menu::ContextMenuExt;
 
 use super::captions_panel::subtitle_file;
 use super::crop;
-use super::dragged::Dragged;
+use super::dragged;
 use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
@@ -2332,14 +2332,14 @@ impl Render for TimelineView {
             .relative()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::point_menu))
-            .on_drag_move(
-                cx.listener(|timeline, event: &DragMoveEvent<Dragged>, window, cx| {
+            .on_drag_move(cx.listener(
+                |timeline, event: &DragMoveEvent<dragged::Dragged>, window, cx| {
                     let (position, bounds) = (event.event.position, event.bounds);
                     let rate = timeline.session.read(cx).video().frame_rate;
                     let held = Held::of(event.drag(cx), rate);
                     timeline.point_drop(position, bounds, held, window, cx);
-                }),
-            )
+                },
+            ))
             .on_drag_move(cx.listener(
                 |timeline, event: &DragMoveEvent<ExternalPaths>, window, cx| {
                     let (position, bounds) = (event.event.position, event.bounds);
