@@ -568,15 +568,15 @@ impl Session {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
         };
-        let arguments = arguments.map_err(|error| error.to_string())?;
+        let arguments = arguments.map_err(|error| self.failed(error.to_string()))?;
         if let Some(answer) = built_in(&tool_use.name, &arguments) {
             return answer
                 .map(|text| (text.to_owned(), Vec::new()))
-                .map_err(|error| error.to_string());
+                .map_err(|error| self.failed(error.to_string()));
         }
         let action = action(&tool_use.name, arguments)
-            .map_err(|error| error.to_string())?
-            .ok_or("unknown tool")?;
+            .map_err(|error| self.failed(error.to_string()))?
+            .ok_or_else(|| self.failed("unknown tool".to_owned()))?;
 
         let is_return = matches!(action, ToolAction::Undo | ToolAction::ReturnToStep(_));
         let is_in_open_video = !matches!(
@@ -593,7 +593,7 @@ impl Session {
         task.is_looping |=
             (is_return && task.return_count >= MAX_RETURNS) || same_edits >= MAX_SAME_EDITS;
         if task.is_looping {
-            return Err(LOOPING.to_owned());
+            return Err(self.failed(LOOPING.to_owned()));
         }
 
         let (reply, answer) = mpsc::channel();
@@ -617,9 +617,14 @@ impl Session {
                 }
                 Ok((text, Vec::new()))
             }
-            Ok(Ok(ToolReply::Refused(reason))) => Err(reason),
-            _ => Err("the editor did not answer".to_owned()),
+            Ok(Ok(ToolReply::Refused(reason))) => Err(self.failed(reason)),
+            _ => Err(self.failed("the editor did not answer".to_owned())),
         }
+    }
+
+    fn failed(&self, reason: String) -> String {
+        let _ = self.events.send(AgentEvent::ToolFailed);
+        reason
     }
 }
 

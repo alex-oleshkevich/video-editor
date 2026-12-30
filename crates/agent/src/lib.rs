@@ -138,6 +138,8 @@ pub enum AgentEvent {
     /// The agent began a call of one of its tools.
     ToolStarted,
     Tool(Box<ToolCall>),
+    /// A call of an editor tool came to nothing.
+    ToolFailed,
     /// The agent wants to use a tool of its own.
     Permission(PermissionRequest),
     /// What the agent says it spent since it started.
