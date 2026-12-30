@@ -4,17 +4,19 @@ use std::sync::Arc;
 use editor_core::{ClipId, Operation, PlacedClip, TimeBase, Transition, TransitionKind};
 use editor_engine::{ClipPicture, PreviewFrame, transition_samples};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, RenderImage,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, ParentElement, Render,
+    RenderImage, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::*,
+    px,
 };
 use image::{Delay, Frame, RgbaImage};
 
 use super::effects_panel::{clip_picture, resolved};
-use super::panel::{panel_shell, sample_tile};
+use super::panel::{panel_header, panel_shell, sample_tile, scrolled};
+use super::transition_properties::TransitionProperties;
 use crate::files::render_image;
 use crate::language::{Label, tr};
 use crate::parts::revealed;
-use crate::session::{Panel, RightTab, Session};
+use crate::session::{Panel, Session};
 use crate::theme;
 
 // The longest names have to fit their tile.
@@ -70,6 +72,7 @@ pub struct TransitionsPanel {
     hovered: Option<usize>,
     is_open: bool,
     focus: Vec<FocusHandle>,
+    properties: Entity<TransitionProperties>,
     _changed: [Subscription; 2],
 }
 
@@ -86,14 +89,7 @@ impl TransitionsPanel {
             _changed: [
                 // The cut's properties are what the panel is opened for.
                 cx.observe(&session, |panel, session, cx| {
-                    let is_open = session.read(cx).panel == Some(Panel::Transitions);
-                    if is_open && !panel.is_open {
-                        session.update(cx, |session, cx| {
-                            session.tab = RightTab::Properties;
-                            cx.notify();
-                        });
-                    }
-                    panel.is_open = is_open;
+                    panel.is_open = session.read(cx).panel() == Some(Panel::Transitions);
                     cx.notify();
                 }),
                 cx.observe(&playback, |panel, playback, cx| {
@@ -105,6 +101,7 @@ impl TransitionsPanel {
                     }
                 }),
             ],
+            properties: cx.new(|cx| TransitionProperties::new(session.clone(), cx)),
             session,
             subject: None,
             stills: Vec::new(),
@@ -240,7 +237,6 @@ impl TransitionsPanel {
                 clip_id,
                 transition: Some(transition),
             };
-            session.tab = RightTab::Properties;
             session.apply(operation, window, cx);
             cx.notify();
         });
@@ -298,13 +294,27 @@ impl Render for TransitionsPanel {
                     revealed(("reveal-transition", index), &self.scroll, tile)
                 });
 
-        panel_shell(
-            tr("Transitions", "Переходы"),
-            &self.session,
-            &self.scroll,
-            None,
-            div().flex().flex_wrap().gap(px(TILE_GAP)).children(tiles),
-        )
+        let tiles = div()
+            .px(px(16.0))
+            .py(px(8.0))
+            .flex()
+            .flex_wrap()
+            .gap(px(TILE_GAP))
+            .children(tiles);
+        let properties = current.map(|_| self.properties.clone());
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(panel_header(tr("Transitions", "Переходы"), &self.session))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(scrolled("transitions", &self.scroll, tiles)),
+            )
+            .children(properties)
     }
 }
 

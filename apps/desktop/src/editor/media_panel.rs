@@ -222,12 +222,21 @@ impl MediaPanel {
             .flex()
             .flex_col()
             .size_full()
-            .px(px(20.0))
+            .px(px(16.0))
             .children(status)
+            .when(
+                self.session.read(cx).has_speech_model == Some(false),
+                |panel| {
+                    panel.child(tr(
+                        "Install a model from Captions to recognize new speech.",
+                        "Установите модель в разделе «Субтитры» для распознавания новой речи.",
+                    ))
+                },
+            )
             .when(!self.has_notes, |panel| {
                 panel.child(tr(
-                    "For picture matches, ask the agent to describe scenes (paid).",
-                    "Для поиска по кадрам попросите агента описать сцены (платно).",
+                    "For picture matches, ask the agent to describe scenes.",
+                    "Для поиска по кадрам попросите агента описать сцены.",
                 ))
             })
             .child(
@@ -524,7 +533,7 @@ impl MediaPanel {
             .gap(px(8.0))
             .bg(theme::raised())
             .hover(|style| style.bg(theme::track()))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .line_height(px(16.0))
             .on_click(cx.listener(|panel, _, window, cx| {
                 let _ = panel
@@ -541,7 +550,7 @@ impl MediaPanel {
             .track_scroll(&self.scroll)
             .child(
                 div()
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .pb(px(20.0))
                     .flex()
                     .flex_wrap()
@@ -584,25 +593,39 @@ impl Render for MediaPanel {
                 div()
                     .mt(px(16.0))
                     .mb(px(12.0))
-                    .px(px(20.0))
+                    .px(px(16.0))
                     .flex_none()
                     .child(tabs),
             )
-            .when(self.shown == PROJECT_TAB, |panel| panel.child(
-                div().px(px(20.0)).mb(px(8.0)).flex().flex_col().flex_none().gap_1()
-                    .text_size(px(12.0)).text_color(theme::muted())
-                    .child(search_field(&self.search, SEARCH_WIDTH).text_color(theme::text()))
-                    .children(self.session.read(cx).analysis_progress.map(|(through, total)| {
-                        if through == 0 {
-                            return tr("Analyzing footage…", "Идёт разбор видео…").to_owned();
-                        }
-                        let time = |micros| clock_text(micros / MICROS_PER_SECOND);
-                        format!("{} {} / {}", tr("Still listening", "Идёт распознавание"), time(through), time(total))
-                    }))
-                    .when(self.session.read(cx).has_speech_model == Some(false), |status| status.child(
-                        tr("Install a model from Captions to recognize new speech.", "Установите модель в разделе «Субтитры» для распознавания новой речи.")
-                    ))
-            ))
+            .when(self.shown == PROJECT_TAB, |panel| {
+                panel.child(
+                    div()
+                        .px(px(16.0))
+                        .mb(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_1()
+                        .text_size(px(11.0))
+                        .text_color(theme::muted())
+                        .child(search_field(&self.search, SEARCH_WIDTH).text_color(theme::text()))
+                        .children(self.session.read(cx).analysis_progress.map(
+                            |(through, total)| {
+                                if through == 0 {
+                                    return tr("Analyzing footage…", "Идёт разбор видео…")
+                                        .to_owned();
+                                }
+                                let time = |micros| clock_text(micros / MICROS_PER_SECOND);
+                                format!(
+                                    "{} {} / {}",
+                                    tr("Still listening", "Идёт распознавание"),
+                                    time(through),
+                                    time(total)
+                                )
+                            },
+                        )),
+                )
+            })
             .child(div().flex_1().min_h_0().child(content))
     }
 }

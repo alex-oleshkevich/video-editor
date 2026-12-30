@@ -662,7 +662,7 @@ impl MediaLibrary {
                     .flex()
                     .items_center()
                     .gap(px(1.0))
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .child(window_bar_group().child(back))
                     .child(tr("Media library", "Медиатека")),
@@ -802,7 +802,7 @@ impl MediaLibrary {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .line_height(px(16.0))
                         .text_color(theme::muted())
                         .child(detail),
@@ -1034,7 +1034,7 @@ impl MediaLibrary {
             .child(
                 div()
                     .px(px(12.0))
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Add to project", "Добавить в проект")),
             )
@@ -1097,7 +1097,7 @@ fn action(id: &'static str, picture: Option<&str>, label: &'static str) -> State
     let picture = picture.map(|name| icon(name, px(16.0), theme::text()));
 
     crate::parts::button(id, label)
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(8.0))
         .gap(px(8.0))
         .font_weight(FontWeight::SEMIBOLD)

@@ -33,8 +33,8 @@ use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
 pub const COLOR_PICK_CONTEXT: &str = "ColorPick";
-const TOP_MARGIN: Pixels = px(28.0);
-const BOTTOM_MARGIN: Pixels = px(26.0);
+const TOP_MARGIN: Pixels = px(6.0);
+const BOTTOM_MARGIN: Pixels = px(2.0);
 const SIDE_MARGIN: Pixels = px(24.0);
 pub(super) const CORNER_RADIUS: Pixels = px(10.0);
 const HINT_WIDTH: f32 = 240.0;
@@ -908,7 +908,7 @@ impl Render for PreviewView {
                 .top(top - self.origin.y + FRAME_PADDING)
                 .rounded(px(4.0))
                 .px_1()
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .text_color(theme::white())
                 .bg(theme::background().opacity(0.8))
                 .child(label)
@@ -1097,7 +1097,7 @@ impl Render for PreviewView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(15.0))
+                    .text_size(px(12.0))
                     .text_color(theme::muted())
                     .child(div().max_w(hint_width).text_center().child(hint))
             }))
@@ -1111,7 +1111,7 @@ impl Render for PreviewView {
                     .flex()
                     .justify_center()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .child(icon("warning", px(16.0), theme::text()))
                     .child(div().min_w_0().truncate().child(missing))

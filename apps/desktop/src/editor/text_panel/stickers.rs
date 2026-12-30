@@ -102,7 +102,7 @@ impl TextPanel {
                         .child(
                             div()
                                 .mb(px(6.0))
-                                .text_size(px(12.0))
+                                .text_size(px(11.0))
                                 .text_color(theme::muted())
                                 .child(name.text()),
                         )
