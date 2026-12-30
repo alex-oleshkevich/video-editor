@@ -535,6 +535,17 @@ impl Session {
         media_path(&self.folder, &media.file)
     }
 
+    /// The file to read before this source goes over the video at `place`, when it would.
+    fn overlay_file(&self, media: &Media, place: Pointed) -> Option<PathBuf> {
+        let video = self.video();
+        let (_, dropped) = Self::dropped(media, video.frame_rate, None);
+        let landing = self.project().landing(video, dropped, place).ok()?;
+
+        (landing.kind == TrackKind::Overlays)
+            .then(|| self.media_file(media))
+            .flatten()
+    }
+
     /// The clip the color panel changes: the selected one, or the one on the screen.
     pub fn current_clip(&self, cx: &App) -> Option<PlacedClip<'_>> {
         self.selected_clip()
@@ -1616,6 +1627,8 @@ impl Session {
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
 
+        // The person may open another video while the file is read.
+        let video_id = self.video_id;
         cx.spawn_in(window, async move |session, cx| {
             let measured = cx
                 .background_spawn(async move {
@@ -1626,8 +1639,16 @@ impl Session {
                 })
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {
-                Ok(measured) => {
+                Ok(measured) if session.video_id == video_id => {
                     session.insert_overlay(&media, playhead, measured, is_dropped, window, cx);
+                }
+                Ok(_) => {
+                    let message = tr(
+                        "Another video was opened, so nothing was added over it",
+                        "Открыто другое видео, поэтому поверх него ничего не добавлено",
+                    );
+                    session.message = Some(message.into());
+                    cx.notify();
                 }
                 Err(error) => {
                     tracing::info!(error = format!("{error:#}"), "overlay refused");

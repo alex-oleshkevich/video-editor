@@ -8,7 +8,8 @@ use editor_core::{
     Edge, Item, Landing, Media, MediaKind, MusicClip, MusicId, Operation, Pointed, Split, TextLook,
     Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
 };
-use gpui::{Context, Window};
+use editor_engine::has_green_screen;
+use gpui::{AppContext, Context, Window};
 
 use super::{CaptionSelection, Session, copy_into_project, media_frames, refused_text};
 use crate::language::tr;
@@ -477,8 +478,31 @@ impl Session {
                             sounds.push(media);
                             continue;
                         }
+                        // Read before the step, so that the files of one drop stay one step.
+                        let file = session
+                            .read_with(cx, |session, _| session.overlay_file(&media, place))
+                            .ok()
+                            .flatten();
+                        let has_screen = match file {
+                            Some(file) => Some(
+                                cx.background_spawn(async move { has_green_screen(&file) })
+                                    .await,
+                            ),
+                            None => None,
+                        };
+                        let has_screen = match has_screen.transpose() {
+                            Ok(has_screen) => has_screen,
+                            Err(error) => {
+                                tracing::info!(error = format!("{error:#}"), "overlay refused");
+                                refused.push(file_name);
+                                continue;
+                            }
+                        };
                         let _ = session.update_in(cx, |session, window, cx| {
-                            match session.drop_file(media, video_id, place, &mut step, window, cx) {
+                            let added = session.drop_file(
+                                media, has_screen, video_id, place, &mut step, window, cx,
+                            );
+                            match added {
                                 // The next file follows this one.
                                 Some(length) => place.frame += length,
                                 None => is_left_in_media = true,
@@ -494,7 +518,16 @@ impl Session {
 
             let _ = session.update_in(cx, |session, window, cx| {
                 for media in sounds {
-                    match session.drop_file(media, video_id, sound_place, &mut step, window, cx) {
+                    let added = session.drop_file(
+                        media,
+                        None,
+                        video_id,
+                        sound_place,
+                        &mut step,
+                        window,
+                        cx,
+                    );
+                    match added {
                         Some(length) => sound_place.frame += length,
                         None => is_left_in_media = true,
                     }
@@ -525,6 +558,7 @@ impl Session {
     fn drop_file(
         &mut self,
         media: Media,
+        has_screen: Option<bool>,
         video_id: VideoId,
         place: Pointed,
         step: &mut Option<SystemTime>,
@@ -536,8 +570,12 @@ impl Session {
             return None;
         }
         let length = media_frames(&media, self.video().frame_rate);
-        self.join_step(step, video_id, cx, |session, cx| {
-            session.drop_media(media, None, place, window, cx);
+        self.join_step(step, video_id, cx, |session, cx| match has_screen {
+            Some(has_screen) => {
+                let measured = (has_screen, None);
+                session.insert_overlay(&media, place.frame, measured, true, window, cx);
+            }
+            None => session.drop_media(media, None, place, window, cx),
         });
 
         Some(length)
