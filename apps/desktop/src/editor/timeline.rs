@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation,
-    Overlay, Target, TimeBase, TrackKind, Video, VideoId,
+    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Landing, Media, MediaKind, MusicId,
+    Operation, Overlay, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
@@ -274,6 +274,9 @@ pub struct TimelineView {
     /// The kind of what is held, for which the rows make room until the drag ends.
     room: Option<TrackKind>,
     is_room_new: bool,
+    /// Where the rows were scrolled to before something was held, and where it was dropped.
+    before_drag: Option<f32>,
+    dropped: Option<Landing>,
     edge_scrolled_at: Option<Instant>,
     is_snapping: bool,
     /// The range tool is armed.
@@ -330,6 +333,8 @@ impl TimelineView {
             dropping: None,
             room: None,
             is_room_new: false,
+            before_drag: None,
+            dropped: None,
             edge_scrolled_at: None,
             is_snapping: true,
             is_ranging: false,
@@ -2155,6 +2160,20 @@ impl Render for TimelineView {
                 self.rows_scroll.offset.set(rows.main_top());
             }
             self.rows_shown = rows.list.len();
+        }
+        // After a drag the rows go back, or only as far as the row of what was dropped needs.
+        if !cx.has_active_drag()
+            && let Some(mut scroll_y) = self.before_drag.take()
+        {
+            if let Some(row) = self
+                .dropped
+                .take()
+                .and_then(|at| rows.get(at.kind, at.track))
+            {
+                let lowest = row.top + row.height - (self.height - ROWS_TOP);
+                scroll_y = scroll_y.max(lowest).min(row.top);
+            }
+            self.rows_scroll.offset.set(scroll_y);
         }
         let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
