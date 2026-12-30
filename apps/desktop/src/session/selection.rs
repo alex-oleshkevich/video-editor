@@ -464,6 +464,10 @@ impl Session {
         let stop = self.start_import(cx);
         // The person may open another video while the files are copied.
         let video_id = self.video_id;
+        // An undo during the copy moves the frames, so the drop on the video track keeps its clip.
+        let video = self.video();
+        let before = video.clips.get(video.cut_near(place.frame));
+        let before = before.map(|clip| clip.clip_id);
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
@@ -525,7 +529,7 @@ impl Session {
             }
 
             let _ = session.update_in(cx, |session, window, cx| {
-                session.place_files(files, video_id, place, shown, window, cx);
+                session.place_files(files, (video_id, before), place, shown, window, cx);
                 session.end_import(cx);
                 if !refused.is_empty() {
                     session.message = Some(refused_text(&refused));
@@ -540,7 +544,7 @@ impl Session {
     fn place_files(
         &mut self,
         mut files: Vec<(Media, Option<bool>)>,
-        video_id: VideoId,
+        (video_id, before): (VideoId, Option<ClipId>),
         place: Pointed,
         shown: Option<Landing>,
         window: &mut Window,
@@ -579,7 +583,7 @@ impl Session {
             let (_, dropped) = Self::dropped(&media, rate, None);
             let dropped = dropped.with_green_screen(has_screen);
             let found = || self.project().landing(self.video(), dropped, at);
-            let landing = match shown.map_or_else(found, Ok) {
+            let mut landing = match shown.map_or_else(found, Ok) {
                 Ok(landing) => landing,
                 Err(Refused::NoRoom) => {
                     left_out.push(media.name);
@@ -590,6 +594,14 @@ impl Session {
                     continue;
                 }
             };
+            if landing.kind == TrackKind::Main {
+                let video = self.video();
+                let start = match before {
+                    Some(clip_id) => video.placed_clip(clip_id).map(|placed| placed.start),
+                    None => Some(video.duration()),
+                };
+                landing.start = start.unwrap_or(landing.start);
+            }
             let is_placed = if landing.kind != TrackKind::Overlays {
                 self.join_step(&mut step, video_id, cx, |session, cx| {
                     session.drop_media(media, None, landing, window, cx)
