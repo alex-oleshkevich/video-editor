@@ -662,7 +662,7 @@ impl Session {
         let (cut, moment) = (self.aimed_at(cut), self.aimed_at(moment));
 
         // Music is cut to the length of the video, so sounds go after the pictures.
-        files.sort_by_key(|(media, _)| media.kind == MediaKind::Audio);
+        files.sort_by_key(|(media, ..)| media.kind == MediaKind::Audio);
         // Joined one by one: at its limit the history does not grow, so steps cannot be counted.
         let mut step = None;
         // Where the last picture and the last sound of the drop end. The first sound starts where
