@@ -114,7 +114,7 @@ pub(super) struct Dropping {
 }
 
 impl Dropping {
-    fn landed(&self) -> Option<Landing> {
+    pub(super) fn landed(&self) -> Option<Landing> {
         self.landing.and_then(Result::ok)
     }
 
