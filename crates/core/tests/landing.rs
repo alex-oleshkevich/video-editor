@@ -22,6 +22,7 @@ fn a_dropped_sound_lands_where_there_is_room() {
         frame,
         track: Some((TrackKind::Music, 0)),
         is_over_the_video: false,
+        is_following: false,
     };
     let landed = |project: &Project, frame| {
         let landing = project.landing(&project.videos[0], sound, on_first(frame));
@@ -61,6 +62,7 @@ fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
             frame: 90,
             track: None,
             is_over_the_video,
+            is_following: false,
         };
         project.landing(&project.videos[0], picture, pointed)
     };
@@ -97,6 +99,7 @@ fn a_dropped_title_starts_and_lasts_by_where_it_is_dropped() {
             frame,
             track: None,
             is_over_the_video: false,
+            is_following: false,
         };
         let title = Dropped::Title { is_on_timeline };
         let landing = project.landing(&project.videos[0], title, pointed);
@@ -123,6 +126,7 @@ fn a_sound_dropped_at_the_end_stays_long_enough_to_see() {
         frame: 300,
         track: None,
         is_over_the_video: false,
+        is_following: false,
     };
     let landed = |length| {
         let sound = Dropped::Sound { length };
@@ -134,11 +138,38 @@ fn a_sound_dropped_at_the_end_stays_long_enough_to_see() {
     assert_eq!(landed(10), Ok((290, 10)));
 }
 
+// The files after the first of a drop follow one another to the end of the video.
+// GIVEN a video of 300 frames
+// WHEN a sound of 60 frames is dropped at frame 225 and two more follow it
+// THEN the first takes frames 225 to 285
+// AND the second starts at 285 and is cut to 15 frames
+// AND the third finds no room
+#[test]
+fn the_files_after_the_first_follow_it_and_stop_at_the_end() {
+    let project = project_with_clips(&[300]);
+    let landed = |frame, is_following| {
+        let pointed = Pointed {
+            frame,
+            track: None,
+            is_over_the_video: false,
+            is_following,
+        };
+        let sound = Dropped::Sound { length: 60 };
+        let landing = project.landing(&project.videos[0], sound, pointed);
+        landing.map(|landing| (landing.start, landing.duration))
+    };
+
+    assert_eq!(landed(225, false), Ok((225, 60)));
+    assert_eq!(landed(285, true), Ok((285, 15)));
+    assert_eq!(landed(300, true), Err(Refused::NoRoom));
+}
+
 // Footage covers a jump only once it is known to have no green screen.
 // GIVEN a video with a jump at frame 100
 // WHEN footage of 600 frames is dropped above the video at frame 90
 // THEN with no green screen it covers frames 70 to 130
 // AND with one, or before the file is read, it lies from frame 90 to the end
+// AND so it does when it follows another file of the drop
 #[test]
 fn footage_covers_a_jump_only_without_a_green_screen() {
     let project = project_with_clips(&[100, 100]);
@@ -151,6 +182,7 @@ fn footage_covers_a_jump_only_without_a_green_screen() {
         frame: 90,
         track: None,
         is_over_the_video: true,
+        is_following: false,
     };
     let landed = |dropped| {
         let landing = project.landing(&project.videos[0], dropped, pointed);
@@ -161,6 +193,13 @@ fn footage_covers_a_jump_only_without_a_green_screen() {
     assert_eq!(screened(Some(false)), Ok((70, 60, true)));
     assert_eq!(screened(Some(true)), Ok((90, 110, false)));
     assert_eq!(screened(None), Ok((90, 110, false)));
+
+    let following = Pointed {
+        is_following: true,
+        ..pointed
+    };
+    let landing = project.landing(&project.videos[0], footage, following);
+    assert_eq!(landing.map(|landing| landing.is_cover), Ok(false));
 }
 
 // A sound has nowhere to go when every music track is taken at that time.
@@ -179,6 +218,7 @@ fn a_drop_with_every_track_taken_is_refused() {
             frame,
             track: None,
             is_over_the_video: false,
+            is_following: false,
         };
         let sound = Dropped::Sound { length: 60 };
         let landing = project.landing(&project.videos[0], sound, pointed);

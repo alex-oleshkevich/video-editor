@@ -58,6 +58,8 @@ pub struct Pointed {
     /// The track of the row under the pointer.
     pub track: Option<(TrackKind, u32)>,
     pub is_over_the_video: bool,
+    /// Another file of the same drop ends at `frame`: this one starts exactly there.
+    pub is_following: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +82,7 @@ pub enum Refused {
     NoPhraseInFrame,
     /// Every track of its kind is taken in these frames.
     NoFreeTrack,
+    NoRoom,
     /// A sound let go on the video.
     SoundOnVideo,
 }
@@ -113,7 +116,8 @@ impl Project {
                 };
                 let mut start = pointed.frame.clamp(0, end - 1);
                 let cover = length.min(rate.micros_to_frames(COVER_MICROS));
-                let joins = if is_footage {
+                // A cover would hide the file before it.
+                let joins = if is_footage && !pointed.is_following {
                     self.joins(video)
                 } else {
                     Vec::new()
@@ -173,10 +177,12 @@ impl Project {
             }
             Dropped::Sound { length } => {
                 // At the very end it starts earlier, long enough to be seen and grabbed.
-                let kept = length
-                    .min(rate.micros_to_frames(SHORTEST_BLOCK_MICROS))
-                    .min(end);
-                let from = pointed.frame.min(end - kept);
+                let shortest = if pointed.is_following {
+                    0
+                } else {
+                    rate.micros_to_frames(SHORTEST_BLOCK_MICROS)
+                };
+                let from = pointed.frame.min(end - length.min(shortest).min(end));
                 let (start, duration, free) = video.place_for_music(from, length);
                 let track = wanted(TrackKind::Music).map_or(free, |wanted| {
                     video.free_track(TrackKind::Music, wanted, (start, duration), &[])
@@ -190,6 +196,12 @@ impl Project {
                 }
             }
         };
+
+        // What follows was not moved back, so another start means the video ends before it.
+        if pointed.is_following && landing.kind != TrackKind::Main && landing.start != pointed.frame
+        {
+            return Err(Refused::NoRoom);
+        }
 
         // A locked track under the pointer refuses, though a free one could be found.
         let pointed_at = wanted(landing.kind).unwrap_or(landing.track);

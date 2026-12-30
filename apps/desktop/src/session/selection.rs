@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
-    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Pointed, Split,
-    TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
+    Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Pointed,
+    Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
 };
 use gpui::{AppContext, Context, Window};
 
@@ -148,6 +148,7 @@ impl Session {
             frame: playhead,
             track: None,
             is_over_the_video: true,
+            is_following: false,
         };
         let title = Dropped::Title {
             is_on_timeline: false,
@@ -559,26 +560,31 @@ impl Session {
         files.sort_by_key(|(media, _)| media.kind == MediaKind::Audio);
         // Joined one by one: at its limit the history does not grow, so steps cannot be counted.
         let mut step = None;
-        // The first sound starts where the files were dropped, not after the pictures.
-        let (mut picture_frame, mut sound_frame) = (place.frame, place.frame);
-        let mut unread = Vec::new();
+        // Where the last picture and the last sound of the drop end. The first sound starts where
+        // the files were dropped, not after the pictures.
+        let (mut picture_end, mut sound_end) = (None, None);
+        let mut left_out = Vec::new();
         for (media, has_screen) in files {
             let rate = self.video().frame_rate;
-            let frame = if media.kind == MediaKind::Audio {
-                &mut sound_frame
+            let end = if media.kind == MediaKind::Audio {
+                &mut sound_end
             } else {
-                &mut picture_frame
+                &mut picture_end
             };
             let at = Pointed {
-                frame: *frame,
+                frame: end.unwrap_or(place.frame),
+                is_following: end.is_some(),
                 ..place
             };
             let (_, dropped) = Self::dropped(&media, rate, None);
-            // Only the first may cover a jump: the next would cover the same one and hide it.
-            let dropped = dropped.with_green_screen(has_screen.filter(|_| step.is_none()));
+            let dropped = dropped.with_green_screen(has_screen);
             let found = || self.project().landing(self.video(), dropped, at);
             let landing = match shown.map_or_else(found, Ok) {
                 Ok(landing) => landing,
+                Err(Refused::NoRoom) => {
+                    left_out.push(media.name);
+                    continue;
+                }
                 Err(refused) => {
                     self.message = Some(self.refused_drop(refused));
                     continue;
@@ -593,21 +599,21 @@ impl Session {
                     session.insert_overlay(&media, landing, (has_screen, None), window, cx)
                 })
             } else {
-                unread.push(media.name);
+                left_out.push(media.name);
                 false
             };
             // The next file of its sort follows this one.
             if is_placed {
-                *frame = landing.start + landing.duration;
+                *end = Some(landing.start + landing.duration);
             }
         }
 
-        if !unread.is_empty() {
+        if !left_out.is_empty() {
             let reason = tr(
-                "In Media only, the file could not be read to go over the video",
-                "Только в «Медиа»: файл не удалось прочитать, чтобы положить поверх видео",
+                "In Media only, not added to the video",
+                "Только в «Медиа», на видео не добавлено",
             );
-            self.message = Some(format!("{reason}: {}", unread.join(", ")));
+            self.message = Some(format!("{reason}: {}", left_out.join(", ")));
             cx.notify();
         }
     }

@@ -416,6 +416,7 @@ impl PreviewView {
             frame: self.playback.read(cx).frame(),
             track: None,
             is_over_the_video: true,
+            is_following: false,
         };
         let title = Dropped::Title {
             is_on_timeline: false,

@@ -796,6 +796,11 @@ impl Session {
             Refused::NoPhraseInFrame => {
                 tr("No phrase in the frame now", "В кадре сейчас нет фразы").to_owned()
             }
+            Refused::NoRoom => tr(
+                "There is no room left in the video",
+                "В видео не осталось места",
+            )
+            .to_owned(),
             Refused::NoFreeTrack => tr(
                 "No free track at this time",
                 "В это время нет свободной дорожки",

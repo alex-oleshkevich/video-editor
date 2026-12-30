@@ -185,6 +185,7 @@ impl TimelineView {
             frame: scale.frame(x).clamp(0, video.duration()),
             track: row.map(|row| (row.kind, row.track)),
             is_over_the_video: self.content_y(y) < rows.main_top(),
+            is_following: false,
         };
         let restyled = restyled_at(video, pointed, x < HEADS_WIDTH);
         let land = |pointed| match &held {
