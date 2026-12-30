@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::path::PathBuf;
 
 pub use editor_core::{FRAME_RATES, SHORT_SIDES};
 use editor_core::{FrameRate, Platform, Video};
@@ -43,7 +42,6 @@ pub struct ExportChoice {
     pub audio_codec: AudioCodec,
     pub audio_kilobits: u32,
     pub is_loudness_even: bool,
-    pub folder: Option<PathBuf>,
 }
 
 impl Default for ExportChoice {
@@ -59,7 +57,6 @@ impl Default for ExportChoice {
             audio_codec: AudioCodec::Aac,
             audio_kilobits: DEFAULT_AUDIO_KILOBITS,
             is_loudness_even: true,
-            folder: None,
         }
     }
 }
@@ -71,10 +68,6 @@ impl ExportChoice {
             audio_kilobits: PLATFORM_AUDIO_KILOBITS,
             ..Self::default()
         }
-    }
-
-    pub fn folder(&self) -> PathBuf {
-        self.folder.clone().unwrap_or_else(default_folder)
     }
 
     /// `still_frame` is the frame a picture export shows.
@@ -144,21 +137,11 @@ pub fn size(video: &Video, short_side: u32) -> (u32, u32) {
     (fit(video.width), fit(video.height))
 }
 
-pub fn default_folder() -> PathBuf {
-    let videos = if cfg!(target_os = "macos") {
-        "Movies"
-    } else {
-        "Videos"
-    };
-    std::env::home_dir().unwrap_or_default().join(videos)
-}
-
 /// Why this cannot be a file name, in English and Russian.
 pub fn name_problem(name: &str) -> Option<(&'static str, &'static str)> {
-    let name = name.trim();
-    if name.is_empty() {
+    if name.trim().is_empty() {
         Some(("Enter a name", "Введите имя"))
-    } else if name.starts_with('.') {
+    } else if name.trim_start().starts_with('.') {
         Some((
             "A name cannot start with a dot",
             "Имя не начинается с точки",
