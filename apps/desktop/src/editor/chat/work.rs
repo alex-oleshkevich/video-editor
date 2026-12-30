@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use super::ChatView;
-use crate::assistant::{Change, Exchange, Pause, StepKind, TurnState, Watching};
+use crate::assistant::{Change, Exchange, Pause, PlanState, StepKind, TurnState, Watching};
 use crate::editor::status_bar::{Activity, activity};
 use crate::language::{Language, tr};
 use crate::parts::{
@@ -236,14 +236,16 @@ impl ChatView {
             return Some(row.text_color(theme::muted()));
         }
 
-        let go_on = session
-            .project()
-            .video(exchange.video_id)
-            .is_some()
-            .then(|| {
-                primary_button(("go-on", index), tr("Continue", "Продолжить"))
-                    .on_click(cx.listener(|chat, _, window, cx| chat.go_on(window, cx)))
-            });
+        // A plan on the screen is answered with its own buttons.
+        let has_plan = exchange
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.state == PlanState::Shown);
+        let has_video = session.project().video(exchange.video_id).is_some();
+        let go_on = (has_video && !has_plan).then(|| {
+            primary_button(("go-on", index), tr("Continue", "Продолжить"))
+                .on_click(cx.listener(|chat, _, window, cx| chat.go_on(window, cx)))
+        });
         let put_back = change.filter(|change| change.is_applied).map(|change| {
             second_button(("put-back", index), tr("Put it back", "Вернуть как было")).on_click(
                 cx.listener(move |chat, _, window, cx| {
