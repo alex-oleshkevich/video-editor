@@ -33,6 +33,7 @@ fn chat_model() -> Model {
             output: 10_000_000,
             request: 0,
             long: Vec::new(),
+            cache_writes: Vec::new(),
         },
         durations: Vec::new(),
         resolutions: Vec::new(),
@@ -102,7 +103,7 @@ fn message(text: &str) -> Message {
         task_id: text.into(),
         text: text.into(),
         view: "Video: \"Coffee\"".into(),
-        frame_png: None,
+        frame: None,
     }
 }
 
@@ -194,8 +195,11 @@ fn a_tool_call_ends_in_an_edit_and_a_settled_cost() {
     assert!(is_edited);
     assert_eq!(text, "Done.");
     let second = &server.requests()[1].body;
-    let result = second["messages"].as_array().unwrap().last().unwrap();
-    assert_eq!(result["role"], "tool");
+    let first = server.requests()[0].body["messages"].clone();
+    let first = first.as_array().unwrap();
+    let messages = second["messages"].as_array().unwrap();
+    assert_eq!(&messages[..first.len()], first);
+    let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
     assert_eq!(result["content"], "1 clip removed");
     let totals = folder.ledger().totals(Grouping::Work, None).unwrap();
     assert_eq!(totals[0].micro_dollars, 2_001);
@@ -683,6 +687,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
         output: 10_000_000,
         request: 0,
         long: vec![(1, 4_000_000, 20_000_000)],
+        cache_writes: Vec::new(),
     });
     let messages = [json!({ "role": "user", "content": "what is here" })];
     let request = ChatRequest {
@@ -709,6 +714,134 @@ async fn a_watching_request_caps_reasoning_and_price() {
     );
 }
 
+// Caching is asked for where a model needs it, and never lowers the money held.
+// GIVEN a list with anthropic/chat and b/chat at $2 a million input tokens
+// AND anthropic/chat at $2.50 a million tokens written to the cache
+// WHEN each gets the same chat request
+// THEN only the request to anthropic/chat asks for caching
+// AND a million input tokens are listed at $2.50 for it and at $2 for b/chat
+// AND twice that is held for each
+#[tokio::test]
+async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
+    let server = Server::start(|request, _| {
+        if request.line.contains("/chat/completions") {
+            return Answer::Events(vec![json!({ "choices": [], "usage": { "cost": 0.0 } })]);
+        }
+        let entry = |id: &str, pricing| {
+            json!({ "id": id, "name": id,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "supported_parameters": ["tools"], "pricing": pricing })
+        };
+        let data = if request.line.contains("output_modalities=all") {
+            json!([
+                entry(
+                    "anthropic/chat",
+                    json!({ "prompt": "0.000002", "completion": "0",
+                    "input_cache_read": "0.0000002", "input_cache_write": "0.0000025" })
+                ),
+                entry("b/chat", json!({ "prompt": "0.000002", "completion": "0" }))
+            ])
+        } else {
+            json!([])
+        };
+        Answer::Json(json!({ "data": data }).to_string())
+    });
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let catalog = Catalog::fetch(&server.client()).await.unwrap();
+    let million = Usage::Tokens {
+        input: 1_000_000,
+        output: 0,
+    };
+    let messages = [
+        json!({ "role": "system", "content": "you edit videos" }),
+        json!({ "role": "user", "content": "cut the start" }),
+    ];
+    let mut held = Vec::new();
+
+    for (model_id, price) in [("anthropic/chat", 2_500_000), ("b/chat", 2_000_000)] {
+        let model = catalog.get(model_id).unwrap();
+        assert_eq!(model.price_of(million), Some(price));
+        assert_eq!(model.estimate(million), Some(price * 2));
+        let request = ChatRequest {
+            messages: &messages,
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+        };
+        let reserved = ledger
+            .reserve_for("task", "project", model, request, None)
+            .unwrap();
+        held.push(reserved.estimate_micro_dollars());
+        server
+            .client()
+            .chat(checked(reserved), |_| {})
+            .await
+            .unwrap();
+    }
+
+    let chats: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.line.contains("/chat/completions"))
+        .collect();
+    assert_eq!(
+        chats[0].body["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(!chats[1].body.to_string().contains("cache_control"));
+    assert!(held[0] > held[1]);
+}
+
+// The next turn drops old pictures, so only a mark before the messages is read again.
+// GIVEN an anthropic model that takes pictures
+// WHEN the person sends a message with a frame, and then another one
+// THEN both turns send the same tools and the same marked system message
+// AND the second turn no longer sends the frame
+#[test]
+fn the_tools_and_instructions_stay_cached_across_turns() {
+    let folder = Folder::new();
+    let server = Server::start(|_, _| {
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": { "content": "Done." } }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: Model {
+            model_id: "anthropic/chat".into(),
+            inputs: vec!["text".into(), "image".into()],
+            ..chat_model()
+        },
+        cheaper: None,
+        project_id: "project".into(),
+    })
+    .unwrap();
+
+    let mut with_frame = message("what is here");
+    with_frame.frame_png = Some(vec![1, 2, 3]);
+    for turn in [with_frame, message("cut the start")] {
+        agent.send(turn);
+        while !matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            AgentEvent::TurnEnded(TurnEnd::Done)
+        ) {}
+    }
+
+    let requests = server.requests();
+    let (first, second) = (&requests[0].body, &requests[1].body);
+    assert_eq!(first["tools"], second["tools"]);
+    assert_eq!(first["messages"][0], second["messages"][0]);
+    assert_eq!(
+        second["messages"][0]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(first["messages"].to_string().contains("image_url"));
+    assert!(!second["messages"].to_string().contains("image_url"));
+}
+
 // The money held covers the most that the sent price cap allows.
 // GIVEN a model listed far under $0.30 / $1.20 a million tokens
 // WHEN a chat of at most 1000 output tokens is sent
@@ -724,6 +857,7 @@ async fn the_reservation_covers_the_price_cap() {
         output: 1_000,
         request: 0,
         long: Vec::new(),
+        cache_writes: Vec::new(),
     });
     let messages = [json!({ "role": "user", "content": "what is here" })];
     let request = ChatRequest {
@@ -1145,6 +1279,7 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
             output: 1_000,
             request: 0,
             long: Vec::new(),
+            cache_writes: Vec::new(),
         },
         ..chat_model()
     };
@@ -1411,7 +1546,8 @@ fn a_refused_tool_call_is_told_to_the_model() {
     ) {}
 
     let second = &server.requests()[1].body;
-    let result = second["messages"].as_array().unwrap().last().unwrap();
+    let messages = second["messages"].as_array().unwrap();
+    let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
     assert!(result["content"].as_str().unwrap().starts_with("Refused: "));
 }
 
@@ -1633,6 +1769,7 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
         output: 50_000_000,
         request: 0,
         long: Vec::new(),
+        cache_writes: Vec::new(),
     });
     let hold = || {
         let request = ChatRequest {
@@ -1668,4 +1805,85 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
     assert_eq!(server.requests().len(), 1);
     assert!(ledger.was_free(&second_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 1_990_000);
+}
+
+// A guide the agent opened does not stay in the history.
+// GIVEN a turn in which the model opens viral-hooks twice
+// WHEN the person sends the next message
+// THEN the second opening got a short line instead of the text
+// AND the history keeps both calls with their results, without the text
+#[test]
+fn an_opened_guide_leaves_the_history_after_its_turn() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let open = json!({ "index": 0, "id": format!("call_{call}"),
+            "function": { "name": "open_skill", "arguments": r#"{"skill":"viral-hooks"}"# } });
+        let look = json!({ "index": 1, "id": format!("call_{call}"),
+            "function": { "name": "get_project", "arguments": "{}" } });
+        let delta = match call {
+            0 => json!({ "tool_calls": [open, look] }),
+            1 => json!({ "tool_calls": [open] }),
+            _ => json!({ "content": "Done." }),
+        };
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    for text in ["write hooks", "one more"] {
+        agent.send(message(text));
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Tool(call) => {
+                    let done = ToolReply::Done {
+                        text: "three clips".to_owned(),
+                        frames_png: Vec::new(),
+                    };
+                    call.reply.send(done).unwrap();
+                }
+                AgentEvent::TurnEnded(TurnEnd::Done) => break,
+                _ => {}
+            }
+        }
+    }
+
+    let requests = server.requests();
+    let sent = |request: usize, role: &str| -> Vec<_> {
+        let messages = requests[request].body["messages"].as_array().unwrap();
+        messages.iter().filter(|m| m["role"] == role).collect()
+    };
+    let in_turn = sent(2, "tool");
+    assert!(
+        in_turn[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("# Viral hooks")
+    );
+    assert!(
+        !in_turn[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("# Viral hooks")
+    );
+
+    let history = sent(3, "tool");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[1]["content"], "three clips");
+    for (result, call_id) in history.iter().zip(["call_0", "call_0", "call_1"]) {
+        assert_eq!(result["tool_call_id"], call_id);
+        assert!(
+            !result["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Viral hooks")
+        );
+    }
+    let called: Vec<_> = sent(3, "assistant")
+        .iter()
+        .filter_map(|m| m["tool_calls"][0]["id"].as_str())
+        .collect();
+    assert_eq!(called, ["call_0", "call_1"]);
 }

@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, BuiltinAgent,
-    BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation, CreateRequest,
-    Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message, PermissionKind,
-    PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Submission, Suggestion,
-    Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work, Yes, describe_catalog,
-    describe_project, describe_view, read_key,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, AttachedFrame,
+    BuiltinAgent, BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation,
+    CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message,
+    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Submission,
+    Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work, Yes,
+    describe_catalog, describe_project, describe_view, read_key,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
@@ -850,7 +850,7 @@ impl Assistant {
                     &history,
                     &platforms,
                 );
-                let frame_png = frames_png(
+                let frame = frames_png(
                     folder,
                     project,
                     video_id,
@@ -859,13 +859,14 @@ impl Assistant {
                     video_pictures,
                 )
                 .ok()
-                .and_then(|mut frames| frames.pop());
-                if frame_png.is_some() {
-                    view.push_str(&format!(
-                        "\nThe attached picture is the app's frame {shown_at}. The person sent no \
-                         picture.",
-                    ));
-                }
+                .and_then(|mut frames| frames.pop())
+                .map(|png| AttachedFrame {
+                    png,
+                    line: format!(
+                        "The attached picture is the app's frame {shown_at}. The person sent no \
+                         picture."
+                    ),
+                });
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
                 } else if !plans_first {
@@ -882,7 +883,7 @@ impl Assistant {
                     task_id,
                     text,
                     view,
-                    frame_png,
+                    frame,
                 };
                 (message, started, task_limit)
             });
