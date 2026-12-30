@@ -154,6 +154,7 @@ impl Assistant {
                         });
                     }
                     Err(reason) => {
+                        assistant.fail_step(exchange_index, step_index, cx);
                         let _ = reply.send(ToolReply::Refused(reason.into()));
                     }
                 }
@@ -384,11 +385,11 @@ impl Assistant {
             let job = match prepared {
                 Ok(job) => job,
                 Err(reason) => {
-                    let _ = reply.send(ToolReply::Refused(String::from(reason)));
                     let _ = assistant.update(cx, |assistant, cx| {
                         assistant.exchanges[exchange_index].steps[step_index].running -= 1;
-                        cx.notify();
+                        assistant.fail_step(exchange_index, step_index, cx);
                     });
+                    let _ = reply.send(ToolReply::Refused(String::from(reason)));
                     return;
                 }
             };
@@ -439,6 +440,9 @@ impl Assistant {
                             let operation = video.replace_captions(captions);
                             Ok((operation, Some(note)))
                         });
+                    if prepared.is_err() {
+                        assistant.fail_step(exchange_index, step_index, cx);
+                    }
                     assistant.insert(
                         turn,
                         video_id,

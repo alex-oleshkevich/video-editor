@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The calls of `work` that the tools turn down: frames, finishing tools, a media id and exports.
+const REFUSED_CALLS: usize = 1 + 8 + 1 + 4;
 const TOOL_NAMES: [&str; 87] = [
     "search_library",
     "add_overlay",
@@ -293,6 +295,7 @@ fn next_text(events: &Receiver<AgentEvent>) -> String {
 // AND it finds the editor tools, and only a bridge with the right token gets an answer
 // AND get_project reaches the app, 9 frames are refused without reaching it
 // AND wrong finishing-tool arguments are refused before reaching the app
+// AND each refused call tells the app that it failed
 // AND cancel ends the next turn as cancelled
 // AND an exit in the middle of a turn ends with "crashed"
 fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
@@ -318,6 +321,9 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
     };
     assert!(call.reply.send(done).is_ok());
 
+    for _ in 0..REFUSED_CALLS {
+        assert!(matches!(next(&events), AgentEvent::ToolFailed));
+    }
     let report: Value = serde_json::from_str(&next_text(&events)).unwrap();
     assert_eq!(report["tools"], json!(TOOL_NAMES.as_slice()));
     assert_eq!(report["answer"][0]["text"], "the project");
