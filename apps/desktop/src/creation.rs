@@ -1073,12 +1073,9 @@ fn holds_variant(project: &Project, change: &Change) -> bool {
 /// A generated sound is speech: it goes on the timeline as voice, whole or not at all.
 fn sound_at(project: &Project, place: Place, media: &Media) -> Option<Operation> {
     let video = project.video(place.video_id)?;
-    let micros = media.time_base.ticks_to_micros(media.duration);
-    // Rounded up: a part of a last frame is speech too.
-    let one_frame = video.frame_rate.frames_to_micros(1);
-    let length = video
-        .frame_rate
-        .micros_to_frames(micros + one_frame - 1)
+    let length = media
+        .time_base
+        .frames_covering(media.duration, video.frame_rate)
         .max(1);
     let (start, duration, track) = video.place_for_music(place.frame, length);
     // Speech cut at the end of the video would lose its last words.
@@ -3169,13 +3166,13 @@ mod tests {
     }
 
     // A generated sound that does not fit is not cut.
-    // GIVEN a 3 s video and a 2.020 s sound ordered at 1 s
+    // GIVEN a 3 s video and a sound 1 µs longer than 2 s ordered at 1 s
     // WHEN the file arrives
     // THEN it only joins the media
     // AND the reason is that there is no room
     #[test]
     fn a_generated_sound_that_does_not_fit_stays_in_the_media() {
-        let (project, _, place, media) = a_sound_for_a_short_video(2_020_000);
+        let (project, _, place, media) = a_sound_for_a_short_video(2_000_001);
 
         let (operation, aside) = arrival(&project, None, Some(place), media.clone());
 

@@ -16,7 +16,7 @@ use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
 use gpui::{AppContext, AsyncApp, Context, WeakEntity, Window};
 
-use super::{Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
+use super::{ADVICE_ONLY, Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
 use crate::cut;
 use crate::editor::speech_job::{
     audible, installed_model, recognise, recognise_with, replace_captions,
@@ -25,7 +25,7 @@ use crate::editor::{ExportChoice, YOUTUBE, platform_files};
 use crate::files;
 use crate::language::tr;
 use crate::review;
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 
 const SPEECH_POLL: Duration = Duration::from_millis(100);
 const SPEECH_WAIT: Duration = CREATION_TIMEOUT.saturating_sub(Duration::from_secs(60));
@@ -173,6 +173,11 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
+        // The switch itself: the yes of a suggestion or of a plan is for edits.
+        if settings::advice().refuses(None) {
+            let _ = reply.send(ToolReply::Refused(ADVICE_ONLY.into()));
+            return;
+        }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
             let _ = reply.send(ToolReply::Refused("The video is empty".into()));
             return;
@@ -235,7 +240,7 @@ impl Assistant {
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
-            if !is_export_pressed(&assistant, card, video_id, pressed, cx).await {
+            if !is_export_pressed(&assistant, card, pressed, cx).await {
                 let _ = reply.send(ToolReply::Refused(NOT_CONFIRMED.into()));
                 return;
             }
@@ -277,8 +282,11 @@ impl Assistant {
             let _ = assistant.update(cx, |assistant, cx| {
                 let current = assistant.session.read(cx).project();
                 let is_changed = current.video(video_id) != project.video(video_id);
-                let refusal = assistant.barred(turn, Some(video_id), cx);
-                if let Some(refusal) = refusal.or(is_changed.then_some(CHANGED_MEANWHILE)) {
+                let advice_only = settings::advice().refuses(None).then_some(ADVICE_ONLY);
+                let refusal = advice_only
+                    .or_else(|| assistant.barred(turn, Some(video_id), cx))
+                    .or(is_changed.then_some(CHANGED_MEANWHILE));
+                if let Some(refusal) = refusal {
                     if let Some(path) = written {
                         cx.background_spawn(async move { std::fs::remove_file(path) })
                             .detach();
@@ -501,27 +509,25 @@ impl Assistant {
     }
 }
 
-/// Waits for the press on the card of an export. The card goes when the person opens another video,
-/// and before the agent stops waiting for the call.
+/// Waits for the press on the card of an export. The card goes before the agent stops waiting for
+/// the call.
 async fn is_export_pressed(
     assistant: &WeakEntity<Assistant>,
     card: u64,
-    video_id: VideoId,
     pressed: Receiver<bool>,
     cx: &mut AsyncApp,
 ) -> bool {
     let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
     loop {
-        // A card that was dropped, by a stop too, takes its sender with it.
+        // A card that was dropped, by a stop or another video too, takes its sender with it.
         match pressed.try_recv() {
             Ok(is_allowed) => return is_allowed,
             Err(TryRecvError::Disconnected) => return false,
             Err(TryRecvError::Empty) => {}
         }
         let _ = assistant.update(cx, |assistant, cx| {
-            let is_gone =
-                assistant.session.read(cx).video_id() != video_id || Instant::now() >= deadline;
-            if let Some(exchange) = assistant.exchanges.last_mut().filter(|_| is_gone) {
+            let is_late = Instant::now() >= deadline;
+            if let Some(exchange) = assistant.exchanges.last_mut().filter(|_| is_late) {
                 exchange
                     .permissions
                     .retain(|request| request.request_id != card);

@@ -41,7 +41,8 @@ use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer, WatchConsent};
 use crate::session::{
-    CaptionSelection, ExportState, LibrarySave, Panel, PersonEdited, Session, write_canvas,
+    CaptionSelection, ExportState, LibrarySave, Panel, PersonEdited, Session, VideoSwitched,
+    write_canvas,
 };
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
@@ -500,6 +501,7 @@ pub struct Assistant {
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
     _edits: Subscription,
+    _switches: Subscription,
     _spending: Subscription,
     _accepted: Subscription,
     _turns: Subscription,
@@ -523,6 +525,15 @@ impl Assistant {
         );
         let edits = cx.subscribe(&session, |assistant, _, edited: &PersonEdited, cx| {
             assistant.person_edited(edited.0, cx);
+        });
+        // A card of an export is for the video that was open when it was asked.
+        let switches = cx.subscribe(&session, |assistant, _, _: &VideoSwitched, cx| {
+            if let Some(exchange) = assistant.exchanges.last_mut() {
+                exchange
+                    .permissions
+                    .retain(|request| request.kind != PermissionKind::Export);
+                cx.notify();
+            }
         });
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
@@ -564,6 +575,7 @@ impl Assistant {
             chat_revision: Arc::default(),
             _exports: exports,
             _edits: edits,
+            _switches: switches,
             _settings: settings,
             _spending: spending,
             _accepted: accepted,
