@@ -1591,7 +1591,7 @@ impl ExportDialog {
         let box_of = || {
             div()
                 .w(px(FIELD_WIDTH))
-                .h(px(32.0))
+                .h(px(28.0))
                 .rounded(px(8.0))
                 .bg(theme::raised())
         };
@@ -1612,7 +1612,7 @@ impl ExportDialog {
                 Input::new(&self.name)
                     .appearance(false)
                     .px_0()
-                    .text_size(px(13.0))
+                    .text_size(px(12.0))
                     .aria_label(tr("File name", "Имя файла")),
             );
         let folder = plain_button(
@@ -1620,7 +1620,7 @@ impl ExportDialog {
             format!("{}: {folder_name}", tr("Folder", "Папка")),
         )
         .w(px(FIELD_WIDTH))
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(12.0))
         .gap(px(8.0))
         .bg(theme::raised())
@@ -1635,7 +1635,7 @@ impl ExportDialog {
                 .items_center()
                 .justify_end()
                 .gap(px(6.0))
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .child(icon("warning", px(14.0), theme::text()))
                 .child(text)
                 .into_any_element()
@@ -1697,7 +1697,7 @@ impl ExportDialog {
             "…".to_owned()
         } else {
             let bytes = self.estimated_bytes(&settings, frames);
-            (bytes / BYTES_PER_MEGABYTE).max(1).to_string()
+            bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
         };
         let size = format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"));
         let refusals = Platform::ALL.map(|platform| limits.exceeded_export_limit(platform, video));
@@ -1831,15 +1831,15 @@ impl ExportDialog {
         let is_ceiling = settings.content.has_video()
             && settings.video_codec == VideoCodec::Av1
             && self.picture_size(&settings).is_none();
-        let (megabytes, word) = if is_ceiling {
-            (bytes.div_ceil(BYTES_PER_MEGABYTE), tr("up to", "до"))
+        let word = if is_ceiling {
+            tr("up to", "до")
         } else {
-            (bytes / BYTES_PER_MEGABYTE, tr("about", "около"))
+            tr("about", "около")
         };
         let megabytes = if self.is_measuring(&settings, cx) {
             "…".to_owned()
         } else {
-            megabytes.max(1).to_string()
+            bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
         };
         let size = format!("{word} {megabytes}\u{a0}{}", tr("MB", "МБ"));
 
@@ -2085,7 +2085,7 @@ impl Render for ExportDialog {
                     .absolute()
                     .left(px(EDGE))
                     .top(px(24.0))
-                    .text_size(px(24.0))
+                    .text_size(px(14.0))
                     .line_height(px(32.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Export", "Экспорт")),
@@ -2283,7 +2283,7 @@ impl ExportQueue {
                 div()
                     .min_w_0()
                     .when(!is_failed, |name| name.truncate())
-                    .text_size(px(15.0))
+                    .text_size(px(12.0))
                     .child(name),
             );
         let status = |text: SharedString| div().ml_auto().text_color(theme::muted()).child(text);

@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context, Result};
-use editor_agent::{Advice, AgentCommand, AgentModel};
+use editor_agent::{Advice, AgentCommand, AgentModel, Naming};
 use editor_core::{Platform, PlatformTable, ProjectId, VideoId};
 use gpui::{
     AnyElement, App, AppContext, Context as ViewContext, Div, Entity, FocusHandle, FontWeight,
@@ -22,7 +23,8 @@ use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
 use crate::mac_menu;
-use crate::parts::{button, icon_button, plain_button, switch, window_bar, window_bar_group};
+use crate::parts::{button, icon_button, plain_button, window_bar, window_bar_group};
+use crate::session::LeftArea;
 use crate::theme;
 
 mod agents;
@@ -30,7 +32,8 @@ mod budget;
 mod key;
 mod models;
 
-pub use agents::{AgentStarts, LastStart, find_installed_agent, model_picker};
+pub use agents::{AgentStarts, LastStart, find_installed_agent};
+pub use models::chat_model_name;
 
 use agents::Found;
 use budget::BudgetPage;
@@ -60,15 +63,20 @@ pub struct Settings {
     pub last_videos: BTreeMap<ProjectId, VideoId>,
     /// Model ids chosen for a kind of work, by `Work::name`; none means automatic.
     pub models: BTreeMap<String, String>,
-    /// The agent edits without showing a plan first.
-    pub skips_plans: bool,
+    /// The agent shows a plan before a big edit and waits.
+    pub plans_first: bool,
     /// The assistant only advises: the app refuses what would change the project or cost money.
     pub advises_only: bool,
-    /// The file was there and could not be read, so the switch above is on.
+    /// Outside agents are not asked about: what goes beyond the editor is refused.
+    pub skips_questions: bool,
+    /// The file was there and could not be read, so "advice only" is on.
     #[serde(skip)]
     pub was_unreadable: bool,
     /// The height of the timeline once the person has dragged its edge.
     pub timeline_height: Option<f32>,
+    pub is_timeline_hidden: bool,
+    pub is_agent_hidden: bool,
+    pub left: LeftArea,
 }
 
 impl Settings {
@@ -184,6 +192,11 @@ impl AgentChoice {
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
                     arguments: split_command(setup.arguments),
+                    naming: match kind {
+                        AgentKind::Gemini => Some(Naming::GeminiCli),
+                        AgentKind::Goose => Some(Naming::Goose),
+                        _ => None,
+                    },
                 })
             }
             AgentKind::Other => {
@@ -191,6 +204,7 @@ impl AgentChoice {
                 Some(AgentCommand::Outside {
                     program: parts.next()?,
                     arguments: parts.collect(),
+                    naming: None,
                 })
             }
         }
@@ -233,6 +247,7 @@ impl Settings {
         };
         cap_last_videos(&mut settings.last_videos);
         set_advice(settings.advises_only);
+        set_questions_off(settings.skips_questions);
 
         settings
     }
@@ -295,6 +310,7 @@ impl Settings {
         let before = serde_json::to_value(&*settings);
         let advised = settings.advises_only;
         change(settings);
+        set_questions_off(settings.skips_questions);
         if settings.advises_only != advised {
             settings.was_unreadable = false;
             set_advice(settings.advises_only);
@@ -302,6 +318,29 @@ impl Settings {
         if let (Ok(before), Ok(after)) = (before, serde_json::to_value(&*settings)) {
             let _ = writer().send(Write::Change { before, after });
         }
+    }
+}
+
+static QUESTIONS_OFF: AtomicBool = AtomicBool::new(false);
+// Counts the times the switch went on: what was sent without questions before stays asked.
+static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// What a message keeps of the switch when it is sent.
+pub fn questions_off_now() -> Option<u64> {
+    QUESTIONS_OFF
+        .load(Ordering::Relaxed)
+        .then(|| ASKED_AGAIN.load(Ordering::Relaxed))
+}
+
+/// Whether that message still goes on without questions. Turning the switch on, or "advice
+/// only", works at once. Also off the UI thread.
+pub fn is_unasked(sent: Option<u64>) -> bool {
+    sent.is_some() && sent == questions_off_now() && !advice().refuses(None)
+}
+
+fn set_questions_off(is_off: bool) {
+    if QUESTIONS_OFF.swap(is_off, Ordering::Relaxed) && !is_off {
+        ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -522,7 +561,7 @@ impl SettingsView {
         button(id, name)
             .aria_selected(is_current)
             .w(px(200.0))
-            .h(px(32.0))
+            .h(px(28.0))
             .px(px(12.0))
             .when(is_current, |row| row.bg(theme::raised()))
             .when(!is_current, |row| row.text_color(theme::muted()))
@@ -550,7 +589,7 @@ impl SettingsView {
             )
             .h(px(44.0))
             .items_center()
-            .text_size(px(15.0))
+            .text_size(px(12.0))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.choose_language(language, window, cx);
             }))
@@ -561,48 +600,15 @@ impl SettingsView {
             .child(page_title(tr("Language", "Язык")))
             .children(languages)
     }
-
-    fn plan_switch(&self, cx: &mut ViewContext<Self>) -> Div {
-        let is_on = !cx.global::<Settings>().skips_plans;
-        let label = tr(
-            "Show a plan before big edits",
-            "Показывать план перед большими правками",
-        );
-
-        let row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(15.0))
-            .child(label)
-            .child(switch("shows-plans", label, is_on).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    Settings::change(|settings| settings.skips_plans = is_on, cx);
-                    cx.notify();
-                },
-            )));
-        let cost = tr(
-            "A plan built as “Thorough” costs about twice as much",
-            "План, собранный «тщательно», стоит примерно вдвое дороже",
-        );
-
-        div().mt(px(32.0)).child(row).child(
-            div()
-                .mt(px(4.0))
-                .line_height(px(18.0))
-                .text_color(theme::muted())
-                .child(cost),
-        )
-    }
 }
 
 fn page_title(title: &'static str) -> Div {
     div()
-        .h(px(32.0))
+        .h(px(28.0))
         .mb(px(8.0))
         .flex()
         .items_center()
-        .text_size(px(15.0))
+        .text_size(px(14.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
@@ -671,7 +677,7 @@ impl Render for SettingsView {
                         .flex()
                         .items_center()
                         .gap(px(1.0))
-                        .text_size(px(15.0))
+                        .text_size(px(14.0))
                         .font_weight(FontWeight::MEDIUM)
                         .child(window_bar_group().child(back))
                         .child(title),
@@ -718,14 +724,14 @@ mod tests {
     // THEN the file has the new height and keeps both switches
     #[test]
     fn a_save_writes_only_what_this_copy_changed() {
-        let before = json!({"advises_only": false, "skips_plans": true, "timeline_height": null});
-        let after = json!({"advises_only": false, "skips_plans": true, "timeline_height": 300.0});
+        let before = json!({"advises_only": false, "plans_first": true, "timeline_height": null});
+        let after = json!({"advises_only": false, "plans_first": true, "timeline_height": 300.0});
         let mut saved =
-            json!({"advises_only": true, "skips_plans": false, "timeline_height": null});
+            json!({"advises_only": true, "plans_first": false, "timeline_height": null});
 
         apply_changes(&mut saved, &before, &after);
 
-        let kept = json!({"advises_only": true, "skips_plans": false, "timeline_height": 300.0});
+        let kept = json!({"advises_only": true, "plans_first": false, "timeline_height": 300.0});
         assert_eq!(saved, kept);
     }
 }

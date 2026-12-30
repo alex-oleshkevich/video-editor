@@ -8,14 +8,14 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
-    AgentEvent, ApiError, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog, ChatRequest,
-    Checked, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger, LedgerError, Limits,
-    Message, Model, Price, Reserved, Scope, Searchable, Submission, ToolAction, ToolReply, TurnEnd,
-    Usage, VideoRequest, Work, in_background, search,
+    AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
+    ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
+    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Submission,
+    ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
 };
 use editor_core::MediaId;
 use serde_json::json;
-use support::{Answer, DOLLAR, Folder, KEY, Server, limits, set_limits};
+use support::{Answer, DOLLAR, Folder, KEY, Server, charge, limits, set_limits};
 use ulid::Ulid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -559,6 +559,50 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
     }
 }
 
+// An overrun found right before sending is told as an overrun.
+// GIVEN two reserved chats
+// WHEN the first is charged $0.50 and then the second is sent
+// THEN the second fails with that overrun, its cost and its estimate
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn an_overrun_before_sending_keeps_the_next_request_home() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let request = || ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let first = ledger
+        .reserve_for("first", "project", &chat_model(), request(), None)
+        .unwrap();
+    let second = ledger
+        .reserve_for("second", "project", &chat_model(), request(), None)
+        .unwrap();
+    let first_id = first.call_id().to_owned();
+    let first_estimate = first.estimate_micro_dollars();
+    let second_id = second.call_id().to_owned();
+    let server = Server::start(|_, _| Answer::Events(vec![json!({"usage": {"cost": 0.5}})]));
+    let client = server.client();
+    client.chat(checked(first), |_| {}).await.unwrap();
+
+    let result = client.chat(checked(second), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Budget(LedgerError::CostIncreased { call_id, cost: 500_000, estimate, .. }))
+                if *call_id == first_id && *estimate == first_estimate
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(ledger.spent_on_task("second").unwrap(), 0);
+    assert!(ledger.was_free(&second_id).unwrap());
+}
+
 // Stop during the wait for the budget file buys nothing.
 // GIVEN a video whose reservation waits for another writer
 // WHEN the person presses Stop before the writer lets go
@@ -592,6 +636,7 @@ async fn stop_while_the_reservation_waits_sends_nothing() {
 // GIVEN a $0.30 reservation
 // WHEN the provider replies with 402, 422, a 404 or a 404 that found no provider under the price
 // THEN 402 and the routing 404 release it and the others leave the estimate counted
+// AND only the routing 404 says that no provider offers the model
 #[tokio::test]
 async fn only_documented_refusals_release_the_estimate() {
     let unrouted = json!({
@@ -607,17 +652,18 @@ async fn only_documented_refusals_release_the_estimate() {
     ] {
         let folder = Folder::new();
         let ledger = folder.ledger();
+        let is_unrouted = status == 404 && refused;
         let server = Server::start(move |_, _| Answer::Refusal(status, body.clone()));
         let request = video(&ledger);
         let call_id = request.call_id().to_owned();
 
-        assert!(
-            server
-                .client()
-                .video(request, &folder.0.join("video"))
-                .await
-                .is_err()
-        );
+        let sent = server
+            .client()
+            .video(request, &folder.0.join("video"))
+            .await;
+
+        assert_eq!(matches!(sent, Err(ApiError::NoProvider)), is_unrouted);
+        assert!(sent.is_err());
         assert_eq!(ledger.was_free(&call_id).unwrap(), refused);
         assert_eq!(
             ledger.spent_on_task("task").unwrap(),
@@ -1072,11 +1118,7 @@ fn stopping_chat_keeps_the_receipt_and_allows_the_next_turn() {
     while !second_done || !first_settled {
         match events.recv_timeout(WAIT).unwrap() {
             AgentEvent::TurnEnded(TurnEnd::Done) => second_done = true,
-            AgentEvent::TaskSpent {
-                task_id,
-                micro_dollars,
-            } if task_id == "first" => {
-                assert_eq!(micro_dollars, 1);
+            AgentEvent::TaskSpent { task_id } if task_id == "first" => {
                 first_settled = true;
             }
             AgentEvent::Text(_) | AgentEvent::TaskSpent { .. } | AgentEvent::Cost { .. } => {}
@@ -1258,7 +1300,7 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
         AgentEvent::Halted(Halt::Budget(LedgerError::OverLimit { .. }, Some(_)))
     ));
     events.recv_timeout(WAIT).unwrap();
-    agent.resume_cheaper();
+    agent.resume_cheaper(None);
     while !matches!(
         events.recv_timeout(WAIT).unwrap(),
         AgentEvent::TurnEnded(TurnEnd::Done)
@@ -1655,6 +1697,115 @@ fn a_model_that_needs_a_picture_takes_no_order_without_one() {
     assert!(model.accepts_frames(true, false));
 }
 
+// Questions turned on again stop a held call that would have asked.
+// GIVEN a chat listed under the threshold, held with questions off
+// WHEN they are turned on and it is sent
+// THEN it needs a confirmation of its estimate
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn a_held_call_asks_when_questions_are_back_on() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let mut with_threshold = limits(DOLLAR);
+    with_threshold.confirm_above = Some(500_000);
+    set_limits(&ledger, with_threshold).unwrap();
+    let is_off = Arc::new(AtomicBool::new(true));
+    let still_off = is_off.clone();
+    let mut yes =
+        Confirmation::questions_turned_off("task", move || still_off.load(Ordering::SeqCst));
+    let request = ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let held = ledger
+        .reserve_for("task", "project", &chat_model(), request, Some(&mut yes))
+        .unwrap();
+    let call_id = held.call_id().to_owned();
+    let estimate = held.estimate_micro_dollars();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    is_off.store(false, Ordering::SeqCst);
+
+    let result = server.client().chat(checked(held), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Budget(LedgerError::NeedsConfirmation {
+                estimate_micro_dollars,
+                threshold_micro_dollars: 500_000,
+                ..
+            })) if *estimate_micro_dollars == estimate
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert!(server.requests().is_empty());
+    assert!(ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// A charge settled meanwhile can leave a held call over the limit.
+// GIVEN a $2 task limit, $1.80 spent and two calls of $0.10 held with questions off
+// WHEN the first is charged $0.19 and the second is sent
+// THEN the second is over the limit
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn a_held_call_that_no_longer_fits_is_not_sent() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(2 * DOLLAR)).unwrap();
+    let unasked = || Confirmation::questions_turned_off("task", || true);
+    ledger
+        .reserve(charge("a/model", 1_800_000), Some(&mut unasked()))
+        .unwrap()
+        .settle(1_800_000, None)
+        .unwrap();
+    // 1000 output tokens at a ceiling of $100 a million are $0.10.
+    let model = media_model(Price::Tokens {
+        input: 0,
+        output: 50_000_000,
+        request: 0,
+        long: Vec::new(),
+        cache_writes: Vec::new(),
+    });
+    let hold = || {
+        let request = ChatRequest {
+            messages: &[],
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+        };
+        ledger
+            .reserve_for("task", "project", &model, request, Some(&mut unasked()))
+            .unwrap()
+    };
+    let (first, second) = (hold(), hold());
+    let second_id = second.call_id().to_owned();
+    let server = Server::start(|_, _| Answer::Events(vec![json!({"usage": {"cost": 0.19}})]));
+    let client = server.client();
+    client.chat(checked(first), |_| {}).await.unwrap();
+
+    let result = client.chat(checked(second), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Budget(LedgerError::OverLimit {
+                scope: Scope::Task,
+                left_micro_dollars: 10_000,
+                ..
+            }))
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(ledger.was_free(&second_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 1_990_000);
+}
+
 // A guide the agent opened does not stay in the history.
 // GIVEN a turn in which the model opens viral-hooks twice
 // WHEN the person sends the next message
@@ -1734,4 +1885,42 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
         .filter_map(|m| m["tool_calls"][0]["id"].as_str())
         .collect();
     assert_eq!(called, ["call_0", "call_1"]);
+}
+
+// A switch that goes on between two attempts stops the second.
+// GIVEN a chat allowed for one attempt only, and a server nobody listens on
+// WHEN the connection fails and it is to be sent again
+// THEN it is not sent again, and its money is given back
+#[tokio::test]
+async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let request = ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &chat_model(), request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let asked = AtomicUsize::new(0);
+    let once = move || asked.fetch_add(1, Ordering::SeqCst) == 0;
+
+    let result = client
+        .chat(checked(reserved).only_while(once), |_| {})
+        .await;
+
+    assert!(
+        matches!(result, Err(ApiError::Barred)),
+        "{:?}",
+        result.err()
+    );
+    assert!(ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
 }

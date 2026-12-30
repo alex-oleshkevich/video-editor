@@ -49,7 +49,7 @@ impl TitleBarView {
                     video.name.clone(),
                     video.clips.is_empty(),
                     session.export_summary(),
-                    editor.can_undo(session.video_id()),
+                    session.can_undo(),
                     editor.can_redo(session.video_id()),
                 );
                 if is_news(&mut shown, now) {
@@ -87,7 +87,7 @@ impl TitleBarView {
             format!("{}: {text}", tr("Export", "Экспорт")),
         )
         .mr(px(8.0))
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(8.0))
         .gap(px(8.0))
         .on_click(cx.listener(|bar, _, window, cx| {
@@ -109,7 +109,7 @@ impl Render for TitleBarView {
         let name_width = f32::from(window.viewport_size().width) - NAME_CLEARANCE;
         let name_width = (name_width / 2.0).clamp(MIN_NAME_WIDTH, MAX_NAME_WIDTH);
         let is_empty = session.video().clips.is_empty();
-        let can_undo = session.editor().can_undo(session.video_id());
+        let can_undo = session.can_undo();
         let can_redo = session.editor().can_redo(session.video_id());
         let step_color = |is_possible| {
             if is_possible {
@@ -153,7 +153,7 @@ impl Render for TitleBarView {
                 div()
                     .max_w(px(name_width))
                     .truncate()
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .child(name),
             )

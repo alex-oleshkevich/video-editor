@@ -378,6 +378,7 @@ pub fn picture(path: &Path, ticks: i64, height: u32) -> Option<Arc<RenderImage>>
     let mut picture = None;
     editor_media::thumbnails(path, &[ticks], height, |_, thumbnail| {
         picture = render_image(thumbnail.width, thumbnail.height, thumbnail.bgra);
+        Ok(())
     })
     .ok()?;
     picture
