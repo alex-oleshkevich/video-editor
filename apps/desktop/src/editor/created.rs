@@ -406,12 +406,13 @@ pub fn show_version(
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;
         };
+        let (clip_id, media_id) = (old.clip_id, old.media_id);
         // Also when the clip has this file already: the person asked to see the clip.
         session.close_source_preview(cx);
-        if old.media_id == new.media_id {
+        if media_id == new.media_id {
             return;
         }
-        match swap_clip(session.project(), change.video_id, old.clip_id, new) {
+        match swap_clip(session.project(), change.video_id, clip_id, new) {
             Ok(operations) => session.apply(Operation::Batch { operations }, window, cx),
             Err(error) => session.finish_operation(Err(error), window, cx),
         }
