@@ -2,12 +2,12 @@
 
 use editor_core::{
     Author, Camera, CameraKind, Caption, CaptionId, CaptionWord, Clip, ClipBackground,
-    ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GreenScreen, Item,
-    Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation, OperationError,
-    Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem, Split, Sticker,
-    StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase, Title, TitleId,
-    TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId,
-    VideoStyle, can_replace, sent_range, split_screen, swap_clip, value_at,
+    ColorAdjustment, Edge, Editor, EffectId, EffectKind, EffectLayer, FrameRate, GeneratedVariant,
+    GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
+    Operation, OperationError, Overlay, OverlayId, Placement, Pose, Project, Property, SoundItem,
+    Split, Sticker, StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase,
+    Title, TitleId, TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound,
+    Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip, value_at,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -1565,6 +1565,85 @@ fn a_swapped_clip_keeps_what_lay_above_its_picture_on_top() {
         editor.project().videos[0].overlays,
         before.videos[0].overlays
     );
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
+// A locked track is no reason to refuse a new version of the same length: nothing on it moves.
+// GIVEN a caption, a title, an overlay and an effect layer on a clip, each on a locked track
+// WHEN the clip is swapped for another of the same length
+// THEN the swap applies, all four are as before, and one undo gives the project back
+#[test]
+fn a_swap_of_the_same_length_passes_locked_tracks() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let media_id = editor.project().media[0].media_id;
+    add_caption(&mut editor, video_id, 40);
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 40,
+        duration: 20,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let layer = EffectLayer {
+        effect_id: EffectId::new(),
+        start: 40,
+        duration: 20,
+        kind: Some(EffectKind::Blur),
+        strength_percent: 50,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
+    };
+    let overlay = Overlay::new(media_id, 40, 20, false);
+    let locked = Track {
+        is_locked: true,
+        ..Track::default()
+    };
+    let locks = [
+        TrackKind::Captions,
+        TrackKind::Text,
+        TrackKind::Overlays,
+        TrackKind::Effects,
+    ]
+    .map(|kind| Operation::SetTrack {
+        video_id,
+        kind,
+        index: 0,
+        track: locked.clone(),
+    });
+    for operation in [
+        Operation::AddTitle { video_id, title },
+        Operation::AddOverlay { video_id, overlay },
+        Operation::AddEffectLayer { video_id, layer },
+    ]
+    .into_iter()
+    .chain(locks)
+    {
+        editor.apply(operation).unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new.clone()).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let (video, was) = (&editor.project().videos[0], &before.videos[0]);
+    assert_eq!(video.clips[1], new);
+    assert_eq!(video.captions, was.captions);
+    assert_eq!(video.titles, was.titles);
+    assert_eq!(video.overlays, was.overlays);
+    assert_eq!(video.effects, was.effects);
     editor.undo(video_id);
     assert_eq!(*editor.project(), before);
 }

@@ -9,9 +9,9 @@ use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Effect, EffectId, EffectLayer,
-    Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay, OverlayId,
-    ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
+    Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Effect, EffectId,
+    EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay,
+    OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
 use crate::storage::{MAX_FRAME_SIDE, MAX_FRAMES, MIN_FRAME_SIDE, validate};
@@ -163,6 +163,11 @@ pub enum Operation {
         clip_id: ClipId,
         media_id: MediaId,
         source_start: i64,
+    },
+    /// Puts `clip` in the place of the clip with its id. It has the same length, so nothing moves.
+    ReplaceClip {
+        video_id: VideoId,
+        clip: Box<Clip>,
     },
     SetClipVolume {
         video_id: VideoId,
@@ -420,6 +425,7 @@ impl Operation {
             | Self::DeleteClip { .. }
             | Self::SetClipSpeed { .. }
             | Self::ReplaceClipSource { .. }
+            | Self::ReplaceClip { .. }
             | Self::SetClipVolume { .. }
             | Self::SetClipMuted { .. }
             | Self::SetClipColor { .. }
@@ -491,6 +497,7 @@ impl Operation {
             | Self::DeleteClip { video_id, .. }
             | Self::SetClipSpeed { video_id, .. }
             | Self::ReplaceClipSource { video_id, .. }
+            | Self::ReplaceClip { video_id, .. }
             | Self::SetClipVolume { video_id, .. }
             | Self::SetClipMuted { video_id, .. }
             | Self::SetClipColor { video_id, .. }
@@ -825,6 +832,7 @@ impl Operation {
                 }
                 video_mut(project, *video_id)?.clips[index] = clip;
             }
+            Self::ReplaceClip { video_id, clip } => replace_clip(project, *video_id, clip)?,
             Self::SetClipSpeed {
                 video_id,
                 clip_id,
@@ -1280,20 +1288,10 @@ fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32
     None
 }
 
-fn insert_clip(
-    project: &mut Project,
-    video_id: VideoId,
-    index: usize,
-    clip: &Clip,
-) -> Result<(), OperationError> {
+fn checked_clip(project: &Project, video: &Video, clip: &Clip) -> Result<(), OperationError> {
     let media = media(project, clip.media_id)?;
     if media.kind == MediaKind::Audio || media.is_sticker_canvas() {
         return Err(OperationError::WrongMediaKind);
-    }
-
-    let video = video(project, video_id)?;
-    if index > video.clips.len() {
-        return Err(OperationError::OutOfRange("index"));
     }
     if !(1..=MAX_FRAMES).contains(&clip.duration) || !fits_source(video, media, clip) {
         return Err(OperationError::OutOfRange("duration"));
@@ -1310,6 +1308,38 @@ fn insert_clip(
     }
     checked_fades((clip.fade_in, clip.fade_out), clip.duration)?;
 
+    Ok(())
+}
+
+fn replace_clip(
+    project: &mut Project,
+    video_id: VideoId,
+    clip: &Clip,
+) -> Result<(), OperationError> {
+    let current = video(project, video_id)?;
+    let index = clip_index(current, clip.clip_id)?;
+    if clip.duration != current.clips[index].duration {
+        return Err(OperationError::OutOfRange("duration"));
+    }
+    checked_clip(project, current, clip)?;
+    video_mut(project, video_id)?.clips[index] = clip.clone();
+
+    Ok(())
+}
+
+fn insert_clip(
+    project: &mut Project,
+    video_id: VideoId,
+    index: usize,
+    clip: &Clip,
+) -> Result<(), OperationError> {
+    let video = video(project, video_id)?;
+    if index > video.clips.len() {
+        return Err(OperationError::OutOfRange("index"));
+    }
+    checked_clip(project, video, clip)?;
+
+    let media = media(project, clip.media_id)?;
     let is_first_video = media.kind == MediaKind::Video
         && video.has_default_frame()
         // A platform is a format somebody chose.
