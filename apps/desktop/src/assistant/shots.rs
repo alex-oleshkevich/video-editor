@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use editor_agent::{CreateRequest, Creation, Shot, ToolReply};
+use editor_agent::{CreateRequest, Creation, Shot, Submission, ToolReply};
 use editor_core::{MessageId, Project, VideoId};
 use gpui::{AppContext, Context};
 

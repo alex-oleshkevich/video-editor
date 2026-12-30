@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use anyhow::{Context as _, Result};
 use editor_agent::{
-    ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
-    Submission, Thoroughness, Work, Yes, in_background, load_notes, notes_from_reply, off_runtime,
-    read_key, save_notes, search, watch_messages,
+    ApiError, ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote,
+    Searchable, Submission, Thoroughness, Work, Yes, in_background, load_notes, notes_from_reply,
+    off_runtime, read_key, save_notes, search, watch_messages,
 };
 use editor_core::{
     Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
