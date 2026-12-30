@@ -730,7 +730,8 @@ impl Session {
         opened
     }
 
-    fn finish_operation(
+    /// Tells the person why an operation was refused.
+    pub fn finish_operation(
         &mut self,
         result: Result<(), OperationError>,
         window: &mut Window,

@@ -1,5 +1,5 @@
 use editor_agent::{Scope, dollars};
-use editor_core::{Clip, ClipId, MediaId, Operation, Project, swap_clip};
+use editor_core::{Clip, ClipId, MediaId, Operation, Project, swap_clip, version_ceiling};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px,
@@ -342,8 +342,9 @@ pub fn show_version(
         if old.media_id == new.media_id {
             return;
         }
-        if let Ok(operations) = swap_clip(session.project(), change.video_id, old.clip_id, new) {
-            session.apply(Operation::Batch { operations }, window, cx);
+        match swap_clip(session.project(), change.video_id, old.clip_id, new) {
+            Ok(operations) => session.apply(Operation::Batch { operations }, window, cx),
+            Err(error) => session.finish_operation(Err(error), window, cx),
         }
     });
 }
@@ -364,6 +365,7 @@ pub fn use_variant(
     let mut change = change.clone();
     if let Some(current) = current {
         change.clip = current;
+        change.clip.duration = version_ceiling(&project, change.video_id, &change.clip);
     }
     let new = project
         .media(media_id)
