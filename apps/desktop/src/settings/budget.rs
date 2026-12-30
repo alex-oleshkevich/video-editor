@@ -13,8 +13,9 @@ use gpui_component::notification::Notification;
 
 use super::Settings;
 use crate::account;
+use crate::creation::{self, SpendingChanged};
 use crate::files;
-use crate::language::{Language, tr};
+use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{Segmented, field_ring, icon};
 use crate::theme;
 
@@ -305,7 +306,7 @@ impl BudgetPage {
                     .text_size(px(24.0))
                     .line_height(px(32.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(dollars(spent.month_total))
+                    .child(spent_dollars(spent.month_total))
                     .child(div().text_color(theme::muted()).child(rest)),
             )
             .children(bar)
@@ -379,9 +380,9 @@ impl BudgetPage {
             let name = row_name(grouping, total, &spent.names);
             let amount = if total.is_estimate {
                 let word = tr("estimate", "оценка");
-                format!("{word} {}", dollars(total.micro_dollars))
+                format!("{word} {}", spent_dollars(total.micro_dollars))
             } else {
-                dollars(total.micro_dollars)
+                spent_dollars(total.micro_dollars)
             };
 
             div()
@@ -464,8 +465,14 @@ impl Render for BudgetPage {
 }
 
 fn write(before: Limits, after: Limits, cx: &App) -> Task<Result<()>> {
-    cx.background_spawn(async move {
+    let jobs = creation::jobs(cx).downgrade();
+    let written = cx.background_spawn(async move {
         account::ledger()?.edit_limits_chosen_by_the_person(before, after)?;
+        anyhow::Ok(())
+    });
+    cx.spawn(async move |cx| {
+        written.await?;
+        let _ = jobs.update(cx, |_, cx| cx.emit(SpendingChanged(None)));
         Ok(())
     })
 }

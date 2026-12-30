@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     Role, StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, div,
@@ -10,7 +12,8 @@ use super::crop::{self, CropPanel};
 use super::speech_tab::{SpeechProperties, SpeechTab};
 use super::text_properties::TextProperties;
 use super::transition_properties::TransitionProperties;
-use crate::assistant::{Assistant, Problem};
+use crate::assistant::{Assistant, Problem, Watching};
+use crate::creation::{self, Job};
 use crate::language::tr;
 use crate::parts::{icon, is_news, plain_button};
 use crate::session::{Panel, RightTab, Session};
@@ -36,7 +39,7 @@ pub struct RightPanel {
     transition: Entity<TransitionProperties>,
     crop: Entity<CropPanel>,
     speech: Entity<SpeechProperties>,
-    _changed: [Subscription; 2],
+    _changed: [Subscription; 3],
 }
 
 impl RightPanel {
@@ -62,6 +65,7 @@ impl RightPanel {
                     }
                 }),
                 cx.observe(&assistant, |_, _, cx| cx.notify()),
+                cx.observe(&creation::jobs(cx), |_, _, cx| cx.notify()),
             ],
             text: cx.new(|cx| TextProperties::new(session.clone(), window, cx)),
             clip: cx.new(|cx| ClipProperties::new(session.clone(), window, cx)),
@@ -80,7 +84,13 @@ impl RightPanel {
         };
         // What the agent does has to show while its own tab is closed.
         let activity = (tab == RightTab::Agent)
-            .then(|| activity(self.chat.read(cx).assistant().read(cx)))
+            .then(|| {
+                activity(
+                    self.chat.read(cx).assistant().read(cx),
+                    self.session.read(cx).folder(),
+                    cx,
+                )
+            })
             .flatten();
         let (mark, text) = match activity {
             Some(Activity::Working) => (Some("spinner"), tr("Agent works", "Агент работает")),
@@ -122,18 +132,28 @@ impl RightPanel {
 }
 
 #[derive(Clone, Copy)]
-enum Activity {
+pub(super) enum Activity {
     Working,
     Waiting,
 }
 
-fn activity(assistant: &Assistant) -> Option<Activity> {
+pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option<Activity> {
     let is_waiting = assistant.exchanges.last().is_some_and(|exchange| {
         let asks_money = matches!(
             exchange.problem,
             Some(Problem::Ask { .. } | Problem::OverLimit { .. } | Problem::CostIncreased { .. })
         );
-        asks_money || !exchange.permissions.is_empty()
+        asks_money
+            || !exchange.permissions.is_empty()
+            || creation::jobs(cx)
+                .read(cx)
+                .of_task(folder, &exchange.task_id())
+                .any(Job::asks)
+            || (exchange.is_busy()
+                && matches!(
+                    exchange.watching,
+                    Some(Watching::Offered(_) | Watching::Short { .. })
+                ))
     });
 
     if is_waiting {

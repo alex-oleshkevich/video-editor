@@ -18,7 +18,10 @@ use editor_core::{
 use editor_engine::{ExportJob, ExportStatus, clean_video_pictures};
 use editor_library::{Library, NewItem, Origin};
 use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec, with_sound_of};
-use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Global, Task, WeakEntity, Window};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Context, Entity, EventEmitter, Global, Task, WeakEntity,
+    Window,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::account;
@@ -342,6 +345,7 @@ impl From<ApiError> for Problem {
             ApiError::NoMoney => Self::NoMoney,
             ApiError::PriceExpired => Self::NoPrice,
             ApiError::Receipt => Self::NoBudget,
+            ApiError::Barred => Self::AdviceOnly,
             _ => Self::Refused,
         }
     }
@@ -353,6 +357,7 @@ pub enum State {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     /// Waiting for the person's approval before sending.
     Ask {
@@ -414,6 +419,13 @@ pub struct AskedBy {
     pub message_id: MessageId,
     /// The person's last yes to what this job does, for advice only.
     pub yes: Option<Yes>,
+    pub skips_questions: Option<u64>,
+}
+
+impl Job {
+    pub fn is_asked_by_agent(&self) -> bool {
+        self.asked_by.is_some()
+    }
 }
 
 pub struct Job {
@@ -467,6 +479,23 @@ impl Job {
 }
 
 impl Job {
+    /// A press on a price: only that pays, and the switch says nothing more about this job.
+    fn agree_to(&mut self, price_micro_dollars: Option<i64>) -> Option<Confirmation> {
+        self.say_yes();
+        if let Some(asked) = &mut self.asked_by {
+            asked.skips_questions = None;
+        }
+
+        price_micro_dollars.map(|price| Confirmation::given_by_the_person(&self.task_id, price))
+    }
+
+    pub fn asks(&self) -> bool {
+        matches!(
+            self.state,
+            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. }
+        )
+    }
+
     /// The name of the model a new purchase would go to, when it is not the one agreed to.
     pub fn other_model<'a>(&self, quote: &'a Quote) -> Option<&'a str> {
         let agreed = self.quote.as_ref()?;
@@ -1137,6 +1166,11 @@ fn prepare_catalog() -> Result<Arc<Catalog>, Problem> {
         .ok_or(Problem::Offline)
 }
 
+/// The money of a request moved, or with `None` a limit or a payment of any request.
+pub struct SpendingChanged(pub Option<String>);
+
+impl EventEmitter<SpendingChanged> for Jobs {}
+
 impl Jobs {
     pub fn refresh_payment(&mut self, cx: &mut Context<Self>) {
         self.check_payment(None, cx);
@@ -1186,6 +1220,7 @@ impl Jobs {
                 jobs.unanswered_failed = !jobs.payment_claimed && !matches!(result, Some(Ok(_)));
                 if let Some(Ok(next)) = result {
                     jobs.unanswered = next;
+                    cx.emit(SpendingChanged(None));
                 }
                 cx.notify();
             });
@@ -1307,6 +1342,17 @@ impl Jobs {
         }
     }
 
+    /// The jobs of one request.
+    pub fn of_task<'a>(
+        &'a self,
+        folder: &'a Path,
+        task_id: &'a str,
+    ) -> impl Iterator<Item = &'a Job> {
+        self.list
+            .iter()
+            .filter(move |job| job.folder == folder && job.task_id == task_id)
+    }
+
     /// What was agreed to for all the variants of one order, which a new model can change.
     pub fn order_price(&self, job_id: u64) -> Option<i64> {
         let jobs = self.list.iter().filter(|job| job.group == job_id);
@@ -1345,6 +1391,7 @@ impl Jobs {
             task_id,
             variants,
             None,
+            Submission::default(),
             cx,
         )
     }
@@ -1360,13 +1407,18 @@ impl Jobs {
         task_id: String,
         variants: u32,
         asked_by: Option<AskedBy>,
+        submission: Submission,
         cx: &mut Context<Self>,
     ) -> u64 {
         let job_id = self.add(order, folder, project_id, task_id);
-        let needs_approval = previous
-            .is_some_and(|previous| !previous.covers(&quote.model_id, quote.estimate, variants));
+        let is_unasked = asked_by.is_some_and(|asked| settings::is_unasked(asked.skips_questions));
+        let needs_approval = !is_unasked
+            && previous.is_some_and(|previous| {
+                !previous.covers(&quote.model_id, quote.estimate, variants)
+            });
         if let Some(job) = self.job_mut(job_id) {
             job.asked_by = asked_by;
+            job.submission = submission;
             job.variants = variants;
             if needs_approval {
                 job.state = quote.ask(previous, variants);
@@ -1403,6 +1455,20 @@ impl Jobs {
         });
 
         self.next_job_id
+    }
+
+    /// Why a job that asks the person nothing cannot go on without them.
+    pub fn stopped_unasked(&self, job_id: u64) -> Option<&'static str> {
+        let job = self.list.iter().find(|job| job.job_id == job_id)?;
+        let asked = job.asked_by?;
+        if !settings::is_unasked(asked.skips_questions) {
+            return None;
+        }
+        match job.state {
+            State::OverLimit { .. } => Some("the budget limit is reached"),
+            State::CostIncreased { .. } => Some("the provider charged more than estimated"),
+            _ => None,
+        }
     }
 
     /// The new files of one request that were ordered as variants of each other.
@@ -1641,18 +1707,30 @@ impl Jobs {
         if matches!(stop, Stop::Failed(..)) {
             self.refresh_payment(cx);
         }
+        if let Some(job) = self.job_mut(job_id) {
+            cx.emit(SpendingChanged(Some(job.task_id.clone())));
+        }
         if matches!(stop, Stop::Gone) {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
+            // Nothing was sent: a job that remembers its call is never bought again.
+            if matches!(
+                stop,
+                Stop::CostIncreased { .. } | Stop::OverLimit { .. } | Stop::Ask(_)
+            ) {
+                job.call_id = Arc::default();
+            }
             job.state = match stop {
                 Stop::CostIncreased {
                     call_id,
                     cost,
                     estimate,
+                    is_sum,
                 } => State::CostIncreased {
                     call_id,
                     cost,
                     estimate,
+                    is_sum,
                 },
                 Stop::Ask(estimate_micro_dollars) => State::Ask {
                     estimate_micro_dollars,
@@ -1703,6 +1781,7 @@ impl Jobs {
         let Some(job) = self.job_mut(job_id) else {
             return;
         };
+        cx.emit(SpendingChanged(Some(job.task_id.clone())));
         let project_id = job.project_id.clone();
         let mut change = job.order.change.clone();
         let mut place = job.order.place;
@@ -1815,9 +1894,8 @@ impl Jobs {
             ..
         } = job.state
         {
-            let yes = Confirmation::given_by_the_person(&job.task_id, estimate_micro_dollars);
-            job.say_yes();
-            self.run(job_id, Some(yes), cx);
+            let yes = job.agree_to(Some(estimate_micro_dollars));
+            self.run(job_id, yes, cx);
         }
     }
 
@@ -1831,7 +1909,8 @@ impl Jobs {
             _ => return,
         };
         let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
-        job.say_yes();
+        // The card named a price: another model or price asks again.
+        let yes = job.agree_to(job.agreed_price());
         job.state = State::Running;
         cx.notify();
 
@@ -1852,7 +1931,11 @@ impl Jobs {
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
                 Ok(()) => {
-                    jobs.run(job_id, None, cx);
+                    // The line under the chat shows the new limit at once.
+                    if let Some(job) = jobs.job_mut(job_id) {
+                        cx.emit(SpendingChanged(Some(job.task_id.clone())));
+                    }
+                    jobs.run(job_id, yes, cx);
                     if let Some(call_id) = accepted_call {
                         jobs.cost_accepted(&call_id, cx);
                     }
@@ -1889,8 +1972,8 @@ impl Jobs {
             // The button showed this price, so it is what the person agreed to.
             job.quote = Some(quote.clone());
             job.thoroughness = Thoroughness::Fast;
-            job.say_yes();
-            self.run(job_id, None, cx);
+            let yes = job.agree_to(job.agreed_price());
+            self.run(job_id, yes, cx);
         }
     }
 
@@ -1909,15 +1992,19 @@ impl Jobs {
         if matches!(problem, Problem::Lost) {
             return;
         }
-        job.say_yes();
-        if !is_kept {
+        // Fetching what was paid for buys nothing; buying again is a press on the shown price.
+        let yes = if is_kept {
+            job.say_yes();
+            None
+        } else {
             job.quote = quote;
             job.call_id = Arc::default();
             if job.submission.has_started() {
                 job.submission = Submission::default();
             }
-        }
-        self.run(job_id, None, cx);
+            job.agree_to(job.agreed_price())
+        };
+        self.run(job_id, yes, cx);
     }
 
     /// The person stopped a request: what is not sent yet is not bought, and what is on its way
@@ -1964,6 +2051,9 @@ impl Jobs {
                 if let Some(call_id) = called(&job.call_id) {
                     placements.push(call_id);
                 }
+            }
+            if !is_sent {
+                cx.emit(SpendingChanged(Some(job.task_id.clone())));
             }
             is_sent
         });
@@ -2037,6 +2127,7 @@ impl Jobs {
                         job.asked_by = record.asked_by.map(|message_id| AskedBy {
                             message_id,
                             yes: None,
+                            skips_questions: None,
                         });
                         set_called(&job.call_id, &record.call_id);
                         job.submission.start();
@@ -2054,6 +2145,7 @@ enum Stop {
         call_id: String,
         cost: i64,
         estimate: i64,
+        is_sum: bool,
     },
     Ask(i64),
     QuoteChanged(Quote),
@@ -2076,10 +2168,12 @@ impl From<LedgerError> for Stop {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             } => Self::CostIncreased {
                 call_id,
                 cost,
                 estimate,
+                is_sum,
             },
             LedgerError::NeedsConfirmation {
                 estimate_micro_dollars,
@@ -2197,8 +2291,9 @@ impl Call {
         let catalog = catalog.ok_or(Stop::Failed(Problem::NoPrice, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
         let held = self.held.take();
+        let mut unasked = self.unasked();
         let (task_id, project_id) = (&self.task_id, &self.project_id);
-        let confirmation = self.confirmation.as_mut();
+        let confirmation = unasked.as_mut().or(self.confirmation.as_mut());
         let prompt = &self.order.prompt;
         let call_id;
         let download;
@@ -2274,10 +2369,11 @@ impl Call {
             .order
             .quote(model)
             .ok_or(Stop::Failed(Problem::NoPrice, 0))?;
-        if !self
-            .quote
-            .as_ref()
-            .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
+        if self.unasked().is_none()
+            && !self
+                .quote
+                .as_ref()
+                .is_some_and(|quote| quote.covers(&current.model_id, current.estimate, 1))
         {
             return Err(Stop::QuoteChanged(current));
         }
@@ -2293,6 +2389,23 @@ impl Call {
         Ok(model)
     }
 
+    // Read right before the money is held: the switch works at once.
+    fn unasked(&self) -> Option<Confirmation> {
+        let sent = self.asked_by?.skips_questions;
+        settings::is_unasked(sent).then(|| {
+            Confirmation::questions_turned_off(&self.task_id, move || settings::is_unasked(sent))
+        })
+    }
+
+    /// Whether the switch went on for a job that passed without a question, with nobody's yes.
+    fn must_ask_now(&self) -> bool {
+        self.confirmation.is_none()
+            && self.unasked().is_none()
+            && self
+                .asked_by
+                .is_some_and(|asked| asked.skips_questions.is_some())
+    }
+
     // It reads the disk and the network, so it is not for the UI thread.
     fn hold(mut self, count: u32) -> Result<Vec<Hold>, Stop> {
         let prepared = prepare().map_err(|problem| Stop::Failed(problem, 0))?;
@@ -2300,6 +2413,7 @@ impl Call {
             account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
         let cheaper = cheaper_quote(&catalog, &self.chosen, &self.order, self.thoroughness);
+        let mut unasked = self.unasked();
         let request = self.order.video_request(model);
 
         prepared
@@ -2310,7 +2424,7 @@ impl Call {
                 model,
                 &request,
                 count,
-                self.confirmation.as_mut(),
+                unasked.as_mut().or(self.confirmation.as_mut()),
             )
             .map_err(|error| Stop::from(error).with_cheaper(cheaper, count))
     }
@@ -2365,8 +2479,17 @@ impl Call {
             reserved.release();
             return Err(Stop::Failed(Problem::AdviceOnly, 0));
         }
+        let estimate = reserved.estimate_micro_dollars();
+        if self.must_ask_now() {
+            let _ = remove_record(call_id);
+            reserved.release();
+            return Err(Stop::Ask(estimate));
+        }
         set_called(&self.call_id, call_id);
-        Ok(reserved.checked(self.submission.clone(), prices_fetched_at))
+        let asked_by = self.asked_by;
+        Ok(reserved
+            .checked(self.submission.clone(), prices_fetched_at)
+            .only_while(move || !is_held_by_advice(asked_by)))
     }
 }
 
@@ -2420,6 +2543,11 @@ fn finished(
         off_runtime(|| remove_record(&call_id))
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(Stop::Gone);
+    }
+    if let Err(ApiError::Budget(error)) = sent {
+        off_runtime(|| remove_record(&call_id))
+            .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
+        return Err(error.into());
     }
     let cost_micro_dollars = ledger.cost_of(&call_id).unwrap_or_default();
     // A job that ended leaves no prompt behind.

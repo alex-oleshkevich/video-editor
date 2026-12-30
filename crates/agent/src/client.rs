@@ -27,7 +27,7 @@ use tokio::sync::{Notify, mpsc as commands, oneshot};
 
 use crate::login_path::login_path;
 use crate::models::micro_from_text;
-use crate::permission::Announced;
+use crate::permission::{Announced, Naming};
 use crate::tools::{
     ADDRESS_VARIABLE, CREATION_TIMEOUT, OpenTools, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT,
     ToolServer, base64,
@@ -205,7 +205,9 @@ async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgent
     let program = match command {
         AgentCommand::Codex { program } => program,
         AgentCommand::ClaudeCode { program, arguments }
-        | AgentCommand::Outside { program, arguments } => {
+        | AgentCommand::Outside {
+            program, arguments, ..
+        } => {
             return Ok(launch_of(program).args(arguments));
         }
     };
@@ -299,6 +301,10 @@ async fn session(
 ) -> Result<(), Error> {
     let is_claude_code = matches!(command, AgentCommand::ClaudeCode { .. });
     let is_codex = matches!(command, AgentCommand::Codex { .. });
+    let started_as = match &command {
+        AgentCommand::Outside { naming, .. } => *naming,
+        _ => None,
+    };
     let process = AcpAgent::new(program_config(command, &folder).await?);
     let server = ToolServer::start(events.clone())
         .await
@@ -316,6 +322,8 @@ async fn session(
     let announced = Arc::new(Mutex::new(Announced::default()));
     let asked = Arc::clone(&announced);
     let session_folder = folder.clone();
+    let naming = Arc::new(OnceLock::<Naming>::new());
+    let asked_naming = Arc::clone(&naming);
     // The mode the agent must stay in, once it is in one.
     let held = Arc::new(OnceLock::<String>::new());
     let held_by_agent = Arc::clone(&held);
@@ -353,7 +361,11 @@ async fn session(
                 let describe = asked
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .describe(&request.tool_call, &session_folder);
+                    .describe(
+                        &request.tool_call,
+                        &session_folder,
+                        asked_naming.get().copied(),
+                    );
                 let project = project
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -386,6 +398,15 @@ async fn session(
                 .block_task()
                 .await?;
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let known = initialized
+                .agent_info
+                .and_then(|info| Naming::of(&info.name))
+                // The name the process gives itself counts only with what the app started.
+                .filter(|said| Some(*said) == started_as);
+            if let Some(known) = known {
+                let _ = naming.set(known);
+            }
+
             // Grok opens no session before this call, even for a signed in person.
             let mut methods = initialized.auth_methods.iter();
             if methods.any(|method| method.id().0.as_ref() == SAVED_SIGN_IN) {

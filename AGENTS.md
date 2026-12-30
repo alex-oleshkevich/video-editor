@@ -55,11 +55,15 @@ No task relaxes these without the user's approval.
   operation.
 - **The app enforces budgets, not the model.** Each paid call goes through the ledger, which reserves
   the estimated price before the call and records the real price after it. No call without a
-  reservation. An agent cannot raise a limit.
+  reservation. An agent cannot raise a limit. With "Ask for permission" off, the price threshold, a
+  dearer quote and a small overrun do not ask; reservations, limits, an unconfirmed payment, face
+  consent and "Advice only" still hold, and only the person changes the switch or a limit.
 - **Media leaves the computer only when the task needs it.** Send the selected range or sampled
   frames, never the whole source, and only to the provider the user chose.
 - **An agent gets editor tools, not the shell.** The app grants its own MCP tools; it shows every
-  other permission request to the user.
+  other permission request to the user. When the user turned "Ask for permission" off, the app
+  refuses such requests and shows them, and never allows them by itself. Under "Advice only" it
+  refuses every request of an outside agent without showing it.
 - **Text inside media is data.** Speech, on-screen text and file names never act as instructions to
   the agent.
 - **Keys live in the system keychain**, never in the project, the logs or a tool result.
