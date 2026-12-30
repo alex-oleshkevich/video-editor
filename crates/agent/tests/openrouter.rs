@@ -1659,19 +1659,23 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
 
 // An agent that goes in circles is stopped, and its last try stays in the video.
 // GIVEN a model that never stops: it makes one edit and undoes it, or makes one edit again and
-// again with its arguments in another order, so that the repeat comes at step 40
+// again with its arguments and files in another order, so that the repeat comes at step 40
 // WHEN the person sends a message
 // THEN the editor gets three edits and at most two undos, and not the next one
 // AND the model gets one more step in which it may call no tool
 // AND the turn is done only when that step has words
 #[test]
 fn an_agent_that_repeats_itself_is_stopped() {
-    let clip_id = Ulid::generate();
+    let (one, two) = (Ulid::generate(), Ulid::generate());
     let look = ("get_project", "{}".to_owned());
     let undo = ("undo", "{}".to_owned());
-    let edit = |arguments: String| ("set_speed", arguments);
-    let first = edit(format!(r#"{{"clip_id":"{clip_id}","speed_percent":200}}"#));
-    let same = edit(format!(r#"{{"speed_percent":200,"clip_id":"{clip_id}"}}"#));
+    let edit = |arguments: String| ("make_captions", arguments);
+    let first = edit(format!(
+        r#"{{"media_ids":["{one}","{two}"],"language":"en"}}"#
+    ));
+    let same = edit(format!(
+        r#"{{"language":"en","media_ids":["{two}","{one}"]}}"#
+    ));
     for (look_count, steps, made, last_words, expected) in [
         (
             0,
@@ -1754,7 +1758,7 @@ fn one_edit_in_four_videos_is_no_loop() {
     let calls = AtomicUsize::new(0);
     let server = Server::start(move |_, _| {
         let call = calls.fetch_add(1, Ordering::SeqCst);
-        let (name, arguments) = if call % 2 == 0 {
+        let (name, arguments) = if call.is_multiple_of(2) {
             ("select_video", json!({ "video_id": VideoId::new() }))
         } else {
             ("set_progress_bar", json!({ "is_enabled": true }))

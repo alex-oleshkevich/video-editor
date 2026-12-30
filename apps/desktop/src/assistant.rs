@@ -2879,9 +2879,18 @@ impl Assistant {
         cx.background_spawn(async move {
             let length = length_text(&after, video_id);
             let changes = describe_changes(&before, &after, video_id);
-            let _ = reply.send(ToolReply::Changed {
-                text: format!("{text} {length}. Changes: {changes}"),
-                video_id: open_video_id,
+            let text = format!("{text} {length}. Changes: {changes}");
+            let is_changed = before.video(video_id) != after.video(video_id);
+            let _ = reply.send(if is_changed {
+                ToolReply::Changed {
+                    text,
+                    video_id: open_video_id,
+                }
+            } else {
+                ToolReply::Done {
+                    text,
+                    frames_png: Vec::new(),
+                }
             });
         })
         .detach();

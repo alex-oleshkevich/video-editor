@@ -10,6 +10,11 @@ use editor_core::VideoId;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
+use crate::cut::{CutRequest, CutToBeat, CutWords};
+use crate::edit::{
+    CopyClipSettings, DeleteCaptions, DeleteClips, DuplicateClips, EditRequest, SetCaption,
+    SetMarkers,
+};
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
@@ -81,7 +86,8 @@ struct Task {
     return_count: u32,
     /// The video of the last edit or choice; `None` before the first one.
     video_id: Option<VideoId>,
-    /// How many times each edit was made in each video. A new video belongs to none.
+    /// How many times each edit was made in each video. A new video and a rename, which names its
+    /// own video, belong to none.
     edit_counts: HashMap<(Option<VideoId>, String), u32>,
     is_looping: bool,
 }
@@ -573,14 +579,16 @@ impl Session {
             .ok_or("unknown tool")?;
 
         let is_return = matches!(action, ToolAction::Undo | ToolAction::ReturnToStep(_));
-        let is_new_video = matches!(action, ToolAction::AddVideo { .. });
+        let is_in_open_video = !matches!(
+            action,
+            ToolAction::AddVideo { .. } | ToolAction::Edit(EditRequest::RenameVideo(_))
+        );
         let chosen_video_id = match action {
             ToolAction::SelectVideo { video_id } => Some(video_id),
             _ => None,
         };
-        // The checked values: the model may write the same arguments in another order.
-        let edit = format!("{action:?}");
-        let key = (task.video_id.filter(|_| !is_new_video), edit.clone());
+        let edit = edit_text(&action);
+        let key = (task.video_id.filter(|_| is_in_open_video), edit.clone());
         let same_edits = task.edit_counts.get(&key).copied().unwrap_or(0);
         task.is_looping |=
             (is_return && task.return_count >= MAX_RETURNS) || same_edits >= MAX_SAME_EDITS;
@@ -604,7 +612,7 @@ impl Session {
                 if is_return {
                     task.return_count += 1;
                 } else {
-                    let key = (task.video_id.filter(|_| !is_new_video), edit);
+                    let key = (task.video_id.filter(|_| is_in_open_video), edit);
                     *task.edit_counts.entry(key).or_default() += 1;
                 }
                 Ok((text, Vec::new()))
@@ -613,6 +621,37 @@ impl Session {
             _ => Err("the editor did not answer".to_owned()),
         }
     }
+}
+
+/// One text for one edit. The checked values are in a fixed order, and so are the lists that only
+/// name what the edit is about.
+fn edit_text(action: &ToolAction) -> String {
+    let mut action = action.clone();
+    match &mut action {
+        ToolAction::MakeCaptions { media_ids, .. } => media_ids.sort_unstable(),
+        ToolAction::EvenLoudness { clip_ids }
+        | ToolAction::Cut(CutRequest::Beat(CutToBeat { clip_ids, .. }))
+        | ToolAction::Edit(
+            EditRequest::DeleteClips(DeleteClips { clip_ids })
+            | EditRequest::DuplicateClips(DuplicateClips { clip_ids })
+            | EditRequest::CopyClipSettings(CopyClipSettings {
+                to_clip_ids: clip_ids,
+                ..
+            }),
+        ) => clip_ids.sort_unstable(),
+        ToolAction::Cut(CutRequest::Words(CutWords { word_ids })) => word_ids.sort_unstable(),
+        ToolAction::Edit(EditRequest::DeleteCaptions(DeleteCaptions { caption_ids })) => {
+            caption_ids.sort_unstable();
+        }
+        ToolAction::Edit(EditRequest::SetMarkers(SetMarkers { at_ms })) => at_ms.sort_unstable(),
+        ToolAction::Edit(EditRequest::SetCaption(SetCaption {
+            key_word_indices: Some(indices),
+            ..
+        })) => indices.sort_unstable(),
+        _ => {}
+    }
+
+    format!("{action:?}")
 }
 
 fn report_spent(events: &Sender<AgentEvent>, task_id: &str) {
