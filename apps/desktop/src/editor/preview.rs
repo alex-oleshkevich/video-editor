@@ -26,6 +26,7 @@ mod in_place;
 use super::compare::Compare;
 use super::crop;
 use super::dragged::{Dragged, REASON_ROOM, TAG_HEIGHT, refusal_tag, show_refused};
+use super::effects_panel::effect_name;
 use super::menus;
 use super::platform_view;
 use super::text_panel::sticker_name;
@@ -255,6 +256,7 @@ fn held_as(dragged: &Dragged) -> Option<Dropped> {
     match dragged {
         Dragged::Title(_) => Some(Dropped::Title),
         Dragged::Sticker(_) => Some(Dropped::Sticker),
+        Dragged::Effect(_) => Some(Dropped::Effect),
         Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => None,
     }
 }
@@ -423,7 +425,7 @@ impl PreviewView {
             return;
         }
         match dragged {
-            Dragged::Title(_) | Dragged::Sticker(_) => {
+            Dragged::Title(_) | Dragged::Sticker(_) | Dragged::Effect(_) => {
                 self.draw_edit(&dragged, position, window, cx);
             }
             Dragged::CaptionStyle(_) => {
@@ -641,6 +643,13 @@ impl PreviewView {
                     Some(Item::Overlay(overlay, size, 0)),
                 )
             }
+            Dragged::Effect(kind) => {
+                // A clip that has it already is seen as it is, and is still marked.
+                if let Some(operation) = session.effect_edit(*kind, landing) {
+                    editor.apply(operation).ok()?;
+                }
+                (effect_name(*kind).into(), None)
+            }
             Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => return None,
         };
 
@@ -698,7 +707,9 @@ impl PreviewView {
 
     fn drop_dragged(&mut self, dragged: &Dragged, window: &mut Window, cx: &mut Context<Self>) {
         match dragged {
-            Dragged::Title(_) | Dragged::Sticker(_) => self.drop_edit(dragged, window, cx),
+            Dragged::Title(_) | Dragged::Sticker(_) | Dragged::Effect(_) => {
+                self.drop_edit(dragged, window, cx);
+            }
             Dragged::CaptionStyle(style) => self.drop_caption_style(*style, window, cx),
             Dragged::Media { .. } | Dragged::File(_) => self.drop_picture(dragged, window, cx),
         }
@@ -733,7 +744,10 @@ impl PreviewView {
                 let files = vec![FileDropped::from_library(file, shown)];
                 session.drop_files(files, now.pointed, window, cx);
             }
-            Dragged::Title(_) | Dragged::CaptionStyle(_) | Dragged::Sticker(_) => {}
+            Dragged::Title(_)
+            | Dragged::CaptionStyle(_)
+            | Dragged::Sticker(_)
+            | Dragged::Effect(_) => {}
         });
     }
 
@@ -764,6 +778,7 @@ impl PreviewView {
                 let place = session.pointed_over_picture(center, cx);
                 session.drop_sticker(*kind, now, place, window, cx);
             }
+            Dragged::Effect(kind) => session.drop_effect(*kind, now, window, cx),
             Dragged::Media { .. } | Dragged::File(_) | Dragged::CaptionStyle(_) => {}
         });
     }

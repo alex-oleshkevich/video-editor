@@ -13,6 +13,7 @@ use gpui::{
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
 use super::super::dragged::TAG_HEIGHT;
 use super::super::dragged::{Dragged, REASON_ROOM, refusal_tag, show_refused, tag};
+use super::super::effects_panel::effect_name;
 use super::super::text_panel::sticker_name;
 use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
@@ -68,6 +69,7 @@ impl Held {
         let (dropped, name) = match dragged {
             Dragged::CaptionStyle(_) => return Self::CaptionStyle,
             Dragged::Sticker(kind) => (Dropped::Sticker, sticker_name(*kind).into()),
+            Dragged::Effect(kind) => (Dropped::Effect, effect_name(*kind).into()),
             // A picture or a sound has a tile and is answered above.
             Dragged::Title(_) | Dragged::Media { .. } | Dragged::File(_) => {
                 (Dropped::Title, tr("Text", "Текст").into())
@@ -189,8 +191,24 @@ impl TimelineView {
             .then(|| rows.at(self.content_y(y)))
             .flatten();
         let track = row.map(|row| (row.kind, row.track));
+        // An effect takes the clip under the pointer, so the head of a track is no frame of it. The
+        // others go to the nearest one.
+        let is_effect = matches!(
+            held,
+            Held::Source {
+                dropped: Dropped::Effect,
+                ..
+            }
+        );
+        let frame = if !is_effect {
+            scale.frame(x).clamp(0, video.duration())
+        } else if x < HEADS_WIDTH {
+            -1
+        } else {
+            scale.frame(x)
+        };
         let mut pointed = Pointed {
-            frame: scale.frame(x).clamp(0, video.duration()),
+            frame,
             over: Over::Timeline {
                 track,
                 is_above_main: self.content_y(y) < rows.main_top(),
@@ -332,8 +350,18 @@ impl TimelineView {
                     session.drop_sticker(kind, landing, pointed, window, cx);
                 });
             }
+            (Dragged::Effect(kind), _, Some(landing)) => {
+                let kind = *kind;
+                self.session.update(cx, |session, cx| {
+                    session.drop_effect(kind, landing, window, cx);
+                });
+            }
             (
-                Dragged::Media { .. } | Dragged::File(_) | Dragged::Title(_) | Dragged::Sticker(_),
+                Dragged::Media { .. }
+                | Dragged::File(_)
+                | Dragged::Title(_)
+                | Dragged::Sticker(_)
+                | Dragged::Effect(_),
                 ..,
             ) => {}
         }

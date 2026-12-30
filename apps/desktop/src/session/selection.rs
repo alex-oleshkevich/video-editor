@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use anyhow::Context as _;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
-    Edge, Item, Landing, LandsOn, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Over,
-    Platform, Pointed, Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video,
-    VideoId, media_path, split_screen,
+    Edge, Effect, EffectId, EffectKind, EffectLayer, Item, Landing, LandsOn, Media, MediaId,
+    MediaKind, MusicClip, MusicId, Operation, Over, Platform, Pointed, Refused, Split, TextLook,
+    Title, TitleId, TitleStyle, TrackKind, Video, VideoId, media_path, split_screen,
 };
 use editor_media::meme_volume;
 use gpui::{App, AppContext, Context, Window};
@@ -52,6 +52,21 @@ pub fn new_music(
         is_denoised: false,
         keyframes: Vec::new(),
         anchor_clip_id: None,
+    }
+}
+
+pub const DEFAULT_STRENGTH: u32 = 70;
+
+pub fn new_layer((start, end): (i64, i64), kind: Option<EffectKind>) -> EffectLayer {
+    EffectLayer {
+        effect_id: EffectId::new(),
+        start,
+        duration: end - start,
+        kind,
+        strength_percent: DEFAULT_STRENGTH,
+        filter: None,
+        color: ColorAdjustment::default(),
+        keyframes: Vec::new(),
     }
 }
 
@@ -268,6 +283,85 @@ impl Session {
             landing,
             frame: self.aimed_at(aim).unwrap_or(pointed.frame),
             format: format_of(self.video()),
+        }
+    }
+
+    /// The operation of a held or dropped effect, so that the drop gives what was drawn. `None`
+    /// when there is nothing to change.
+    pub fn effect_edit(&self, kind: EffectKind, landing: Landing) -> Option<Operation> {
+        let video = self.video();
+        let video_id = video.video_id;
+
+        match landing.on {
+            LandsOn::Clip(clip_id) => {
+                let clip = video.placed_clip(clip_id)?.clip;
+                let strength_percent = clip
+                    .effect
+                    .map_or(DEFAULT_STRENGTH, |effect| effect.strength_percent);
+                let effect = Some(Effect {
+                    kind,
+                    strength_percent,
+                });
+                (clip.effect != effect).then_some(Operation::SetClipEffect {
+                    video_id,
+                    clip_id,
+                    effect,
+                })
+            }
+            LandsOn::Track(TrackKind::Effects, _) => {
+                let span = (landing.start, landing.start + landing.duration);
+                Some(Operation::AddEffectLayer {
+                    video_id,
+                    layer: new_layer(span, Some(kind)),
+                })
+            }
+            // An effect lands on nothing else.
+            LandsOn::Track(
+                TrackKind::Main
+                | TrackKind::Overlays
+                | TrackKind::Music
+                | TrackKind::Text
+                | TrackKind::Captions,
+                _,
+            ) => None,
+        }
+    }
+
+    /// Sets the effect of the clip, or adds the layer. It never takes an effect away.
+    pub fn drop_effect(
+        &mut self,
+        kind: EffectKind,
+        landing: Landing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(operation) = self.effect_edit(kind, landing) else {
+            return;
+        };
+        self.selecting_added_layer(operation, cx, |session, operation, cx| {
+            session.apply(operation, window, cx);
+        });
+    }
+
+    /// Runs an edit and selects the effect layer that it adds. A refused one leaves the selection
+    /// as it was.
+    pub fn selecting_added_layer(
+        &mut self,
+        operation: Operation,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, Operation, &mut Context<Self>),
+    ) {
+        let added = match &operation {
+            Operation::AddEffectLayer { layer, .. } => Some(layer.effect_id),
+            _ => None,
+        };
+        run(self, operation, cx);
+
+        let layers = &self.video().effects;
+        if let Some(effect_id) = added
+            && layers.iter().any(|layer| layer.effect_id == effect_id)
+        {
+            self.select_effect(effect_id, cx);
         }
     }
 

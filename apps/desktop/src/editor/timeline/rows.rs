@@ -106,6 +106,7 @@ impl Rows {
         let has_overlay_row = !video.overlays.is_empty() || tracks.overlays != Track::default();
         let has_overlays = has_overlay_row || is_held(TrackKind::Overlays);
         let has_music = has_music_row || is_held(TrackKind::Music);
+        let has_effect_row = !video.effects.is_empty() || tracks.effects != Track::default();
         let lanes = lanes(&video.overlays);
         let coming_lane = coming_on(TrackKind::Overlays).map_or(0, |landing| {
             let end = landing.start + landing.duration;
@@ -125,7 +126,7 @@ impl Rows {
         if has_captions {
             rows.push(TrackKind::Captions, 0, TEXT_HEIGHT);
         }
-        if !video.effects.is_empty() || tracks.effects != Track::default() {
+        if has_effect_row || is_held(TrackKind::Effects) {
             rows.push(TrackKind::Effects, 0, TEXT_HEIGHT);
         }
         if has_overlays {
@@ -148,6 +149,7 @@ impl Rows {
                 TrackKind::Text => is_past(has_text_row),
                 TrackKind::Music => is_past(has_music_row),
                 TrackKind::Overlays => !has_overlay_row,
+                TrackKind::Effects => !has_effect_row,
                 _ => false,
             }
         });

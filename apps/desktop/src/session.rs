@@ -44,7 +44,10 @@ pub use sticker::write_canvas;
 pub use left_area::LeftArea;
 pub use range::range_within;
 use selection::place_changed;
-pub use selection::{FileDropped, Shown, TITLE_CENTER, new_music, new_title, phrase_in_style};
+pub use selection::{
+    DEFAULT_STRENGTH, FileDropped, Shown, TITLE_CENTER, new_layer, new_music, new_title,
+    phrase_in_style,
+};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;

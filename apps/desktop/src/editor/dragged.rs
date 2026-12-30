@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use editor_core::{
-    CaptionStyle, Dropped, FrameRate, Media, MediaKind, Refused, StickerKind, TitleStyle,
+    CaptionStyle, Dropped, EffectKind, FrameRate, Media, MediaKind, Refused, StickerKind,
+    TitleStyle,
 };
 use gpui::{
     App, Context, CursorStyle, Div, IntoElement, ParentElement, Render, RenderImage, SharedString,
@@ -61,6 +62,7 @@ pub enum Dragged {
     Title(TitleStyle),
     CaptionStyle(CaptionStyle),
     Sticker(StickerKind),
+    Effect(EffectKind),
 }
 
 /// A file of the library.
@@ -123,7 +125,7 @@ impl Dragged {
                     thumbnail: file.thumbnail.as_ref(),
                 })
             }
-            Self::Title(_) | Self::CaptionStyle(_) | Self::Sticker(_) => None,
+            Self::Title(_) | Self::CaptionStyle(_) | Self::Sticker(_) | Self::Effect(_) => None,
         }
     }
 }
