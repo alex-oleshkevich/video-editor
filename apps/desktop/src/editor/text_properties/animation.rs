@@ -82,7 +82,7 @@ impl TextProperties {
                     .aria_selected(is_current)
                     .h(px(TAB_HEIGHT))
                     .rounded(px(0.0))
-                    .text_size(px(13.0))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_current {
                         theme::text()
@@ -142,7 +142,7 @@ impl TextProperties {
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .text_color(color)
                             .child(name.text()),
                     )
@@ -358,7 +358,7 @@ fn sample(effect: Option<TextEffect>) -> Div {
             div()
                 .flex()
                 .gap(px(4.0))
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .child(word)
                 .child(div().text_color(theme::muted()).child(tr("more", "дома"))),
         ),

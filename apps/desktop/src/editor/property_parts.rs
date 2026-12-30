@@ -71,13 +71,13 @@ impl<Key: Copy + PartialEq> History<Key> {
 }
 
 /// Every field of the panel: selects, steppers and the groups of toggles.
-const FIELD_HEIGHT: f32 = 32.0;
-const ROW_HEIGHT: f32 = 34.0;
+const FIELD_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 28.0;
 const CHIP_SIZE: f32 = 20.0;
 
 pub fn label(text: &'static str) -> Div {
     div()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .text_color(theme::muted())
         .child(text)
 }

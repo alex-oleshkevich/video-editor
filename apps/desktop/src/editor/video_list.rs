@@ -295,7 +295,7 @@ impl EditorView {
                 .child(Input::new(&renaming.input)),
             None => div()
                 .truncate()
-                .text_size(px(14.0))
+                .text_size(px(12.0))
                 .child(video.name.clone()),
         };
         let is_only = session.project().videos.len() == 1;
@@ -352,7 +352,7 @@ impl EditorView {
             .child(
                 div().flex_1().min_w_0().child(name).child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .line_height(px(16.0))
                         .text_color(theme::muted())
                         .child(clock_text(seconds)),
@@ -395,7 +395,7 @@ impl EditorView {
 fn action_row(id: &'static str, icon_name: &str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     button(id, label)
         .w_full()
-        .h(px(32.0))
+        .h(px(28.0))
         .px(px(8.0))
         .gap(px(12.0))
         .font_weight(FontWeight::MEDIUM)

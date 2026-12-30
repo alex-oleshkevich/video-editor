@@ -39,11 +39,12 @@ line earns its place; the best code is the code not written.
 - **Every action is a command.** A user action and an agent tool call are the same operation on the
   project, defined once. So each one can be undone, is in the history, and works from the button, the
   shortcut and the chat.
-- **Simple UI.** Four areas: left (what to add), center (the video), right (two tabs: the properties
-  of what is selected, and the agent), bottom (the timeline). Do not add a fifth. Every state is
-  designed: empty, loading, error, long content. Keyboard-first and accessible. Color sits beside an
-  icon or text, never alone. Show only what the user needs to act: no tally badges and no decorative
-  chrome. Money is the exception: a price and what is left of a budget are what the user acts on.
+- **Simple UI.** Four areas: left (what to add, or the properties of what is selected), center (the
+  video), right (the agent), bottom (the timeline). A status bar turns each one on and off. Do not
+  add a fifth. Every state is designed: empty, loading, error, long content. Keyboard-first and
+  accessible. Color sits beside an icon or text, never alone. Show only what the user needs to act:
+  no tally badges and no decorative chrome. Money is the exception: a price and what is left of a
+  budget are what the user acts on.
 - **Secure at every boundary.** Media files, project files, memes, model output and agents are
   hostile until validated and capped. See Safety below.
 
@@ -103,9 +104,9 @@ one from outside: no UI tests, no new dependency and no raw `gradlew` or `cargo`
 |---|---|
 | Any code | `karpathy-guidelines`, `code-style`, `work-loop` |
 | Worktree, merge, commit, push, a brief for a worker | `parallel-work`, `spec-precision` |
-| Plan or new screen | `planning`, `states-first` |
+| Plan or new screen | `planning`, `states-first`, `ui-design` |
 | Rust | `rust-best-practices`, `tokio-patterns`; a slow path: `rust-profiling` |
-| Desktop UI | `gpui-kit`, `gpui-kit-design-guides`. We use the crates `gpui` and `gpui-component`: read `gpui_kit::` as `gpui::`, and `gpui_kit::component::` as `gpui_component::`. Colors and parts come from our `theme.rs` and `parts.rs`; the approved mockups win over the guides |
+| Desktop UI, mockups, UI text | `ui-design` first, then `gpui-kit`, `gpui-kit-design-guides`. We use the crates `gpui` and `gpui-component`: read `gpui_kit::` as `gpui::`, and `gpui_kit::component::` as `gpui_component::`. Colors and parts come from our `theme.rs` and `parts.rs`; the approved mockups win over the guides |
 | Android UI | `compose-state-and-effects`, `compose-component-design`, `compose-performance`, `compose-animations`, `compose-focus-navigation`, `kotlin-concurrency-and-flow` |
 | Agent tools, keys, budgets, media and project files, `unsafe` | `rust-review`, `rust-security`, `sharp-edges`; the border of Kotlin and Rust: `android-jni-security` |
 | Tests, logs | `testing`, `logging` |

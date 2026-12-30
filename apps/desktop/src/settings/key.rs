@@ -182,7 +182,7 @@ impl KeyField {
             .mt(px(8.0))
             .flex()
             .gap(px(8.0))
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .line_height(px(16.0))
             .text_color(theme::muted())
             .children(is_problem.then(|| icon("warning", px(16.0), theme::text())))
