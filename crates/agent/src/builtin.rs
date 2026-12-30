@@ -19,6 +19,8 @@ const MAX_STEPS: u32 = 40;
 const MAX_OUTPUT_TOKENS: u64 = 4096;
 const MAX_HISTORY_BYTES: usize = 400_000;
 const REFUSED: &str = "Refused: ";
+const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
+     the answer needs them.";
 
 pub struct BuiltinSettings {
     pub client: Client,
@@ -445,9 +447,14 @@ impl Session {
         turn.push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
         turn.append(&mut results);
         // A tool result takes text only, so the frames follow as a message.
-        if takes_images && !frames.is_empty() {
-            let mut content = vec![json!({ "type": "text", "text": "Frames from the tools." })];
-            content.extend(frames.iter().map(|png| image_part(png)));
+        if !frames.is_empty() {
+            let mut content = Vec::new();
+            if takes_images {
+                content.push(json!({ "type": "text", "text": "Frames from the tools." }));
+                content.extend(frames.iter().map(|png| image_part(png)));
+            } else {
+                content.push(json!({ "type": "text", "text": NO_PICTURES }));
+            }
             turn.push(json!({ "role": "user", "content": content }));
         }
     }
@@ -504,8 +511,13 @@ fn takes_images(model: &Model) -> bool {
 
 fn drop_pictures(turn: &mut [Value]) {
     for message in turn {
-        if let Some(parts) = message["content"].as_array_mut() {
-            parts.retain(|part| part["type"] == "text");
+        let Some(parts) = message["content"].as_array_mut() else {
+            continue;
+        };
+        // The line before the pictures speaks of them, so it goes with them.
+        if let Some(first) = parts.iter().position(|part| part["type"] != "text") {
+            parts.truncate(first.saturating_sub(1));
+            parts.push(json!({ "type": "text", "text": "Pictures were here and are gone now." }));
         }
     }
 }
