@@ -10,6 +10,8 @@ use crate::parts::icon;
 use crate::theme;
 
 pub const TAG_HEIGHT: f32 = 20.0;
+/// The width kept for a refusal, so that it stays inside the view.
+pub const REASON_ROOM: f32 = 440.0;
 
 /// The small tag beside something held, placed and coloured by the caller.
 pub fn tag() -> Div {

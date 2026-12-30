@@ -12,7 +12,8 @@ use gpui::{
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
 use super::super::dragged::TAG_HEIGHT;
 use super::super::dragged::{
-    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, refusal_tag, show_refused, tag,
+    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, REASON_ROOM, refusal_tag,
+    show_refused, tag,
 };
 use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
@@ -28,7 +29,6 @@ const EDGE_PIXELS_PER_SECOND: f32 = 600.0;
 const EDGE_LONGEST_STEP: f32 = 0.05;
 /// The label stays this far from the right side, so its words are not cut.
 const LABEL_ROOM: f32 = 120.0;
-const REASON_ROOM: f32 = 440.0;
 const BLOCK_FILL: f32 = 0.18;
 const HEAD_NAME_LEFT: f32 = 12.0;
 
@@ -287,6 +287,16 @@ impl TimelineView {
         self.session.update(cx, |session, cx| {
             session.set_caption_style(style, phrase, window, cx);
         });
+    }
+
+    /// Lets go of where the held thing would be dropped, and of the cursor that refused it.
+    pub(in crate::editor) fn forget_drop(&mut self, window: &mut Window, cx: &mut App) {
+        let was_refused = self
+            .dropping
+            .take()
+            .is_some_and(|dropping| dropping.is_refused());
+        self.room = None;
+        show_refused(false, was_refused, window, cx);
     }
 
     /// Where the pointer was and the block that was shown: nothing where it is refused.

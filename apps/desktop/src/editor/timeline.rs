@@ -2124,8 +2124,7 @@ impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.width = (window_room(window).width - chat_width(cx)).into();
         if !cx.has_active_drag() {
-            self.dropping = None;
-            self.room = None;
+            self.forget_drop(window, cx);
         }
         self.scroll_held(window, cx);
         self.point_again(cx);

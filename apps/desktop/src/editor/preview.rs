@@ -24,8 +24,8 @@ mod in_place;
 use super::compare::Compare;
 use super::crop;
 use super::dragged::{
-    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, TAG_HEIGHT, refusal_tag,
-    show_refused,
+    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, REASON_ROOM, TAG_HEIGHT,
+    refusal_tag, show_refused,
 };
 use super::menus;
 use super::platform_view;
@@ -557,11 +557,21 @@ impl PreviewView {
         let (position, refused) = self.held_refusal?;
         let at = position - self.origin;
         let reason = self.session.read(cx).refused_drop(refused);
+        // `fit` centers the picture, so this is the width of the preview.
+        let width = (self.place.center().x - self.origin.x) * 2.0;
+        let room = px(REASON_ROOM);
 
         Some(
             refusal_tag(refused, reason)
-                .left(at.x)
-                .top(at.y - px(TAG_HEIGHT + 2.0))
+                .left(at.x.min(width - room).max(px(0.0)))
+                .top((at.y - px(TAG_HEIGHT + 2.0)).max(px(0.0)))
+                // Narrower than a long reason: it breaks into lines.
+                .when(width < room, |tag| {
+                    tag.w(width)
+                        .h_auto()
+                        .min_h(px(TAG_HEIGHT))
+                        .whitespace_normal()
+                })
                 .into_any_element(),
         )
     }
