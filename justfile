@@ -20,7 +20,7 @@ ffmpeg-linux directory:
     bash scripts/ffmpeg-linux.sh "$1"
 
 [group("setup")]
-[doc("Build the Linux desktop archive with its FFmpeg libraries")]
+[doc("Build the Linux AppImage with its FFmpeg libraries")]
 package-linux directory:
     bash scripts/package-linux-container.sh "$1"
 
