@@ -508,9 +508,9 @@ impl Session {
                             }
                         };
                         let _ = session.update_in(cx, |session, window, cx| {
-                            let added = session.drop_file(
-                                media, has_screen, video_id, place, &mut step, window, cx,
-                            );
+                            let file = (media, has_screen);
+                            let added =
+                                session.drop_file(file, video_id, place, &mut step, window, cx);
                             match added {
                                 // The next file follows this one.
                                 Some(length) => place.frame += length,
@@ -527,15 +527,9 @@ impl Session {
 
             let _ = session.update_in(cx, |session, window, cx| {
                 for media in sounds {
-                    let added = session.drop_file(
-                        media,
-                        None,
-                        video_id,
-                        sound_place,
-                        &mut step,
-                        window,
-                        cx,
-                    );
+                    let file = (media, None);
+                    let added =
+                        session.drop_file(file, video_id, sound_place, &mut step, window, cx);
                     match added {
                         Some(length) => sound_place.frame += length,
                         None => is_left_in_media = true,
@@ -566,8 +560,7 @@ impl Session {
     /// `None` when another video is open now and the file stays in the media only.
     fn drop_file(
         &mut self,
-        media: Media,
-        has_screen: Option<bool>,
+        (media, has_screen): (Media, Option<bool>),
         video_id: VideoId,
         place: Pointed,
         step: &mut Option<SystemTime>,
