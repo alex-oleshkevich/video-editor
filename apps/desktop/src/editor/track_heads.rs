@@ -176,7 +176,7 @@ pub fn head(
         .flex()
         .items_center()
         .gap(px(4.0))
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .line_height(px(16.0))
         .when(track.is_locked, |title| {
             title.child(icon("lock", px(12.0), theme::text()))

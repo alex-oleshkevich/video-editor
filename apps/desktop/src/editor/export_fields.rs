@@ -13,7 +13,7 @@ use crate::theme;
 pub const CONTROL_WIDTH: f32 = 152.0;
 const ROW_HEIGHT: f32 = 44.0;
 pub const LIST_WIDTH: f32 = 232.0;
-pub const ITEM_HEIGHT: f32 = 32.0;
+pub const ITEM_HEIGHT: f32 = 28.0;
 const DISABLED_OPACITY: f32 = 0.4;
 const RATIO_SIDE: f32 = 14.0;
 
@@ -77,7 +77,7 @@ impl ChoiceField {
         let size = (self.list_width, self.item_height);
         let trigger = plain_button(self.id.clone(), format!("{}: {}", self.name, self.value))
             .w(px(self.width))
-            .h(px(32.0))
+            .h(px(28.0))
             .pl(px(12.0))
             .pr(px(8.0))
             .justify_between()
@@ -173,14 +173,14 @@ fn list(
                     .child(choice.label)
                     .children(choice.unavailable.map(|reason| {
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::NORMAL)
                             .child(reason)
                     })),
             )
             .children(choice.hint.map(|hint| {
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(theme::muted())
                     .child(hint)
             }))

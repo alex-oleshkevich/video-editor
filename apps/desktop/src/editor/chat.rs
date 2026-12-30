@@ -5,7 +5,9 @@ mod shot_card;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use editor_agent::{AgentCommand, AgentFailure, MAX_REQUEST_FILES, Refused, Scope, dollars};
+use editor_agent::{
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
+};
 use editor_core::{MediaId, VideoId};
 use gpui::{
     Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
@@ -26,18 +28,19 @@ use super::created::{
     stop_asking_line, task_questions, use_variant, variant_picture,
 };
 use super::history_text::EditKind;
-use super::right_panel::{Activity, activity};
+use super::status_bar::{Activity, activity};
+use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
     Assistant, Exchange, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
-use crate::language::{Language, spent_dollars, tr};
+use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::session::{Panel, Session};
-use crate::settings::{AgentKind, Page, Settings, model_picker};
+use crate::settings::{AgentKind, Page, Settings, chat_model_name};
 use crate::theme;
 
 const INPUT_LINES: usize = 6;
@@ -78,6 +81,8 @@ pub struct ChatView {
     message: Entity<TextareaState>,
     scroll: ScrollHandle,
     jobs: Entity<Jobs>,
+    /// Only for the name of the chosen model.
+    catalog: Option<Catalog>,
     waiting: Option<Waiting>,
     /// The variant the person marked in the row under a reply.
     chosen: Option<MediaId>,
@@ -147,10 +152,13 @@ impl ChatView {
             }),
         ];
 
+        Self::read_catalog(cx);
+
         Self {
             session,
             workspace,
             assistant,
+            catalog: None,
             message,
             scroll: ScrollHandle::new(),
             jobs,
@@ -160,6 +168,19 @@ impl ChatView {
             compared: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Also after Settings, where a model is picked and the list is fetched.
+    pub fn read_catalog(cx: &mut Context<Self>) {
+        cx.spawn(async move |chat, cx| {
+            let saved = cx.background_spawn(async { account::saved_catalog() });
+            let catalog = saved.await;
+            let _ = chat.update(cx, |chat, cx| {
+                chat.catalog = catalog;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The changes of a clip that this chat's requests made, the newest first, with the
@@ -272,8 +293,7 @@ impl ChatView {
 
                 Some(tile.on_click(cx.listener(|chat, _, _, cx| {
                     chat.session.update(cx, |session, cx| {
-                        session.panel = Some(Panel::Media);
-                        cx.notify();
+                        session.show_panel(Some(Panel::Media), cx);
                     });
                 })))
             })
@@ -565,7 +585,7 @@ impl ChatView {
                             .children(apply.map(|apply| {
                                 div()
                                     .mt(px(4.0))
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(apply)
                             }))
@@ -680,41 +700,26 @@ impl ChatView {
                 assistant.set_thoroughness(index, choice, cx);
             });
         });
-        let price = match plan.price() {
-            Some(price) => {
-                let price = price_up(price);
-                match Language::current() {
-                    Language::English => format!("It will cost about {price}"),
-                    Language::Russian => format!("Обойдётся примерно в {price}"),
-                }
-            }
-            None if exchange.agent != AgentKind::BuiltIn => tr(
-                "It runs on your agent's account: the price is not known in advance",
-                "Работа идёт по учётной записи вашего агента: цена заранее неизвестна",
-            )
-            .to_owned(),
-            None => tr(
-                "The price is not known in advance",
-                "Цена заранее неизвестна",
-            )
-            .to_owned(),
-        };
-        let thoroughness = div()
-            .mt(px(8.0))
-            .child(choose)
-            .child(div().mt(px(12.0)).text_size(px(15.0)).child(price));
         let build = tr("Build", "Собрать");
+        let build_label = match plan.price() {
+            Some(price) => format!(
+                "{} {}",
+                tr("Build for about", "Собрать примерно за"),
+                price_up(price)
+            ),
+            None => build.to_owned(),
+        };
         let change = tr("Change", "Изменить");
 
         Some(
-            card.child(thoroughness).child(
+            card.child(div().mt(px(8.0)).child(choose)).child(
                 div()
                     .mt(px(8.0))
                     .flex()
                     .items_center()
                     .gap(px(16.0))
                     .child(
-                        primary_button(("build", index), build).on_click(cx.listener(
+                        primary_button(("build", index), build_label).on_click(cx.listener(
                             move |chat, _, window, cx| {
                                 chat.scroll.scroll_to_bottom();
                                 chat.assistant.update(cx, |assistant, cx| {
@@ -941,7 +946,7 @@ impl ChatView {
             };
             plain_button(("undo-change", index), label.clone())
                 .ml_auto()
-                .h(px(32.0))
+                .h(px(28.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
@@ -956,12 +961,12 @@ impl ChatView {
         Some(
             div()
                 .mt(px(8.0))
-                .min_h(px(32.0))
+                .min_h(px(28.0))
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_x(px(8.0))
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .text_color(theme::muted())
                 .child(
                     div()
@@ -1016,8 +1021,8 @@ impl ChatView {
             plain_button("send-again", label)
                 .self_start()
                 .when(exchange.problem.is_none(), |button| button.ml(px(28.0)))
-                .h(px(32.0))
-                .text_size(px(13.0))
+                .h(px(28.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
@@ -1175,6 +1180,47 @@ impl ChatView {
         });
     }
 
+    /// The model of the built-in agent, or the outside agent that answers instead.
+    fn model_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let settings = cx.global::<Settings>();
+        let (name, page) = match settings.agent.kind() {
+            AgentKind::BuiltIn => (
+                chat_model_name(self.catalog.as_ref(), &settings.models),
+                Page::Models,
+            ),
+            outside => {
+                let chosen = settings.agent.models.get(&outside).and_then(|models| {
+                    let chosen = models.chosen.as_ref()?;
+                    models
+                        .offered
+                        .iter()
+                        .find(|model| &model.model_id == chosen)
+                });
+                let name = match chosen {
+                    Some(model) => model.name.clone(),
+                    None => outside.name().to_owned(),
+                };
+                (name, Page::Agent)
+            }
+        };
+        let workspace = self.workspace.clone();
+
+        plain_button("chat-model", name.clone())
+            .h(px(28.0))
+            .flex_shrink_1()
+            .min_w_0()
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .text_color(theme::muted())
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(move |_, window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.show_settings_page(page, window, cx);
+                });
+            })
+            .child(div().min_w_0().truncate().child(name))
+    }
+
     fn input(&self, is_busy: bool, cx: &Context<Self>) -> Div {
         let (label, mark) = if is_busy {
             let square = div().size(px(10.0)).rounded(px(2.0)).bg(theme::black());
@@ -1182,14 +1228,13 @@ impl ChatView {
         } else {
             (
                 tr("Send", "Отправить"),
-                icon("send", px(20.0), theme::black()).into_any_element(),
+                icon("send", px(16.0), theme::black()).into_any_element(),
             )
         };
         let action = plain_button("send-or-stop", label)
-            .mb(px(8.0))
-            .size(px(32.0))
+            .size(px(28.0))
             .justify_center()
-            .rounded(px(16.0))
+            .rounded(px(14.0))
             .bg(theme::white())
             .hover(|style| style.bg(theme::white().opacity(0.9)))
             .on_click(cx.listener(move |chat, _, window, cx| {
@@ -1215,8 +1260,8 @@ impl ChatView {
                 div().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
                         .appearance(false)
-                        .text_size(px(15.0))
-                        .line_height(px(22.0))
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
                         .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
                 ),
             )
@@ -1224,8 +1269,10 @@ impl ChatView {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(div().mb(px(8.0)).child(mode_menu(cx)))
+                    .gap(px(4.0))
+                    .mb(px(6.0))
+                    .child(div().flex_none().child(mode_menu(cx)))
+                    .child(div().flex_1().min_w_0().flex().child(self.model_button(cx)))
                     .child(action),
             )
             .relative()
@@ -1275,7 +1322,7 @@ fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
 
     Button::new("agent-mode")
         .ghost()
-        .with_size(Size::XSmall)
+        .with_size(Size::Small)
         .label(current.name())
         .accessibility_label(format!(
             "{}: {}",
@@ -1316,11 +1363,11 @@ fn open_models_label() -> &'static str {
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_button(id, label)
-        .h(px(40.0))
+        .h(px(28.0))
         .px(px(12.0))
         .bg(theme::raised())
         .hover(|style| style.bg(theme::track()))
-        .text_size(px(13.0))
+        .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
 }
 
@@ -1703,42 +1750,6 @@ impl Render for ChatView {
 
         let assistant = self.assistant.read(cx);
         let is_busy = assistant.is_busy();
-        let cents =
-            (assistant.spent_micro_dollars() + MICRO_DOLLARS_PER_CENT / 2) / MICRO_DOLLARS_PER_CENT;
-        let agent_kind = cx.global::<Settings>().agent.kind();
-        let task = assistant
-            .exchanges
-            .last()
-            .filter(|task| !task.is_restored)
-            .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
-        let below = if let Some(exchange) = task.filter(|task| task.spent_micro_dollars > 0) {
-            let spent = format!(
-                "{} {}",
-                tr("Spent", "Потрачено"),
-                spent_dollars(exchange.spent_micro_dollars)
-            );
-            match assistant.task_limit {
-                Some(limit) => {
-                    let limit = dollars(limit);
-                    let limit = limit.trim_end_matches(".00");
-                    format!("{spent} {} {limit}", tr("of", "из"))
-                }
-                None => spent,
-            }
-        } else if task.is_none() && assistant.spent_micro_dollars() > 0 {
-            let spent = tr("Spent", "Потрачено");
-            if cents > 0 {
-                format!("{spent} ${}.{:02}", cents / 100, cents % 100)
-            } else {
-                format!("{spent} {}", spent_dollars(assistant.spent_micro_dollars()))
-            }
-        } else if assistant.is_on_subscription() {
-            tr("On your subscription", "По подписке").into()
-        } else {
-            agent_kind.name().into()
-        };
-        let model = model_picker(agent_kind, Size::XSmall, cx);
-
         let exchanges: Vec<Div> = assistant
             .exchanges
             .iter()
@@ -1751,11 +1762,10 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .justify_end()
-            .pl(px(23.0))
-            .pr(px(24.0))
-            .pb(px(26.0))
-            .text_size(px(15.0))
-            .line_height(px(22.0))
+            .px(px(16.0))
+            .pb(px(12.0))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
             .on_action(cx.listener(|chat, _: &Escape, window, cx| {
                 if chat.assistant.read(cx).is_busy() {
                     chat.stop(window, cx);
@@ -1767,7 +1777,7 @@ impl Render for ChatView {
                 div()
                     .id("chat")
                     .min_h_0()
-                    .pt(px(28.0))
+                    .pt(px(8.0))
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
@@ -1778,23 +1788,10 @@ impl Render for ChatView {
                         let text = waiting.text.clone().into();
                         bubble("waiting-message", text, theme::muted())
                     }))
-                    .children(super::created::unanswered_payment(cx)),
+                    .children(super::created::unanswered_payment(cx))
+                    .children(unread_settings_warning(cx)),
             )
             .child(self.input(is_busy, cx))
-            .children(unread_settings_warning(cx))
-            .child(
-                div()
-                    .mt(px(8.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(theme::muted())
-                    .child(below)
-                    .children(model),
-            )
     }
 }
 

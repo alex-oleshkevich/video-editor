@@ -20,14 +20,14 @@ sources="$name-sources"
 mkdir -p "$stage/$name/lib" "$stage/$sources"
 cp "$CARGO_TARGET_DIR/release/video-editor" "$stage/$name/"
 strip --strip-debug "$stage/$name/video-editor"
-cp scripts/package-linux/* "$stage/$name/"
-cp assets/icon.svg "$stage/$name/video-editor.svg"
 cp -a "$prefix/lib/"*.so.* "$stage/$name/lib/"
 cp -a "$prefix/share/ffmpeg-licenses" "$stage/$name/licenses"
 cp "$work/sources/"{ffmpeg,openh264,svt,dav1d,vpx,opus,vpl,nv}.tar "$stage/$sources/"
 cp -a "$prefix/include/AMF" "$stage/$sources/AMF"
 cp scripts/ffmpeg-linux.sh "$stage/$sources/build-ffmpeg.sh"
-printf 'Corresponding sources are in %s.tar.gz beside this app archive.\n' "$sources" \
+cp /opt/appimage-licenses/* "$stage/$name/licenses/"
+cp -R /opt/appimage-sources "$stage/$sources/appimage-runtime"
+printf 'Corresponding sources are in %s.tar.gz beside this AppImage.\n' "$sources" \
     > "$stage/$name/licenses/sources.txt"
 for skill in crates/agent/skills/*; do cp "$skill/LICENSE" "$stage/$name/licenses/skill-${skill##*/}.txt"; done
 
@@ -50,7 +50,14 @@ for library in libavcodec libavformat libavutil libopenh264; do
 done
 grep ' => ' <<< "$libraries" | grep -vF "=> $stage/$name/lib/" \
     | cut -d= -f1 | tr -d '[:blank:]' | sort -u > "$stage/$name/system-libraries.txt"
-tar -C "$stage" -czf "$stage/$name.tar.gz" "$name"
+cp scripts/package-linux/video-editor.desktop "$stage/$name/"
+cp assets/icon.svg "$stage/$name/video-editor.svg"
+ln -s video-editor.svg "$stage/$name/.DirIcon"
+ln -s video-editor "$stage/$name/AppRun"
+desktop-file-validate "$stage/$name/video-editor.desktop"
+mksquashfs "$stage/$name" "$stage/$name.squashfs" -comp zstd -root-owned -noappend -no-progress
+cat /opt/appimage-runtime "$stage/$name.squashfs" > "$stage/$name.AppImage"
+chmod +x "$stage/$name.AppImage"
 tar -C "$stage" -czf "$stage/$sources.tar.gz" "$sources"
-mv "$stage/$name.tar.gz" "$stage/$sources.tar.gz" "$work/"
-printf '%s\n' "$work/$name.tar.gz" "$work/$sources.tar.gz"
+mv "$stage/$name.AppImage" "$stage/$sources.tar.gz" "$work/"
+printf '%s\n' "$work/$name.AppImage" "$work/$sources.tar.gz"

@@ -16,13 +16,19 @@ use super::{
     JoinPhrases, KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport, PasteItems,
     Pause, PlaceOverVideo, Play, PlayBack, PreviousCut, RangeEnd, RangeStart, Redo, ReplaceSource,
     STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext, SelectPrevious, ShowPalette,
-    ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack, StepForward,
-    ToggleFullScreen, ToggleMarker, TogglePlayback, ToggleRange, ToggleSnapping, TrimEnd,
-    TrimStart, Undo, ZoomIn, ZoomOut, crop, toggle_playback,
+    ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack, StepForward, ToggleAgent,
+    ToggleFullScreen, ToggleMarker, ToggleMaterials, TogglePlayback, ToggleProperties, ToggleRange,
+    ToggleSnapping, ToggleTimeline, TrimEnd, TrimStart, Undo, ZoomIn, ZoomOut, crop,
+    toggle_playback,
 };
 use crate::language::tr;
 use crate::parts::SlidePhase;
 use crate::session::{Panel, Session};
+
+pub const MATERIALS_KEYS: &[&str] = &["secondary-1"];
+pub const PROPERTIES_KEYS: &[&str] = &["secondary-2"];
+pub const TIMELINE_KEYS: &[&str] = &["secondary-3"];
+pub const AGENT_KEYS: &[&str] = &["secondary-4"];
 
 type Do = fn(&mut EditorView, &mut Window, &mut Context<EditorView>);
 
@@ -171,6 +177,10 @@ pub fn table() -> Vec<Command> {
         keyed(ToggleMarker, ("Marker on or off", "Поставить или снять метку"), "bookmark", &["m"], edit, Nothing),
         keyed(Undo, ("Undo", "Отменить"), "undo", &["secondary-z"], edit, Need::Undo),
         keyed(Redo, ("Redo", "Повторить"), "redo", &["secondary-shift-z", "secondary-y"], edit, Need::Redo),
+        keyed(ToggleMaterials, ("Materials on or off", "Материалы: показать или скрыть"), "panel-left", MATERIALS_KEYS, anywhere, Nothing),
+        keyed(ToggleProperties, ("Properties on or off", "Свойства: показать или скрыть"), "sliders", PROPERTIES_KEYS, anywhere, Nothing),
+        keyed(ToggleTimeline, ("Timeline on or off", "Таймлайн: показать или скрыть"), "panel-bottom", TIMELINE_KEYS, anywhere, Nothing),
+        keyed(ToggleAgent, ("Agent on or off", "Агент: показать или скрыть"), "chat", AGENT_KEYS, anywhere, Nothing),
         keyed(ToggleSnapping, ("Snapping on or off", "Прилипание вкл/выкл"), "magnet", &["n"], edit, Nothing),
         keyed(FitTimeline, ("Fit the video in the timeline", "Вписать ролик в таймлайн"), "fit", &["shift-z"], edit, Nothing),
         keyed(ZoomIn, ("Zoom in the timeline", "Увеличить таймлайн"), "plus", &["secondary-="], anywhere, Nothing),
@@ -494,10 +504,8 @@ impl EditorView {
     }
 
     fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| {
-            session.panel = Some(panel);
-            cx.notify();
-        });
+        self.session
+            .update(cx, |session, cx| session.show_panel(Some(panel), cx));
     }
 
     pub(super) fn run_command(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
@@ -511,9 +519,12 @@ impl EditorView {
             Run::Action(action) => window.dispatch_action(action, cx),
             Run::Do(run) => run(self, window, cx),
             Run::Track(kind, index, change) => match change {
-                TrackChange::Rename => self.timeline.update(cx, |timeline, cx| {
-                    timeline.rename_track(kind, index, window, cx);
-                }),
+                TrackChange::Rename => {
+                    self.show_timeline(cx);
+                    self.timeline.update(cx, |timeline, cx| {
+                        timeline.rename_track(kind, index, window, cx);
+                    });
+                }
                 TrackChange::Delete => self.session.update(cx, |session, cx| {
                     let operation = Operation::DeleteTrack {
                         video_id: session.video_id(),

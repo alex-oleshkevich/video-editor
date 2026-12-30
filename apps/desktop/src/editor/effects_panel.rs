@@ -97,7 +97,7 @@ impl EffectsPanel {
             _changed: [
                 cx.observe(&session, |_, _, cx| cx.notify()),
                 cx.observe(&playback, |panel, playback, cx| {
-                    if panel.session.read(cx).panel == Some(Panel::Effects)
+                    if panel.session.read(cx).panel() == Some(Panel::Effects)
                         && !playback.read(cx).is_playing()
                         && (panel.is_style
                             || panel.session.read(cx).selected_effect().is_some()
@@ -120,7 +120,7 @@ impl EffectsPanel {
 
     fn subject_now(&self, cx: &App) -> Option<ClipPicture> {
         let session = self.session.read(cx);
-        if session.panel != Some(Panel::Effects) {
+        if session.panel() != Some(Panel::Effects) {
             return None;
         }
 
