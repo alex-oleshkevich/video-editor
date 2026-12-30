@@ -954,16 +954,32 @@ impl ExportDialog {
         let project_folder = session.folder().to_owned();
         let video_id = session.video_id();
         let target = self.target.clone();
+        let renders = project_folder.join(files::RENDERS);
         let is_custom = self.is_custom;
         self.is_folder_writable = None;
         self.folder_check = Some(cx.spawn_in(window, async move |dialog, cx| {
-            let is_writable = cx
+            let (is_writable, is_renders) = cx
                 .background_spawn(async move {
+                    // The same folder reached through a link is not a second destination.
+                    let is_renders = target.as_ref().is_some_and(|target| {
+                        matches!(
+                            (target.canonicalize(), renders.canonicalize()),
+                            (Ok(target), Ok(renders)) if target == renders
+                        )
+                    });
                     let folder = target.map_or_else(|| files::renders_folder(&project_folder), Ok);
-                    folder.is_ok_and(|folder| is_writable(&folder))
+                    (folder.is_ok_and(|folder| is_writable(&folder)), is_renders)
                 })
                 .await;
             let _ = dialog.update_in(cx, |dialog, window, cx| {
+                if is_renders {
+                    let project_id = dialog.session.read(cx).project().project_id;
+                    dialog.target = None;
+                    Settings::change(
+                        |settings| settings.remember_export_folder(project_id, None),
+                        cx,
+                    );
+                }
                 dialog.is_folder_writable = Some(is_writable);
                 if is_starting
                     && dialog.is_custom == is_custom
@@ -1646,16 +1662,7 @@ impl ExportDialog {
 
     fn destination_row(&self, cx: &mut Context<Self>) -> Div {
         let folder = self.destination(cx);
-        let short = folder
-            .parent()
-            .and_then(Path::file_name)
-            .zip(folder.file_name())
-            .map_or_else(
-                || folder.display().to_string(),
-                |(parent, last)| {
-                    format!("…/{}/{}", parent.to_string_lossy(), last.to_string_lossy())
-                },
-            );
+        let short = short_path(&folder);
         div()
             .flex()
             .flex_col()
@@ -2082,6 +2089,18 @@ fn is_writable(folder: &Path) -> bool {
     true
 }
 
+/// The last two folders: the end of a path is what tells one place from another.
+pub(super) fn short_path(folder: &Path) -> String {
+    folder
+        .parent()
+        .and_then(Path::file_name)
+        .zip(folder.file_name())
+        .map_or_else(
+            || folder.display().to_string(),
+            |(parent, last)| format!("…/{}/{}", parent.to_string_lossy(), last.to_string_lossy()),
+        )
+}
+
 pub(super) fn path_label(id: impl Into<ElementId>, label: String, path: &Path) -> Stateful<Div> {
     let full = path.display().to_string();
     div()
@@ -2363,7 +2382,7 @@ impl ExportQueue {
         let destination = folder.map(|folder| {
             path_label(
                 ("queued-destination", index),
-                format!("{caption} {}", folder.display()),
+                format!("{caption} {}", short_path(folder)),
                 folder,
             )
         });

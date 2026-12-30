@@ -16,7 +16,7 @@ use gpui_component::input::{
     IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
 };
 
-use super::export_dialog::path_label;
+use super::export_dialog::{path_label, short_path};
 use super::{
     DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, export_choice, move_dialog_focus,
 };
@@ -551,11 +551,7 @@ impl Render for ExportResult {
                     .into_iter()
                     .enumerate()
                     .map(|(index, folder)| {
-                        path_label(
-                            ("result-destination", index),
-                            folder.display().to_string(),
-                            folder,
-                        )
+                        path_label(("result-destination", index), short_path(folder), folder)
                     }),
             )
             .child(

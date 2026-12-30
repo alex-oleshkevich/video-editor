@@ -661,6 +661,10 @@ fn project_source_is_generated(source: &Path) -> bool {
 }
 
 pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf> {
+    // A custom export brings the typed name: it must not leave the folder or hide the file.
+    if Path::new(name).file_name() != Some(name.as_ref()) || name.starts_with('.') {
+        bail!("not a file name");
+    }
     let renders = renders_folder(folder)?;
 
     Ok(free_path(&renders, name, &format!(".{extension}")))
