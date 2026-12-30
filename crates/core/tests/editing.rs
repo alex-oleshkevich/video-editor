@@ -850,6 +850,7 @@ fn rename(video_id: VideoId, name: &str) -> Operation {
     }
 }
 
+// The big-edit rule counts from the version before the reply.
 // GIVEN the person grows a video from zero to 40 and then 100 frames
 // WHEN a reply returns to its own cut, to start, or to the earlier 40-frame step
 // THEN its baseline follows only the earlier versions still in effect
@@ -899,6 +900,7 @@ fn the_length_before_a_reply_follows_the_history_in_effect() {
     assert_eq!(editor.length_before_reply(video_id, message_id), 100);
 }
 
+// A video the reply made has no earlier length.
 // GIVEN a reply edits an existing video
 // WHEN the reply adds a second video
 // THEN the second video's baseline is its empty timeline
@@ -975,6 +977,7 @@ fn an_agent_edit_keeps_the_steps_the_person_undid() {
     }
 }
 
+// A paid file is not an edit that drops newer versions.
 // GIVEN the person undid two versions of a video
 // WHEN a generated clip arrives on the timeline
 // THEN both newer versions remain and undoing the arrival restores the open video
@@ -1003,6 +1006,31 @@ fn a_persons_arrival_keeps_the_steps_the_person_undid() {
     assert_eq!(durations(&editor), [90, 30]);
     assert_eq!(editor.video_at_step(video_id, 1).unwrap().name, "A");
     assert_eq!(editor.video_at_step(video_id, 2).unwrap().name, "B");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0], before);
+}
+
+// A paid file does not bring back an edit its reply had taken back.
+// GIVEN a reply named a video A and undid it
+// WHEN the clip it paid for arrives
+// THEN one undo gives the video before the arrival
+#[test]
+fn an_agents_arrival_drops_the_edit_the_reply_undid() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let before = editor.project().videos[0].clone();
+    let agent = Author::Agent(MessageId::new());
+    editor.apply_as(agent, rename(video_id, "A")).unwrap();
+    editor.undo_as(agent, video_id).unwrap();
+
+    let clip = Clip::new(before.clips[0].media_id, 0, 30);
+    let arrival = Operation::InsertClip {
+        video_id,
+        index: 1,
+        clip,
+    };
+    editor.apply_arrival(agent, arrival).unwrap();
+    assert_eq!(durations(&editor), [90, 30]);
+
     editor.undo(video_id);
     assert_eq!(editor.project().videos[0], before);
 }
@@ -1324,6 +1352,7 @@ fn sample_title(track: u32) -> Title {
     }
 }
 
+// A lock covers every field of its track.
 // GIVEN a video with one track locked and a saved version that differs in one field
 // WHEN the agent restores that version
 // THEN the lock refuses the edit if that field belongs to its track
@@ -2976,6 +3005,7 @@ fn a_reply_is_counted_whole_around_a_step_of_the_person() {
     assert_eq!(editor.project().videos[0].clips.len(), 1);
 }
 
+// Undo under a reply never shows an edit the reply had taken back.
 // GIVEN an earlier reply and a later reply that adds a title, undoes it and returns to start
 // WHEN the person uses Undo on the later reply
 // THEN one return gives the earlier reply with the title still undone
@@ -3049,6 +3079,23 @@ fn undoing_a_reply_keeps_the_two_later_edits() {
     editor.undo(video_id);
     assert_eq!(editor.project().videos[0].name, "C");
     assert_eq!(editor.reply_steps(video_id, message_id).unwrap().applied, 1);
+}
+
+// The Undo button names only the edits it takes out.
+// GIVEN a reply named the video A and the person then named it B
+// WHEN the same reply returns to the start
+// THEN no edit of the person goes with an undo of the reply
+#[test]
+fn an_edit_the_reply_returned_past_is_not_counted_with_its_undo() {
+    let (mut editor, video_id) = project_with_clips(&[90]);
+    let message_id = MessageId::new();
+    let agent = Author::Agent(message_id);
+    editor.apply_as(agent, rename(video_id, "A")).unwrap();
+    editor.apply(rename(video_id, "B")).unwrap();
+    editor.return_to(agent, video_id, 0).unwrap();
+
+    let steps = editor.reply_steps(video_id, message_id).unwrap();
+    assert_eq!((steps.before, steps.applied, steps.by_person), (0, 1, 0));
 }
 
 // A later return does not attach an unrelated edit to an already undone reply.

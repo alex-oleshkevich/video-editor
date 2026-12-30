@@ -72,6 +72,8 @@ const MAX_REPORTED_BEATS: usize = 1000;
 const MICROS_PER_MILLISECOND: i64 = 1000;
 const MAX_RECENT_EDITS: usize = 4;
 const MAX_EDIT_LABEL_CHARS: usize = 300;
+// Each undo and return adds a step and pushes the oldest one out of the history.
+const MAX_REPLY_STEPS: usize = 10;
 // A rough size of one step of the built-in agent, on the high side.
 const CALL_INPUT_TOKENS: u64 = 6_000;
 const CALL_OUTPUT_TOKENS: u64 = 500;
@@ -2160,6 +2162,16 @@ impl Assistant {
             }
             ToolAction::ReturnToStep(request) => {
                 let editor = session.read(cx).editor();
+                if editor
+                    .reply_steps(video_id, message_id)
+                    .is_some_and(|steps| steps.applied + steps.undone >= MAX_REPLY_STEPS)
+                {
+                    let _ = reply.send(ToolReply::Refused(
+                        "Too many returns in this reply. Stop and tell the person what you tried."
+                            .into(),
+                    ));
+                    return;
+                }
                 let step_id = match request.step_id.as_str() {
                     "start" => Some(0),
                     digits => digits.parse::<u64>().ok().filter(|&id| id > 0),

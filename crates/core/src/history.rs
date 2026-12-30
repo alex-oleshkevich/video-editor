@@ -434,6 +434,7 @@ impl Editor {
             let (mut by_person, mut by_agent) = (0, 0);
             loop {
                 let mut before = boundary;
+                let counted = usize::from(boundary == position);
                 for index in live_steps(entries, boundary) {
                     let entry = &entries[index];
                     if !entry.is_edit() {
@@ -441,13 +442,13 @@ impl Editor {
                     }
                     match entry.author {
                         author if author == reply => {
-                            steps.applied += usize::from(boundary == position);
+                            steps.applied += counted;
                             before = index;
                             steps.by_person = by_person;
                             steps.by_agent = by_agent;
                         }
-                        Author::Person => by_person += 1,
-                        Author::Agent(_) => by_agent += 1,
+                        Author::Person => by_person += counted,
+                        Author::Agent(_) => by_agent += counted,
                     }
                 }
                 if before == boundary {
@@ -565,9 +566,12 @@ impl Editor {
                     && history.entries[history.applied..undo_start]
                         .iter()
                         .all(|entry| entry.author == author);
-                let keep_undone = !undone.is_empty()
-                    && (!matches!(kind, EditKind::Regular)
-                        || (author != Author::Person && !is_own_draft));
+                let keeps_undone = match kind {
+                    EditKind::Regular => author != Author::Person && !is_own_draft,
+                    EditKind::Arrival => author == Author::Person || !is_own_draft,
+                    EditKind::Render | EditKind::Return(_) => true,
+                };
+                let keep_undone = !undone.is_empty() && keeps_undone;
                 history
                     .last_step_id
                     .checked_add(

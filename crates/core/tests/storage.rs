@@ -323,6 +323,7 @@ fn saved_and_opened(folder: &std::path::Path, editor: Editor) -> Editor {
     SaveQueue::new().open(folder).unwrap().editor
 }
 
+// A paid file that arrives later costs no undone step.
 // GIVEN a closed project with two undone steps
 // WHEN a paid result adds a variant through the save queue
 // THEN both newer steps survive reopening and undo restores the previously open video
@@ -385,6 +386,7 @@ fn a_paid_arrival_keeps_the_undone_steps_of_a_closed_project() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+// A damaged counter does not stop the edits.
 // GIVEN a saved video with a history counter at the integer limit
 // WHEN the project opens and the person makes an edit
 // THEN the saved video is available and the edit starts a new history
