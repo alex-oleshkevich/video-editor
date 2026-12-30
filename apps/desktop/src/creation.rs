@@ -1828,15 +1828,19 @@ impl Jobs {
         if matches!(problem, Problem::Lost) {
             return;
         }
-        job.say_yes();
-        if !is_kept {
+        // Fetching what was paid for buys nothing; buying again is a press on the shown price.
+        let yes = if is_kept {
+            job.say_yes();
+            None
+        } else {
             job.quote = quote;
             job.call_id = Arc::default();
             if job.submission.has_started() {
                 job.submission = Submission::default();
             }
-        }
-        self.run(job_id, None, cx);
+            job.agree_to(job.agreed_price())
+        };
+        self.run(job_id, yes, cx);
     }
 
     /// The person stopped a request: what is not sent yet is not bought, and what is on its way
