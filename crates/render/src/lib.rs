@@ -268,6 +268,17 @@ pub struct Incoming<'a> {
     pub progress: f32,
 }
 
+/// The words of a caption with times, at one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaidWords {
+    /// How many words are said, the one being said included.
+    pub count: usize,
+    /// The word being said; the first one before any is. `None` when no word has a frame.
+    pub current: Option<usize>,
+    /// No word after that one has a frame.
+    pub is_last: bool,
+}
+
 pub struct CaptionLayer<'a> {
     pub text: &'a str,
     pub style: CaptionStyle,
@@ -275,9 +286,9 @@ pub struct CaptionLayer<'a> {
     pub look: TextLook,
     /// How far into the caption the playhead is.
     pub progress_percent: u32,
-    /// How many words have started to sound; `None` when their times are not known.
-    pub words_said: Option<usize>,
-    /// How much of the last of those words has sounded.
+    /// `None` when the times of the words are not known.
+    pub words_said: Option<SaidWords>,
+    /// How much of the word being said has sounded.
     pub word_percent: u32,
     /// The numbers of the key words of `text`.
     pub keys: Vec<usize>,
@@ -446,7 +457,7 @@ fn shown_keys(caption: &CaptionLayer) -> Vec<usize> {
     if caption.style != CaptionStyle::OneWord {
         return caption.keys.clone();
     }
-    let is_key = caption.keys.contains(&current_word(caption));
+    let is_key = current_word(caption).is_some_and(|word| caption.keys.contains(&word));
     Vec::from_iter(is_key.then_some(0))
 }
 
@@ -455,19 +466,25 @@ fn shown_text<'a>(caption: &CaptionLayer<'a>) -> &'a str {
     if caption.style != CaptionStyle::OneWord {
         return caption.text;
     }
-    let word = caption.text.split_whitespace().nth(current_word(caption));
+    let word = current_word(caption).unwrap_or(0);
+    let word = caption.text.split_whitespace().nth(word);
     word.unwrap_or_default()
 }
 
-/// The number of the word being said; the first one before any is.
-fn current_word(caption: &CaptionLayer) -> usize {
-    let said = caption.words_said.unwrap_or_else(|| {
-        let bytes = text::said_bytes(caption.text, caption.progress_percent);
-        caption.text[..bytes].split_whitespace().count()
-    });
+/// The number of the word being said; the first one before any is. `None` when no word has a
+/// frame to be said in.
+fn current_word(caption: &CaptionLayer) -> Option<usize> {
+    let current = match caption.words_said {
+        Some(said) => said.current?,
+        None => {
+            let bytes = text::said_bytes(caption.text, caption.progress_percent);
+            let said = caption.text[..bytes].split_whitespace().count();
+            said.saturating_sub(1)
+        }
+    };
     let last = caption.text.split_whitespace().count().saturating_sub(1);
 
-    said.saturating_sub(1).min(last)
+    Some(current.min(last))
 }
 
 /// The words set apart from the others: the key words, and without any, in the styles that mark,
@@ -477,7 +494,7 @@ fn marks(caption: &CaptionLayer) -> Vec<usize> {
     match caption.style {
         _ if !keys.is_empty() => keys,
         CaptionStyle::OneWord => Vec::new(),
-        CaptionStyle::Accent | CaptionStyle::Marker => vec![current_word(caption)],
+        CaptionStyle::Accent | CaptionStyle::Marker => Vec::from_iter(current_word(caption)),
         _ => Vec::new(),
     }
 }
@@ -736,7 +753,7 @@ fn said(caption: &CaptionLayer, lines: &CaptionLines) -> usize {
             caption.word_percent,
             caption.progress_percent,
         ),
-        (_, Some(count)) => text::word_bytes(&lines.text, count),
+        (_, Some(said)) => text::word_bytes(&lines.text, said.count),
         (_, None) => text::said_bytes(&lines.text, caption.progress_percent),
     }
 }

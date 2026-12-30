@@ -129,6 +129,8 @@ impl Caption {
             second_words = self.words[index + 1..].to_vec();
             cut = second_words[0].start.clamp(1, self.duration - 1);
             move_words(&mut second_words, 1, 1, cut);
+            clamp_words(&mut first_words, cut);
+            clamp_words(&mut second_words, self.duration - cut);
         }
         let first = Self {
             duration: cut,
