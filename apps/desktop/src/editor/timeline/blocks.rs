@@ -1,18 +1,19 @@
 use std::sync::Arc;
 
-use editor_core::Item;
+use editor_core::{ColorAdjustment, EffectLayer, Item};
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
     RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     prelude::*, px,
 };
 
+use super::super::color_panel::filter_name;
 use super::super::effects_panel::effect_name;
 use super::super::text_panel::sticker_name;
 use super::super::{TogglePlayback, toggle_playback};
 use super::rows::Rows;
 use super::{HANDLE_WIDTH, HEADS_WIDTH, Scale};
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::parts::{icon, plain_button};
 use crate::session::Session;
 use crate::theme;
@@ -38,6 +39,7 @@ pub struct Block {
     is_selected: bool,
     /// Its track is out of the picture or the sound.
     pub is_off: bool,
+    is_past_end: bool,
 }
 
 /// The blocks that can be seen: rows out of sight and items out of the window are left out.
@@ -53,7 +55,7 @@ pub fn blocks(
     let mut blocks = Vec::new();
     let mut seen = 0;
 
-    let mut add = |item: Item, start, duration, name: &str, picture| {
+    let mut add = |item: Item, start, duration, name: &str, picture, is_past_end| {
         let key = seen;
         seen += 1;
         let Some(row) = rows.of_item(video, item) else {
@@ -81,6 +83,7 @@ pub fn blocks(
             picture,
             is_selected: picked.contains(&item),
             is_off: switches.is_silent(),
+            is_past_end,
         });
     };
 
@@ -94,15 +97,23 @@ pub fn blocks(
             placed.clip.duration,
             name.unwrap_or_default(),
             None,
+            false,
         );
     }
     for title in &video.titles {
         let item = Item::Title(title.title_id);
-        add(item, title.start, title.duration, &title.text, None);
+        add(item, title.start, title.duration, &title.text, None, false);
     }
     for caption in &video.captions {
         let item = Item::Caption(caption.caption_id);
-        add(item, caption.start, caption.duration, &caption.text, None);
+        add(
+            item,
+            caption.start,
+            caption.duration,
+            &caption.text,
+            None,
+            false,
+        );
     }
     for overlay in &video.overlays {
         let item = Item::Overlay(overlay.overlay_id);
@@ -122,6 +133,7 @@ pub fn blocks(
             overlay.duration,
             name.unwrap_or_default(),
             picture,
+            false,
         );
     }
     for layer in &video.effects {
@@ -129,21 +141,28 @@ pub fn blocks(
             Item::Effect(layer.effect_id),
             layer.start,
             layer.duration,
-            effect_name(layer.kind),
+            &layer_name(layer),
             None,
+            false,
         );
     }
     for music in &video.music {
         let item = Item::Music(music.music_id);
-        let name = project
-            .media(music.media_id)
-            .map(|media| media.name.as_str());
+        let is_past_end = video.is_past_end(music);
+        let name = if is_past_end {
+            Some(tr("Music past the end", "Музыка за концом"))
+        } else {
+            project
+                .media(music.media_id)
+                .map(|media| media.name.as_str())
+        };
         add(
             item,
             music.start,
             music.duration,
             name.unwrap_or_default(),
             None,
+            is_past_end,
         );
     }
 
@@ -151,6 +170,31 @@ pub fn blocks(
     // edges here and keeps its place in the order of the keyboard.
     blocks.sort_by_key(|block| block.is_selected && !matches!(block.item, Item::Clip(_)));
     blocks
+}
+
+fn layer_name(layer: &EffectLayer) -> String {
+    let effect = layer.kind.map(effect_name);
+    let filter = layer.filter.map(|filter| filter_name(filter.kind));
+    let has_color = layer.color != ColorAdjustment::default();
+    let name = match (effect, filter) {
+        (Some(effect), Some(filter)) => match Language::current() {
+            Language::English => format!("{effect}, {filter} filter"),
+            Language::Russian => format!("{effect}, фильтр «{filter}»"),
+        },
+        (None, Some(filter)) => match Language::current() {
+            Language::English => format!("{filter} filter"),
+            Language::Russian => format!("Фильтр «{filter}»"),
+        },
+        (Some(effect), None) => effect.to_owned(),
+        (None, None) if has_color => return tr("Color", "Цвет").to_owned(),
+        (None, None) => tr("Empty block", "Пустой блок").to_owned(),
+    };
+
+    if has_color {
+        format!("{name}, {}", tr("color", "цвет"))
+    } else {
+        name
+    }
 }
 
 pub(super) struct DragBlocks {
@@ -214,9 +258,14 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
     let is_title = matches!(item, Item::Title(_));
     let has_edges = block.is_selected;
     let has_icon_room = block.width > NARROWEST_TEXT;
+    let mark = if block.is_past_end {
+        Some(("warning", theme::text()))
+    } else {
+        is_title.then(|| ("text", theme::muted()))
+    };
     let has_name_room = block.width
         > NARROWEST_TEXT
-            + if is_title {
+            + if mark.is_some() {
                 TITLE_ICON_WIDTH + CHIP_GAP
             } else {
                 0.0
@@ -250,11 +299,14 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
                 session.update(cx, |session, cx| session.select_item(item, cx));
             }
         })
-        .when(is_title && has_icon_room && !has_name_room, |element| {
-            element
-                .pl(px(chip_padding))
-                .child(icon("text", px(TITLE_ICON_WIDTH), theme::muted()))
-        })
+        .when_some(
+            mark.filter(|_| has_icon_room && !has_name_room),
+            |element, (name, color)| {
+                element
+                    .pl(px(chip_padding))
+                    .child(icon(name, px(TITLE_ICON_WIDTH), color))
+            },
+        )
         .when(has_name_room, |element| {
             element.child(
                 div()
@@ -272,8 +324,8 @@ pub fn element(block: Block, session: &Entity<Session>) -> AnyElement {
                             .h(px(20.0))
                             .object_fit(ObjectFit::Cover)
                     }))
-                    .when(is_title, |chip| {
-                        chip.child(icon("text", px(TITLE_ICON_WIDTH), theme::muted()))
+                    .when_some(mark, |chip, (name, color)| {
+                        chip.child(icon(name, px(TITLE_ICON_WIDTH), color))
                     })
                     .child(div().min_w_0().truncate().child(block.name)),
             )

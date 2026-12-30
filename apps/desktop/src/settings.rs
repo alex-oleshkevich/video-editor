@@ -468,7 +468,7 @@ impl SettingsView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        Self {
+        let mut view = Self {
             workspace,
             page,
             focus,
@@ -481,7 +481,11 @@ impl SettingsView {
             checked: None,
             is_copied: false,
             _subscriptions: [command_changed, key_changed, started],
-        }
+        };
+        // A page opened from outside has its parts only this way.
+        view.show_page(page, window, cx);
+
+        view
     }
 
     fn leave(&self, window: &mut Window, cx: &mut ViewContext<Self>) {

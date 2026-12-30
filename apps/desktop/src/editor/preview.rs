@@ -1,18 +1,20 @@
 use std::cell::Cell;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, ClipId, GreenScreen, MediaKind, Operation, Overlay, ProgressBar, Target,
-    Title, TrackKind, VideoId,
+    CameraKind, CaptionId, Clip, FrameRate, GreenScreen, Keyframe, MediaKind, Operation, Overlay,
+    Placement, ProgressBar, Property, Target, Title, TrackKind, VideoId, media_path, value_at,
 };
-use editor_engine::{PlayerFailure, TitleRuler, caption_layer, overlay_corners};
+use editor_engine::{PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_corners};
 use gpui::{
-    App, Bounds, Context, Corners, CursorStyle, Div, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString, Size,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div, point,
-    prelude::FluentBuilder, px, size,
+    App, AppContext, Bounds, Context, Corners, CursorStyle, Div, Entity, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString,
+    Size, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
+    point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::menu::ContextMenuExt;
 
@@ -49,13 +51,18 @@ const COARSE_AIM: f32 = 0.1;
 const MIN_TITLE_SCALE: f32 = 20.0;
 const MIN_OVERLAY_SCALE: f32 = 10.0;
 const MAX_SCALE: f32 = 400.0;
+const FULL_SCALE: u32 = 100;
+const DRAG_START: f64 = 2.0;
+const SOURCE_HEIGHT: u32 = 720;
+const SOURCE_DIM: f32 = 0.65;
 /// The middle of the frame, in thousandths, and how close a thing must come to stick to it.
 const MIDDLE: i32 = 500;
 const MIDDLE_REACH: i32 = 12;
 
-/// What can be picked up on the picture. An overlay comes with the size of its source and how far into it the playhead is.
+/// What can be picked up on the picture. A clip and an overlay come with the size of their source and how far into them the playhead is.
 #[derive(Clone)]
 enum Item {
+    Clip(Clip, (u32, u32), i64, FrameRate),
     Title(Title),
     Overlay(Overlay, (u32, u32), i64),
 }
@@ -63,6 +70,10 @@ enum Item {
 impl Item {
     fn center(&self) -> (i32, i32) {
         match self {
+            Self::Clip(clip, _, at, _) => (
+                clip_value(clip, *at, Property::CenterX),
+                clip_value(clip, *at, Property::CenterY),
+            ),
             Self::Title(title) => (title.center_x, title.center_y),
             Self::Overlay(overlay, ..) => (overlay.center_x, overlay.center_y),
         }
@@ -70,6 +81,7 @@ impl Item {
 
     fn is_same(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Clip(clip, ..), Self::Clip(other, ..)) => clip.clip_id == other.clip_id,
             (Self::Title(title), Self::Title(other)) => title.title_id == other.title_id,
             (Self::Overlay(overlay, ..), Self::Overlay(other, ..)) => {
                 overlay.overlay_id == other.overlay_id
@@ -78,8 +90,49 @@ impl Item {
         }
     }
 
+    /// The point a resize grows from, where it is drawn: a camera move shifts a clip.
+    fn anchor(&self) -> (f32, f32) {
+        match self {
+            Self::Clip(clip, _, at, frame_rate) => {
+                let pose = clip.pose_at(*at, *frame_rate);
+                (pose.center_x, pose.center_y)
+            }
+            _ => {
+                let (x, y) = self.center();
+                (x as f32, y as f32)
+            }
+        }
+    }
+
+    fn dragged_to(self, (x, y): (i32, i32), (width, height): (u32, u32)) -> Self {
+        let Self::Clip(clip, source, at, frame_rate) = &self else {
+            return self.moved_to((near_middle(x), near_middle(y)));
+        };
+
+        // How far the visible picture reaches to each side of its center, in thousandths.
+        let (from_x, from_y) = self.center();
+        let placement = clip.placement.unwrap_or_default();
+        let corners = clip_corners(clip, &placement, *at, *frame_rate, *source, width, height);
+        let reach = |values: [f32; 4], side: u32, from: i32| {
+            let low = values.into_iter().fold(f32::MAX, f32::min);
+            let high = values.into_iter().fold(f32::MIN, f32::max);
+            let thousandths = |value: f32| value / side as f32 * (MIDDLE * 2) as f32 - from as f32;
+            (thousandths(low), thousandths(high))
+        };
+        let across = reach(corners.map(|(x, _)| x), width, from_x);
+        let down = reach(corners.map(|(_, y)| y), height, from_y);
+        let limits = Property::CenterX.range_for(Target::ClipId(clip.clip_id));
+
+        let to = (snapped(x, across, &limits), snapped(y, down, &limits));
+        self.moved_to(to)
+    }
+
     fn moved_to(mut self, (x, y): (i32, i32)) -> Self {
         match &mut self {
+            Self::Clip(clip, _, at, _) => {
+                set_clip_value(clip, *at, Property::CenterX, x);
+                set_clip_value(clip, *at, Property::CenterY, y);
+            }
             Self::Title(title) => (title.center_x, title.center_y) = (x, y),
             Self::Overlay(overlay, ..) => (overlay.center_x, overlay.center_y) = (x, y),
         }
@@ -91,6 +144,11 @@ impl Item {
             *percent = (*percent as f32 * by).clamp(smallest, MAX_SCALE).round() as u32;
         };
         match &mut self {
+            Self::Clip(clip, _, at, _) => {
+                let mut scale = clip_value(clip, *at, Property::ScalePercent) as u32;
+                resize(&mut scale, MIN_OVERLAY_SCALE);
+                set_clip_value(clip, *at, Property::ScalePercent, scale as i32);
+            }
             Self::Title(title) => resize(&mut title.scale_percent, MIN_TITLE_SCALE),
             Self::Overlay(overlay, ..) => resize(&mut overlay.scale_percent, MIN_OVERLAY_SCALE),
         }
@@ -99,9 +157,70 @@ impl Item {
 
     fn update(self, video_id: VideoId) -> Operation {
         match self {
+            Self::Clip(clip, ..) => {
+                let target = Target::ClipId(clip.clip_id);
+                let placement = Operation::SetPlacement {
+                    video_id,
+                    target,
+                    placement: clip.placement.unwrap_or_default(),
+                };
+                let is_keyed = clip.keyframes.iter().any(|key| {
+                    matches!(
+                        key.property,
+                        Property::CenterX | Property::CenterY | Property::ScalePercent
+                    )
+                });
+                if !is_keyed {
+                    return placement;
+                }
+
+                let keyframes = Operation::SetKeyframes {
+                    video_id,
+                    target,
+                    keyframes: clip.keyframes,
+                };
+                Operation::Batch {
+                    operations: vec![placement, keyframes],
+                }
+            }
             Self::Title(title) => Operation::UpdateTitle { video_id, title },
             Self::Overlay(overlay, ..) => Operation::UpdateOverlay { video_id, overlay },
         }
+    }
+}
+
+fn clip_value(clip: &Clip, at: i64, property: Property) -> i32 {
+    let placement = clip.placement.unwrap_or_default();
+    let still = match property {
+        Property::CenterX => placement.center_x.unwrap_or(MIDDLE),
+        Property::CenterY => placement.center_y.unwrap_or(MIDDLE),
+        _ => placement.scale_percent.unwrap_or(FULL_SCALE) as i32,
+    };
+
+    value_at(&clip.keyframes, property, at, still as f32).round() as i32
+}
+
+/// An animated value gets a keyframe at the playhead, as its slider in the Motion tab does.
+fn set_clip_value(clip: &mut Clip, at: i64, property: Property, value: i32) {
+    if value == clip_value(clip, at, property) {
+        return;
+    }
+    if clip.keyframes.iter().any(|key| key.property == property) {
+        clip.keyframes
+            .retain(|key| key.at != at || key.property != property);
+        clip.keyframes.push(Keyframe {
+            at,
+            property,
+            value,
+        });
+        return;
+    }
+
+    let placement = clip.placement.get_or_insert_with(Placement::default);
+    match property {
+        Property::CenterX => placement.center_x = Some(value),
+        Property::CenterY => placement.center_y = Some(value),
+        _ => placement.scale_percent = Some(value as u32),
     }
 }
 
@@ -110,6 +229,9 @@ struct Drag {
     from: Point<Pixels>,
     is_resize: bool,
     has_started: bool,
+    /// The whole source picture of a dragged clip, shown dimmed around the video frame.
+    whole: Option<Arc<RenderImage>>,
+    _load: Option<Task<()>>,
 }
 
 /// The picture in the middle. It redraws on every video frame, so nothing else lives here.
@@ -133,6 +255,7 @@ pub struct PreviewView {
     bar_drag: Option<(ProgressBar, Pixels, bool)>,
     editing: Option<in_place::InPlace>,
     pub(super) compare: Compare,
+    pub(super) is_full_screen: bool,
     loading: Option<Task<()>>,
     show_loading: bool,
     _changed: [Subscription; 2],
@@ -157,6 +280,7 @@ impl PreviewView {
             bar_drag: None,
             editing: None,
             compare: Compare::default(),
+            is_full_screen: false,
             loading: None,
             show_loading: false,
         }
@@ -181,6 +305,22 @@ impl PreviewView {
     fn item_corners(&mut self, item: &Item) -> [Point<Pixels>; 4] {
         let (width, height) = self.place_in_pixels();
         match item {
+            Item::Clip(clip, source, frames_in, frame_rate) => {
+                let placement = Placement {
+                    crop: None,
+                    ..clip.placement.unwrap_or_default()
+                };
+                clip_corners(
+                    clip,
+                    &placement,
+                    *frames_in,
+                    *frame_rate,
+                    *source,
+                    width,
+                    height,
+                )
+                .map(|(x, y)| self.place.origin + point(px(x), px(y)))
+            }
             Item::Title(title) => {
                 let bounds = self.ruler.bounds(title, width, height);
                 let bounds = self.in_window(bounds.x, bounds.y, bounds.width, bounds.height);
@@ -240,6 +380,18 @@ impl PreviewView {
         let video = session.video();
         let is_on = |start: i64, duration: i64| (start..start + duration).contains(&frame);
 
+        let is_covered = crop::is_cropping(session, cx)
+            || session.source_picture.is_some()
+            || session.screen_pick.is_some();
+        let clip = video
+            .clip_at(frame)
+            .filter(|_| !is_covered && !video.tracks.get(TrackKind::Main, 0).is_hidden)
+            .and_then(|placed| {
+                let media = session.project().media(placed.clip.media_id)?;
+                let size = (media.width, media.height);
+                let at = frame - placed.start;
+                Some(Item::Clip(placed.clip.clone(), size, at, video.frame_rate))
+            });
         let overlays = video
             .overlays
             .iter()
@@ -259,7 +411,7 @@ impl PreviewView {
             .filter(|title| is_on(title.start, title.duration))
             .map(|title| Item::Title(title.clone()));
 
-        overlays.chain(titles).collect()
+        clip.into_iter().chain(overlays).chain(titles).collect()
     }
 
     fn selected(&self, cx: &Context<Self>) -> Option<Item> {
@@ -269,8 +421,25 @@ impl PreviewView {
         let overlay = session
             .selected_overlay()
             .map(|overlay| Item::Overlay(overlay.clone(), (0, 0), 0));
+        let clip = session.selected_clip().map(|placed| {
+            let frame_rate = session.video().frame_rate;
+            Item::Clip(placed.clip.clone(), (0, 0), 0, frame_rate)
+        });
 
-        title.or(overlay)
+        title.or(overlay).or(clip)
+    }
+
+    /// The clip is not moved where the person only watches.
+    fn is_clip_held(&self, cx: &Context<Self>) -> bool {
+        self.is_full_screen
+            || self.playback.read(cx).is_playing()
+            || self.session.read(cx).compare.is_some()
+    }
+
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picture) = self.drag.take().and_then(|drag| drag.whole) {
+            cx.drop_image(picture, Some(window));
+        }
     }
 
     fn selected_caption_box(&mut self, cx: &Context<Self>) -> Option<Bounds<Pixels>> {
@@ -287,7 +456,8 @@ impl PreviewView {
         if self.session.read(cx).screen_pick.is_some() {
             return;
         }
-        if self.editing.is_some() && self.press_in_text(event, window, cx) {
+        let was_editing = self.editing.is_some();
+        if was_editing && self.press_in_text(event, window, cx) {
             return;
         }
         let session = self.session.read(cx);
@@ -319,18 +489,29 @@ impl PreviewView {
         }
         let selected = self.selected(cx);
         let items = self.items_on_screen(cx);
+        let caption = self
+            .caption_box(cx)
+            .filter(|(_, bounds)| bounds.dilate(FRAME_PADDING).contains(&event.position));
 
-        let hit = items.into_iter().rev().find_map(|item| {
-            let bounds = self.item_box(&item);
-            let is_resize = selected
-                .as_ref()
-                .is_some_and(|selected| selected.is_same(&item))
-                && self.item_corners(&item).into_iter().any(|corner| {
-                    Bounds::centered_at(corner, size(HANDLE_REACH * 2.0, HANDLE_REACH * 2.0))
-                        .contains(&event.position)
-                });
-            (is_resize || bounds.contains(&event.position)).then_some((item, is_resize))
-        });
+        let hit = items
+            .into_iter()
+            .rev()
+            .find_map(|item| {
+                let is_resize = selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.is_same(&item))
+                    && self.item_corners(&item).into_iter().any(|corner| {
+                        Bounds::centered_at(corner, size(HANDLE_REACH * 2.0, HANDLE_REACH * 2.0))
+                            .contains(&event.position)
+                    });
+                let bounds = match item {
+                    Item::Clip(..) => self.place,
+                    _ => self.item_box(&item),
+                };
+                (is_resize || bounds.contains(&event.position)).then_some((item, is_resize))
+            })
+            // A caption is above the clip.
+            .filter(|(item, _)| !matches!(item, Item::Clip(..)) || caption.is_none());
 
         match hit {
             Some((item, is_resize)) => {
@@ -343,21 +524,24 @@ impl PreviewView {
                     return;
                 }
                 self.session.update(cx, |session, cx| match &item {
+                    Item::Clip(clip, ..) => session.select(Some(clip.clip_id), cx),
                     Item::Title(title) => session.select_title(title.title_id, cx),
                     Item::Overlay(overlay, ..) => session.select_overlay(overlay.overlay_id, cx),
                 });
-                self.drag = Some(Drag {
+                // The press that leaves a text only leaves it.
+                let is_held =
+                    matches!(item, Item::Clip(..)) && (was_editing || self.is_clip_held(cx));
+                self.drag = (!is_held).then(|| Drag {
                     item,
                     from: event.position,
                     is_resize,
                     has_started: false,
+                    whole: None,
+                    _load: None,
                 });
                 cx.notify();
             }
             None => {
-                let caption = self
-                    .caption_box(cx)
-                    .filter(|(_, bounds)| bounds.dilate(FRAME_PADDING).contains(&event.position));
                 let has_selection =
                     selected.is_some() || self.session.read(cx).selected_captions().is_some();
                 self.session.update(cx, |session, cx| match caption {
@@ -413,16 +597,22 @@ impl PreviewView {
             self.drag_in_text(event.position, cx);
             return;
         }
+        // The preview is rounded to whole pixels, and an edge that sticks to it leaves a black strip.
+        let video = self.session.read(cx).video();
+        let frame_size = (video.width, video.height);
         let Some(drag) = &mut self.drag else {
             return;
         };
+        if !drag.has_started && (event.position - drag.from).magnitude() < DRAG_START {
+            return;
+        }
 
-        let (center_x, center_y) = drag.item.center();
         let item = if drag.is_resize {
+            let (x, y) = drag.item.anchor();
             let center = place.origin
                 + point(
-                    place.size.width * (center_x as f32 / 1000.0),
-                    place.size.height * (center_y as f32 / 1000.0),
+                    place.size.width * (x / 1000.0),
+                    place.size.height * (y / 1000.0),
                 );
             let grown =
                 (event.position - center).magnitude() / (drag.from - center).magnitude().max(1.0);
@@ -430,14 +620,19 @@ impl PreviewView {
         } else {
             let moved = event.position - drag.from;
             let thousandths = |length: Pixels, side: Pixels| (length / side * 1000.0) as i32;
-            drag.item.clone().moved_to((
-                near_middle(center_x + thousandths(moved.x, place.size.width)),
-                near_middle(center_y + thousandths(moved.y, place.size.height)),
-            ))
+            let (center_x, center_y) = drag.item.center();
+            let to = (
+                center_x + thousandths(moved.x, place.size.width),
+                center_y + thousandths(moved.y, place.size.height),
+            );
+            drag.item.clone().dragged_to(to, frame_size)
         };
 
         let is_first = !drag.has_started;
         drag.has_started = true;
+        if is_first {
+            drag._load = load_whole(&self.session, &drag.item, cx);
+        }
         self.session.update(cx, |session, cx| {
             let operation = item.update(session.video_id());
             if is_first {
@@ -447,6 +642,60 @@ impl PreviewView {
             }
         });
     }
+}
+
+/// Reads the source picture of a dragged clip off the UI thread.
+fn load_whole(
+    session: &Entity<Session>,
+    item: &Item,
+    cx: &mut Context<PreviewView>,
+) -> Option<Task<()>> {
+    let Item::Clip(clip, _, at, frame_rate) = item else {
+        return None;
+    };
+    // `paint_image` cannot turn or mirror a picture: such a clip has its frame only.
+    let is_mirrored = clip
+        .placement
+        .is_some_and(|placement| placement.is_mirrored);
+    if is_mirrored || clip.pose_at(*at, *frame_rate).rotation_degrees != 0.0 {
+        return None;
+    }
+    let session = session.read(cx);
+    let media = session.project().media(clip.media_id)?;
+    let ticks = clip.source_ticks_at(*at, *frame_rate, media.time_base);
+    let (folder, file) = (session.folder().to_owned(), media.file.clone());
+
+    Some(cx.spawn(async move |preview, cx| {
+        let picture = cx
+            .background_spawn(async move {
+                files::picture(&media_path(&folder, &file)?, ticks, SOURCE_HEIGHT)
+            })
+            .await;
+        let _ = preview.update(cx, |preview, cx| {
+            if let Some(drag) = &mut preview.drag {
+                drag.whole = picture;
+                cx.notify();
+            }
+        });
+    }))
+}
+
+/// Like `near_middle`, and the edges of a clip also stick to the edges of the frame. They go past
+/// the edge by less than a thousandth, never short of it, so that no black strip is left.
+fn snapped(center: i32, (low, high): (f32, f32), limits: &RangeInclusive<i32>) -> i32 {
+    let side = (MIDDLE * 2) as f32;
+    let is_close = |edge: f32| edge.abs() <= MIDDLE_REACH as f32;
+    let snapped = if (center - MIDDLE).abs() <= MIDDLE_REACH {
+        MIDDLE
+    } else if is_close(center as f32 + low) {
+        (-low).floor() as i32
+    } else if is_close(center as f32 + high - side) {
+        (side - high).ceil() as i32
+    } else {
+        center
+    };
+
+    snapped.clamp(*limits.start(), *limits.end())
 }
 
 fn near_middle(center: i32) -> i32 {
@@ -503,10 +752,10 @@ fn follow_mouse(preview: &WeakEntity<PreviewView>, window: &mut Window) {
     });
 
     let releasing = preview.clone();
-    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
         if phase.capture() {
             let _ = releasing.update(cx, |preview, cx| {
-                preview.drag = None;
+                preview.end_drag(window, cx);
                 preview.compare.is_splitting = false;
                 cx.notify();
             });
@@ -566,12 +815,25 @@ impl Render for PreviewView {
                 .into_iter()
                 .find(|item| item.is_same(&selected))
         });
-        let item_frame = selected.filter(|_| marks.is_none()).map(|item| {
-            let is_moved = self.drag.as_ref().is_some_and(|drag| !drag.is_resize);
-            let (x, y) = item.center();
-            let guides = (is_moved && x == MIDDLE, is_moved && y == MIDDLE);
-            (self.item_corners(&item), guides)
-        });
+        let is_clip_unframed = self.is_clip_held(cx)
+            || self
+                .session
+                .read(cx)
+                .video()
+                .tracks
+                .get(TrackKind::Main, 0)
+                .is_locked;
+        let item_frame = selected
+            .filter(|_| marks.is_none())
+            .filter(|item| !matches!(item, Item::Clip(..)) || !is_clip_unframed)
+            .map(|item| {
+                let is_moved = self.drag.as_ref().is_some_and(|drag| !drag.is_resize);
+                let (x, y) = item.center();
+                let guides = (is_moved && x == MIDDLE, is_moved && y == MIDDLE);
+                let is_clip = matches!(item, Item::Clip(..));
+                (self.item_corners(&item), guides, is_clip)
+            });
+        let whole = self.drag.as_ref().and_then(|drag| drag.whole.clone());
         let caption_frame = self.selected_caption_box(cx).filter(|_| marks.is_none());
         let preview = cx.weak_entity();
         let measured = cx.weak_entity();
@@ -703,8 +965,8 @@ impl Render for PreviewView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|preview, _, _, cx| {
-                    preview.drag = None;
+                cx.listener(|preview, _, window, cx| {
+                    preview.end_drag(window, cx);
                     preview.bar_drag = None;
                     preview.compare.is_splitting = false;
                     if let Some(editing) = &mut preview.editing {
@@ -749,6 +1011,24 @@ impl Render for PreviewView {
                     },
                     move |bounds, place, window, _| {
                         let corners = Corners::all(CORNER_RADIUS);
+                        // Under the video, so only what is outside the frame is seen.
+                        if let Some(picture) = whole
+                            && let Some((frame, _, true)) = item_frame
+                        {
+                            let all = Bounds::from_corners(frame[0], frame[2]);
+                            let mask = Some(gpui::ContentMask { bounds });
+                            window.with_content_mask(mask, |window| {
+                                let square = Corners::default();
+                                if let Err(error) =
+                                    window.paint_image(all, all, square, picture, 0, false)
+                                {
+                                    tracing::warn!(%error, "cannot draw the source picture");
+                                    return;
+                                }
+                                let dim = theme::black().opacity(SOURCE_DIM);
+                                window.paint_quad(gpui::fill(all, dim));
+                            });
+                        }
                         window.paint_quad(
                             gpui::fill(place, theme::surface()).corner_radii(CORNER_RADIUS),
                         );
@@ -764,10 +1044,15 @@ impl Render for PreviewView {
                         if let Some(rules) = interface {
                             platform_view::paint_interface(place, rules, window);
                         }
-                        if let Some((frame, guides)) = item_frame {
+                        if let Some((frame, guides, is_clip)) = item_frame {
                             // Past the picture the frame would cover the player; the corners stay whole.
+                            // A clip reaches past the video, so its frame is cut at the preview.
                             let mask = Some(gpui::ContentMask {
-                                bounds: place.dilate(HANDLE_SIZE / 2.0),
+                                bounds: if is_clip {
+                                    bounds
+                                } else {
+                                    place.dilate(HANDLE_SIZE / 2.0)
+                                },
                             });
                             window.with_content_mask(mask, |window| {
                                 paint_item_frame(place, frame, guides, window);
@@ -861,7 +1146,7 @@ impl Render for PreviewView {
                     .inset_0()
                     .overflow_hidden()
                     .bg(theme::black())
-                    .when_some(screen_pick, |view, clip_id| {
+                    .when_some(screen_pick, |view, target| {
                         view.cursor(CursorStyle::Crosshair).on_mouse_down(
                             MouseButton::Left,
                             move |event, window, cx| {
@@ -872,12 +1157,12 @@ impl Render for PreviewView {
                                 let inside = event.position - area.origin;
                                 let at =
                                     point(inside.x / area.size.width, inside.y / area.size.height);
-                                pick_color(&pick_session, clip_id, &sample, at, window, cx);
+                                pick_color(&pick_session, target, &sample, at, window, cx);
                                 cx.stop_propagation();
                             },
                         )
                     })
-                    .when_some(aim_focus.zip(screen_pick), |view, (focus, clip_id)| {
+                    .when_some(aim_focus.zip(screen_pick), |view, (focus, target)| {
                         let sample = key_sample.clone();
                         let session = key_session.clone();
                         view.key_context(COLOR_PICK_CONTEXT)
@@ -906,7 +1191,7 @@ impl Render for PreviewView {
                                         "down" => (0.0, step),
                                         "enter" | "space" => {
                                             let at = aim.at;
-                                            pick_color(&session, clip_id, &sample, at, window, cx);
+                                            pick_color(&session, target, &sample, at, window, cx);
                                             cx.stop_propagation();
                                             return;
                                         }
@@ -972,7 +1257,7 @@ impl Render for PreviewView {
 
 fn pick_color(
     session: &Entity<Session>,
-    clip_id: ClipId,
+    target: Target,
     sample: &RenderImage,
     at: Point<f32>,
     window: &mut Window,
@@ -991,16 +1276,23 @@ fn pick_color(
     };
     let color = u32::from_be_bytes([0, pixel[2], pixel[1], pixel[0]]);
     session.update(cx, |session, cx| {
-        let Some(screen) = session
-            .video()
-            .placed_clip(clip_id)
-            .and_then(|placed| placed.clip.green_screen)
-        else {
+        let video = session.video();
+        let screen = match target {
+            Target::ClipId(clip_id) => video
+                .placed_clip(clip_id)
+                .and_then(|placed| placed.clip.green_screen),
+            Target::OverlayId(overlay_id) => video
+                .overlays
+                .iter()
+                .find(|overlay| overlay.overlay_id == overlay_id)
+                .and_then(|overlay| overlay.green_screen),
+        };
+        let Some(screen) = screen else {
             return;
         };
         let operation = Operation::SetGreenScreen {
             video_id: session.video_id(),
-            target: Target::ClipId(clip_id),
+            target,
             green_screen: Some(GreenScreen {
                 color: Some(color),
                 ..screen

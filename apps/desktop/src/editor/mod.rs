@@ -125,6 +125,7 @@ actions!(
         Undo,
         Redo,
         SplitClip,
+        JoinPhrases,
         FreezeFrame,
         DeleteClip,
         EditText,
@@ -165,12 +166,17 @@ actions!(
         DuplicateItems,
         CopySettings,
         ReplaceSource,
+        PlaceOverVideo,
         MuteItems,
         SplitStacked,
         SplitSideBySide,
         ToggleFullScreen,
         ShowShortcuts,
         ShowPalette,
+        ToggleRange,
+        RangeStart,
+        RangeEnd,
+        ClearRange,
     ]
 );
 
@@ -427,9 +433,6 @@ impl EditorView {
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Result(_))) {
             self.close_overlay(window, cx);
-            if self.overlay.is_some() {
-                return;
-            }
         }
         if self.session.read(cx).video().clips.is_empty() {
             return;
@@ -489,9 +492,8 @@ impl EditorView {
 
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_video_rename(window, cx);
-        if !self.save_export_post(window, cx) {
-            return;
-        }
+        // A refused post must not hold the dialog open.
+        self.save_export_post(window, cx);
         self.dismiss_overlay(window, cx);
     }
 
@@ -559,6 +561,11 @@ impl EditorView {
                 });
             }
         }
+        let is_full_screen = self.full_screen.is_some();
+        self.preview.update(cx, |preview, cx| {
+            preview.is_full_screen = is_full_screen;
+            cx.notify();
+        });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -613,6 +620,8 @@ impl EditorView {
             })
             .collect();
         commands.sort_by_key(|(command, _)| command.rank(&self.recent_commands));
+        // An open list is drawn over the palette.
+        self.format_bar.update(cx, |bar, cx| bar.close(window, cx));
         let back = window.focused(cx);
         let palette = cx.new(|cx| Palette::new(commands, window, cx));
         cx.subscribe_in(
@@ -656,6 +665,14 @@ impl EditorView {
         }
         if crop::is_cropping(self.session.read(cx), cx) {
             crop::cancel(&self.session, window, cx);
+            window.focus(&self.focus, cx);
+            return;
+        }
+
+        if self
+            .timeline
+            .update(cx, |timeline, cx| timeline.drop_range(cx))
+        {
             window.focus(&self.focus, cx);
             return;
         }
@@ -1013,6 +1030,11 @@ impl Render for EditorView {
                     .session
                     .update(cx, |session, cx| session.split_at_playhead(window, cx));
             }))
+            .on_action(cx.listener(|editor, _: &JoinPhrases, window, cx| {
+                editor
+                    .session
+                    .update(cx, |session, cx| session.join_phrases(window, cx));
+            }))
             .on_action(cx.listener(|editor, _: &DeleteClip, window, cx| {
                 if editor
                     .timeline
@@ -1020,9 +1042,33 @@ impl Render for EditorView {
                 {
                     return;
                 }
+                editor.session.update(cx, |session, cx| {
+                    if session.range().is_some() {
+                        session.delete_range(window, cx);
+                    } else {
+                        session.delete_selected(window, cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &ToggleRange, _, cx| {
                 editor
-                    .session
-                    .update(cx, |session, cx| session.delete_selected(window, cx));
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.toggle_range_tool(cx));
+            }))
+            .on_action(cx.listener(|editor, _: &RangeStart, window, cx| {
+                editor.edit(window, cx, |session, _, cx| {
+                    session.start_range_at_playhead(cx);
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &RangeEnd, window, cx| {
+                editor.edit(window, cx, |session, _, cx| {
+                    session.end_range_at_playhead(cx);
+                });
+            }))
+            .on_action(cx.listener(|editor, _: &ClearRange, window, cx| {
+                editor.edit(window, cx, |session, _, cx| {
+                    session.clear_range(cx);
+                });
             }))
             .on_action(cx.listener(|editor, _: &StepBack, window, cx| editor.step(-1, window, cx)))
             .on_action(

@@ -7,6 +7,7 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
+use crate::operation::Operation;
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
 use crate::sticker::Sticker;
@@ -498,8 +499,14 @@ pub struct EffectLayer {
     pub effect_id: EffectId,
     pub start: i64,
     pub duration: i64,
-    pub kind: EffectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EffectKind>,
+    /// Of the effect only.
     pub strength_percent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub color: ColorAdjustment,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
 }
@@ -509,17 +516,21 @@ impl EffectLayer {
         self.start + self.duration
     }
 
-    pub fn effect_at(&self, frame: i64) -> Effect {
-        Effect {
-            kind: self.kind,
-            strength_percent: value_at(
-                &self.keyframes,
-                Property::EffectStrengthPercent,
-                frame - self.start,
-                self.strength_percent as f32,
-            )
-            .round() as u32,
-        }
+    pub fn effect_at(&self, frame: i64) -> Option<Effect> {
+        self.kind.map(|kind| Effect {
+            kind,
+            strength_percent: self.strength_at(frame),
+        })
+    }
+
+    pub fn strength_at(&self, frame: i64) -> u32 {
+        value_at(
+            &self.keyframes,
+            Property::EffectStrengthPercent,
+            frame - self.start,
+            self.strength_percent as f32,
+        )
+        .round() as u32
     }
 
     pub fn with_span(&self, start: i64, duration: i64, head: i64) -> Self {
@@ -1383,6 +1394,26 @@ impl Video {
         let is_free = self.caption_center_y.is_none() && self.height > self.width;
 
         is_free.then_some(CAPTION_CENTER_Y)
+    }
+
+    /// The first phrase of a video also moves the captions to their usual place.
+    pub fn add_caption(&self, caption: Caption) -> Operation {
+        let video_id = self.video_id;
+        let added = Operation::AddCaption { video_id, caption };
+        match self.default_caption_center_y() {
+            Some(center_y) if self.captions.is_empty() => Operation::Batch {
+                operations: vec![
+                    added,
+                    Operation::SetCaptionSettings {
+                        video_id,
+                        words_per_line: self.words_per_line,
+                        center_y: Some(center_y),
+                        key_look: self.caption_key_look.clone(),
+                    },
+                ],
+            },
+            _ => added,
+        }
     }
 
     pub fn shown_key_look(&self) -> TextLook {

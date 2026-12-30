@@ -544,8 +544,7 @@ impl ExportDialog {
             .session
             .read(cx)
             .project()
-            .media
-            .iter()
+            .listed_media()
             .filter(|media| media.kind == MediaKind::Image)
             .map(|media| (media.media_id, media.name.clone()))
             .collect();

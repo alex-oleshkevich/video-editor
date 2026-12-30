@@ -376,9 +376,10 @@ fn write(
 
     let mut leveler = None;
     if let Some(mixer) = mixer.as_mut().filter(|_| settings.is_loudness_even) {
-        let pairs = samples_before(frames.end, settings)? / CHANNELS;
-        match Leveler::measure(mixer, pairs, &shared.is_cancelled) {
-            Ok(measured) => leveler = measured,
+        let first = samples_before(frames.start, settings)?;
+        let pairs = (samples_before(frames.end, settings)? - first) / CHANNELS;
+        match Leveler::measure(mixer, frames.start, pairs, &shared.is_cancelled) {
+            Ok(measured) => leveler = Some(measured),
             Err(_) if shared.is_cancelled.load(Ordering::Relaxed) => return Ok(false),
             Err(error) => return Err(source_at(error, None, rate)),
         }

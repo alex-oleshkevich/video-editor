@@ -272,6 +272,11 @@ pub fn word_cut(
     Ok((cut(video, ranges)?, None))
 }
 
+/// Every clip that was asked about ends on a beat already.
+#[derive(Debug, thiserror::Error)]
+#[error("the cuts are already on the beat: every clip ends on one")]
+pub struct AlreadyOnBeat;
+
 /// Shortens each clip from its end to the last beat in it, never into a word. `beats` are times
 /// in the source of the music.
 pub fn beat_cut(
@@ -345,6 +350,9 @@ pub fn beat_cut(
         }
     }
 
+    if ranges.is_empty() && left_alone == 0 {
+        return Err(AlreadyOnBeat.into());
+    }
     ensure!(
         !ranges.is_empty(),
         "no clip can be shortened to a beat: they end on one already, or none fits before the \

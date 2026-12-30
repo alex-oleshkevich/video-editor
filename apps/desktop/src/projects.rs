@@ -258,14 +258,15 @@ impl ProjectsView {
                 return;
             };
             let (folder, is_broken) = (card.folder.clone(), card.problem.is_some());
+            let can_forget = can_forget(card);
             match event.keystroke.key.as_str() {
                 "enter" | "space" => self.open_card(index, window, cx),
                 "f10" if event.keystroke.modifiers.shift => {
                     self.current_card
                         .dispatch_action(&ShowContextMenu, window, cx);
                 }
-                "delete" | "backspace" if is_broken => self.forget(&folder, window, cx),
-                "delete" | "backspace" => self.ask_to_delete(folder, window, cx),
+                "delete" | "backspace" if can_forget => self.forget(&folder, window, cx),
+                "delete" | "backspace" if !is_broken => self.ask_to_delete(folder, window, cx),
                 "f2" if !is_broken => self.rename_card(folder, window, cx),
                 "d" if !is_broken && event.keystroke.modifiers.secondary(cx) => {
                     self.duplicate_card(folder, window, cx);
@@ -345,6 +346,18 @@ impl ProjectsView {
 
         let folder = card.folder.clone();
         let broken = card.problem.map(|_| {
+            let forget = can_forget(card).then(|| {
+                quiet_button(
+                    ("forget", position),
+                    tr("Remove from list", "Убрать из списка"),
+                )
+                .mx_0()
+                .px(px(8.0))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.forget(&folder, window, cx);
+                }))
+            });
             div()
                 .size_full()
                 .flex()
@@ -353,18 +366,7 @@ impl ProjectsView {
                 .justify_center()
                 .gap(px(12.0))
                 .child(icon("warning", px(20.0), theme::text()))
-                .child(
-                    quiet_button(
-                        ("forget", position),
-                        tr("Remove from list", "Убрать из списка"),
-                    )
-                    .mx_0()
-                    .px(px(8.0))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.forget(&folder, window, cx);
-                    })),
-                )
+                .children(forget)
         });
         let cover = div()
             .w(px(CARD_WIDTH))
@@ -454,7 +456,7 @@ impl ProjectsView {
             );
         let is_current = position == self.cursor.unwrap_or(0);
         let shown = shown.children(is_current.then(|| div().track_focus(&self.current_card)));
-        // A project that cannot be read keeps only "Remove from list".
+        // A project that cannot be read has no menu.
         if card.problem.is_some() {
             return Some(shown.into_any_element());
         }
@@ -607,6 +609,17 @@ impl Render for ProjectsView {
             .children(notice_bar(&copies(cx), None, cx))
             .children(progress_bar(&copies(cx), cx))
             .children(self.new_project_dialog(cx))
+    }
+}
+
+/// A damaged project of the projects folder would be listed again, so it cannot be taken off.
+fn can_forget(card: &ProjectCard) -> bool {
+    match card.problem {
+        None => false,
+        Some(Problem::Missing) => true,
+        Some(Problem::Unreadable) => {
+            card.folder.parent() != Some(files::projects_folder().as_path())
+        }
     }
 }
 
