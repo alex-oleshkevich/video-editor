@@ -17,7 +17,7 @@ use editor_agent::{
     CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message,
     PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Shortfall,
     Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work,
-    Yes, describe_catalog, describe_project, describe_view, read_key,
+    Yes, describe_catalog, describe_changes, describe_project, describe_view, read_key,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
@@ -2001,7 +2001,11 @@ impl Assistant {
                     session.update(cx, |session, cx| session.add_named_video(name, window, cx));
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
-                self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
+                self.step(StepKind::AddVideo, cx);
+                let _ = reply.send(ToolReply::Changed {
+                    text,
+                    video_id: added,
+                });
             }
             ToolAction::Show(show) => {
                 let open = session.read(cx);
@@ -2298,7 +2302,7 @@ impl Assistant {
                             .video(video_id)
                             .and_then(|video| video.placed_clip(clip_id));
                         if current.is_some_and(|placed| *placed.clip == clip) {
-                            assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                            assistant.insert(turn, video_id, prepared, reply, window, cx);
                         } else {
                             let _ = reply.send(ToolReply::Refused(
                                 "The clip changed during measurement".into(),
@@ -2410,15 +2414,6 @@ impl Assistant {
                     _ => 0,
                 };
                 let moves_clip = matches!(request, EditRequest::MoveClip(_));
-                let shows_frame = !matches!(
-                    request,
-                    EditRequest::SetFormat(_)
-                        | EditRequest::SetCover(_)
-                        | EditRequest::WritePost(_)
-                        | EditRequest::SetMarkers(_)
-                        | EditRequest::AddTrack(_)
-                        | EditRequest::RenameVideo(_)
-                );
                 let note = match &request {
                     EditRequest::AddTrack(add) => project
                         .video(video_id)
@@ -2464,7 +2459,7 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.add_clips(video_id, added_clips);
                 }
-                self.edited(&project, &operation, note, shows_frame, reply, cx);
+                self.edited(&project, &operation, note, reply, cx);
             }
             ToolAction::SearchMemes(search) => {
                 self.look(StepKind::Memes, project, reply, cx, move || {
@@ -2488,7 +2483,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2646,7 +2641,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2662,7 +2657,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update_in(cx, |assistant, window, cx| {
-                        assistant.insert(turn, video_id, prepared, true, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2685,8 +2680,7 @@ impl Assistant {
                                     Some(format!("Added sticker, overlay {overlay_id}")),
                                 )
                             });
-                        // No frame: at its first moment a sticker is not drawn yet.
-                        assistant.insert(turn, video_id, prepared, false, reply, window, cx);
+                        assistant.insert(turn, video_id, prepared, reply, window, cx);
                     });
                 })
                 .detach();
@@ -2710,11 +2704,8 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.has_undone = true;
                 }
-                let text = format!(
-                    "Undone. {}",
-                    length_text(session.read(cx).project(), video_id)
-                );
-                self.answer(StepKind::Undo, text, Vec::new(), reply, cx);
+                let text = "Undone.".to_owned();
+                self.report_changes(StepKind::Undo, text, project, video_id, reply, cx);
             }
             ToolAction::ReturnToStep(request) => {
                 let editor = session.read(cx).editor();
@@ -2746,7 +2737,7 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));
                     return;
                 }
-                self.edited(&project, &operation, None, false, reply, cx);
+                self.edited(&project, &operation, None, reply, cx);
             }
         }
     }
@@ -2757,7 +2748,6 @@ impl Assistant {
         turn: TurnId,
         video_id: VideoId,
         prepared: Result<(Operation, Option<String>)>,
-        shows_frame: bool,
         reply: Sender<ToolReply>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2805,7 +2795,7 @@ impl Assistant {
                 if let Some(exchange) = self.exchanges.last_mut() {
                     exchange.changes.add_clips(video_id, added_clips);
                 }
-                self.edited(&project, &operation, note, shows_frame, reply, cx)
+                self.edited(&project, &operation, note, reply, cx)
             }
             Err(error) => {
                 tracing::info!("the agent could not add from the library");
@@ -2859,15 +2849,14 @@ impl Assistant {
             return;
         }
         let note = (!short.is_empty()).then(|| short.join("; "));
-        self.edited(&project, &operation, note, false, reply, cx);
+        self.edited(&project, &operation, note, reply, cx);
     }
 
     fn edited(
         &mut self,
-        project: &Project,
+        project: &Arc<Project>,
         operation: &Operation,
         note: Option<String>,
-        shows_frame: bool,
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
@@ -2883,27 +2872,45 @@ impl Assistant {
             exchange.edited.push(touched);
         }
 
-        let frames = project
-            .video(video_id)
-            .zip(edited.video(video_id))
-            .filter(|(_, after)| shows_frame && after.duration() > 0)
-            .map(|(before, after)| after.first_change_since(before).min(after.duration() - 1));
-        let text = match (shows_frame, note) {
-            (false, Some(note)) => note,
-            (_, note) => {
-                let mut text = format!(
-                    "{}. {}",
-                    sentence(operation),
-                    length_text(&edited, video_id)
-                );
-                if let Some(note) = note {
-                    text = format!("{text}. {note}");
-                }
-                text
-            }
-        };
+        let note = note.map(|note| format!(" {note}.")).unwrap_or_default();
+        let text = format!("{}.{note}", sentence(operation));
         let kind = StepKind::Edit(edit_kind(operation));
-        self.answer(kind, text, frames.into_iter().collect(), reply, cx);
+        self.report_changes(kind, text, project.clone(), touched, reply, cx);
+    }
+
+    /// The reply to an edit says what the agent needs for the next one, so it reads no project again.
+    fn report_changes(
+        &mut self,
+        kind: StepKind,
+        text: String,
+        before: Arc<Project>,
+        video_id: VideoId,
+        reply: Sender<ToolReply>,
+        cx: &mut Context<Self>,
+    ) {
+        self.step(kind, cx);
+        let Some(open_video_id) = self.exchanges.last().map(|exchange| exchange.video_id) else {
+            return;
+        };
+        let after = self.session.read(cx).project().clone();
+        cx.background_spawn(async move {
+            let length = length_text(&after, video_id);
+            let changes = describe_changes(&before, &after, video_id);
+            let text = format!("{text} {length}. Changes: {changes}");
+            let is_changed = before.video(video_id) != after.video(video_id);
+            let _ = reply.send(if is_changed {
+                ToolReply::Changed {
+                    text,
+                    video_id: open_video_id,
+                }
+            } else {
+                ToolReply::Done {
+                    text,
+                    frames_png: Vec::new(),
+                }
+            });
+        })
+        .detach();
     }
 
     fn step(&mut self, kind: StepKind, cx: &mut Context<Self>) -> Option<(usize, usize)> {
@@ -3465,7 +3472,6 @@ impl Assistant {
         let folder = session.folder().to_owned();
         let project = session.project().clone();
         let video_id = self.exchanges[exchange_index].video_id;
-        let is_edit = matches!(kind, StepKind::Edit(_));
 
         cx.spawn(async move |assistant, cx| {
             let drawn = cx
@@ -3480,7 +3486,13 @@ impl Assistant {
                     )
                 })
                 .await;
-            let answer = drawn_reply(is_edit, text, drawn);
+            let answer = match drawn {
+                Ok(frames_png) => ToolReply::Done { text, frames_png },
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "cannot draw for the agent");
+                    ToolReply::Refused(format!("{text}. The frames could not be drawn"))
+                }
+            };
 
             let _ = assistant.update(cx, |assistant, cx| {
                 assistant.exchanges[exchange_index].steps[step_index].running -= 1;
@@ -3492,25 +3504,6 @@ impl Assistant {
             let _ = reply.send(answer);
         })
         .detach();
-    }
-}
-
-/// An edit is in the video by now: refused, the agent would make it a second time.
-fn drawn_reply(is_edit: bool, text: String, drawn: Result<Vec<Vec<u8>>>) -> ToolReply {
-    let error = match drawn {
-        Ok(frames_png) => return ToolReply::Done { text, frames_png },
-        Err(error) => format!("{error:#}"),
-    };
-    tracing::warn!(error, "cannot draw for the agent");
-    let text = format!("{text}. The frames could not be drawn");
-
-    if is_edit {
-        ToolReply::Done {
-            text,
-            frames_png: Vec::new(),
-        }
-    } else {
-        ToolReply::Refused(text)
     }
 }
 
@@ -3828,22 +3821,6 @@ fn plan_consent_requires_a_shown_plan_in_the_open_video() {
         first_video_id,
         first_video_id
     ));
-}
-
-// An edit that is in the video is never answered as refused.
-// GIVEN frames that could not be drawn
-// WHEN the reply is for an edit
-// THEN it is a success that says so
-// AND a reply that was only a look is refused
-#[test]
-fn a_failed_preview_does_not_refuse_an_applied_edit() {
-    let failed = |is_edit| drawn_reply(is_edit, "Cut".into(), Err(anyhow::anyhow!("no GPU")));
-
-    assert!(matches!(
-        failed(true),
-        ToolReply::Done { text, .. } if text == "Cut. The frames could not be drawn"
-    ));
-    assert!(matches!(failed(false), ToolReply::Refused(_)));
 }
 
 // Typed consent accepts an affirmative phrase as a statement or exclamation.

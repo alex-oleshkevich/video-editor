@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -6,20 +6,34 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use anyhow::{Result, ensure};
+use editor_core::VideoId;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
+use crate::cut::{CutRequest, CutToBeat, CutWords};
+use crate::edit::{
+    CopyClipSettings, DeleteCaptions, DeleteClips, DuplicateClips, EditRequest, SetCaption,
+    SetMarkers,
+};
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
-use crate::{AgentEvent, AgentFailure, Message, Shortfall, ToolCall, ToolReply, TurnEnd};
+use crate::{
+    AgentEvent, AgentFailure, Message, Shortfall, ToolAction, ToolCall, ToolReply, TurnEnd,
+};
 
 const MAX_STEPS: u32 = 40;
+// Three tries at the same thing; the third one stays in the video.
+const MAX_RETURNS: u32 = 2;
+const MAX_SAME_EDITS: u32 = 3;
 const MAX_OUTPUT_TOKENS: u64 = 16_000;
 const MAX_HISTORY_BYTES: usize = 400_000;
 const REFUSED: &str = "Refused: ";
+const LOOPING: &str = "you repeat the same edits or returns, so the editor makes no more of them \
+     in this reply. The video stays as it is now. Call no more tools: tell the person what is done, \
+     what is not and what you propose.";
 const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
      the answer needs them.";
 
@@ -69,6 +83,13 @@ struct Task {
     model: Model,
     turn: Vec<Value>,
     has_words: bool,
+    return_count: u32,
+    /// The video of the last edit or choice; `None` before the first one.
+    video_id: Option<VideoId>,
+    /// How many times each edit was made in each video. A new video and a rename, which names its
+    /// own video, belong to none.
+    edit_counts: HashMap<(Option<VideoId>, String), u32>,
+    is_looping: bool,
 }
 
 /// The same commands and events as `Agent`; the model is called from the app itself.
@@ -302,6 +323,10 @@ impl Session {
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
             has_words: false,
+            return_count: 0,
+            video_id: None,
+            edit_counts: HashMap::new(),
+            is_looping: false,
         }
     }
 
@@ -312,7 +337,11 @@ impl Session {
         mut confirmation: Option<&mut Confirmation>,
     ) -> Result<TurnEnd, Halt> {
         let tools = tool_definitions();
-        for _ in 0..MAX_STEPS {
+        for step in 0.. {
+            // An agent in a loop still gets its last words.
+            if step >= MAX_STEPS && !task.is_looping {
+                break;
+            }
             if task.submission.is_stopped() {
                 return Ok(TurnEnd::Cancelled);
             }
@@ -321,7 +350,7 @@ impl Session {
             if task.submission.is_stopped() {
                 return Ok(TurnEnd::Cancelled);
             }
-            let reply = match reply {
+            let mut reply = match reply {
                 Ok(reply) => reply,
                 Err(halt @ Halt::Budget(..)) => return Err(halt),
                 Err(Halt::Api(ApiError::Stopped)) => return Ok(TurnEnd::Cancelled),
@@ -335,6 +364,11 @@ impl Session {
                     return Ok(TurnEnd::Failed);
                 }
             };
+            // Words from before the loop do not tell how it ended.
+            if task.is_looping {
+                reply.tool_uses.clear();
+                task.has_words = false;
+            }
             task.has_words |= !reply.text.trim().is_empty();
             let is_silent = reply.tool_uses.is_empty() && !task.has_words;
             if let Some(shortfall) = reply.shortfall.or(is_silent.then_some(Shortfall::Silent)) {
@@ -352,8 +386,7 @@ impl Session {
                 task.turn.push(text);
                 return Ok(TurnEnd::Done);
             }
-            self.use_tools(reply, takes_images(&task.model), &mut task.turn)
-                .await;
+            self.use_tools(reply, task).await;
         }
 
         Err(Halt::TooManySteps)
@@ -433,9 +466,13 @@ impl Session {
             return Err(Halt::Api(ApiError::Network));
         };
         let submission = task.submission.clone();
-        let (body, reservation) = Client::chat_body(
+        let (mut body, reservation) = Client::chat_body(
             reserved.checked(submission.clone(), self.settings.catalog_fetched_at),
         );
+        // The list of tools stays: OpenRouter wants it in each request with results of tools.
+        if task.is_looping {
+            body["tool_choice"] = json!("none");
+        }
         let client = self.settings.client.clone();
         let task_id = task.task_id.clone();
         let events = self.events.clone();
@@ -468,15 +505,16 @@ impl Session {
         Ok(reply)
     }
 
-    async fn use_tools(&self, reply: Reply, takes_images: bool, turn: &mut Vec<Value>) {
+    async fn use_tools(&self, reply: Reply, task: &mut Task) {
         let mut calls = Vec::new();
         let mut results = Vec::new();
         let mut frames = Vec::new();
         for tool_use in reply.tool_uses {
-            let (mut text, frames_png) = self.use_tool(&tool_use).await;
+            let (mut text, frames_png) = self.use_tool(&tool_use, task).await;
             let is_open_already = tool_use.name == OPEN_SKILL
                 && !text.starts_with(REFUSED)
-                && turn
+                && task
+                    .turn
                     .iter()
                     .chain(&results)
                     .any(|message| message["content"] == text.as_str());
@@ -496,30 +534,36 @@ impl Session {
             frames.extend(frames_png);
         }
 
-        turn.push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
-        turn.append(&mut results);
+        task.turn
+            .push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
+        task.turn.append(&mut results);
         // A tool result takes text only, so the frames follow as a message.
         if !frames.is_empty() {
             let mut content = Vec::new();
-            if takes_images {
+            if takes_images(&task.model) {
                 content.push(json!({ "type": "text", "text": "Frames from the tools." }));
                 content.extend(frames.iter().map(|png| image_part(png)));
             } else {
                 content.push(json!({ "type": "text", "text": NO_PICTURES }));
             }
-            turn.push(json!({ "role": "user", "content": content }));
+            task.turn
+                .push(json!({ "role": "user", "content": content }));
         }
     }
 
     // A failed call says so in words, or the model may report it as done.
-    async fn use_tool(&self, tool_use: &ToolUse) -> (String, Vec<Vec<u8>>) {
-        match self.run_tool(tool_use).await {
+    async fn use_tool(&self, tool_use: &ToolUse, task: &mut Task) -> (String, Vec<Vec<u8>>) {
+        match self.run_tool(tool_use, task).await {
             Ok(done) => done,
             Err(reason) => (format!("{REFUSED}{reason}"), Vec::new()),
         }
     }
 
-    async fn run_tool(&self, tool_use: &ToolUse) -> Result<(String, Vec<Vec<u8>>), String> {
+    async fn run_tool(
+        &self,
+        tool_use: &ToolUse,
+        task: &mut Task,
+    ) -> Result<(String, Vec<Vec<u8>>), String> {
         let arguments = match tool_use.arguments.as_str() {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
@@ -534,6 +578,24 @@ impl Session {
             .map_err(|error| self.failed(error.to_string()))?
             .ok_or_else(|| self.failed("unknown tool".to_owned()))?;
 
+        let is_return = matches!(action, ToolAction::Undo | ToolAction::ReturnToStep(_));
+        let is_in_open_video = !matches!(
+            action,
+            ToolAction::AddVideo { .. } | ToolAction::Edit(EditRequest::RenameVideo(_))
+        );
+        let chosen_video_id = match action {
+            ToolAction::SelectVideo { video_id } => Some(video_id),
+            _ => None,
+        };
+        let edit = edit_text(&action);
+        let key = (task.video_id.filter(|_| is_in_open_video), edit.clone());
+        let same_edits = task.edit_counts.get(&key).copied().unwrap_or(0);
+        task.is_looping |=
+            (is_return && task.return_count >= MAX_RETURNS) || same_edits >= MAX_SAME_EDITS;
+        if task.is_looping {
+            return Err(self.failed(LOOPING.to_owned()));
+        }
+
         let (reply, answer) = mpsc::channel();
         let timeout = reply_timeout(&action);
         let call = ToolCall { action, reply };
@@ -541,7 +603,20 @@ impl Session {
             .send(AgentEvent::Tool(Box::new(call)))
             .map_err(|_| "the editor is closed")?;
         match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
-            Ok(Ok(ToolReply::Done { text, frames_png })) => Ok((text, frames_png)),
+            Ok(Ok(ToolReply::Done { text, frames_png })) => {
+                task.video_id = chosen_video_id.or(task.video_id);
+                Ok((text, frames_png))
+            }
+            Ok(Ok(ToolReply::Changed { text, video_id })) => {
+                task.video_id = Some(video_id);
+                if is_return {
+                    task.return_count += 1;
+                } else {
+                    let key = (task.video_id.filter(|_| is_in_open_video), edit);
+                    *task.edit_counts.entry(key).or_default() += 1;
+                }
+                Ok((text, Vec::new()))
+            }
             Ok(Ok(ToolReply::Refused(reason))) => Err(self.failed(reason)),
             _ => Err(self.failed("the editor did not answer".to_owned())),
         }
@@ -551,6 +626,37 @@ impl Session {
         let _ = self.events.send(AgentEvent::ToolFailed);
         reason
     }
+}
+
+/// One text for one edit. The checked values are in a fixed order, and so are the lists that only
+/// name what the edit is about.
+fn edit_text(action: &ToolAction) -> String {
+    let mut action = action.clone();
+    match &mut action {
+        ToolAction::MakeCaptions { media_ids, .. } => media_ids.sort_unstable(),
+        ToolAction::EvenLoudness { clip_ids }
+        | ToolAction::Cut(CutRequest::Beat(CutToBeat { clip_ids, .. }))
+        | ToolAction::Edit(
+            EditRequest::DeleteClips(DeleteClips { clip_ids })
+            | EditRequest::DuplicateClips(DuplicateClips { clip_ids })
+            | EditRequest::CopyClipSettings(CopyClipSettings {
+                to_clip_ids: clip_ids,
+                ..
+            }),
+        ) => clip_ids.sort_unstable(),
+        ToolAction::Cut(CutRequest::Words(CutWords { word_ids })) => word_ids.sort_unstable(),
+        ToolAction::Edit(EditRequest::DeleteCaptions(DeleteCaptions { caption_ids })) => {
+            caption_ids.sort_unstable();
+        }
+        ToolAction::Edit(EditRequest::SetMarkers(SetMarkers { at_ms })) => at_ms.sort_unstable(),
+        ToolAction::Edit(EditRequest::SetCaption(SetCaption {
+            key_word_indices: Some(indices),
+            ..
+        })) => indices.sort_unstable(),
+        _ => {}
+    }
+
+    format!("{action:?}")
 }
 
 fn report_spent(events: &Sender<AgentEvent>, task_id: &str) {

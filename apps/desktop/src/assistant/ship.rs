@@ -449,7 +449,6 @@ impl Assistant {
                         turn,
                         video_id,
                         prepared,
-                        false,
                         reply.clone(),
                         window,
                         cx,

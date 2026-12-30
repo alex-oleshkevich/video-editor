@@ -33,7 +33,9 @@ pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
     shake_times, silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
+pub use describe::{
+    Screen, Selected, Show, describe_changes, describe_project, describe_transcript, describe_view,
+};
 pub use edit::{
     AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
@@ -351,6 +353,11 @@ pub enum ToolReply {
     Done {
         text: String,
         frames_png: Vec<Vec<u8>>,
+    },
+    /// An edit is made, and `video_id` is the video the agent works on after it.
+    Changed {
+        text: String,
+        video_id: VideoId,
     },
     Refused(String),
 }
