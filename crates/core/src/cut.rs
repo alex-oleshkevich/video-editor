@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::animation::Property;
+use crate::operation::fit_fades;
 use crate::project::{
     Caption, Clip, ClipId, Media, MediaKind, MusicClip, MusicId, Overlay, Project, Video,
 };
@@ -71,8 +72,7 @@ pub(crate) fn sound_piece(
     if to < music.duration {
         piece.fade_out = 0;
     }
-    piece.fade_in = piece.fade_in.min(piece.duration);
-    piece.fade_out = piece.fade_out.min(piece.duration);
+    fit_fades(piece.duration, &mut piece.fade_in, &mut piece.fade_out);
 
     piece
 }
@@ -201,6 +201,14 @@ pub(crate) fn cut_ranges(
     let music: Vec<(u32, i64)> = video.music.iter().map(|m| (m.track, m.start)).collect();
     for item in &mut video.music {
         item.duration = room(&music, item.track, item.start, item.duration, end);
+        fit_fades(item.duration, &mut item.fade_in, &mut item.fade_out);
+    }
+    for overlay in &mut video.overlays {
+        fit_fades(
+            overlay.duration,
+            &mut overlay.fade_in,
+            &mut overlay.fade_out,
+        );
     }
     video.overlays.retain(|overlay| overlay.duration > 0);
     video.titles.retain(|title| title.duration > 0);
@@ -308,8 +316,7 @@ fn kept_clips(
             if index + 1 < count {
                 piece.fade_out = 0;
             }
-            piece.fade_in = piece.fade_in.min(piece.duration);
-            piece.fade_out = piece.fade_out.min(piece.duration);
+            fit_fades(piece.duration, &mut piece.fade_in, &mut piece.fade_out);
             if index + 1 < count {
                 piece.transition = None;
             }
