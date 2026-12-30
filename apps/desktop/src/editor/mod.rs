@@ -1467,6 +1467,7 @@ impl Render for EditorView {
                         });
 
                     div()
+                        .key_context(CHAT_CONTEXT)
                         .absolute()
                         .top(TITLE_HEIGHT)
                         .bottom(STATUS_HEIGHT)

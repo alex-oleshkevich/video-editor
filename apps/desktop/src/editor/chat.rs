@@ -32,10 +32,10 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Icon, Sizable, Size};
 
+use super::CloseTop;
 use super::created::{add_label, earlier_charge, may_stop_asking, show_clip, stop_asking_line};
 use super::history_text::EditKind;
 use super::status_bar::{Activity, activity};
-use super::{CHAT_CONTEXT, CloseTop};
 use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
@@ -1962,7 +1962,6 @@ impl Render for ChatView {
         }
 
         div()
-            .key_context(CHAT_CONTEXT)
             .size_full()
             .flex()
             .flex_col()
