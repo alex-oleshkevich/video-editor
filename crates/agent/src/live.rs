@@ -76,8 +76,7 @@ pub(crate) struct OpenSession {
 impl OpenSession {
     fn settle(self) {
         let held_seconds = u128::from(self.held_seconds.max(1));
-        let seconds = self.opened.elapsed().as_micros().div_ceil(1_000_000);
-        let seconds = seconds.clamp(1, held_seconds);
+        let seconds = self.opened.elapsed().as_micros().div_ceil(1_000_000).max(1);
         let held = u128::try_from(self.reservation.estimate_micro_dollars()).unwrap_or(0);
         let cost = (held * seconds).div_ceil(held_seconds);
         let _ = self.reservation.settle(
@@ -94,7 +93,8 @@ impl Ledger {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// For the quit: a session left open would be a payment without an answer.
+    /// For the quit: a session left open would be a payment without an answer, which stops all
+    /// paid calls. One that is still connecting pays for the seconds since it was asked for.
     pub fn settle_open_dictation(&self) {
         // Locked to the end: a settlement under way elsewhere is written before the quit.
         let mut open = self.dictations();
@@ -131,9 +131,14 @@ impl Meter {
         meter
     }
 
-    fn save_generation(&self, generation_id: &str) {
-        if let Some(session) = self.ledger.dictations().get(&self.call_id) {
-            let _ = session.reservation.save_generation(generation_id);
+    /// The seconds are paid from here, not from the request.
+    fn session_began(&mut self, generation_id: Option<&str>) {
+        self.opened = Instant::now();
+        if let Some(session) = self.ledger.dictations().get_mut(&self.call_id) {
+            session.opened = self.opened;
+            if let Some(generation_id) = generation_id {
+                let _ = session.reservation.save_generation(generation_id);
+            }
         }
     }
 
@@ -204,11 +209,9 @@ impl Client {
             reservation.release();
             return Ok(());
         };
-        if !matches!(cancel.try_recv(), Err(TryRecvError::Empty)) {
-            reservation.release();
-            return Ok(());
-        }
-        let (response, meter) = self.open_session(reservation, request.seconds).await?;
+        let (response, meter) = self
+            .open_session(reservation, request.seconds, &mut cancel)
+            .await?;
 
         let held = Duration::from_secs(request.seconds.into());
         let deadline = meter.opened + held.saturating_sub(DEADLINE_MARGIN);
@@ -232,12 +235,16 @@ impl Client {
         &self,
         mut reservation: Reservation,
         held_seconds: u32,
+        cancel: &mut CancelReceiver,
     ) -> Result<(Response, Meter), ApiError> {
         let prepared = self
             .upgrade_request(reservation.model())
             .and_then(|request| {
                 before_sending(&mut reservation)?;
-                Ok(request)
+                match cancel.try_recv() {
+                    Err(TryRecvError::Empty) => Ok(request),
+                    _ => Err(ApiError::Stopped),
+                }
             });
         let (request, key) = match prepared {
             Ok(prepared) => prepared,
@@ -246,7 +253,7 @@ impl Client {
                 return Err(error);
             }
         };
-        let meter = Meter::start(reservation, held_seconds);
+        let mut meter = Meter::start(reservation, held_seconds);
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -270,9 +277,7 @@ impl Client {
             });
         }
 
-        if let Some(id) = generation_header(&response) {
-            meter.save_generation(id);
-        }
+        meter.session_began(generation_header(&response));
         let accept = response.headers().get(SEC_WEBSOCKET_ACCEPT);
         if accept
             .is_none_or(|accept| accept.as_bytes() != derive_accept_key(key.as_bytes()).as_bytes())

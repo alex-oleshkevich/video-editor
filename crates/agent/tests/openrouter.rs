@@ -2184,12 +2184,12 @@ async fn a_cancelled_dictation_opens_no_session() {
     let (cancel, cancelled) = cancel_channel();
     drop(cancel);
 
-    server
+    let result = server
         .client()
         .dictate(checked(reserved), audio, cancelled, |_| {})
-        .await
-        .unwrap();
+        .await;
 
+    assert!(matches!(result, Err(ApiError::Stopped)), "{result:?}");
     assert!(server.requests().is_empty());
     assert!(ledger.was_free(&call_id).unwrap());
 }

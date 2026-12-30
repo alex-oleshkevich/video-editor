@@ -61,7 +61,9 @@ fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warn"))
         .add_directive("agent_client_protocol=off".parse()?)
-        .add_directive("rmcp=off".parse()?);
+        .add_directive("rmcp=off".parse()?)
+        .add_directive("tungstenite=off".parse()?)
+        .add_directive("tokio_tungstenite=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let project = std::env::args_os().nth(1).map(PathBuf::from);
