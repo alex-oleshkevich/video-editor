@@ -48,6 +48,12 @@ impl Assistant {
         let Some(exchange) = self.exchanges.last_mut() else {
             return;
         };
+        // Stop finds a shot that is being prepared through its card.
+        if exchange.shots.iter().any(|card| card.ordering.is_some()) {
+            let why = "the person is ordering a shot from the card right now; keep that card";
+            let _ = reply.send(ToolReply::Refused(why.into()));
+            return;
+        }
         let message_id = exchange.message_id;
         exchange.shots = shots
             .iter()

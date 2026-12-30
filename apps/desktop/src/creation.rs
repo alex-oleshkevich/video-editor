@@ -1166,7 +1166,7 @@ fn prepare_catalog() -> Result<Arc<Catalog>, Problem> {
         .ok_or(Problem::Offline)
 }
 
-/// The money of a request moved, or with `None` the limits did.
+/// The money of a request moved, or with `None` a limit or a payment of any request.
 pub struct SpendingChanged(pub Option<String>);
 
 impl EventEmitter<SpendingChanged> for Jobs {}
@@ -1220,6 +1220,7 @@ impl Jobs {
                 jobs.unanswered_failed = !jobs.payment_claimed && !matches!(result, Some(Ok(_)));
                 if let Some(Ok(next)) = result {
                     jobs.unanswered = next;
+                    cx.emit(SpendingChanged(None));
                 }
                 cx.notify();
             });

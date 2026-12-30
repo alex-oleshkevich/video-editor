@@ -177,11 +177,17 @@ impl ChatView {
         let mut asked_by = None;
         let mut changes: Vec<(MediaId, ClipChange)> = Vec::new();
         for job in self.jobs.read(cx).list.iter().rev() {
-            let (State::Done { media_id, .. }, Some(change)) = (&job.state, &job.order.change)
+            let (
+                State::Done {
+                    media_id, aside, ..
+                },
+                Some(change),
+            ) = (&job.state, &job.order.change)
             else {
                 continue;
             };
-            if job.folder != folder
+            if matches!(aside, Some(creation::Aside::AdviceOnly))
+                || job.folder != folder
                 || change.video_id != video_id
                 || change.is_extension
                 || !change.is_placed
