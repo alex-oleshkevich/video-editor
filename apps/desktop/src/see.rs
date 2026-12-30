@@ -826,10 +826,9 @@ pub async fn watch(
         })?;
         // "Advice only" spends nothing without the person, also when turned on meanwhile.
         let is_held = || settings::advice().refuses(consent.yes);
-        let ask = |estimate_micro_dollars, threshold_micro_dollars| Problem::Ask {
+        let ask = |estimate_micro_dollars| Problem::Ask {
             task_id: task_id.clone(),
             estimate_micro_dollars,
-            threshold_micro_dollars,
         };
         for (index, to_watch) in offer.media.iter().enumerate() {
             // A retry after a part was paid does not pay for that part again.
@@ -837,25 +836,40 @@ pub async fn watch(
                 continue;
             }
             // The ledger asks about one call, and the person is asked about all that is left.
-            let left = off_runtime(|| {
+            // Like the ledger: the threshold is for the listed price, the yes for the most.
+            let (left, listed) = off_runtime(|| {
                 offer.media[index..]
                     .iter()
                     .filter(|to_watch| load_notes(&folder, to_watch.media_id).is_none())
-                    .filter_map(|to_watch| offer.model.estimate(request(to_watch).usage()))
-                    .fold(0, i64::saturating_add)
+                    .map(|to_watch| {
+                        let call = request(to_watch);
+                        let usage = call.usage();
+                        let most = offer.model.estimate(usage).unwrap_or_default();
+                        (most, offer.model.price_of(usage).unwrap_or_default())
+                    })
+                    .fold((0_i64, 0_i64), |(most, listed), (more, more_listed)| {
+                        (
+                            most.saturating_add(more),
+                            listed.saturating_add(more_listed),
+                        )
+                    })
             });
+            let asked_of_all = |problem| match problem {
+                Problem::Ask { .. } => ask(left),
+                other => other,
+            };
             if !consent.is_confirmed && !settings::is_unasked(consent.questions_off) {
                 let limits = off_runtime(|| ledger.limits()).map_err(|_| Problem::NoBudget)?;
                 if let Some(threshold) = limits.confirm_above
-                    && left > threshold
+                    && listed > threshold
                 {
-                    return Err(ask(left, threshold));
+                    return Err(ask(left));
                 }
             }
             let request = request(to_watch);
             let price = offer.model.estimate(request.usage());
             if is_held() {
-                return Err(ask(left, 0));
+                return Err(ask(left));
             }
             let sent = consent.questions_off;
             let mut yes = if settings::is_unasked(sent) {
@@ -869,17 +883,11 @@ pub async fn watch(
             };
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
-                .map_err(|error| match problem(Halt::Budget(error, None)) {
-                    Problem::Ask {
-                        threshold_micro_dollars,
-                        ..
-                    } => ask(left, threshold_micro_dollars),
-                    other => other,
-                })?;
+                .map_err(|error| asked_of_all(problem(Halt::Budget(error, None))))?;
             // The switch can be turned on while the reservation waits for the budget file.
             if is_held() {
                 reserved.release();
-                return Err(ask(left, 0));
+                return Err(ask(left));
             }
             let estimate = reserved.estimate_micro_dollars();
             let reply = client
@@ -888,7 +896,7 @@ pub async fn watch(
                     |_| {},
                 )
                 .await
-                .map_err(|error| problem(error.into()))?;
+                .map_err(|error| asked_of_all(problem(error.into())))?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
 

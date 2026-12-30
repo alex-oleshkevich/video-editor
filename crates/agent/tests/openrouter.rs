@@ -15,7 +15,7 @@ use editor_agent::{
 };
 use editor_core::MediaId;
 use serde_json::json;
-use support::{Answer, DOLLAR, Folder, KEY, Server, limits, set_limits};
+use support::{Answer, DOLLAR, Folder, KEY, Server, charge, limits, set_limits};
 use ulid::Ulid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -588,7 +588,7 @@ async fn an_overrun_before_sending_keeps_the_next_request_home() {
     assert!(
         matches!(
             &result,
-            Err(ApiError::Overrun(LedgerError::CostIncreased { call_id, cost: 500_000, estimate, .. }))
+            Err(ApiError::Budget(LedgerError::CostIncreased { call_id, cost: 500_000, estimate, .. }))
                 if *call_id == first_id && *estimate == first_estimate
         ),
         "{:?}",
@@ -750,6 +750,40 @@ async fn the_reservation_covers_the_price_cap() {
     // A token is at most one byte; dollars a million tokens are micro-dollars a token.
     let input_tokens = messages[0].to_string().len() as i64;
     assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
+}
+
+// A chat is asked about by its listed price and limited by the most it can cost.
+// GIVEN a chat listed at about $0.01 that can cost about $0.02, and a question above $0.015
+// WHEN it is reserved
+// THEN no question is asked
+// AND with a task limit of $0.015 it is refused
+#[test]
+fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = || ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let model = chat_model();
+    let mut asking = limits(DOLLAR);
+    asking.confirm_above = Some(15_000);
+    set_limits(&ledger, asking).unwrap();
+
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request(), None)
+        .unwrap();
+    assert!(reserved.estimate_micro_dollars() > 15_000);
+    reserved.release();
+
+    set_limits(&ledger, limits(15_000)).unwrap();
+    assert!(matches!(
+        ledger.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::OverLimit { .. })
+    ));
 }
 
 #[tokio::test]
@@ -1526,4 +1560,112 @@ fn a_model_that_needs_a_picture_takes_no_order_without_one() {
 
     assert!(!model.accepts_frames(false, false));
     assert!(model.accepts_frames(true, false));
+}
+
+// Questions turned on again stop a held call that would have asked.
+// GIVEN a chat listed under the threshold, held with questions off
+// WHEN they are turned on and it is sent
+// THEN it needs a confirmation of its estimate
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn a_held_call_asks_when_questions_are_back_on() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let mut with_threshold = limits(DOLLAR);
+    with_threshold.confirm_above = Some(500_000);
+    set_limits(&ledger, with_threshold).unwrap();
+    let is_off = Arc::new(AtomicBool::new(true));
+    let still_off = is_off.clone();
+    let mut yes =
+        Confirmation::questions_turned_off("task", move || still_off.load(Ordering::SeqCst));
+    let request = ChatRequest {
+        messages: &[],
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let held = ledger
+        .reserve_for("task", "project", &chat_model(), request, Some(&mut yes))
+        .unwrap();
+    let call_id = held.call_id().to_owned();
+    let estimate = held.estimate_micro_dollars();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    is_off.store(false, Ordering::SeqCst);
+
+    let result = server.client().chat(checked(held), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Budget(LedgerError::NeedsConfirmation {
+                estimate_micro_dollars,
+                threshold_micro_dollars: 500_000,
+                ..
+            })) if *estimate_micro_dollars == estimate
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert!(server.requests().is_empty());
+    assert!(ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// A charge settled meanwhile can leave a held call over the limit.
+// GIVEN a $2 task limit, $1.80 spent and two calls of $0.10 held with questions off
+// WHEN the first is charged $0.19 and the second is sent
+// THEN the second is over the limit
+// AND it is not sent and its money is given back
+#[tokio::test]
+async fn a_held_call_that_no_longer_fits_is_not_sent() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(2 * DOLLAR)).unwrap();
+    let unasked = || Confirmation::questions_turned_off("task", || true);
+    ledger
+        .reserve(charge("a/model", 1_800_000), Some(&mut unasked()))
+        .unwrap()
+        .settle(1_800_000, None)
+        .unwrap();
+    // 1000 output tokens at a ceiling of $100 a million are $0.10.
+    let model = media_model(Price::Tokens {
+        input: 0,
+        output: 50_000_000,
+        request: 0,
+        long: Vec::new(),
+    });
+    let hold = || {
+        let request = ChatRequest {
+            messages: &[],
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+        };
+        ledger
+            .reserve_for("task", "project", &model, request, Some(&mut unasked()))
+            .unwrap()
+    };
+    let (first, second) = (hold(), hold());
+    let second_id = second.call_id().to_owned();
+    let server = Server::start(|_, _| Answer::Events(vec![json!({"usage": {"cost": 0.19}})]));
+    let client = server.client();
+    client.chat(checked(first), |_| {}).await.unwrap();
+
+    let result = client.chat(checked(second), |_| {}).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(ApiError::Budget(LedgerError::OverLimit {
+                scope: Scope::Task,
+                left_micro_dollars: 10_000,
+                ..
+            }))
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert!(ledger.was_free(&second_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 1_990_000);
 }

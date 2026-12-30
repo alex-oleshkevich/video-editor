@@ -44,7 +44,7 @@ pub enum Halt {
 impl From<ApiError> for Halt {
     fn from(error: ApiError) -> Self {
         match error {
-            ApiError::Overrun(error) => Self::Budget(error, None),
+            ApiError::Budget(error) => Self::Budget(error, None),
             error => Self::Api(error),
         }
     }

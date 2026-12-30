@@ -25,7 +25,7 @@ pub(crate) const MAX_VOLUME_PERCENT: u32 = 200;
 const MAX_STRENGTH_PERCENT: u32 = 100;
 const MAX_TRANSITION_MICROS: i64 = 3_000_000;
 const COLOR_LIMIT: i32 = 100;
-const MAX_MARKERS: usize = 1000;
+pub(crate) const MAX_MARKERS: usize = 1000;
 const MAX_TRACK_NAME_CHARS: usize = 40;
 pub(crate) const MAX_TEXT_CHARS: usize = 500;
 pub const MAX_POST_CHARS: usize = 2200;
@@ -256,6 +256,9 @@ pub enum Operation {
     SetLook {
         video_id: VideoId,
         style: VideoStyle,
+        /// Frames of the video, the end left out. The clips are cut at its edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<(i64, i64)>,
     },
     AddTitle {
         video_id: VideoId,
@@ -998,13 +1001,35 @@ impl Operation {
                 }
                 video_mut(project, *video_id)?.progress_bar = *bar;
             }
-            Self::SetLook { video_id, style } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: None,
+            } => style.apply(video_mut(project, *video_id)?),
+            Self::SetLook {
+                video_id,
+                style,
+                range: Some((from, to)),
+            } => {
+                let current = video(project, *video_id)?;
+                if *from < 0 || from >= to || *to > current.duration() {
+                    return Err(OperationError::OutOfRange("range"));
+                }
+                if let Some(cuts) = current.split_at_edges(*from, *to) {
+                    cuts.apply_edit(project)?;
+                }
+                style.apply_to_range(video_mut(project, *video_id)?, *from, *to);
+            }
             Self::AddEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let index = effects.partition_point(|other| other.start <= layer.start);
                 effects.insert(index, layer.clone());
             }
             Self::SetEffectLayer { video_id, layer } => {
+                checked_color(layer.color)?;
+                checked_filter(layer.filter)?;
                 let effects = &mut video_mut(project, *video_id)?.effects;
                 let existing = effects
                     .iter_mut()
@@ -1324,6 +1349,7 @@ fn split_clip(
         source_start: clip.source_ticks_at(at, video.frame_rate, time_base),
         duration: clip.duration - at,
         fade_in: 0,
+        fade_out: clip.fade_out.min(clip.duration - at),
         camera: camera.clone(),
         ..clip.clone()
     };
@@ -1334,6 +1360,8 @@ fn split_clip(
 
     video.clips[index].camera = camera;
     video.clips[index].duration = at;
+    // A fade ends at the cut at the latest, so the volume does not jump there.
+    video.clips[index].fade_in = clip.fade_in.min(at);
     video.clips[index].fade_out = 0;
     video.clips[index].transition = None;
     if let Some(custom) = video.style_overrides.get(&clip_id).copied() {
@@ -1349,6 +1377,9 @@ fn split_clip(
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
         if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+            if video.tracks.get(TrackKind::Music, music.track).is_locked {
+                return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
+            }
             let mut second =
                 sound_piece(music, (head, music.duration), time_base, video.frame_rate);
             second.music_id = MusicId::new();
@@ -2092,7 +2123,7 @@ fn checked_volume(volume_percent: u32) -> Result<u32, OperationError> {
     Ok(volume_percent)
 }
 
-fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
+pub(crate) fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationError> {
     let values = [
         color.brightness,
         color.contrast,
@@ -2107,13 +2138,17 @@ fn checked_color(color: ColorAdjustment) -> Result<ColorAdjustment, OperationErr
         color.vibrance,
         color.fade,
     ];
-    if values.iter().any(|value| value.abs() > COLOR_LIMIT) {
+    // Not `abs`: a project file can hold `i32::MIN`.
+    if values
+        .iter()
+        .any(|value| value.unsigned_abs() > COLOR_LIMIT.unsigned_abs())
+    {
         return Err(OperationError::OutOfRange("color"));
     }
     Ok(color)
 }
 
-fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
+pub(crate) fn checked_filter(filter: Option<Filter>) -> Result<(), OperationError> {
     if filter.is_some_and(|filter| filter.strength_percent > MAX_STRENGTH_PERCENT) {
         return Err(OperationError::OutOfRange("filter strength"));
     }
@@ -2138,7 +2173,7 @@ fn checked_transition(
     Ok(())
 }
 
-fn checked_text(text: &str) -> Result<String, OperationError> {
+pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err(OperationError::OutOfRange("text"));

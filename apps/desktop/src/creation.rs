@@ -459,10 +459,31 @@ impl Job {
 }
 
 impl Job {
+    /// A press on a price: only that pays, and the switch says nothing more about this job.
+    fn agree_to(&mut self, price_micro_dollars: Option<i64>) -> Option<Confirmation> {
+        self.say_yes();
+        if let Some(asked) = &mut self.asked_by {
+            asked.skips_questions = None;
+        }
+
+        price_micro_dollars.map(|price| Confirmation::given_by_the_person(&self.task_id, price))
+    }
+
+    pub fn asks(&self) -> bool {
+        matches!(
+            self.state,
+            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. }
+        )
+    }
+
     /// The name of the model a new purchase would go to, when it is not the one agreed to.
     pub fn other_model<'a>(&self, quote: &'a Quote) -> Option<&'a str> {
         let agreed = self.quote.as_ref()?;
         (agreed.model_id != quote.model_id).then_some(quote.model_name.as_str())
+    }
+
+    fn is_over(&self) -> bool {
+        matches!(self.state, State::Done { .. } | State::Failed { .. })
     }
 
     /// What was agreed to for all the videos the job is still to buy.
@@ -555,6 +576,8 @@ pub enum Access {
 struct Creations(Entity<Jobs>);
 
 impl Global for Creations {}
+
+type Stopping = Option<Task<std::io::Result<()>>>;
 
 pub struct Jobs {
     pub list: Vec<Job>,
@@ -920,8 +943,8 @@ pub fn version_clip(project: &Project, change: &Change, media: &Media) -> Option
             clip_id: change.clip.clip_id,
             volume_percent: change.clip.volume_percent,
             is_muted: change.clip.is_muted,
-            fade_in: change.clip.fade_in,
-            fade_out: change.clip.fade_out,
+            fade_in: change.clip.fade_in.min(duration),
+            fade_out: change.clip.fade_out.min(duration),
             transition: change.clip.transition,
             ..Clip::new(media.media_id, 0, duration)
         });
@@ -1201,7 +1224,9 @@ impl Jobs {
         let count = results.len();
         let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
         match failed.first() {
-            None if count == 0 => Some(Err("The person said no. Nothing was made".into())),
+            None if count == 0 => Some(Err(
+                "The person said no or the job was stopped. Nothing was made".into(),
+            )),
             None => Some(Ok(String::new())),
             Some(why) if failed.len() == count => Some(Err(why.clone())),
             Some(why) => Some(Ok(format!(
@@ -1210,6 +1235,17 @@ impl Jobs {
                 failed.len()
             ))),
         }
+    }
+
+    /// The jobs of one request.
+    pub fn of_task<'a>(
+        &'a self,
+        folder: &'a Path,
+        task_id: &'a str,
+    ) -> impl Iterator<Item = &'a Job> {
+        self.list
+            .iter()
+            .filter(move |job| job.folder == folder && job.task_id == task_id)
     }
 
     /// What was agreed to for all the variants of one order, which a new model can change.
@@ -1567,7 +1603,10 @@ impl Jobs {
             self.list.retain(|job| job.job_id != job_id);
         } else if let Some(job) = self.job_mut(job_id) {
             // Nothing was sent: a job that remembers its call is never bought again.
-            if matches!(stop, Stop::CostIncreased { .. }) {
+            if matches!(
+                stop,
+                Stop::CostIncreased { .. } | Stop::OverLimit { .. } | Stop::Ask(_)
+            ) {
                 job.call_id = Arc::default();
             }
             job.state = match stop {
@@ -1752,13 +1791,8 @@ impl Jobs {
             ..
         } = job.state
         {
-            let yes = Confirmation::given_by_the_person(&job.task_id, estimate_micro_dollars);
-            job.say_yes();
-            // The person answered a price: the switch says nothing more about this job.
-            if let Some(asked) = &mut job.asked_by {
-                asked.skips_questions = None;
-            }
-            self.run(job_id, Some(yes), cx);
+            let yes = job.agree_to(Some(estimate_micro_dollars));
+            self.run(job_id, yes, cx);
         }
     }
 
@@ -1772,7 +1806,8 @@ impl Jobs {
             _ => return,
         };
         let accepted_call = accept.as_ref().err().map(|(call_id, _)| call_id.clone());
-        job.say_yes();
+        // The card named a price: another model or price asks again.
+        let yes = job.agree_to(job.agreed_price());
         job.state = State::Running;
         cx.notify();
 
@@ -1793,7 +1828,7 @@ impl Jobs {
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
                 Ok(()) => {
-                    jobs.run(job_id, None, cx);
+                    jobs.run(job_id, yes, cx);
                     if let Some(call_id) = accepted_call {
                         jobs.cost_accepted(&call_id, cx);
                     }
@@ -1830,8 +1865,8 @@ impl Jobs {
             // The button showed this price, so it is what the person agreed to.
             job.quote = Some(quote.clone());
             job.thoroughness = Thoroughness::Fast;
-            job.say_yes();
-            self.run(job_id, None, cx);
+            let yes = job.agree_to(job.agreed_price());
+            self.run(job_id, yes, cx);
         }
     }
 
@@ -1850,28 +1885,53 @@ impl Jobs {
         if matches!(problem, Problem::Lost) {
             return;
         }
-        job.say_yes();
-        if !is_kept {
+        // Fetching what was paid for buys nothing; buying again is a press on the shown price.
+        let yes = if is_kept {
+            job.say_yes();
+            None
+        } else {
             job.quote = quote;
             job.call_id = Arc::default();
             if job.submission.has_started() {
                 job.submission = Submission::default();
             }
-        }
-        self.run(job_id, None, cx);
+            job.agree_to(job.agreed_price())
+        };
+        self.run(job_id, yes, cx);
     }
 
     /// The person stopped a request: what is not sent yet is not bought, and what is on its way
     /// does not change the video.
-    pub fn stop_request(
+    pub fn stop_request(&mut self, task_id: &str, cx: &mut Context<Self>) -> Stopping {
+        self.stop_jobs(|job| job.task_id == task_id, cx)
+    }
+
+    /// Stops one job of this project by the same rule. The first value says that it was sent
+    /// already, so it is still on its way.
+    pub fn cancel(
         &mut self,
-        task_id: &str,
+        job_id: u64,
+        folder: &Path,
         cx: &mut Context<Self>,
-    ) -> Option<Task<std::io::Result<()>>> {
+    ) -> Result<(bool, Stopping), &'static str> {
+        let job = self
+            .list
+            .iter()
+            .find(|job| job.job_id == job_id && job.folder == folder)
+            .ok_or("This project has no such job; get_project lists them")?;
+        if job.is_over() {
+            return Err("The job is over already; nothing was changed");
+        }
+        let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
+        let is_sent = self.list.iter().any(|job| job.job_id == job_id);
+
+        Ok((is_sent, saved))
+    }
+
+    fn stop_jobs(&mut self, is_chosen: impl Fn(&Job) -> bool, cx: &mut Context<Self>) -> Stopping {
         let mut placements = Vec::new();
         self.list.retain_mut(|job| {
-            let is_over = matches!(job.state, State::Done { .. } | State::Failed { .. });
-            if job.task_id != task_id || is_over {
+            if !is_chosen(job) || job.is_over() {
                 return true;
             }
             job.submission.stop();
@@ -2371,7 +2431,7 @@ fn finished(
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(Stop::Gone);
     }
-    if let Err(ApiError::Overrun(error)) = sent {
+    if let Err(ApiError::Budget(error)) = sent {
         off_runtime(|| remove_record(&call_id))
             .map_err(|_| Stop::Failed(Problem::RemoveFailed, 0))?;
         return Err(error.into());

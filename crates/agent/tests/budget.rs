@@ -620,6 +620,21 @@ fn added_money_is_for_one_task_and_the_limits_stay() {
     assert_eq!(ledger.limits().unwrap(), limits(DOLLAR));
 }
 
+// A late report of an outside agent does not lower what a task cost.
+// GIVEN a task that an outside agent reported at $0.90
+// WHEN an older report of $0.40 lands after it
+// THEN the task still counts $0.90
+#[test]
+fn a_late_report_of_an_outside_agent_does_not_lower_the_cost() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+
+    ledger.record_agent_cost("task", "project", "agent", 900_000);
+    ledger.record_agent_cost("task", "project", "agent", 400_000);
+
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
+}
+
 fn video_model() -> Model {
     Model {
         model_id: "a/video".into(),

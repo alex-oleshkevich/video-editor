@@ -57,7 +57,7 @@ pub enum ApiError {
     #[error("the provider receipt could not be saved")]
     Receipt,
     #[error(transparent)]
-    Overrun(LedgerError),
+    Budget(LedgerError),
     #[error("the person stopped the request before it was sent")]
     Stopped,
     #[error("OpenRouter refused the key")]
@@ -338,12 +338,14 @@ impl Client {
                 .body(body.clone())
                 .timeout(timeout);
             let checked = reservation
-                .check_cost_hold()
+                .check_before_sending()
                 .and_then(|()| reservation.prepare_receipt());
             if let Err(error) = checked {
                 reservation.release();
                 return Err(match error {
-                    LedgerError::CostIncreased { .. } => ApiError::Overrun(error),
+                    LedgerError::CostIncreased { .. }
+                    | LedgerError::OverLimit { .. }
+                    | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
                     _ => ApiError::Receipt,
                 });
             }

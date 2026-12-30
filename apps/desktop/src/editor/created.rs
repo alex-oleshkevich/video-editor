@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use editor_agent::{Scope, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
 use gpui::{
@@ -7,7 +9,7 @@ use gpui::{
 
 use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
-use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
+use crate::creation::{self, Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
 use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
@@ -62,15 +64,13 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
             estimate_micro_dollars,
             new_model,
         } => {
-            let price = price_up(*estimate_micro_dollars);
             let create = create_label(job.variants, *estimate_micro_dollars);
-            let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
-            if let Some(model) = new_model {
-                text = format!(
-                    "{} {model}\n{text}",
+            let text = new_model.as_ref().map_or_else(String::new, |model| {
+                format!(
+                    "{} {model}",
                     tr("Another model now:", "Теперь другая модель:")
-                );
-            }
+                )
+            });
             let allowed = jobs.clone();
             let allow = primary_button(("job-allow", job_id as usize), create)
                 .whitespace_nowrap()
@@ -148,12 +148,22 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
 
-    Some(card(
-        "warning",
-        job.order.prompt.clone(),
-        format!("{}. {waits}", text.trim_end_matches('.')),
-        actions,
-    ))
+    let body = match text.trim_end_matches('.') {
+        "" => waits.to_owned(),
+        text => format!("{text}. {waits}"),
+    };
+
+    Some(card("warning", job.order.prompt.clone(), body, actions))
+}
+
+/// The cards of one request: what its jobs ask the person.
+pub fn task_questions(folder: &Path, task_id: &str, cx: &App) -> Vec<Div> {
+    let jobs = creation::jobs(cx);
+
+    jobs.read(cx)
+        .of_task(folder, task_id)
+        .filter_map(|job| question(job, &jobs, cx))
+        .collect()
 }
 
 /// What keeps spending stopped: a charge of before, not the request that shows it.
@@ -325,6 +335,10 @@ pub fn show_version(
     cx: &mut App,
 ) {
     session.update(cx, |session, cx| {
+        // A copy of a video has the same clip ids, and the change is of the video it was made in.
+        if session.video_id() != change.video_id {
+            return;
+        }
         let clips = &session.video().clips;
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;
