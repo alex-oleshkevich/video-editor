@@ -1118,11 +1118,7 @@ fn stopping_chat_keeps_the_receipt_and_allows_the_next_turn() {
     while !second_done || !first_settled {
         match events.recv_timeout(WAIT).unwrap() {
             AgentEvent::TurnEnded(TurnEnd::Done) => second_done = true,
-            AgentEvent::TaskSpent {
-                task_id,
-                micro_dollars,
-            } if task_id == "first" => {
-                assert_eq!(micro_dollars, 1);
+            AgentEvent::TaskSpent { task_id } if task_id == "first" => {
                 first_settled = true;
             }
             AgentEvent::Text(_) | AgentEvent::TaskSpent { .. } | AgentEvent::Cost { .. } => {}

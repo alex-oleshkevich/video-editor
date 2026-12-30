@@ -1098,10 +1098,10 @@ fn prepare_catalog() -> Result<Arc<Catalog>, Problem> {
         .ok_or(Problem::Offline)
 }
 
-/// A job of this request stopped spending: what the request cost can have changed.
-pub struct JobEnded(pub String);
+/// The money of a request moved, or with `None` the limits did.
+pub struct SpendingChanged(pub Option<String>);
 
-impl EventEmitter<JobEnded> for Jobs {}
+impl EventEmitter<SpendingChanged> for Jobs {}
 
 impl Jobs {
     pub fn refresh_payment(&mut self, cx: &mut Context<Self>) {
@@ -1612,7 +1612,7 @@ impl Jobs {
             self.refresh_payment(cx);
         }
         if let Some(job) = self.job_mut(job_id) {
-            cx.emit(JobEnded(job.task_id.clone()));
+            cx.emit(SpendingChanged(Some(job.task_id.clone())));
         }
         if matches!(stop, Stop::Gone) {
             self.list.retain(|job| job.job_id != job_id);
@@ -1685,7 +1685,7 @@ impl Jobs {
         let Some(job) = self.job_mut(job_id) else {
             return;
         };
-        cx.emit(JobEnded(job.task_id.clone()));
+        cx.emit(SpendingChanged(Some(job.task_id.clone())));
         let project_id = job.project_id.clone();
         let mut change = job.order.change.clone();
         let mut place = job.order.place;
@@ -1844,6 +1844,10 @@ impl Jobs {
                 .await;
             let _ = jobs.update(cx, |jobs, cx| match raised {
                 Ok(()) => {
+                    // The line under the chat shows the new limit at once.
+                    if let Some(job) = jobs.job_mut(job_id) {
+                        cx.emit(SpendingChanged(Some(job.task_id.clone())));
+                    }
                     jobs.run(job_id, yes, cx);
                     if let Some(call_id) = accepted_call {
                         jobs.cost_accepted(&call_id, cx);
@@ -1962,7 +1966,7 @@ impl Jobs {
                 }
             }
             if !is_sent {
-                cx.emit(JobEnded(job.task_id.clone()));
+                cx.emit(SpendingChanged(Some(job.task_id.clone())));
             }
             is_sent
         });

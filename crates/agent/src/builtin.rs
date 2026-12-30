@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -73,6 +73,7 @@ pub struct BuiltinAgent {
     catalog_fetched_at: u64,
     submission: Mutex<Submission>,
     questions_off: Arc<AtomicBool>,
+    paying: Arc<AtomicUsize>,
     commands: commands::UnboundedSender<Command>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -92,9 +93,11 @@ impl BuiltinAgent {
 
         let catalog_fetched_at = settings.catalog_fetched_at;
         let questions_off = Arc::new(AtomicBool::new(false));
+        let paying = Arc::new(AtomicUsize::new(0));
         let session = Session {
             settings,
             questions_off: questions_off.clone(),
+            paying: paying.clone(),
             events,
             history: VecDeque::new(),
             halted: None,
@@ -115,6 +118,7 @@ impl BuiltinAgent {
         let agent = Self {
             catalog_fetched_at,
             questions_off,
+            paying,
             submission: Mutex::default(),
             commands,
             stop: Some(stop),
@@ -136,6 +140,11 @@ impl BuiltinAgent {
     /// next call on. Only the app says so, from its settings.
     pub fn set_questions_off(&self, is_off: bool) {
         self.questions_off.store(is_off, Ordering::Relaxed);
+    }
+
+    /// A chat call is still out: its cost comes with `TaskSpent`, also after the turn ended.
+    pub fn is_paying(&self) -> bool {
+        self.paying.load(Ordering::Acquire) > 0
     }
 
     pub fn prices_are_fresh(&self) -> bool {
@@ -174,6 +183,7 @@ impl Drop for BuiltinAgent {
 struct Session {
     settings: BuiltinSettings,
     questions_off: Arc<AtomicBool>,
+    paying: Arc<AtomicUsize>,
     events: Sender<AgentEvent>,
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
@@ -411,9 +421,10 @@ impl Session {
             reserved.checked(submission.clone(), self.settings.catalog_fetched_at),
         );
         let client = self.settings.client.clone();
-        let ledger = self.settings.ledger.clone();
         let task_id = task.task_id.clone();
         let events = self.events.clone();
+        let paying = self.paying.clone();
+        paying.fetch_add(1, Ordering::Release);
         // A cancelled turn drops the join handle, so the submitted request can still settle.
         let reply = runtime
             .spawn(async move {
@@ -424,7 +435,9 @@ impl Session {
                         }
                     })
                     .await;
-                report_spent(&ledger, &events, &task_id);
+                report_spent(&events, &task_id);
+                // After the report: whoever sees no call out has it already.
+                paying.fetch_sub(1, Ordering::Release);
                 reply
             })
             .await
@@ -519,13 +532,10 @@ impl Session {
     }
 }
 
-fn report_spent(ledger: &Ledger, events: &Sender<AgentEvent>, task_id: &str) {
-    if let Ok(micro_dollars) = ledger.spent_on_task(task_id) {
-        let _ = events.send(AgentEvent::TaskSpent {
-            task_id: task_id.to_owned(),
-            micro_dollars,
-        });
-    }
+fn report_spent(events: &Sender<AgentEvent>, task_id: &str) {
+    let _ = events.send(AgentEvent::TaskSpent {
+        task_id: task_id.to_owned(),
+    });
 }
 
 fn takes_images(model: &Model) -> bool {

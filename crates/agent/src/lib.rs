@@ -138,10 +138,9 @@ pub enum AgentEvent {
     Cost {
         micro_dollars: i64,
     },
-    /// All that the built-in agent's current task has cost, by the ledger.
+    /// The ledger has a new sum for this task of the built-in agent.
     TaskSpent {
         task_id: String,
-        micro_dollars: i64,
     },
     /// The app said no to a question of the agent by itself.
     Refused(Refused),

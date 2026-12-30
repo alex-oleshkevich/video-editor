@@ -248,6 +248,7 @@ pub struct Exchange {
     pub state: TurnState,
     pub problem: Option<Problem>,
     pub spent_micro_dollars: i64,
+    spent_read: Option<Task<()>>,
     /// What an outside agent had spent before this turn.
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
@@ -440,10 +441,15 @@ impl Assistant {
         );
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
-        // A job can be charged after its turn is over.
+        // A job can be charged, and a limit can rise, after the turn is over.
         let spending = cx.subscribe(
             &creation::jobs(cx),
-            |assistant, _, ended: &creation::JobEnded, cx| assistant.read_task_spent(&ended.0, cx),
+            |assistant, _, changed: &creation::SpendingChanged, cx| {
+                let last = || assistant.exchanges.last().map(Exchange::task_id);
+                if let Some(task_id) = changed.0.clone().or_else(last) {
+                    assistant.read_task_spent(&task_id, cx);
+                }
+            },
         );
         let agent = cx.global::<Settings>().agent.kind();
         let exchanges = saved
@@ -803,6 +809,7 @@ impl Assistant {
             state: TurnState::Running,
             problem: None,
             spent_micro_dollars: 0,
+            spent_read: None,
             // The row of the task holds its whole cost, so what it had counts on.
             cost_before: cost_now - outside_cost,
             edited: Vec::new(),
@@ -1286,16 +1293,28 @@ impl Assistant {
                 cx.background_executor()
                     .timer(Duration::from_millis(POLL_MILLIS))
                     .await;
-                let is_busy = assistant.update_in(cx, |assistant, window, cx| {
+                let goes_on = assistant.update_in(cx, |assistant, window, cx| {
+                    // Read before the events: a call that ends in between is heard next time.
+                    let is_paying = assistant.is_paying();
                     assistant.handle_events(window, cx);
                     assistant.watch_silence(cx);
-                    assistant.is_busy()
+                    is_paying || assistant.is_busy()
                 });
-                if !matches!(is_busy, Ok(true)) {
+                if !matches!(goes_on, Ok(true)) {
                     return;
                 }
             }
         }));
+    }
+
+    fn is_paying(&self) -> bool {
+        matches!(
+            &self.running,
+            Some(Running {
+                backend: Backend::BuiltIn { agent, .. },
+                ..
+            }) if agent.is_paying()
+        )
     }
 
     fn watch_silence(&mut self, cx: &mut Context<Self>) {
@@ -1336,12 +1355,9 @@ impl Assistant {
                 self.drop_agent();
             }
             AgentEvent::Stopped(failure) => self.stop(failure, cx),
-            AgentEvent::TaskSpent {
-                task_id,
-                micro_dollars,
-            } => {
+            AgentEvent::TaskSpent { task_id } => {
                 creation::jobs(cx).update(cx, Jobs::refresh_payment);
-                self.set_task_spent(&task_id, micro_dollars, cx);
+                self.read_task_spent(&task_id, cx);
             }
             AgentEvent::Cost { micro_dollars } => {
                 if let Some(running) = &mut self.running {
@@ -1454,36 +1470,34 @@ impl Assistant {
         }
     }
 
-    fn set_task_spent(&mut self, task_id: &str, micro_dollars: i64, cx: &mut Context<Self>) {
-        if let Some(exchange) = self
-            .exchanges
-            .iter_mut()
-            .rev()
-            .find(|exchange| exchange.task_id == task_id)
-        {
-            exchange.spent_micro_dollars = micro_dollars;
-            cx.notify();
-        }
-    }
-
-    /// The same, with the sum as the ledger has it now.
+    /// The sum and the limit of a task as the ledger has them now. A newer read replaces one
+    /// that still runs, so an older sum never lands last.
     fn read_task_spent(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        if !self.exchanges.iter().any(|it| it.task_id == task_id) {
+        let Some(index) = self.exchanges.iter().rposition(|it| it.task_id == task_id) else {
             return;
-        }
+        };
         let task_id = task_id.to_owned();
-        cx.spawn(async move |assistant, cx| {
-            let read = task_id.clone();
-            let spent = cx
-                .background_spawn(async move { account::ledger().ok()?.spent_on_task(&read).ok() })
+        self.exchanges[index].spent_read = Some(cx.spawn(async move |assistant, cx| {
+            let sums = cx
+                .background_spawn(async move {
+                    let ledger = account::ledger().ok()?;
+                    let spent = ledger.spent_on_task(&task_id).ok()?;
+                    Some((spent, ledger.task_limit(&task_id).ok()?))
+                })
                 .await;
-            if let Some(spent) = spent {
-                let _ = assistant.update(cx, |assistant, cx| {
-                    assistant.set_task_spent(&task_id, spent, cx)
-                });
-            }
-        })
-        .detach();
+            let Some((spent, limit)) = sums else {
+                return;
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                if index + 1 == assistant.exchanges.len() {
+                    assistant.task_limit = limit;
+                }
+                if let Some(exchange) = assistant.exchanges.get_mut(index) {
+                    exchange.spent_micro_dollars = spent;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// The built-in agent writes its own calls; an outside agent only says what it spent.
