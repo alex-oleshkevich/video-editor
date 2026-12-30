@@ -1428,8 +1428,7 @@ fn problem_text(problem: &Problem) -> String {
         Problem::CostAccepted => tr(
             "You accepted that charge. The request waits for you",
             "Вы приняли это списание. Запрос ждёт вас",
-        )
-        .into(),
+        ),
         Problem::TooManySteps => tr(
             "The agent made 40 steps and stopped. Go on?",
             "Агент сделал 40 шагов и остановился. Продолжать?",
