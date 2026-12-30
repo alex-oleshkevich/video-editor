@@ -367,6 +367,8 @@ pub enum OperationError {
     SeveralVideos,
     #[error("the {} track number {} is locked, and only the person can unlock it", .0.name(), .1 + 1)]
     LockedTrack(TrackKind, u32),
+    #[error("too many returns in this reply: stop and tell the person what you tried")]
+    TooManyReturns,
 }
 
 impl Operation {

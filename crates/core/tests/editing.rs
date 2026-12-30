@@ -949,6 +949,94 @@ fn the_length_before_a_reply_follows_the_history_in_effect() {
     assert_eq!(editor.length_before_reply(video_id, message_id), 100);
 }
 
+// A full history does not lower the baseline of the big-edit rule.
+// GIVEN 100 steps, where the oldest one cuts the video from 100 frames to 40
+// WHEN a reply returns to start, which pushes that step out
+// THEN its baseline is the 100 frames it returned to, also after its next edit
+#[test]
+fn a_return_in_a_full_history_keeps_the_length_it_returned_to() {
+    let (mut editor, video_id) = project_with_clips(&[100]);
+    let clip_id = editor.project().video(video_id).unwrap().clips[0].clip_id;
+    let message_id = MessageId::new();
+    let author = Author::Agent(message_id);
+    let trim = |by| Operation::TrimClip {
+        video_id,
+        clip_id,
+        edge: Edge::End,
+        by,
+    };
+    editor.apply(trim(-60)).unwrap();
+    for number in 1..100 {
+        editor
+            .apply(rename(video_id, &format!("Take {number}")))
+            .unwrap();
+    }
+
+    editor.return_to(author, video_id, 0).unwrap();
+    assert_eq!(editor.entries(video_id).len(), 100);
+    assert_eq!(editor.length_before_reply(video_id, message_id), 100);
+
+    editor.apply_as(author, trim(-10)).unwrap();
+    assert_eq!(editor.length_before_reply(video_id, message_id), 100);
+}
+
+// Undos of several replies in a row are kept one by one.
+// GIVEN replies name the video X and then Y, and the person takes back the name Z
+// WHEN a third reply undoes Y, and a fourth undoes X and names the video W
+// THEN Ctrl+Z goes back through X and Y, and not through Z before them
+#[test]
+fn undos_of_two_replies_come_back_one_by_one() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let [first, second, third, fourth] = std::array::from_fn(|_| Author::Agent(MessageId::new()));
+    let name = |editor: &Editor| editor.project().video(video_id).unwrap().name.clone();
+    editor.apply_as(first, rename(video_id, "X")).unwrap();
+    editor.apply_as(second, rename(video_id, "Y")).unwrap();
+    editor.apply(rename(video_id, "Z")).unwrap();
+    editor.undo(video_id);
+
+    editor.undo_as(third, video_id).unwrap();
+    editor.undo_as(fourth, video_id).unwrap();
+    editor.apply_as(fourth, rename(video_id, "W")).unwrap();
+
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        editor.undo(video_id);
+        names.push(name(&editor));
+    }
+    assert_eq!(names, ["X", "Y", "Z"]);
+}
+
+// A reply that undoes and edits in a loop cannot push out the history.
+// GIVEN another reply's edit
+// WHEN a reply takes everything back and edits again, over and over
+// THEN it is refused before it holds more than ten steps, and it can still undo
+#[test]
+fn a_reply_that_undoes_and_edits_in_a_loop_is_refused() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let author = Author::Agent(MessageId::new());
+    editor
+        .apply_as(Author::Agent(MessageId::new()), rename(video_id, "Before"))
+        .unwrap();
+    let mut refused = None;
+
+    for number in 0..50 {
+        while editor.can_undo(video_id) {
+            editor.undo_as(author, video_id).unwrap();
+        }
+        let edit = rename(video_id, &format!("Take {number}"));
+        if let Err(error) = editor.apply_as(author, edit) {
+            refused = Some(error);
+            break;
+        }
+    }
+
+    assert_eq!(refused, Some(OperationError::TooManyReturns));
+    let own_steps = editor.entries(video_id).iter();
+    assert_eq!(own_steps.filter(|entry| entry.author == author).count(), 10);
+    editor.redo(video_id);
+    editor.undo_as(author, video_id).unwrap();
+}
+
 // A video the reply made has no earlier length.
 // GIVEN a reply edits an existing video
 // WHEN the reply adds a second video

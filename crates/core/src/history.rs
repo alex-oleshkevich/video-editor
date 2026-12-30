@@ -14,6 +14,8 @@ use crate::storage::{folder_inside, validate};
 
 const HISTORY_VERSION: u32 = 1;
 const MAX_HISTORY_STEPS: usize = 100;
+// Each undo and return adds a step and pushes the oldest one out of the history.
+const MAX_REPLY_STEPS: usize = 10;
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LOADED_STEP_ID: u64 = u64::MAX / 2;
 // Room in the history file for what stands around the entries.
@@ -57,6 +59,20 @@ impl HistoryEntry {
         self.after.first_change_since(&self.before)
     }
 
+    fn returned_video(&self) -> Option<&Video> {
+        let operations = match &self.operation {
+            Operation::Batch { operations } => operations.as_slice(),
+            operation => std::slice::from_ref(operation),
+        };
+        operations
+            .iter()
+            .rev()
+            .find_map(|operation| match operation {
+                Operation::RestoreVideo { video } => Some(&**video),
+                _ => None,
+            })
+    }
+
     fn add(&mut self, operation: Operation) {
         if let Operation::Batch { operations } = &mut self.operation {
             operations.push(operation);
@@ -78,8 +94,9 @@ struct History {
     /// The last `apply` made a step, so a drag that started with it can replace that step.
     #[serde(skip)]
     has_open_step: bool,
+    /// The undos of the agent since the last step: who, and how many steps were applied then.
     #[serde(skip)]
-    undone_by: Option<(Author, usize, Author)>,
+    undone_by: Vec<(Author, usize)>,
 }
 
 impl History {
@@ -105,26 +122,26 @@ impl History {
             self.entries.remove(0);
         }
         self.applied = self.entries.len();
-        self.undone_by = None;
+        self.undone_by.clear();
     }
 
-    fn keep_undone(&mut self, current: &Video, undo_start: usize) {
-        let Some(last) = self.entries.last().cloned() else {
-            return;
-        };
-        let step_id = step_before(&self.entries, self.applied);
-        let (author, _, earlier) =
-            self.undone_by
-                .unwrap_or((Author::Person, undo_start, Author::Person));
-        let boundary = self.entries.get(undo_start).cloned();
-        let before = if let Some(boundary) = &boundary {
-            let start_id = step_before(&self.entries, undo_start);
-            self.push_restore(earlier, &last.after, &boundary.before, start_id);
-            &boundary.before
-        } else {
-            &last.after
-        };
-        self.push_restore(author, before, current, step_id);
+    fn keep_undone(&mut self) {
+        let entries = self.entries.clone();
+        let mut undos = vec![(Author::Person, entries.len())];
+        undos.append(&mut self.undone_by);
+        let ends: Vec<usize> = undos[1..]
+            .iter()
+            .map(|(_, start)| *start)
+            .chain([self.applied])
+            .collect();
+
+        for ((author, start), end) in undos.into_iter().zip(ends) {
+            if end < start {
+                let before = &entries[start - 1].after;
+                let after = &entries[end].before;
+                self.push_restore(author, before, after, step_before(&entries, end));
+            }
+        }
     }
 
     fn push_restore(&mut self, author: Author, before: &Video, after: &Video, step_id: u64) {
@@ -390,9 +407,18 @@ impl Editor {
             return self.project.video(video_id).map_or(0, Video::duration);
         };
 
-        live_steps(entries, self.applied(video_id))
-            .find(|&index| index < first)
-            .map_or(&entries[0].before, |index| &entries[index].after)
+        let mut oldest = None;
+        for index in live_steps(entries, self.applied(video_id)) {
+            if index < first {
+                return entries[index].after.duration();
+            }
+            oldest = Some(&entries[index]);
+        }
+        // A return can push the step it returned to out of the history.
+        oldest
+            .filter(|entry| entry.returned_to.is_some())
+            .and_then(|entry| entry.returned_video())
+            .unwrap_or(&entries[0].before)
             .duration()
     }
 
@@ -556,35 +582,35 @@ impl Editor {
 
             if before != after || is_other_step {
                 let undone = &history.entries[history.applied..];
-                let (undo_author, undo_start, _) = history.undone_by.unwrap_or((
-                    Author::Person,
-                    history.entries.len(),
-                    Author::Person,
-                ));
-                let is_own_draft = undo_author == author
-                    && undo_start == history.entries.len()
-                    && history.entries[history.applied..undo_start]
-                        .iter()
-                        .all(|entry| entry.author == author);
+                let is_own_draft = history.undone_by == [(author, history.entries.len())]
+                    && undone.iter().all(|entry| entry.author == author);
                 let keeps_undone = match kind {
                     EditKind::Regular => author != Author::Person && !is_own_draft,
                     EditKind::Arrival => author == Author::Person || !is_own_draft,
                     EditKind::Render | EditKind::Return(_) => true,
                 };
                 let keep_undone = !undone.is_empty() && keeps_undone;
+                let own_steps = history
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.author == author);
+                if keep_undone
+                    && author != Author::Person
+                    && !matches!(kind, EditKind::Arrival)
+                    && own_steps.count() >= MAX_REPLY_STEPS
+                {
+                    return Err(OperationError::TooManyReturns);
+                }
                 history
                     .last_step_id
-                    .checked_add(
-                        1 + u64::from(keep_undone)
-                            + u64::from(keep_undone && undo_start < history.entries.len()),
-                    )
+                    .checked_add(2 + history.undone_by.len() as u64)
                     .ok_or(OperationError::OutOfRange("history step number"))?;
                 history.has_open_step = author == Author::Person && returned_to.is_none();
                 if keep_undone {
-                    history.keep_undone(before, undo_start);
+                    history.keep_undone();
                 } else {
                     history.entries.truncate(history.applied);
-                    history.undone_by = None;
+                    history.undone_by.clear();
                 }
                 let last = history.entries.last_mut();
                 if let Some(entry) =
@@ -698,14 +724,13 @@ impl Editor {
                 video: Box::new(history.entries[index].before.clone()),
             };
             operation.apply_checked(&mut Project::clone(&self.project))?;
-            let undone_by = match history.undone_by {
-                Some(undo) if undo.0 == author => undo,
-                Some((previous, _, _)) => (author, applied, previous),
-                None => (author, applied, Author::Person),
-            };
+            let mut undone_by = history.undone_by.clone();
+            if undone_by.last().is_none_or(|(last, _)| *last != author) {
+                undone_by.push((author, applied));
+            }
             self.go_to(video_id, index);
             if let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) {
-                history.undone_by = Some(undone_by);
+                history.undone_by = undone_by;
             }
         }
         Ok(())
@@ -736,7 +761,7 @@ impl Editor {
         };
         history.applied = applied.min(history.entries.len());
         history.has_open_step = false;
-        history.undone_by = None;
+        history.undone_by.clear();
 
         let video = match history.entries.get(history.applied) {
             Some(next) => Some(&next.before),
