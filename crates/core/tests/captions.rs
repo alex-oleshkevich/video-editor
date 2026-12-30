@@ -131,11 +131,12 @@ fn words_are_heard_where_the_clips_play_them() {
 
 // A voiceover on an audio track is captioned from its own sound.
 // GIVEN a 5 s clip and a 1 s voice sound that starts at 1 s and plays its file from 2 s
-// AND speech in that file at 2.0 s and 2.6 s, and clip speech at 0.2 s and 1.1 s
+// AND a second piece of that sound that starts at 2.2 s and plays the file from 3 s
+// AND speech in that file at 2.0 s, 2.6 s and 3.0 s, and clip speech at 0.2 s and 1.1 s
 // WHEN captions are made from the speech of both
-// THEN the words of the voice are heard at 1 s and 1.6 s of the video
+// THEN the words of the voice are heard at 1 s, 1.6 s and 2.2 s of the video
 // AND the clip word the voice speaks over is left out
-// AND the last caption of the voice ends with its sound, at 2 s
+// AND the caption of the first piece ends with its sound, at 2 s, without the word of the second
 #[test]
 fn a_voiceover_is_heard_where_its_sound_plays_it() {
     let (mut project, media_id) = project_with_clips(&[(0, 150, 100)]);
@@ -163,6 +164,13 @@ fn a_voiceover_is_heard_where_its_sound_plays_it() {
         is_voice: true,
         is_denoised: false,
     });
+    let second_piece = MusicClip {
+        music_id: MusicId::new(),
+        start: 66,
+        source_start: 3_000_000,
+        ..project.videos[0].music[0].clone()
+    };
+    project.videos[0].music.push(second_piece);
     let spoken = |start_ms: i64, text: &str| SpokenWord {
         start: start_ms * 1000,
         end: (start_ms + 400) * 1000,
@@ -170,14 +178,25 @@ fn a_voiceover_is_heard_where_its_sound_plays_it() {
     };
     let speech = HashMap::from([
         (media_id, vec![spoken(200, "клип"), spoken(1100, "мимо")]),
-        (voice_id, vec![spoken(2000, "Это"), spoken(2600, "кофе")]),
+        (
+            voice_id,
+            vec![
+                spoken(2000, "Это"),
+                spoken(2600, "кофе"),
+                spoken(3000, "тут"),
+            ],
+        ),
     ]);
 
     let made = captions_from_speech(&project, &project.videos[0], &speech);
 
-    assert_eq!(timed_words(&made), [(6, "клип"), (30, "Это"), (48, "кофе")]);
-    let last = &made[made.len() - 1];
-    assert_eq!(last.start + last.duration, 60);
+    assert_eq!(
+        timed_words(&made),
+        [(6, "клип"), (30, "Это"), (48, "кофе"), (66, "тут")]
+    );
+    let first_piece = &made[1];
+    assert_eq!(first_piece.text, "Это кофе");
+    assert_eq!(first_piece.start + first_piece.duration, 60);
 }
 
 // A sentence too long for one caption is cut in the middle.

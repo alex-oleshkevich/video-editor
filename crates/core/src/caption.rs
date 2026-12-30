@@ -26,7 +26,8 @@ struct Heard<'a> {
     source_start: i64,
     start: i64,
     end: i64,
-    /// The frame a caption of this word cannot be held past.
+    /// The frame a caption of this word cannot be held past: one for all clips, one for each
+    /// piece of a voice sound.
     until: i64,
     text: &'a str,
 }
@@ -374,8 +375,9 @@ fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
         // A cut that skips ahead keeps the sentence; going back or to another file does not.
         let is_other_take = word.media_id != last.media_id || word.source_start < last.source_start;
         let is_sentence_over = last.text.ends_with(['.', '!', '?', '…']);
+        let is_other_piece = word.until != last.until;
 
-        !is_sentence_over && !is_other_take && word.start - last.end <= max_pause
+        !is_sentence_over && !is_other_take && !is_other_piece && word.start - last.end <= max_pause
     };
     let mut groups = Vec::new();
     for phrase in words.chunk_by(is_same_phrase) {
@@ -391,8 +393,7 @@ fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
             .get(index + 1)
             .map_or(video.duration(), |next| next[0].start);
         let end = group.iter().map(|word| word.end).max().unwrap_or(start);
-        let until = group.iter().map(|word| word.until).max().unwrap_or(next);
-        let duration = ((end + hold).min(next).min(until) - start).max(1);
+        let duration = ((end + hold).min(next).min(group[0].until) - start).max(1);
         captions.push(Caption {
             caption_id: CaptionId::new(),
             start,
