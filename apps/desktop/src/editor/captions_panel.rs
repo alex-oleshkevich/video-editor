@@ -458,12 +458,12 @@ impl CaptionsPanel {
                 result => {
                     let message = match result {
                         Ok((_, true)) => tr(
-                            "All subtitles are past the end of the video.",
-                            "Ни один субтитр не попадает в видео.",
+                            "All subtitles are past the end of the video. Choose the subtitle file made for this video.",
+                            "Все субтитры начинаются после конца видео. Выберите файл субтитров от этого видео.",
                         ),
                         Ok((_, false)) => tr(
-                            "The file has no usable subtitles.",
-                            "В файле нет подходящих субтитров.",
+                            "The file has no usable subtitles. Choose another SRT or VTT file.",
+                            "В файле нет подходящих субтитров. Выберите другой файл SRT или VTT.",
                         ),
                         Err(SubtitleError::Encoding) => tr(
                             "Save the subtitle file as UTF-8 and try again.",
@@ -511,8 +511,8 @@ impl CaptionsPanel {
                     subtitle_notice(
                         &panel.session,
                         tr(
-                            "Subtitles beyond the video were cut or skipped.",
-                            "Лишние субтитры обрезаны или пропущены.",
+                            "Subtitles beyond the video were cut or skipped. Check the last phrases.",
+                            "Лишние субтитры обрезаны или пропущены. Проверьте последние фразы.",
                         ),
                         cx,
                     );
@@ -679,16 +679,16 @@ impl CaptionsPanel {
             }
             Speech::RecognitionFailed if !speech_runs_here() => vec![note(
                 tr(
-                    "Speech recognition needs a newer processor, with AVX2",
-                    "Распознаванию речи нужен процессор новее, с поддержкой AVX2",
+                    "Speech recognition does not work on this computer's processor. Add phrases by hand or import subtitles",
+                    "На процессоре этого компьютера распознавание речи не работает. Добавьте фразы вручную или импортируйте субтитры",
                 )
                 .into(),
             )],
             Speech::RecognitionFailed => vec![
                 note(
                     tr(
-                        "Could not recognise the speech. A file may be missing or damaged",
-                        "Не удалось распознать речь. Возможно, файл пропал или повреждён",
+                        "Could not recognise the speech. Check that the files open in Media, then try again",
+                        "Не удалось распознать речь. Проверьте, что файлы открываются в «Медиа», и повторите",
                     )
                     .into(),
                 ),
@@ -700,7 +700,7 @@ impl CaptionsPanel {
             speech => {
                 let mut content = Vec::new();
                 if matches!(speech, Speech::Silent) && is_this_video {
-                    content.push(note(tr("No speech was heard", "Речь не найдена").into()));
+                    content.push(note(tr("No speech was heard. Choose the language of the speech or add phrases by hand", "Речь не найдена. Выберите язык речи или добавьте фразы вручную").into()));
                 }
                 content.extend(self.start_controls(has_phrases, cx));
                 content
@@ -755,8 +755,8 @@ impl CaptionsPanel {
         let session = self.session.read(cx);
         if audible(session.project(), session.video_id()).is_empty() {
             return vec![muted(tr(
-                "Nothing in the video has sound to recognise",
-                "В видео нет звука, из которого можно сделать субтитры",
+                "Nothing in the video has sound to recognise. Add a clip with speech or add phrases by hand",
+                "В видео нет звука, из которого можно сделать субтитры. Добавьте клип с речью или фразы вручную",
             ))];
         }
 

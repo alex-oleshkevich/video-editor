@@ -158,8 +158,8 @@ impl KeyField {
             KeyState::NoKeychain => (
                 true,
                 tr(
-                    "No keychain is available to save the key",
-                    "Нет связки ключей для сохранения ключа",
+                    "No keychain is available to save the key. Choose another agent",
+                    "Нет связки ключей для сохранения ключа. Выберите другого агента",
                 ),
             ),
             KeyState::Failed => (
