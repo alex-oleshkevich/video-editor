@@ -1693,7 +1693,7 @@ impl ExportDialog {
             "…".to_owned()
         } else {
             let bytes = self.estimated_bytes(&settings, frames);
-            (bytes / BYTES_PER_MEGABYTE).max(1).to_string()
+            bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
         };
         let size = format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"));
         let refusals = Platform::ALL.map(|platform| limits.exceeded_export_limit(platform, video));
@@ -1827,15 +1827,15 @@ impl ExportDialog {
         let is_ceiling = settings.content.has_video()
             && settings.video_codec == VideoCodec::Av1
             && self.picture_size(&settings).is_none();
-        let (megabytes, word) = if is_ceiling {
-            (bytes.div_ceil(BYTES_PER_MEGABYTE), tr("up to", "до"))
+        let word = if is_ceiling {
+            tr("up to", "до")
         } else {
-            (bytes / BYTES_PER_MEGABYTE, tr("about", "около"))
+            tr("about", "около")
         };
         let megabytes = if self.is_measuring(&settings, cx) {
             "…".to_owned()
         } else {
-            megabytes.max(1).to_string()
+            bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
         };
         let size = format!("{word} {megabytes}\u{a0}{}", tr("MB", "МБ"));
 
