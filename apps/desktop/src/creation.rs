@@ -13,7 +13,7 @@ use editor_agent::{
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
     OperationError, Project, StorageError, TrackKind, VideoId, is_as_sent, load_project,
-    sent_range, swap_clip,
+    place_result, sent_range,
 };
 use editor_engine::{ExportJob, ExportStatus, clean_video_pictures};
 use editor_library::{Library, NewItem, Origin};
@@ -1080,7 +1080,7 @@ pub fn arrival(
     let placed = added.apply(&mut after).and_then(|()| {
         let new = version_clip(&after, change, &media).ok_or(OperationError::NotFound("video"))?;
         if !change.is_extension {
-            return swap_clip(&after, change.video_id, change.clip.clip_id, new);
+            return place_result(&after, change.video_id, change.clip.clip_id, new);
         }
         let clips = &after
             .video(change.video_id)
@@ -1096,7 +1096,7 @@ pub fn arrival(
             transition: None,
             ..clips[index].clone()
         };
-        let mut steps = swap_clip(&after, change.video_id, change.clip.clip_id, original)?;
+        let mut steps = place_result(&after, change.video_id, change.clip.clip_id, original)?;
         steps.push(Operation::InsertClip {
             video_id: change.video_id,
             index: index + 1,
