@@ -37,7 +37,7 @@ fn two_parallel_reservations_cannot_both_take_the_last_money() {
             let reserve = |ledger: editor_agent::Ledger| {
                 let mut charge = charge("a/model", 600_000);
                 charge.task_id = task.clone();
-                scope.spawn(move || ledger.reserve(charge, None).map(drop))
+                scope.spawn(move || ledger.reserve(charge, None))
             };
             let both = [reserve(first.clone()), reserve(second.clone())];
             both.map(|call| call.join().unwrap())
@@ -52,13 +52,13 @@ fn two_parallel_reservations_cannot_both_take_the_last_money() {
     }
 }
 
-// A crash does not give the money back.
-// GIVEN a task limit of $1.00 and a reservation of $0.60 that got no price
-// WHEN the app opens the budget file again
-// THEN $0.40 is left
-// AND a call of $0.60 is refused
+// A quit before a call was sent leaves nothing spent.
+// GIVEN a task limit of $1.00 and a reservation of $0.60 that was never sent
+// WHEN the app quits and at the next start looks for unanswered payments
+// THEN there is none
+// AND $1.00 is left
 #[test]
-fn a_reservation_left_open_counts_as_spent() {
+fn a_reservation_never_sent_is_given_back_at_the_next_start() {
     let folder = Folder::new();
     let ledger = folder.ledger();
     set_limits(&ledger, limits(DOLLAR)).unwrap();
@@ -67,11 +67,26 @@ fn a_reservation_left_open_counts_as_spent() {
 
     let ledger = folder.ledger();
 
-    assert_eq!(
-        ledger.left("task", "project").unwrap(),
-        Some((Scope::Task, 400_000))
-    );
-    assert!(ledger.reserve(charge("a/model", 600_000), None).is_err());
+    assert_eq!(ledger.unanswered_payment().unwrap(), None);
+    assert_eq!(left(&ledger), DOLLAR);
+}
+
+// A second copy of the app never gives back what a running one holds.
+// GIVEN a task limit of $1.00 and a reservation of $0.60 that one copy still holds
+// WHEN a second copy looks for unanswered payments and reserves $0.60
+// THEN it is refused and $0.40 is left
+#[test]
+fn a_reservation_of_a_running_copy_is_not_given_back() {
+    let folder = Folder::new();
+    let (running, second) = (folder.ledger(), folder.ledger());
+    set_limits(&running, limits(DOLLAR)).unwrap();
+    let _held = running.reserve(charge("a/model", 600_000), None).unwrap();
+
+    assert_eq!(second.unanswered_payment().unwrap(), None);
+    let refused = second.reserve(charge("a/model", 600_000), None);
+
+    assert!(matches!(refused, Err(LedgerError::OverLimit { .. })));
+    assert_eq!(left(&second), 400_000);
 }
 
 // The strictest limit wins, and the person confirms a dear call.
@@ -151,11 +166,9 @@ fn without_questions_the_limit_still_holds() {
     set_limits(&ledger, with_threshold).unwrap();
     let mut off = Confirmation::questions_turned_off("task", || true);
 
-    drop(
-        ledger
-            .reserve(charge("a/model", 700_000), Some(&mut off))
-            .unwrap(),
-    );
+    let _held = ledger
+        .reserve(charge("a/model", 700_000), Some(&mut off))
+        .unwrap();
 
     assert!(matches!(
         ledger.reserve(charge("a/model", 300_001), Some(&mut off)),

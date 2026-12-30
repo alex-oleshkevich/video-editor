@@ -646,13 +646,8 @@ impl Client {
     ) -> Result<(), ApiError> {
         let Checked(reserved) = checked;
         let body = video_body(reserved.reservation.model(), &reserved.request);
-        let mut reservation = reserved.reservation;
-        if !reservation.claim() {
-            reservation.release();
-            return Err(ApiError::Receipt);
-        }
         let (response, reservation) = self
-            .submit("videos", &body, self.request_timeout, reservation)
+            .submit("videos", &body, self.request_timeout, reserved.reservation)
             .await?;
         let job: Job = json_body(response, MAX_JSON_BYTES).await?;
         job.save_generation(&reservation);

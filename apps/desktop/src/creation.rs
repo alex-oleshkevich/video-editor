@@ -30,6 +30,10 @@ use crate::files;
 use crate::session::Session;
 use crate::settings::{self, Settings, settings_folder};
 
+mod waiting;
+
+pub use waiting::flush as flush_waiting;
+
 const DOWNLOADS: &str = "creations";
 const RECORDS: &str = "creations.json";
 const CALL_ID_LENGTH: usize = 26;
@@ -385,6 +389,10 @@ pub enum State {
         /// Why the result did not take its place and is only kept with the media.
         aside: Option<Aside>,
     },
+    /// Waited on a card before a restart: nothing is bought until a press on the price.
+    Restored {
+        needs_files: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +433,11 @@ pub struct AskedBy {
 impl Job {
     pub fn is_asked_by_agent(&self) -> bool {
         self.asked_by.is_some()
+    }
+
+    /// A restored card outlives its project: a new one in the same folder is not the same.
+    pub fn belongs_to(&self, project_id: &str) -> bool {
+        !matches!(self.state, State::Restored { .. }) || self.project_id == project_id
     }
 }
 
@@ -492,7 +505,10 @@ impl Job {
     pub fn asks(&self) -> bool {
         matches!(
             self.state,
-            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. }
+            State::Ask { .. }
+                | State::OverLimit { .. }
+                | State::CostIncreased { .. }
+                | State::Restored { .. }
         )
     }
 
@@ -514,7 +530,10 @@ impl Job {
 
     fn outcome(&self) -> Option<Result<(), String>> {
         match &self.state {
-            State::Ask { .. } | State::OverLimit { .. } | State::CostIncreased { .. } => None,
+            State::Ask { .. }
+            | State::OverLimit { .. }
+            | State::CostIncreased { .. }
+            | State::Restored { .. } => None,
             State::Running => self.submission.has_started().then_some(Ok(())),
             State::Done { .. } => Some(Ok(())),
             State::Failed { problem, .. } => Some(Err(problem.told())),
@@ -608,6 +627,8 @@ pub struct Jobs {
     pub unanswered_failed: bool,
     pub payment_claimed: bool,
     checking_payment: bool,
+    /// What the file of waiting requests holds; none until it is read.
+    saved_waiting: Option<Vec<waiting::Waiting>>,
 }
 
 pub fn init(cx: &mut App) {
@@ -621,7 +642,9 @@ pub fn init(cx: &mut App) {
             unanswered_failed: false,
             payment_claimed: false,
             checking_payment: false,
+            saved_waiting: None,
         };
+        jobs.restore_waiting(cx);
         jobs.take_up_unfinished(cx);
         jobs.refresh_payment(cx);
         jobs
@@ -1171,6 +1194,11 @@ pub struct SpendingChanged(pub Option<String>);
 
 impl EventEmitter<SpendingChanged> for Jobs {}
 
+/// The person accepted the charge of this call, on whichever card asked about it.
+pub struct CostAccepted(pub String);
+
+impl EventEmitter<CostAccepted> for Jobs {}
+
 impl Jobs {
     pub fn refresh_payment(&mut self, cx: &mut Context<Self>) {
         self.check_payment(None, cx);
@@ -1260,7 +1288,12 @@ impl Jobs {
             .map(|job| {
                 let state = match &job.state {
                     State::Running => "running".to_owned(),
-                    State::Ask { .. } => "waits for the person's yes to the price".to_owned(),
+                    State::Restored { needs_files: true } => {
+                        "the person must choose its frames or clip and create it anew".to_owned()
+                    }
+                    State::Ask { .. } | State::Restored { .. } => {
+                        "waits for the person's yes to the price".to_owned()
+                    }
                     State::OverLimit { .. } => "stopped: over the budget".to_owned(),
                     State::CostIncreased { .. } => {
                         "stopped: a provider charge exceeded the estimate".to_owned()
@@ -1959,7 +1992,21 @@ impl Jobs {
                 job.state = quote.ask(None, job.variants);
             }
         }
+        cx.emit(CostAccepted(accepted_call_id.to_owned()));
         cx.notify();
+    }
+
+    pub fn close_price_note(&mut self, job_id: u64, cx: &mut Context<Self>) {
+        if let Some(Job {
+            state: State::Done {
+                price_increased, ..
+            },
+            ..
+        }) = self.job_mut(job_id)
+        {
+            *price_increased = None;
+            cx.notify();
+        }
     }
 
     pub fn use_cheaper_model(&mut self, job_id: u64, cx: &mut Context<Self>) {
