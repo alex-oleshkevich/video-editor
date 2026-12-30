@@ -19,7 +19,7 @@ const MAX_LISTED_WORDS: usize = 3000;
 // The view goes with every message, so what it names and quotes is capped.
 const MAX_DESCRIBED_ITEMS: usize = 10;
 const MAX_QUOTED_CHARS: usize = 80;
-// About 200 new captions, a few minutes of speech; `get_project` lists the rest.
+// About 150 new captions, a few minutes of speech; `get_project` lists the rest.
 const MAX_CHANGES_BYTES: usize = 32_000;
 
 /// What the person has on the screen when they send a message.
@@ -135,7 +135,29 @@ fn item_id(item: Item) -> String {
 
 /// The answer to `get_project`.
 pub fn describe_project(project: &Project, video_id: VideoId) -> String {
-    project_value(project, video_id).to_string()
+    let mut described = project_value(project, video_id);
+    // Word times of a very long video are cut off, as the words of a transcript are.
+    let mut words_left = MAX_LISTED_WORDS;
+    let captions = described.get_mut("captions").and_then(Value::as_array_mut);
+    for caption in captions
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        let count = caption
+            .get("word_times_ms")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        match words_left.checked_sub(count) {
+            Some(left) => words_left = left,
+            None => {
+                words_left = 0;
+                caption.remove("word_times_ms");
+            }
+        }
+    }
+
+    described.to_string()
 }
 
 /// What an edit did, in the fields of `get_project`: a new item whole, a changed one by its id and
@@ -387,6 +409,13 @@ fn project_value(project: &Project, video_id: VideoId) -> Value {
             if !keys.is_empty() {
                 value["key_word_indices"] = json!(keys);
             }
+            if !caption.words.is_empty() {
+                // From the start of the caption, so a caption that only moved keeps them.
+                let times = caption.words.iter();
+                value["word_times_ms"] = times
+                    .map(|word| json!([ms(word.start), ms(word.start + word.duration)]))
+                    .collect();
+            }
             value
         })
         .collect();
@@ -395,11 +424,15 @@ fn project_value(project: &Project, video_id: VideoId) -> Value {
         .music
         .iter()
         .map(|music| {
+            let source_from = project.media(music.media_id).map_or(0, |media| {
+                media.time_base.ticks_to_micros(music.source_start) / MICROS_PER_MS
+            });
             let mut value = json!({
                 "music_id": music.music_id,
                 "media_id": music.media_id,
                 "start_ms": ms(music.start),
                 "length_ms": ms(music.duration),
+                "source_from_ms": source_from,
                 "volume_percent": music.volume_percent,
                 "track": music.track,
             });

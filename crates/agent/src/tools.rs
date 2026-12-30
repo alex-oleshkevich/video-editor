@@ -231,7 +231,8 @@ struct MakeCaptions {
     #[schemars(
         with = "Vec<String>",
         length(min = 1, max = 100),
-        description = "Ids of the clips' media on the main track that have speech"
+        description = "Ids of media with speech, on clips of the main track or on sounds with \
+                       is_voice"
     )]
     media_ids: Vec<MediaId>,
     #[schemars(description = "Language of the speech; found by itself when left out")]
@@ -458,7 +459,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<NoArguments>(
             "get_project",
             "Returns the media, clips, overlays, titles, captions and music with their ids and times, \
-             and notes on dark, shaky, soft, silent or repeated shots and on quiet sound.",
+             and notes on dark, shaky, soft, silent or repeated shots and on quiet sound. A caption \
+             made from speech has word_times_ms: from and to of each word of its text, counted from \
+             the start of the caption, for the first 3000 words of the video.",
         ),
         tool::<ViewFrames>(
             "view_frames",
