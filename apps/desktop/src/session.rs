@@ -2228,6 +2228,15 @@ impl Session {
         cx.notify();
     }
 
+    /// Before and after is drawn on the video, so a source preview over it closes.
+    pub fn set_compare(&mut self, before: Option<Arc<Project>>, cx: &mut Context<Self>) {
+        if before.is_some() {
+            self.close_source_preview(cx);
+        }
+        self.compare = before;
+        cx.notify();
+    }
+
     pub fn close_source_preview(&mut self, cx: &mut Context<Self>) {
         self.screen_pick = None;
         self.source_picture_job = None;

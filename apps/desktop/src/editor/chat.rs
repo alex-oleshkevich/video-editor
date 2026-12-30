@@ -12,6 +12,7 @@ pub(super) use work::stop_button;
 use create_form::{Closed, CreateForm, Ordered};
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_agent::{
@@ -22,7 +23,7 @@ use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
     FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -32,10 +33,7 @@ use gpui_component::text::{MarkdownExtensions, TextView};
 use gpui_component::{Icon, Sizable, Size};
 
 use super::CloseTop;
-use super::created::{
-    act_button, add_label, earlier_charge, may_stop_asking, show_clip, show_version,
-    stop_asking_line, use_variant, variant_picture,
-};
+use super::created::{add_label, earlier_charge, may_stop_asking, show_clip, stop_asking_line};
 use super::history_text::EditKind;
 use super::status_bar::{Activity, activity};
 use crate::account;
@@ -43,7 +41,7 @@ use crate::app::Workspace;
 use crate::assistant::{
     Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
 };
-use crate::creation::{self, Change as ClipChange, Job, Jobs, State};
+use crate::creation::{self, Job, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
@@ -59,7 +57,6 @@ const STEP_HEIGHT: f32 = 32.0;
 const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
-const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
 const REQUEST_PICTURE_SIZE: (f32, f32) = (30.0, 40.0);
 const MAX_REQUEST_PICTURES: usize = 8;
 
@@ -107,8 +104,6 @@ pub struct ChatView {
     first: Option<FirstRequest>,
     /// The files the first request was sent with.
     first_files: Vec<MediaId>,
-    /// The variant the person marked in the row under a reply.
-    chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
     unfolded: HashSet<(usize, usize)>,
     /// The reply whose return the person was asked about.
@@ -129,6 +124,10 @@ pub struct ChatView {
     /// The job whose cancel waits for the person's yes.
     cancelling: Option<u64>,
     listening: Listening,
+    /// The sound that plays and its checked file.
+    listening_to: Option<(MediaId, PathBuf)>,
+    /// Looks up the file of the sound that was pressed.
+    finding_sound: Option<Task<()>>,
     /// The result the person marked, with the task it belongs to.
     chosen_result: Option<(String, MediaId)>,
     /// The count of key changes that the last look at the key saw.
@@ -237,6 +236,8 @@ impl ChatView {
             opened_with,
             cancelling: None,
             listening: Listening::default(),
+            listening_to: None,
+            finding_sound: None,
             chosen_result: None,
             key_changes: None,
             session,
@@ -249,7 +250,6 @@ impl ChatView {
             waiting: None,
             first,
             first_files: Vec::new(),
-            chosen: None,
             unfolded: HashSet::new(),
             returning: None,
             opened_steps: HashSet::new(),
@@ -316,21 +316,11 @@ impl ChatView {
         .detach();
     }
 
-    /// The changes of a clip that this chat's requests made, the newest first, with the
-    /// message that asked for the newest.
-    fn changes(&self, cx: &Context<Self>) -> (Option<usize>, Vec<(MediaId, ClipChange)>) {
-        let folder = self.session.read(cx).folder();
-        let video_id = self.session.read(cx).video_id();
-        let tasks: Vec<String> = self
-            .assistant
-            .read(cx)
-            .exchanges
-            .iter()
-            .map(Exchange::task_id)
-            .collect();
-        let mut asked_by = None;
-        let mut changes: Vec<(MediaId, ClipChange)> = Vec::new();
-        for job in self.jobs.read(cx).list.iter().rev() {
+    /// A change that was asked for here shows before and after as soon as it arrives.
+    fn compare_newest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let exchanges = &self.assistant.read(cx).exchanges;
+        let newest = self.jobs.read(cx).list.iter().rev().find_map(|job| {
             let (
                 State::Done {
                     media_id, aside, ..
@@ -338,127 +328,32 @@ impl ChatView {
                 Some(change),
             ) = (&job.state, &job.order.change)
             else {
-                continue;
+                return None;
             };
-            if matches!(aside, Some(creation::Aside::AdviceOnly))
-                || job.folder != folder
-                || change.video_id != video_id
-                || change.is_extension
-                || !change.is_placed
-            {
-                continue;
-            }
-            let exchange = tasks.iter().position(|task| *task == job.task_id);
-            match changes.first() {
-                Some((_, newest)) if newest.clip.clip_id != change.clip.clip_id => continue,
-                Some(_) => {}
-                None if exchange.is_none() => continue,
-                None => asked_by = exchange,
-            }
-            changes.push((*media_id, change.clone()));
-        }
+            let is_shown = !matches!(aside, Some(creation::Aside::AdviceOnly))
+                && job.folder == session.folder()
+                && change.video_id == session.video_id()
+                && !change.is_extension
+                && change.is_placed
+                && exchanges
+                    .iter()
+                    .any(|exchange| exchange.task_id() == job.task_id);
 
-        (asked_by, changes)
-    }
-
-    /// A change that was asked for here shows before and after as soon as it arrives.
-    fn compare_newest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, changes) = self.changes(cx);
-        let Some((media_id, change)) = changes.first() else {
+            is_shown.then(|| (*media_id, job.task_id.clone(), change.clone()))
+        });
+        let Some((media_id, task_id, change)) = newest else {
             return;
         };
-        if self.compared == Some(*media_id) {
+        if self.compared == Some(media_id) {
             return;
         }
-        self.compared = Some(*media_id);
-        self.chosen = None;
+        self.compared = Some(media_id);
+        self.chosen_result.take_if(|(task, _)| *task == task_id);
 
         show_clip(&self.session, change.clip.clip_id, window, cx);
         self.session.update(cx, |session, cx| {
-            session.compare = change.before.clone();
-            cx.notify();
+            session.set_compare(change.before, cx);
         });
-    }
-
-    fn stop_comparing(&self, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| {
-            session.compare = None;
-            cx.notify();
-        });
-    }
-
-    fn variants(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
-        let (asked_by, changes) = self.changes(cx);
-        if asked_by != Some(index) {
-            return None;
-        }
-        let (newest, _) = changes.first()?;
-        let (_, original) = changes.last()?;
-        let session = self.session.read(cx);
-        let on_clip = session
-            .video()
-            .clips
-            .iter()
-            .find(|clip| clip.clip_id == original.clip.clip_id)
-            .map(|clip| clip.media_id);
-        let is_listed = |media_id: &MediaId| changes.iter().any(|(id, _)| id == media_id);
-        let chosen = self.chosen.or(on_clip.filter(is_listed)).unwrap_or(*newest);
-        let tiles: Vec<_> = changes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (media_id, _))| {
-                let media_id = *media_id;
-                let tile = variant_picture(
-                    session,
-                    media_id,
-                    ("chat-variant", index),
-                    VARIANT_SIZE,
-                    media_id == chosen,
-                )?;
-
-                Some(tile.on_click(cx.listener(move |chat, _, _, cx| {
-                    chat.chosen = Some(media_id);
-                    cx.notify();
-                })))
-            })
-            .collect();
-        let change = changes.iter().find(|(id, _)| *id == chosen)?.1.clone();
-        let original = original.clone();
-
-        let keep = tr("Keep", "Оставить");
-        let buttons = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(16.0))
-            .child(primary_button("keep-variant", keep).on_click(cx.listener(
-                move |chat, _, window, cx| {
-                    chat.stop_comparing(cx);
-                    use_variant(&chat.session, chosen, &change, window, cx);
-                },
-            )))
-            .child(
-                act_button(
-                    "restore-variant",
-                    tr("Back to the original", "Вернуть как было"),
-                )
-                .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.stop_comparing(cx);
-                    chat.chosen = None;
-                    let clip = original.clip.clone();
-                    show_version(&chat.session, &original, clip, window, cx);
-                })),
-            );
-
-        Some(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(div().flex().flex_wrap().gap(px(8.0)).children(tiles))
-                .child(buttons),
-        )
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -790,7 +685,6 @@ impl ChatView {
             .child(question)
             .children(done_steps)
             .children(reply)
-            .children(self.variants(index, cx))
             .children(steps)
             .children((!made.is_empty()).then(|| {
                 div()

@@ -7,9 +7,9 @@ use editor_core::{GeneratedVariant, MediaId, MediaKind, VideoId};
 use editor_engine::clean_video_pictures;
 use gpui::{
     Anchor, AnyElement, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, Image,
-    ImageFormat, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity, Window, div,
-    img, prelude::*, px,
+    ImageFormat, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity,
+    Window, div, img, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
@@ -17,6 +17,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::{Sizable, Size, WindowExt as _};
 
+use super::orders::compare_row;
 use super::price_up;
 use crate::account::KEY_CHANGES;
 use crate::app::Workspace;
@@ -27,7 +28,7 @@ use crate::creation::{
 };
 use crate::editor::created::{create_label, muted, show_version, use_variant, variant_picture};
 use crate::language::{Language, tr};
-use crate::parts::{clock_text, icon, plain_button, primary_button, spinner, wide_button};
+use crate::parts::{clock_text, icon, plain_button, primary_button, rows, spinner, wide_button};
 use crate::session::Session;
 use crate::settings::{Page, Settings};
 use crate::theme;
@@ -39,6 +40,8 @@ const WANTED_SECONDS: [u32; 3] = [3, 5, 8];
 const THUMB_WIDTH: f32 = 14.0;
 const THUMB_HEIGHT: f32 = 24.0;
 const VERSION_SIZE: (f32, f32) = (36.0, 64.0);
+// Two rows of saved versions and the top of a third, so that more are seen to be there.
+const VERSIONS_HEIGHT: f32 = 152.0;
 const CHOICE_HEIGHT: f32 = 28.0;
 // The "+" of the chat stands at the left of the last row.
 const PLUS_ROOM: f32 = 32.0;
@@ -161,6 +164,7 @@ pub struct CreateForm {
     frames: [Shot; 2],
     /// The video that the frames and the consent belong to.
     video_id: VideoId,
+    versions_scroll: ScrollHandle,
     /// The count of key changes that the last look at the key saw.
     key_changes: u64,
     _subscriptions: [Subscription; 3],
@@ -210,6 +214,7 @@ impl CreateForm {
             may_change_face: false,
             has_voice: false,
             frames: [Shot::Empty, Shot::Empty],
+            versions_scroll: ScrollHandle::new(),
             key_changes: 0,
             _subscriptions: subscriptions,
         }
@@ -306,8 +311,7 @@ impl CreateForm {
     }
 
     fn typed(&self, cx: &Context<Self>) -> String {
-        let value = self.prompt.read(cx).value();
-        value.trim().chars().take(MAX_PROMPT_CHARS).collect()
+        self.prompt.read(cx).value().trim().to_owned()
     }
 
     fn video_seconds(&self, cx: &Context<Self>) -> i64 {
@@ -396,6 +400,15 @@ impl CreateForm {
                 .update(cx, |prompt, cx| prompt.focus(window, cx));
             return;
         }
+        // Never cut: an order without its end would be bought.
+        if self.typed(cx).chars().count() > MAX_PROMPT_CHARS {
+            let text = tr(
+                "The description is longer than 2000 characters",
+                "Описание длиннее 2000 символов",
+            );
+            self.say(text, cx);
+            return;
+        }
         // The clip, the kind or the number of videos can change between the draw and the press.
         let is_as_shown = self.quote(&order, cx).is_some_and(|now| {
             let now_total = total_price(now.estimate, self.variants_of(&order));
@@ -468,10 +481,25 @@ impl CreateForm {
         });
     }
 
+    fn fail_frame(&mut self, slot: FrameSlot, cx: &mut Context<Self>) {
+        self.frames[slot as usize] = Shot::Failed;
+        self.say(tr("The frame was not taken", "Кадр не получился"), cx);
+        cx.notify();
+    }
+
+    /// The message of the project.
+    fn say(&self, text: &'static str, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            session.message = Some(text.into());
+            cx.notify();
+        });
+    }
+
     /// Takes the frame under the playhead, as the person sees it.
     fn take_frame(&mut self, slot: FrameSlot, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         if session.video().duration() == 0 {
+            self.fail_frame(slot, cx);
             return;
         }
         let playhead = session.playback.read(cx).frame();
@@ -500,19 +528,14 @@ impl CreateForm {
                 })
                 .await;
             let _ = form.update(cx, |form, cx| {
-                if png.is_none() {
-                    form.session.update(cx, |session, cx| {
-                        let text = tr("The frame was not taken", "Кадр не получился");
-                        session.message = Some(text.into());
-                        cx.notify();
-                    });
-                }
-                form.frames[slot as usize] = png.map_or(Shot::Failed, |png| {
-                    Shot::Taken(Frame {
-                        picture: Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())),
-                        png: Arc::new(png),
-                        seconds,
-                    })
+                let Some(png) = png else {
+                    form.fail_frame(slot, cx);
+                    return;
+                };
+                form.frames[slot as usize] = Shot::Taken(Frame {
+                    picture: Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())),
+                    png: Arc::new(png),
+                    seconds,
                 });
                 cx.notify();
             });
@@ -794,10 +817,8 @@ impl CreateForm {
                 let original = original.clone();
 
                 Some(tile.on_click(cx.listener(move |form, _, window, cx| {
-                    form.session.update(cx, |session, cx| {
-                        session.compare = None;
-                        cx.notify();
-                    });
+                    form.session
+                        .update(cx, |session, cx| session.set_compare(None, cx));
                     match &variant {
                         Some(variant) => {
                             let change = Change::from_variant(video_id, variant);
@@ -812,7 +833,20 @@ impl CreateForm {
                 })))
             });
 
-        Some(div().flex().flex_wrap().gap(px(8.0)).children(tiles))
+        let strip = rows("clip-versions", &self.versions_scroll)
+            .flex()
+            .flex_wrap()
+            .gap(px(8.0))
+            .children(tiles);
+        let strip = div()
+            .id("clip-versions")
+            .max_h(px(VERSIONS_HEIGHT))
+            .overflow_y_scroll()
+            .track_scroll(&self.versions_scroll)
+            .child(strip);
+        let compare = compare_row(&self.session, &self.jobs, "form", clip.clip_id, cx);
+
+        Some(stack().child(strip).children(compare))
     }
 
     fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {

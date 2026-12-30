@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use editor_core::{ClipId, MediaId, MediaKind, Operation, swap_clip};
+use editor_core::{ClipId, MediaId, MediaKind, Operation, media_path, swap_clip};
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::create_form::Making;
@@ -21,12 +21,111 @@ use crate::editor::media_panel::PREVIEW_HEIGHT;
 use crate::editor::sound_panel::wave;
 use crate::language::tr;
 use crate::parts::{button, clock_text, icon, spinner, wide_button};
+use crate::session::Session;
 use crate::settings::Settings;
 use crate::theme;
 
 const TILE_WIDTH: f32 = 126.0;
 const TILE_HEIGHT: f32 = 224.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
+
+/// The replacements of a clip that are ready, the newest first: those of this run and those the
+/// video remembers.
+fn clip_changes(session: &Session, jobs: &Jobs, clip_id: ClipId) -> Vec<(MediaId, Change)> {
+    let video_id = session.video_id();
+    let project_id = session.project().project_id.to_string();
+    let is_of_clip = |change: &Change| {
+        change.is_placed && change.video_id == video_id && change.clip.clip_id == clip_id
+    };
+    let mut changes: Vec<(MediaId, Change)> = jobs
+        .list
+        .iter()
+        .filter(|job| job.folder == session.folder() && job.belongs_to(&project_id))
+        .filter_map(|job| match (&job.state, &job.order.change) {
+            (State::Done { media_id, .. }, Some(change)) if is_of_clip(change) => {
+                Some((*media_id, change.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    changes.reverse();
+    for variant in session.video().generated_variants.iter().rev() {
+        let is_listed = changes.iter().any(|(id, _)| *id == variant.media_id);
+        if !is_listed && variant.original.clip_id == clip_id {
+            changes.push((variant.media_id, Change::from_variant(video_id, variant)));
+        }
+    }
+
+    changes
+}
+
+/// The before and after of the newest change of a clip, and the way back. `key` tells apart the
+/// places that show the same clip.
+pub(super) fn compare_row(
+    session: &Entity<Session>,
+    jobs: &Entity<Jobs>,
+    key: &str,
+    clip_id: ClipId,
+    cx: &App,
+) -> Option<AnyElement> {
+    let changes = clip_changes(session.read(cx), jobs.read(cx), clip_id);
+    let (_, change) = changes
+        .iter()
+        .rev()
+        .find(|(_, change)| !change.is_extension)?;
+    let before = change.before.clone();
+    let original_clip = change.clip.clone();
+    let video_id = change.video_id;
+    let original = change.clone();
+    let is_comparing = session.read(cx).compare.is_some();
+    let label = if is_comparing {
+        tr("Stop comparing", "Закрыть сравнение")
+    } else {
+        tr("Compare", "Сравнить")
+    };
+    let back = tr("Back to the original", "Вернуть как было");
+
+    let compared = session.clone();
+    let compare = wide_button(
+        SharedString::from(format!("compare-{key}-{clip_id}")),
+        label,
+    )
+    .on_click(move |_, window, cx| {
+        let before = (!is_comparing)
+            .then(|| {
+                before.clone().or_else(|| {
+                    let mut project = (**compared.read(cx).project()).clone();
+                    let operations =
+                        swap_clip(&project, video_id, clip_id, original_clip.clone()).ok()?;
+                    Operation::Batch { operations }.apply(&mut project).ok()?;
+                    Some(Arc::new(project))
+                })
+            })
+            .flatten();
+        if before.is_some() {
+            show_clip(&compared, clip_id, window, cx);
+        }
+        compared.update(cx, |session, cx| session.set_compare(before, cx));
+    })
+    .child(label);
+    let restored = session.clone();
+    let restore = act_button(SharedString::from(format!("restore-{key}-{clip_id}")), back)
+        .on_click(move |_, window, cx| {
+            restored.update(cx, |session, cx| session.set_compare(None, cx));
+            let clip = original.clip.clone();
+            show_version(&restored, &original, clip, window, cx);
+        });
+
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(compare)
+            .child(restore)
+            .into_any_element(),
+    )
+}
 
 impl ChatView {
     /// The jobs of this project.
@@ -116,6 +215,10 @@ impl ChatView {
             return Vec::new();
         }
 
+        // Different jobs of one task look the same without their descriptions.
+        let is_mixed = mine.iter().any(|job| {
+            job.order.prompt != mine[0].order.prompt || job.order.kind != mine[0].order.kind
+        });
         let mut rows: Vec<AnyElement> = Vec::new();
         for job in &mine {
             let State::Done {
@@ -125,7 +228,7 @@ impl ChatView {
                 ..
             } = &job.state
             else {
-                rows.push(self.waiting(job, cx));
+                rows.push(self.waiting(job, is_mixed, cx));
                 continue;
             };
             if let Some(aside) = aside {
@@ -152,18 +255,6 @@ impl ChatView {
             }
         }
 
-        // The changes of a clip that the row under a reply of the agent offers already.
-        let is_reply = self
-            .assistant
-            .read(cx)
-            .exchanges
-            .iter()
-            .any(|exchange| exchange.task_id() == task_id);
-        let offered = if is_reply {
-            self.changes(cx).1
-        } else {
-            Vec::new()
-        };
         // The variants of one order stand together, the rest after them.
         let mut done = jobs.new_variants(folder, task_id);
         for job in &mine {
@@ -173,7 +264,6 @@ impl ChatView {
                 done.push(media_id);
             }
         }
-        done.retain(|media_id| !offered.iter().any(|(id, _)| id == media_id));
         let results: Vec<(MediaId, &Job)> = done
             .into_iter()
             .filter_map(|media_id| {
@@ -226,18 +316,24 @@ impl ChatView {
             let tiles = div().flex().flex_wrap().gap(px(8.0)).children(tiles);
             rows.push(tiles.into_any_element());
         }
-        rows.extend(
-            changes
-                .last()
-                .filter(|change| !change.is_extension)
-                .and_then(|change| self.compare_row(task_id, change.clip.clip_id, cx)),
-        );
+        // The comparison is of the clip of the marked result.
+        let compared = results
+            .iter()
+            .find(|(media_id, _)| chosen == Some(*media_id))
+            .and_then(|(_, job)| job.order.change.as_ref())
+            .filter(|change| {
+                change.is_placed && change.video_id == video_id && !change.is_extension
+            });
+        rows.extend(compared.and_then(|change| {
+            let clip_id = change.clip.clip_id;
+            compare_row(&self.session, &self.jobs, task_id, clip_id, cx)
+        }));
 
         rows
     }
 
     /// A job that has not made its file yet.
-    fn waiting(&self, job: &Job, cx: &Context<Self>) -> AnyElement {
+    fn waiting(&self, job: &Job, is_mixed: bool, cx: &Context<Self>) -> AnyElement {
         if let Some(question) = question(job, &self.jobs, cx) {
             return question.into_any_element();
         }
@@ -289,7 +385,13 @@ impl ChatView {
                     .items_center()
                     .gap(px(12.0))
                     .child(spinner(("creating", job_id as usize)))
-                    .child(div().flex_1().child(tr("Creating", "Создаётся")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(tr("Creating", "Создаётся"))
+                            .children(is_mixed.then(|| muted(job.order.prompt.clone()).truncate())),
+                    )
                     .child(ask_first("job-cancel", tr("Cancel", "Отменить")))
                     .into_any_element();
             }
@@ -394,102 +496,6 @@ impl ChatView {
         card(mark, job.order.prompt.clone(), text, actions).into_any_element()
     }
 
-    /// The replacements of a clip that are ready, the newest first: those of this run and those
-    /// the video remembers.
-    fn clip_changes(&self, clip_id: ClipId, cx: &App) -> Vec<(MediaId, Change)> {
-        let session = self.session.read(cx);
-        let video_id = session.video_id();
-        let is_of_clip = |change: &Change| {
-            change.is_placed && change.video_id == video_id && change.clip.clip_id == clip_id
-        };
-        let mut changes: Vec<(MediaId, Change)> = self
-            .project_jobs(cx)
-            .filter_map(|job| match (&job.state, &job.order.change) {
-                (State::Done { media_id, .. }, Some(change)) if is_of_clip(change) => {
-                    Some((*media_id, change.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        changes.reverse();
-        for variant in session.video().generated_variants.iter().rev() {
-            let is_listed = changes.iter().any(|(id, _)| *id == variant.media_id);
-            if !is_listed && variant.original.clip_id == clip_id {
-                changes.push((variant.media_id, Change::from_variant(video_id, variant)));
-            }
-        }
-
-        changes
-    }
-
-    /// The before and after of the newest change of a clip, and the way back.
-    fn compare_row(
-        &self,
-        task_id: &str,
-        clip_id: ClipId,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let changes = self.clip_changes(clip_id, cx);
-        let (_, change) = changes
-            .iter()
-            .rev()
-            .find(|(_, change)| !change.is_extension)?;
-        let before = change.before.clone();
-        let original_clip = change.clip.clone();
-        let video_id = change.video_id;
-        let original = change.clone();
-        let is_comparing = self.session.read(cx).compare.is_some();
-        let label = if is_comparing {
-            tr("Stop comparing", "Закрыть сравнение")
-        } else {
-            tr("Compare", "Сравнить")
-        };
-        let back = tr("Back to the original", "Вернуть как было");
-        // One clip can have replacements under several orders.
-        let key = format!("{task_id}-{clip_id}");
-
-        let compare = wide_button(SharedString::from(format!("compare-{key}")), label)
-            .on_click(cx.listener(move |chat, _, window, cx| {
-                let before = (!is_comparing)
-                    .then(|| {
-                        before.clone().or_else(|| {
-                            let mut project = (**chat.session.read(cx).project()).clone();
-                            let operations =
-                                swap_clip(&project, video_id, clip_id, original_clip.clone())
-                                    .ok()?;
-                            Operation::Batch { operations }.apply(&mut project).ok()?;
-                            Some(Arc::new(project))
-                        })
-                    })
-                    .flatten();
-                if before.is_some() {
-                    show_clip(&chat.session, clip_id, window, cx);
-                }
-                chat.session.update(cx, |session, cx| {
-                    session.compare = before;
-                    cx.notify();
-                });
-            }))
-            .child(label);
-        let restore = act_button(SharedString::from(format!("restore-{key}")), back).on_click(
-            cx.listener(move |chat, _, window, cx| {
-                chat.stop_comparing(cx);
-                let clip = original.clip.clone();
-                show_version(&chat.session, &original, clip, window, cx);
-            }),
-        );
-
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(compare)
-                .child(restore)
-                .into_any_element(),
-        )
-    }
-
     /// "Use" for a replacement of a clip, "Insert" for everything else, and nothing for a
     /// replacement in another video.
     fn put_button(
@@ -519,6 +525,8 @@ impl ChatView {
                     // The tile under the button only previews.
                     cx.stop_propagation();
                     if let Some(change) = &change {
+                        chat.session
+                            .update(cx, |session, cx| session.set_compare(None, cx));
                         use_variant(&chat.session, media_id, change, window, cx);
                         return;
                     }
@@ -559,6 +567,7 @@ impl ChatView {
             tile.on_click(cx.listener(move |chat, _, _, cx| {
                 chat.chosen_result = Some((task_id.clone(), media_id));
                 chat.session.update(cx, |session, cx| {
+                    session.set_compare(None, cx);
                     session.preview_source(media_id, 0, PREVIEW_HEIGHT, cx);
                 });
                 cx.notify();
@@ -589,7 +598,6 @@ impl ChatView {
     fn sound_row(&self, media_id: MediaId, job: &Job, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         let media = session.project().media(media_id)?;
-        let path = session.media_file(media)?;
         let micros = media.time_base.ticks_to_micros(media.duration);
         let number = self
             .project_jobs(cx)
@@ -600,7 +608,10 @@ impl ChatView {
             })
             .count();
         let name = format!("{} {number}", Making::of(&job.order).label());
-        let is_playing = self.listening.is_playing(&path);
+        let is_playing = self
+            .listening_to
+            .as_ref()
+            .is_some_and(|(id, path)| *id == media_id && self.listening.is_playing(path));
         let play_label = if is_playing {
             tr("Stop", "Остановить")
         } else {
@@ -615,14 +626,7 @@ impl ChatView {
                 px(16.0),
                 theme::text(),
             ))
-            .on_click(cx.listener(move |chat, _, _, cx| {
-                chat.listening.toggle(
-                    path.clone(),
-                    micros,
-                    |chat: &mut Self| &mut chat.listening,
-                    cx,
-                );
-            }));
+            .on_click(cx.listener(move |chat, _, _, cx| chat.play(media_id, micros, cx)));
         let id = SharedString::from(format!("put-{}", job.job_id));
         let put = self.put_button(id, media_id, job.order.change.as_ref(), cx);
 
@@ -647,6 +651,40 @@ impl ChatView {
                 .children(put.map(|put| div().flex_none().w(px(76.0)).child(put)))
                 .into_any_element(),
         )
+    }
+
+    /// Plays or stops a sound. Its file is resolved and checked off the UI thread.
+    fn play(&mut self, media_id: MediaId, micros: i64, cx: &mut Context<Self>) {
+        // A newer press replaces a look that still runs.
+        self.finding_sound = None;
+        if let Some((playing, path)) = &self.listening_to
+            && *playing == media_id
+            && self.listening.is_playing(path)
+        {
+            let path = path.clone();
+            self.listening
+                .toggle(path, micros, |chat: &mut Self| &mut chat.listening, cx);
+            return;
+        }
+        let session = self.session.read(cx);
+        let Some(media) = session.project().media(media_id) else {
+            return;
+        };
+        let (folder, file) = (session.folder().to_owned(), media.file.clone());
+
+        self.finding_sound = Some(cx.spawn(async move |chat, cx| {
+            let found = cx
+                .background_spawn(async move { media_path(&folder, &file) })
+                .await;
+            let _ = chat.update(cx, |chat, cx| {
+                let Some(path) = found else {
+                    return;
+                };
+                chat.listening_to = Some((media_id, path.clone()));
+                chat.listening
+                    .toggle(path, micros, |chat: &mut Self| &mut chat.listening, cx);
+            });
+        }));
     }
 
     /// A card with a price on it needs the key and the models, also when the form never opened.
