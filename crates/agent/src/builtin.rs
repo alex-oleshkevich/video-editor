@@ -12,12 +12,13 @@ use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars, reads_higher};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
-use crate::tools::{INSTRUCTIONS, action, reply_timeout, tools};
+use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{AgentEvent, AgentFailure, Message, ToolCall, ToolReply, TurnEnd};
 
 const MAX_STEPS: u32 = 40;
 const MAX_OUTPUT_TOKENS: u64 = 4096;
 const MAX_HISTORY_BYTES: usize = 400_000;
+const REFUSED: &str = "Refused: ";
 
 pub struct BuiltinSettings {
     pub client: Client,
@@ -233,9 +234,10 @@ impl Session {
         }
     }
 
-    // Old pictures are not sent again, and old turns go when the history grows.
+    // Old pictures and guides are not sent again, and old turns go when the history grows.
     fn remember(&mut self, mut turn: Vec<Value>) {
         drop_pictures(&mut turn);
+        drop_guides(&mut turn);
         self.history.push_back(turn);
 
         let size = |turn: &Vec<Value>| -> usize { turn.iter().map(|m| m.to_string().len()).sum() };
@@ -416,7 +418,16 @@ impl Session {
         let mut results = Vec::new();
         let mut frames = Vec::new();
         for tool_use in reply.tool_uses {
-            let (text, frames_png) = self.use_tool(&tool_use).await;
+            let (mut text, frames_png) = self.use_tool(&tool_use).await;
+            let is_open_already = tool_use.name == OPEN_SKILL
+                && !text.starts_with(REFUSED)
+                && turn
+                    .iter()
+                    .chain(&results)
+                    .any(|message| message["content"] == text.as_str());
+            if is_open_already {
+                text = "This guide is already open above.".to_owned();
+            }
             calls.push(json!({
                 "id": tool_use.tool_call_id,
                 "type": "function",
@@ -444,7 +455,7 @@ impl Session {
     async fn use_tool(&self, tool_use: &ToolUse) -> (String, Vec<Vec<u8>>) {
         match self.run_tool(tool_use).await {
             Ok(done) => done,
-            Err(reason) => (format!("Refused: {reason}"), Vec::new()),
+            Err(reason) => (format!("{REFUSED}{reason}"), Vec::new()),
         }
     }
 
@@ -453,9 +464,13 @@ impl Session {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
         };
-        let action = arguments
-            .map_err(anyhow::Error::from)
-            .and_then(|arguments| action(&tool_use.name, arguments))
+        let arguments = arguments.map_err(|error| error.to_string())?;
+        if let Some(answer) = built_in(&tool_use.name, &arguments) {
+            return answer
+                .map(|text| (text.to_owned(), Vec::new()))
+                .map_err(|error| error.to_string());
+        }
+        let action = action(&tool_use.name, arguments)
             .map_err(|error| error.to_string())?
             .ok_or("unknown tool")?;
 
@@ -490,6 +505,28 @@ fn drop_pictures(turn: &mut [Value]) {
     for message in turn {
         if let Some(parts) = message["content"].as_array_mut() {
             parts.retain(|part| part["type"] == "text");
+        }
+    }
+}
+
+// A guide is long and built in, so a later turn opens it again when it needs it.
+// Results are matched by their order, because a provider may repeat or omit call ids.
+fn drop_guides(turn: &mut [Value]) {
+    let mut opens_guide = VecDeque::new();
+    for message in turn {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            opens_guide = calls
+                .iter()
+                .map(|call| call["function"]["name"] == OPEN_SKILL)
+                .collect();
+        } else if message["role"] == "tool" {
+            let is_guide = opens_guide.pop_front() == Some(true);
+            let is_refused = message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(REFUSED));
+            if is_guide && !is_refused {
+                message["content"] = "This guide was read. Open it again if you need it.".into();
+            }
         }
     }
 }
