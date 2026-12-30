@@ -742,13 +742,8 @@ impl Session {
                 cx.notify();
             }
             Err(OperationError::InvalidProject(reason)) => {
-                self.message = Some(format!(
-                    "{} {reason}",
-                    tr(
-                        "The edit was not made. Change it and try again:",
-                        "Правка не сделана. Измените её и повторите:"
-                    )
-                ));
+                tracing::info!(reason, "operation refused");
+                self.message = Some(invalid_edit_text(&reason).to_owned());
                 cx.notify();
             }
             result => self.finish_edit(result.map_err(|error| error.to_string()), window, cx),
@@ -2632,6 +2627,21 @@ fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
 /// The place among all, so a part is not taken for a copy of an older file.
 pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
     format!("{platform} {number} {} {count}", tr("of", "из")).into()
+}
+
+/// The validator's words are for the log and the agent, not for the person.
+fn invalid_edit_text(reason: &str) -> &'static str {
+    if reason.ends_with("too many overlapping effect layers") {
+        tr(
+            "Too many effect layers at one moment. Move or delete one",
+            "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
+        )
+    } else {
+        tr(
+            "The edit was not made. Try it another way",
+            "Правка не сделана. Сделайте по-другому",
+        )
+    }
 }
 
 pub fn refused_text(refused: &[String]) -> String {
