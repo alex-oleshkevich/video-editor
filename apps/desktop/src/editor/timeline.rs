@@ -2163,9 +2163,11 @@ impl Render for TimelineView {
         if !cx.has_active_drag()
             && let Some(below_main) = self.scroll_after_drag.take()
         {
+            // The preview takes its held title away one frame later, so only the real rows count.
+            let main_top = Rows::of(video).main_top();
             self.rows_scroll
                 .offset
-                .set((rows.main_top() + below_main).max(0.0));
+                .set((main_top + below_main).max(0.0));
         }
         let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
