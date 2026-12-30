@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer};
 pub(crate) const MAX_TIME_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DELETED: usize = 100;
 const MAX_SET_MARKERS: usize = 1000;
+const MAX_REPLACED_CAPTIONS: usize = 1000;
 const MICROS_PER_MS: i64 = 1000;
 const MAX_VIDEO_NAME_CHARS: usize = 80;
 const TITLE_SCALE_PERCENT: u32 = 100;
@@ -63,6 +64,7 @@ pub enum EditRequest {
     DeleteText(DeleteText),
     SetCaptions(SetCaptions),
     AddCaption(AddCaption),
+    ReplaceCaptions(ReplaceCaptions),
     SetCaption(SetCaption),
     DeleteCaptions(DeleteCaptions),
     SetAudio(SetAudio),
@@ -622,6 +624,13 @@ pub struct AddCaption {
     pub from_ms: i64,
     #[schemars(description = "Disappears at, ms, not after the end of the video")]
     pub to_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceCaptions {
+    #[schemars(length(min = 1, max = 1000))]
+    pub captions: Vec<AddCaption>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -1516,17 +1525,30 @@ impl EditRequest {
                 Operation::UpdateCaption { video_id, caption }
             }
             Self::AddCaption(ref request) => {
-                let (start, duration) = retimed(0, 0, Some(request.from_ms), Some(request.to_ms))?;
-                ensure_no_phrase(video, (start, duration), None)?;
-                video.add_caption(Caption {
-                    caption_id: CaptionId::new(),
-                    start,
-                    duration,
-                    text: request.text.clone(),
-                    look: None,
-                    style: None,
-                    words: Vec::new(),
-                })
+                let caption = new_caption(video, request, &retimed)?;
+                ensure_no_phrase(video, (caption.start, caption.duration), None)?;
+                video.add_caption(caption)
+            }
+            Self::ReplaceCaptions(ReplaceCaptions { ref captions }) => {
+                ensure!(
+                    (1..=MAX_REPLACED_CAPTIONS).contains(&captions.len()),
+                    "give from 1 to {MAX_REPLACED_CAPTIONS} captions"
+                );
+                // The video without the old captions: the new ones are checked only against each other.
+                let mut rewritten = Video {
+                    captions: Vec::new(),
+                    ..video.clone()
+                };
+                for (index, request) in captions.iter().enumerate() {
+                    let item = || format!("captions[{index}]");
+                    let caption = new_caption(&rewritten, request, &retimed).with_context(item)?;
+                    ensure_no_phrase(&rewritten, (caption.start, caption.duration), None)
+                        .ok()
+                        .context("overlaps an earlier item of the list")
+                        .with_context(item)?;
+                    rewritten.captions.push(caption);
+                }
+                video.replace_captions(rewritten.captions)
             }
             Self::DeleteCaptions(DeleteCaptions { ref caption_ids }) => {
                 ensure!(
@@ -1641,6 +1663,26 @@ impl EditRequest {
 
         Ok(operation)
     }
+}
+
+fn new_caption(
+    video: &Video,
+    request: &AddCaption,
+    retimed: &impl Fn(i64, i64, Option<i64>, Option<i64>) -> Result<(i64, i64)>,
+) -> Result<Caption> {
+    let (start, duration) = retimed(0, 0, Some(request.from_ms), Some(request.to_ms))?;
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start,
+        duration,
+        text: request.text.clone(),
+        look: None,
+        style: None,
+        words: Vec::new(),
+    };
+    video.check_caption(&caption)?;
+
+    Ok(caption)
 }
 
 /// Only the first of two phrases at one time is shown.

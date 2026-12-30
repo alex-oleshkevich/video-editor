@@ -6,11 +6,11 @@ use editor_agent::{
     AddClip, AddMeme, AddSound, AddSticker, AddText, AlreadyOnBeat, Animate, CUT_MARGIN_MICROS,
     CatalogKind, CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay,
     DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, OpenSkill,
-    ReturnToStep, SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions,
-    SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
-    SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note, cut_said, cut_waste,
-    describe_catalog, describe_project, describe_view, load_notes, said_words, same_media,
-    save_notes, silence_cut, sounded, waste, word_cut, word_id,
+    ReplaceCaptions, ReturnToStep, SceneNote, Screen, Selected, SetAudio, SetBackground,
+    SetCaption, SetCaptions, SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed,
+    SetText, SetTransition, Show, SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note,
+    cut_said, cut_waste, describe_catalog, describe_project, describe_view, load_notes, said_words,
+    same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
@@ -1490,6 +1490,38 @@ fn a_clip_is_muted_and_framed_and_a_phrase_is_added() {
     assert!(place(json!({"overlay_id": OverlayId::new(), "is_fitted": true})).is_err());
     assert!(place(json!({"clip_id": first, "is_fitted": true, "scale_percent": 50})).is_err());
     assert!(phrase(1500, 2500).is_err());
+}
+
+// A rewrite of the captions never leaves the video without them.
+// GIVEN a video with a phrase
+// WHEN replace_captions gets two new phrases, and then a list whose second phrase overlaps the first
+// THEN one operation puts the two in place of the old one
+// AND the bad list is refused by the number of its item, and the old phrase stays
+#[test]
+fn captions_are_replaced_as_a_whole() {
+    let sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let replace = |second_from_ms: i64| {
+        let change = json!({"captions": [
+            {"text": "Grind", "from_ms": 0, "to_ms": 1000},
+            {"text": "Pour", "from_ms": second_from_ms, "to_ms": 3000},
+        ]});
+        EditRequest::ReplaceCaptions(arguments::<ReplaceCaptions>(change))
+    };
+
+    let mut project = sample.project.clone();
+    let operation = replace(1000).operation(&project, video_id).unwrap();
+    operation.apply(&mut project).unwrap();
+    let texts: Vec<&str> = project.videos[0]
+        .captions
+        .iter()
+        .map(|caption| caption.text.as_str())
+        .collect();
+    assert_eq!(texts, ["Grind", "Pour"]);
+
+    let refused = replace(500).operation(&sample.project, video_id);
+    assert!(format!("{:#}", refused.unwrap_err()).contains("captions[1]"));
+    assert_eq!(sample.project.videos[0].captions.len(), 1);
 }
 
 // A sound is split by a trim and an add, and a video of the library goes on the main track.

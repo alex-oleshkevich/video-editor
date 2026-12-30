@@ -943,10 +943,8 @@ impl Operation {
                 remove_first(music, "music", |music| music.music_id == *music_id)?;
             }
             Self::AddCaption { video_id, caption } => {
-                checked_text(&caption.text)?;
-                caption.look.as_ref().map_or(Ok(()), checked_look)?;
                 let video = video_mut(project, *video_id)?;
-                checked_span(video, caption.start, caption.duration)?;
+                video.check_caption(caption)?;
 
                 let index = video
                     .captions
@@ -2300,14 +2298,14 @@ pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     Ok(text.to_owned())
 }
 
-fn checked_look(look: &TextLook) -> Result<(), OperationError> {
+pub(crate) fn checked_look(look: &TextLook) -> Result<(), OperationError> {
     match look.bad_value() {
         Some(name) => Err(OperationError::OutOfRange(name)),
         None => Ok(()),
     }
 }
 
-fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
+pub(crate) fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
     if start < 0 || duration < 1 || start.saturating_add(duration) > video.duration() {
         return Err(OperationError::OutOfRange("position"));
     }

@@ -40,9 +40,9 @@ use crate::skills::OpenSkill;
 use crate::{
     AddCaption, AddClip, AddMeme, AddSound, AddText, AgentEvent, Animate, DeleteCaptions,
     DeleteClips, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, ExportOptions, FreezeFrame,
-    MatchColor, MoveClip, SearchMemes, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
-    SetEffect, SetFormat, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, SplitClip,
-    SubtitleKind, ToolAction, ToolCall, ToolReply, TrimClip,
+    MatchColor, MoveClip, ReplaceCaptions, SearchMemes, SetAudio, SetBackground, SetCaption,
+    SetCaptions, SetColor, SetEffect, SetFormat, SetOverlay, SetPlacement, SetSpeed, SetText,
+    SetTransition, SplitClip, SubtitleKind, ToolAction, ToolCall, ToolReply, TrimClip,
 };
 
 /// The first argument of the app when an agent starts it for the tools.
@@ -593,14 +593,23 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<AddCaption>(
             "add_caption",
-            "Adds one caption written by hand, where no other one is shown.",
+            "Adds one caption written by hand, where no other one is shown. To rewrite the captions, \
+             use replace_captions.",
+        ),
+        tool::<ReplaceCaptions>(
+            "replace_captions",
+            "Rewrites the captions: puts these in place of all of them, as one undo step. Use it \
+             instead of delete_captions and add_caption. If one is refused, none change.",
         ),
         tool::<SetCaption>(
             "set_caption",
             "Changes the words, the time, the key words or the own look of one caption. A value you \
              leave out stays as it is; give a look only when the person asks.",
         ),
-        tool::<DeleteCaptions>("delete_captions", "Removes captions."),
+        tool::<DeleteCaptions>(
+            "delete_captions",
+            "Removes captions for good. To rewrite them, use replace_captions.",
+        ),
         tool::<SetAudio>(
             "set_audio",
             "Sets the volume and the fades of the sound of a clip or a music track, \
@@ -1036,6 +1045,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             }
         }
         "add_caption" => edit(EditRequest::AddCaption(parsed(arguments)?)),
+        "replace_captions" => edit(EditRequest::ReplaceCaptions(parsed(arguments)?)),
         "split_clip" => edit(EditRequest::SplitClip(parsed(arguments)?)),
         "trim_clip" => edit(EditRequest::TrimClip(parsed(arguments)?)),
         "move_clip" => edit(EditRequest::MoveClip(parsed(arguments)?)),
