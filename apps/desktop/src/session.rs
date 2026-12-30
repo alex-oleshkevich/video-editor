@@ -24,7 +24,7 @@ use gpui::{
     Task, WeakEntity, Window,
 };
 
-use crate::creation::{Change, Place, arrival};
+use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch};
 use crate::editor::track_name;
@@ -71,19 +71,22 @@ pub fn rename_project(folder: &Path, name: String) -> Result<(), StorageError> {
     })
 }
 
+/// Returns false when the project already has the media.
 pub fn add_to_closed(
     folder: &Path,
     project_id: &str,
     media: Media,
     change: Option<&Change>,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
         change.is_placed = false;
     }
+    let mut is_new = false;
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
-            let operation = arrival(editor.project(), change.as_ref(), None, media.clone());
+            is_new = true;
+            let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
             if editor.apply(operation).is_err() {
                 editor
                     .apply(Operation::AddMedia { media })
@@ -91,7 +94,8 @@ pub fn add_to_closed(
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(is_new)
 }
 
 pub fn write_waiting() -> Vec<(PathBuf, StorageError)> {
@@ -702,7 +706,13 @@ impl Session {
             edit.project_id == self.project().project_id
                 && self.project().video(video.video_id).is_some()
         }) else {
-            self.message = Some(tr("This edit is unavailable", "Этот монтаж недоступен").into());
+            self.message = Some(
+                tr(
+                    "This edit is unavailable. Open another finished video",
+                    "Этот монтаж недоступен. Откройте другое готовое видео",
+                )
+                .into(),
+            );
             cx.notify();
             return false;
         };
@@ -720,7 +730,8 @@ impl Session {
         opened
     }
 
-    fn finish_operation(
+    /// Tells the person why an operation was refused.
+    pub fn finish_operation(
         &mut self,
         result: Result<(), OperationError>,
         window: &mut Window,
@@ -736,10 +747,8 @@ impl Session {
                 cx.notify();
             }
             Err(OperationError::InvalidProject(reason)) => {
-                self.message = Some(format!(
-                    "{} {reason}",
-                    tr("Edit refused.", "Правка отклонена.")
-                ));
+                tracing::info!(reason, "operation refused");
+                self.message = Some(invalid_edit_text(&reason).to_owned());
                 cx.notify();
             }
             result => self.finish_edit(result.map_err(|error| error.to_string()), window, cx),
@@ -1553,6 +1562,7 @@ impl Session {
     }
 
     /// A paid file that a creation job finished: it joins the sources, not yet the timeline.
+    /// Returns why a change did not take its place.
     pub fn add_created(
         &mut self,
         media: Media,
@@ -1561,21 +1571,25 @@ impl Session {
         asked_by: Option<MessageId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Aside> {
         self.analyse(&media, cx);
         // What the agent asked for is a part of its step, also when it arrives later.
         let author = asked_by.map_or(Author::Person, Author::Agent);
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
-        let operation = arrival(self.editor.project(), change, place, media.clone());
+        let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_as(author, operation) {
-            Err(_) => {
+            Err(error) => {
                 let mut change = change.cloned();
                 if let Some(change) = &mut change {
+                    if change.is_placed {
+                        aside = Aside::locked(&error);
+                    }
                     change.is_placed = false;
                 }
-                let keep = arrival(self.editor.project(), change.as_ref(), None, media.clone());
+                let (keep, _) =
+                    arrival(self.editor.project(), change.as_ref(), None, media.clone());
                 self.editor
                     .apply_as(author, keep)
                     .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
@@ -1583,6 +1597,8 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
+
+        aside
     }
 
     /// Returns the clip the next file of the same import goes after.
@@ -1990,8 +2006,8 @@ impl Session {
                     session.screen_pick = None;
                     session.message = Some(
                         tr(
-                            "Could not preview this moment",
-                            "Не удалось показать этот момент",
+                            "Could not preview this moment. Try another moment",
+                            "Не удалось показать этот момент. Выберите другой",
                         )
                         .into(),
                     );
@@ -2578,7 +2594,8 @@ impl Export {
                 let room =
                     files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
                 let video_name: String = video_name.chars().take(room).collect();
-                format!("{}, {}", video_name.trim_end(), self.name)
+                let video_name = video_name.trim_end_matches([' ', ',']);
+                format!("{video_name}, {}", self.name)
             }
         }
     }
@@ -2625,11 +2642,30 @@ pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
     format!("{platform} {number} {} {count}", tr("of", "из")).into()
 }
 
+/// The validator's words are for the log and the agent, not for the person.
+fn invalid_edit_text(reason: &str) -> &'static str {
+    if reason.ends_with("too many overlapping effect layers") {
+        tr(
+            "Too many effect layers at one moment. Move or delete one",
+            "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
+        )
+    } else {
+        tr(
+            "The edit was not made. Try it another way",
+            "Правка не сделана. Сделайте по-другому",
+        )
+    }
+}
+
 pub fn refused_text(refused: &[String]) -> String {
     match refused {
         [name] => match Language::current() {
-            Language::English => format!("Could not open “{name}”. The file may be damaged"),
-            Language::Russian => format!("Не удалось открыть «{name}». Возможно, файл повреждён"),
+            Language::English => {
+                format!("Could not open “{name}”. The file may be damaged, try another copy")
+            }
+            Language::Russian => format!(
+                "Не удалось открыть «{name}». Возможно, файл повреждён, возьмите другую копию"
+            ),
         },
         [] => String::new(),
         names => {
@@ -2639,12 +2675,14 @@ pub fn refused_text(refused: &[String]) -> String {
                 Language::English => {
                     let named = named.join("”, “");
                     let more = (rest > 0).then(|| format!(" and {rest} more"));
-                    format!("Could not open “{named}”{}", more.unwrap_or_default())
+                    let more = more.unwrap_or_default();
+                    format!("Could not open “{named}”{more}. Try other copies of these files")
                 }
                 Language::Russian => {
                     let named = named.join("», «");
                     let more = (rest > 0).then(|| format!(" и ещё {rest}"));
-                    format!("Не удалось открыть «{named}»{}", more.unwrap_or_default())
+                    let more = more.unwrap_or_default();
+                    format!("Не удалось открыть «{named}»{more}. Возьмите другие копии этих файлов")
                 }
             }
         }

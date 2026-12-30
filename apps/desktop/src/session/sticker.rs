@@ -45,8 +45,8 @@ impl Session {
                     tracing::warn!(error = %error.kind(), "the sticker canvas is not written");
                     session.message = Some(
                         tr(
-                            "Cannot write to the project folder",
-                            "Не удаётся записать в папку проекта",
+                            "Cannot write to the project folder. Check the free disk space and your access",
+                            "Не удалось записать в папку проекта. Проверьте место на диске и права",
                         )
                         .into(),
                     );

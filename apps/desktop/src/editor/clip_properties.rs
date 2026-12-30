@@ -922,8 +922,8 @@ impl ClipProperties {
                                 view.update(cx, |view, cx| {
                                     view.session.update(cx, |session, cx| {
                                         session.message = Some(tr(
-                                    "This crop exceeds the limits for filling the frame.",
-                                    "Эта обрезка превышает пределы заполнения кадра.",
+                                    "The crop is too tight to fill the frame. Crop less.",
+                                    "Обрезано слишком сильно. Обрежьте меньше.",
                                 ).into());
                                         cx.notify();
                                     });

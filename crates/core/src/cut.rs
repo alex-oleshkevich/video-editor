@@ -8,11 +8,11 @@ use crate::style::StyleOverride;
 use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
-pub(crate) struct Cuts(Vec<(i64, i64)>);
+struct Cuts(Vec<(i64, i64)>);
 
 impl Cuts {
     /// Where the frame lands once the ranges are gone.
-    pub(crate) fn map(&self, frame: i64) -> i64 {
+    fn map(&self, frame: i64) -> i64 {
         let removed: i64 = self
             .0
             .iter()
@@ -28,7 +28,7 @@ impl Cuts {
 }
 
 /// `None` when a range is empty or outside the video.
-pub(crate) fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
+fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::new();
@@ -45,10 +45,10 @@ pub(crate) fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     (!merged.is_empty()).then_some(Cuts(merged))
 }
 
-/// A sound that travels with a clip and comes from the same media is that clip's detached sound,
-/// so it is cut where the clip is cut.
-pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip) -> bool {
-    music.anchor_clip_id == Some(clip.clip_id) && music.media_id == clip.media_id
+/// A sound of a video file that travels with a clip is that clip's detached sound, also after the
+/// clip got another source, so it is cut where the clip is cut.
+pub(crate) fn is_own_sound(clip: &Clip, music: &MusicClip, sound: &Media) -> bool {
+    music.anchor_clip_id == Some(clip.clip_id) && sound.kind == MediaKind::Video
 }
 
 /// The part of the sound between two frames counted from its start.
@@ -88,7 +88,7 @@ fn cut_own_sounds(project: &Project, video: &mut Video, cuts: &Cuts) {
         let Some(media) = project.media(music.media_id) else {
             continue;
         };
-        if !is_own_sound(placed.clip, music) {
+        if !is_own_sound(placed.clip, music, media) {
             continue;
         }
 
@@ -215,7 +215,7 @@ pub(crate) fn cut_ranges(
 }
 
 /// Its start stays for the caller to move.
-pub(crate) fn cut_silent_overlay(
+fn cut_silent_overlay(
     overlay: &mut Overlay,
     source: Option<&Media>,
     cuts: &Cuts,
@@ -321,7 +321,7 @@ fn kept_clips(
 }
 
 /// `false` when nothing of the caption is left.
-pub(crate) fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
+fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
     let start = cuts.map(caption.start);
     let duration = cuts.map(caption.start + caption.duration) - start;
     let had_words = caption.words.len();
