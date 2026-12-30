@@ -71,6 +71,8 @@ pub enum Answer {
     Refusal(u16, Value),
     /// A file that comes in two halves, a moment apart.
     Halves(Vec<u8>),
+    /// A stream of keep-alive lines that never brings data.
+    KeepAlive,
 }
 
 pub struct Server {
@@ -157,6 +159,15 @@ async fn serve(
         }
         Answer::Bytes(bytes) => ("application/octet-stream", bytes),
         Answer::Never => return std::future::pending().await,
+        Answer::KeepAlive => {
+            let head = "HTTP/1.1 200 X\r\nconnection: close\r\n\r\n";
+            let mut line = head.as_bytes();
+            while stream.write_all(line).await.is_ok() {
+                line = b": OPENROUTER PROCESSING\n\n";
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return;
+        }
         Answer::Status(code) => {
             status = code;
             ("application/json", Vec::new())
