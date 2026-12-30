@@ -271,10 +271,12 @@ impl TimelineView {
     }
 
     /// Works out again what is held over the timeline: the video may have changed under it.
-    pub(super) fn point_again(&mut self, cx: &App) {
+    pub(super) fn point_again(&mut self, window: &mut Window, cx: &mut App) {
         if let Some(dropping) = &self.dropping {
-            let (position, held) = (dropping.position, dropping.held.clone());
-            self.dropping = Some(self.dropping_at(position, held, cx));
+            let was_refused = dropping.is_refused();
+            let now = self.dropping_at(dropping.position, dropping.held.clone(), cx);
+            show_refused(now.is_refused(), was_refused, window, cx);
+            self.dropping = Some(now);
         }
     }
 
@@ -584,11 +586,16 @@ impl TimelineView {
         let nearest = dropping.landed().map(|landing| landing.start);
         let top = rows.main_top() - self.rows_scroll.offset.get();
 
-        video
+        let mut cuts: Vec<_> = video
             .placed_clips()
             .skip(1)
             .map(|placed| (placed.start, scale.x(placed.start)))
-            .filter(|(_, x)| (START..self.width).contains(x))
+            .filter(|(_, x)| (HEADS_WIDTH..self.width).contains(x))
+            .collect();
+        // The nearest is drawn last, over its neighbors.
+        cuts.sort_by_key(|(cut, _)| nearest == Some(*cut));
+
+        cuts.into_iter()
             .map(|(cut, x)| {
                 if nearest == Some(cut) {
                     div()

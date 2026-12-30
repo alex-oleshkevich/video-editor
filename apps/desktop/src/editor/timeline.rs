@@ -2141,7 +2141,6 @@ impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.width = (window_room(window).width - chat_width(cx)).into();
         self.scroll_held(window, cx);
-        self.point_again(cx);
         let session = self.session.read(cx);
         let video = session.video();
         let (clips, frames) = (video.clips.len(), shown_end(video));
@@ -2160,6 +2159,10 @@ impl Render for TimelineView {
         }
         self.fitted.clips = self.fitted.clips.min(clips);
         self.scroll = self.scroll.min(self.max_scroll(video));
+        // After the zoom and the scroll: the release asks with those too.
+        self.point_again(window, cx);
+        let session = self.session.read(cx);
+        let video = session.video();
         let rows = self.rows_of(session);
         self.rows_scroll.content.set(rows.height);
         // Once when the project opens and again for a new track; in between the person scrolls.

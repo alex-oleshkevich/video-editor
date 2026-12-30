@@ -399,7 +399,6 @@ impl Session {
             transition: Some(transition),
         };
         self.apply(operation, window, cx);
-        cx.notify();
         self.playback
             .update(cx, |playback, cx| playback.seek(cut, window, cx));
     }
