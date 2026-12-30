@@ -81,8 +81,9 @@ fn destination_of((width, height): (u32, u32)) -> Option<usize> {
         .position(|Destination { frame, .. }| frame.0 * height == frame.1 * width)
 }
 
-/// The format a video of this frame suggests; `None` for a frame of another shape.
-pub fn format_of(frame: (u32, u32)) -> Option<((u32, u32), Option<Platform>)> {
+/// What the first readable video among these files suggests. Not for the UI thread.
+pub fn suggested_format(paths: &[PathBuf]) -> Option<((u32, u32), Option<Platform>)> {
+    let frame = paths.iter().find_map(|path| read_file(path).frame)?;
     destination_of(frame).map(|index| DESTINATIONS[index].format())
 }
 
@@ -127,13 +128,14 @@ struct FileRead {
 }
 
 fn read_file(path: &Path) -> FileRead {
+    let unreadable = FileRead {
+        picture: Picture::Unreadable,
+        frame: None,
+        length_micros: None,
+    };
     // What the import refuses, the tile refuses too.
     let Ok(media) = files::probe_media(path) else {
-        return FileRead {
-            picture: Picture::Unreadable,
-            frame: None,
-            length_micros: None,
-        };
+        return unreadable;
     };
     let length_micros =
         (media.kind != MediaKind::Image).then(|| media.time_base.ticks_to_micros(media.duration));
@@ -145,10 +147,12 @@ fn read_file(path: &Path) -> FileRead {
         };
     }
 
-    let picture = files::picture(path, 0, PICTURE_HEIGHT);
+    let Some(picture) = files::picture(path, 0, PICTURE_HEIGHT) else {
+        return unreadable;
+    };
 
     FileRead {
-        picture: picture.map_or(Picture::Unreadable, Picture::Ready),
+        picture: Picture::Ready(picture),
         frame: (media.kind == MediaKind::Video).then_some((media.width, media.height)),
         length_micros,
     }
@@ -461,10 +465,7 @@ impl RequestForm {
     }
 
     fn video_frame(&self) -> Option<(u32, u32)> {
-        self.files
-            .iter()
-            .filter(|file| !matches!(file.picture, Picture::Unreadable))
-            .find_map(|file| file.frame)
+        self.files.iter().find_map(|file| file.frame)
     }
 
     fn destination(&self) -> Option<usize> {
@@ -502,15 +503,21 @@ impl RequestForm {
             .filter(|file| !to_agent || !matches!(file.picture, Picture::Unreadable))
             .map(|file| file.path.clone())
             .collect();
-        // A file can still be unread here, so the workspace asks the videos when nobody chose.
-        let format = self.chosen.map(|index| DESTINATIONS[index].format());
+        let format = self.destination().map(|index| DESTINATIONS[index].format());
+        let has_answer = self.chosen.is_some() || self.video_frame().is_some();
+        let unread = self
+            .files
+            .iter()
+            .filter(|file| !has_answer && matches!(file.picture, Picture::Reading))
+            .map(|file| file.path.clone())
+            .collect();
         let request = StartingRequest { text, agent };
 
         // The workspace is drawn around this form, so it changes after the event.
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
             let _ = workspace.update(cx, |workspace, cx| {
-                workspace.create_video(paths, format, Some(request), window, cx);
+                workspace.create_video(paths, format, unread, Some(request), window, cx);
             });
         });
     }

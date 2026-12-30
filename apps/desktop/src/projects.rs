@@ -18,7 +18,7 @@ use gpui_component::tooltip::Tooltip;
 
 use manage::{Renaming, copy_bar};
 pub use manage::{duplication, init};
-pub use request_form::{RequestForm, format_of};
+pub use request_form::{RequestForm, suggested_format};
 
 use crate::app::Workspace;
 use crate::files::{self, Problem, ProjectCard};

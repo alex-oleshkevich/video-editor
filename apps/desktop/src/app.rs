@@ -15,7 +15,7 @@ use crate::language::tr;
 use crate::media_library::MediaLibrary;
 use crate::parts::{dialog_shade, popover_surface, primary_button, quiet_button, window_bar};
 use crate::playback::Playback;
-use crate::projects::{ProjectsView, RequestForm, centered_text, duplication, format_of};
+use crate::projects::{ProjectsView, RequestForm, centered_text, duplication, suggested_format};
 use crate::session::{AddTo, Session, StartingRequest, refused_text};
 use crate::settings::{Page, Settings, SettingsView};
 use crate::{files, session, theme};
@@ -503,19 +503,20 @@ impl Workspace {
     }
 
     pub fn create(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_video(paths, None, None, window, cx);
+        self.create_video(paths, None, Vec::new(), None, window, cx);
     }
 
     pub fn create_video(
         &mut self,
         paths: Vec<PathBuf>,
         format: Option<((u32, u32), Option<Platform>)>,
+        // Files not looked at yet, which can still suggest a format.
+        unread: Vec<PathBuf>,
         request: Option<StartingRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let offered = paths.clone();
-        let is_from_form = request.is_some();
         let load = move || {
             let first = offered.iter().find(|path| files::is_importable(path));
             // A project is not made for files that would all be refused.
@@ -537,18 +538,7 @@ impl Workspace {
                     name.to_string_lossy().into_owned()
                 });
 
-            let format = format.or_else(|| {
-                if !is_from_form {
-                    return None;
-                }
-                let frame = offered
-                    .iter()
-                    .filter_map(|path| files::probe_media(path).ok())
-                    .find(|probed| probed.kind == MediaKind::Video)
-                    .map(|probed| (probed.width, probed.height))?;
-                format_of(frame)
-            });
-
+            let format = format.or_else(|| suggested_format(&unread));
             files::create_project(&files::projects_folder(), &name, format)
                 .and_then(|(folder, _)| {
                     let folder = folder.canonicalize()?;
