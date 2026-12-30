@@ -1181,7 +1181,7 @@ fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
 
     Button::new("agent-mode")
         .ghost()
-        .with_size(Size::XSmall)
+        .with_size(Size::Small)
         .label(current.name())
         .accessibility_label(format!(
             "{}: {}",

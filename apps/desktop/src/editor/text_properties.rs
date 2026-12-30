@@ -10,7 +10,6 @@ use gpui::{
     IntoElement, ParentElement, Point, Render, ScrollHandle, Stateful, StatefulInteractiveElement,
     Styled, Subscription, Window, div, prelude::*, px, rgb,
 };
-use gpui_component::Sizable;
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::select::{Select, SelectEvent, SelectState};
@@ -22,8 +21,8 @@ use super::look_edits::{
     stepped, switch_effect, to_rgb,
 };
 use super::property_parts::{
-    FIELD_HEIGHT, History, color_circle, field, label, picker_chip, rainbow, row, stepper,
-    swatch_ring, switch_row, toggle, toggle_group,
+    History, color_circle, field, label, picker_chip, rainbow, row, stepper, swatch_ring,
+    switch_row, toggle, toggle_group,
 };
 use super::style_sample::{caption_sample, sample, title_sample};
 use super::text_panel::STYLES as TITLE_STYLES;
@@ -947,9 +946,7 @@ impl Render for TextProperties {
                     .relative()
                     .child(
                         Select::new(&self.font)
-                            .xsmall()
                             .px(px(12.0))
-                            .h(px(FIELD_HEIGHT))
                             .appearance(false)
                             .accessibility_label(tr("Font", "Шрифт"))
                             .menu_max_h(px(FONT_MENU_HEIGHT)),
@@ -968,9 +965,7 @@ impl Render for TextProperties {
                             .relative()
                             .child(
                                 Select::new(&self.weight)
-                                    .xsmall()
                                     .px(px(12.0))
-                                    .h(px(FIELD_HEIGHT))
                                     .appearance(false)
                                     .accessibility_label(tr("Weight", "Толщина")),
                             )

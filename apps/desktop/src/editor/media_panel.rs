@@ -230,6 +230,15 @@ impl MediaPanel {
             .size_full()
             .px(px(16.0))
             .children(status)
+            .when(
+                self.session.read(cx).has_speech_model == Some(false),
+                |panel| {
+                    panel.child(tr(
+                        "Install a model from Captions to recognize new speech.",
+                        "Установите модель в разделе «Субтитры» для распознавания новой речи.",
+                    ))
+                },
+            )
             .when(!self.has_notes, |panel| {
                 panel.child(tr(
                     "For picture matches, ask the agent to describe scenes (paid).",
@@ -619,21 +628,35 @@ impl Render for MediaPanel {
                     .flex_none()
                     .child(tabs),
             )
-            .when(self.shown == PROJECT_TAB, |panel| panel.child(
-                div().px(px(16.0)).mb(px(8.0)).flex().flex_col().flex_none().gap_1()
-                    .text_size(px(11.0)).text_color(theme::muted())
-                    .child(search_field(&self.search, SEARCH_WIDTH).text_color(theme::text()))
-                    .children(self.session.read(cx).analysis_progress.map(|(through, total)| {
-                        if through == 0 {
-                            return tr("Analyzing footage…", "Идёт разбор видео…").to_owned();
-                        }
-                        let time = |micros| clock_text(micros / MICROS_PER_SECOND);
-                        format!("{} {} / {}", tr("Still listening", "Идёт распознавание"), time(through), time(total))
-                    }))
-                    .when(self.session.read(cx).has_speech_model == Some(false), |status| status.child(
-                        tr("Install a model from Captions to recognize new speech.", "Установите модель в разделе «Субтитры» для распознавания новой речи.")
-                    ))
-            ))
+            .when(self.shown == PROJECT_TAB, |panel| {
+                panel.child(
+                    div()
+                        .px(px(16.0))
+                        .mb(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_1()
+                        .text_size(px(11.0))
+                        .text_color(theme::muted())
+                        .child(search_field(&self.search, SEARCH_WIDTH).text_color(theme::text()))
+                        .children(self.session.read(cx).analysis_progress.map(
+                            |(through, total)| {
+                                if through == 0 {
+                                    return tr("Analyzing footage…", "Идёт разбор видео…")
+                                        .to_owned();
+                                }
+                                let time = |micros| clock_text(micros / MICROS_PER_SECOND);
+                                format!(
+                                    "{} {} / {}",
+                                    tr("Still listening", "Идёт распознавание"),
+                                    time(through),
+                                    time(total)
+                                )
+                            },
+                        )),
+                )
+            })
             .child(div().flex_1().min_h_0().child(content))
     }
 }

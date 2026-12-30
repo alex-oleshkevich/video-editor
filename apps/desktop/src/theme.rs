@@ -1,7 +1,10 @@
-use gpui::{App, Hsla, rgb, rgba};
+use gpui::{App, Hsla, px, rgb, rgba};
 use gpui_component::{Theme, ThemeMode};
 
 pub const FONT: &str = "Golos Text";
+
+/// The rem of gpui-component: 28 high controls, 12 text and 14 titles of dialogs and tooltips.
+const REM_SIZE: f32 = 14.0;
 
 pub fn text() -> Hsla {
     rgb(0xF4F4F5).into()
@@ -56,6 +59,7 @@ pub fn init(cx: &mut App) {
 
     let theme = Theme::global_mut(cx);
     theme.font_family = FONT.into();
+    theme.font_size = px(REM_SIZE);
     theme.background = background();
     theme.foreground = text();
     theme.muted_foreground = muted();

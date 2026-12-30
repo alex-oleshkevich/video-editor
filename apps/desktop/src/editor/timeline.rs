@@ -1142,8 +1142,8 @@ impl TimelineView {
         let mirror = tr("Mirror", "Отразить");
         let duplicate = tr("Duplicate", "Дублировать");
         let delete = tr("Delete", "Удалить");
-        let by_scene = tr("Cut by scene", "Монтаж по сценам");
-        let by_beat = tr("Cut by beat", "Монтаж под бит");
+        let by_scene = tr("By scene", "По сценам");
+        let by_beat = tr("By beat", "Под бит");
         let has_clips = !session.video().clips.is_empty();
 
         let has_split = !has_range && (can_split || !has_picked);
@@ -1151,15 +1151,15 @@ impl TimelineView {
             (true, range, FREQUENT),
             (has_range, split_edges, FREQUENT),
             (has_split, split, FREQUENT),
-            (is_clip, freeze, COMMON),
+            (is_clip, freeze, RARE),
             (is_clip, crop_clip, FREQUENT),
-            (is_clip, rotate, COMMON),
-            (is_clip, mirror, COMMON),
+            (is_clip, rotate, RARE),
+            (is_clip, mirror, RARE),
             (!has_range && !is_clip, duplicate, COMMON),
             (true, delete, FREQUENT),
             (has_range, clear, COMMON),
-            (!has_range, by_scene, RARE),
-            (!has_range, by_beat, RARE),
+            (!has_range, by_scene, COMMON),
+            (!has_range, by_beat, COMMON),
         ];
         const ZOOM_ROOM: f32 = 270.0;
         // The lowest rank that keeps its words.
@@ -1253,15 +1253,15 @@ impl TimelineView {
                             .on_click(on_clip(crop::start)),
                     )
                     .child(
-                        action("freeze", "pause", freeze, COMMON, is_clip)
+                        action("freeze", "pause", freeze, RARE, is_clip)
                             .on_click(act(Session::freeze_at_playhead)),
                     )
                     .child(
-                        action("rotate", "rotate", rotate, COMMON, is_clip)
+                        action("rotate", "rotate", rotate, RARE, is_clip)
                             .on_click(on_clip(crop::rotate)),
                     )
                     .child(
-                        action("mirror", "mirror", mirror, COMMON, is_clip)
+                        action("mirror", "mirror", mirror, RARE, is_clip)
                             .on_click(on_clip(crop::mirror)),
                     )
             })
@@ -1273,12 +1273,12 @@ impl TimelineView {
             })
             .child(delete_tool)
             .child(
-                action("cut-by-scene", "film", by_scene, RARE, has_clips).on_click(cx.listener(
+                action("cut-by-scene", "film", by_scene, COMMON, has_clips).on_click(cx.listener(
                     |timeline, _, window, cx| timeline.cut_by(CutBy::Scenes, window, cx),
                 )),
             )
             .child(
-                action("cut-by-beat", "sound", by_beat, RARE, has_clips).on_click(
+                action("cut-by-beat", "sound", by_beat, COMMON, has_clips).on_click(
                     cx.listener(|timeline, _, window, cx| {
                         timeline.cut_by(CutBy::Beats, window, cx)
                     }),
