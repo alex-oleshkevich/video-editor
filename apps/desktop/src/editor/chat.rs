@@ -1,5 +1,6 @@
 mod permission_card;
 mod review_panel;
+mod selection;
 mod shot_card;
 mod work;
 
@@ -40,8 +41,9 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
+use crate::projects::plural;
 use crate::session::{Panel, RequestFiles, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
 use crate::theme;
@@ -105,6 +107,8 @@ pub struct ChatView {
     unfolded: HashSet<(usize, usize)>,
     /// The reply whose return the person was asked about.
     returning: Option<usize>,
+    /// The finished replies whose steps the person opened.
+    opened_steps: HashSet<usize>,
     /// What the input says while it is empty.
     placeholder: &'static str,
     /// The newest change this chat has put side by side with what was there.
@@ -209,6 +213,7 @@ impl ChatView {
             chosen: None,
             unfolded: HashSet::new(),
             returning: None,
+            opened_steps: HashSet::new(),
             placeholder: "",
             compared: None,
             _subscriptions: subscriptions,
@@ -727,11 +732,11 @@ impl ChatView {
         let questions = self.questions(exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
-        let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
-            && exchange.state == TurnState::Cancelled
-            && !exchange.is_restored;
-        let steps = (exchange.is_busy() && questions.is_empty() || is_stopped_last)
+        let steps = (exchange.is_busy() && questions.is_empty())
             .then(|| steps(exchange))
+            .flatten();
+        let done_steps = (!exchange.is_busy())
+            .then(|| self.done_steps(index, exchange, cx))
             .flatten();
         let reply = (!exchange.reply.is_empty()).then(|| {
             div()
@@ -800,6 +805,7 @@ impl ChatView {
             .flex_none()
             .children((index == 0).then(|| self.request_pictures(cx)).flatten())
             .child(question)
+            .children(done_steps)
             .children(reply)
             .children(self.variants(index, cx))
             .children(self.new_variants(index, exchange, cx))
@@ -838,6 +844,67 @@ impl ChatView {
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
             .children(self.send_again(index, exchange, cx))
+    }
+
+    /// A stopped last reply shows its steps; any other ended one folds them into one row.
+    fn done_steps(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
+        let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
+            && exchange.state == TurnState::Cancelled
+            && !exchange.is_restored;
+        if is_stopped_last {
+            return steps(exchange);
+        }
+        let count = step_rows(exchange).len() as u64;
+        if count == 0 {
+            return None;
+        }
+        let label: SharedString = match Language::current() {
+            Language::English if count == 1 => "1 step".into(),
+            Language::English => format!("{count} steps").into(),
+            Language::Russian => {
+                let unit = plural(count, ["шаг", "шага", "шагов"]);
+                format!("{count} {unit}").into()
+            }
+        };
+        let is_opened = self.opened_steps.contains(&index);
+        let chevron = if is_opened {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        let row = plain_button(("steps", index), label.clone())
+            .aria_expanded(is_opened)
+            .w_full()
+            .h(px(STEP_HEIGHT))
+            .gap(px(12.0))
+            .text_color(theme::muted())
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                if !chat.opened_steps.remove(&index) {
+                    chat.opened_steps.insert(index);
+                }
+                cx.notify();
+            }))
+            .child(icon("check", px(16.0), theme::muted()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(label)
+                    .child(icon(chevron, px(14.0), theme::muted())),
+            )
+            .child(div().flex_1())
+            .child(clock_text(exchange.worked_seconds as i64));
+
+        Some(
+            div()
+                .mt(px(16.0))
+                .flex()
+                .flex_col()
+                .child(row)
+                .children(is_opened.then(|| steps(exchange)).flatten()),
+        )
     }
 
     fn plan(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
@@ -1378,6 +1445,7 @@ impl ChatView {
             .flex_col()
             .rounded(px(12.0))
             .bg(theme::raised())
+            .children(self.selection_chip(cx))
             .child(
                 div().min_w_0().py(px(5.0)).child(
                     Textarea::new(&self.message)
@@ -1679,6 +1747,12 @@ fn formatted(index: usize, text: SharedString) -> TextView {
 }
 
 fn steps(exchange: &Exchange) -> Option<Div> {
+    let rows = step_rows(exchange);
+
+    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
+}
+
+fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
     let mut rows: Vec<AnyElement> = exchange
         .steps
         .iter()
@@ -1717,23 +1791,23 @@ fn steps(exchange: &Exchange) -> Option<Div> {
         ));
     }
 
-    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
+    rows
 }
 
 fn creating_text(kind: Kind) -> &'static str {
     match kind {
-        Kind::Video => tr("Creating video", "Создаю видео"),
-        Kind::Image => tr("Creating image", "Создаю картинку"),
-        Kind::Music => tr("Creating music", "Создаю музыку"),
-        Kind::Effect => tr("Creating sound", "Создаю звук"),
+        Kind::Video => tr("Creating video", "Создаёт видео"),
+        Kind::Image => tr("Creating image", "Создаёт картинку"),
+        Kind::Music => tr("Creating music", "Создаёт музыку"),
+        Kind::Effect => tr("Creating sound", "Создаёт звук"),
     }
 }
 
 fn watching_text(is_running: bool) -> &'static str {
     if is_running {
-        tr("Watching your videos", "Смотрю видео")
+        tr("Watching your videos", "Смотрит видео")
     } else {
-        tr("Watched your videos", "Посмотрел видео")
+        tr("Watched your videos", "Видео просмотрены")
     }
 }
 
@@ -1768,81 +1842,84 @@ fn marked_row(mark: AnyElement, text: SharedString, color: Hsla) -> AnyElement {
 fn step_text(kind: StepKind, is_running: bool) -> &'static str {
     let (present, past) = match kind {
         StepKind::Project => (
-            tr("Looking at the project", "Смотрю проект"),
-            tr("Looked at the project", "Посмотрел проект"),
+            tr("Looking at the project", "Смотрит проект"),
+            tr("Looked at the project", "Проект просмотрен"),
         ),
         StepKind::Frames => (
-            tr("Looking at the frames", "Смотрю кадры"),
-            tr("Looked at the frames", "Посмотрел кадры"),
+            tr("Looking at the frames", "Смотрит кадры"),
+            tr("Looked at the frames", "Кадры просмотрены"),
         ),
         StepKind::Speech => (
-            tr("Checking speech", "Проверяю речь"),
-            tr("Speech check ended", "Проверка речи завершена"),
+            tr("Checking speech", "Проверяет речь"),
+            tr("Speech check ended", "Речь проверена"),
         ),
         StepKind::Create => (
-            tr("Starting to create", "Начинаю создавать"),
-            tr("Started creating", "Начал создавать"),
+            tr("Starting to create", "Готовит создание"),
+            tr("Started creating", "Создание запущено"),
         ),
         StepKind::Media => (
-            tr("Looking at your videos", "Смотрю ваши видео"),
-            tr("Looked at your videos", "Посмотрел ваши видео"),
+            tr("Looking at your videos", "Смотрит видео"),
+            tr("Looked at your videos", "Видео просмотрены"),
         ),
         StepKind::Search => (
-            tr("Searching your videos", "Ищу в ваших видео"),
-            tr("Searched your videos", "Поискал в ваших видео"),
+            tr("Searching your videos", "Ищет в видео"),
+            tr("Searched your videos", "Поиск в видео закончен"),
         ),
         StepKind::Memes => (
-            tr("Looking through your memes", "Смотрю мемы"),
-            tr("Looked through your memes", "Посмотрел мемы"),
+            tr("Looking through your memes", "Смотрит мемы"),
+            tr("Looked through your memes", "Мемы просмотрены"),
         ),
         StepKind::AddVideo => (
-            tr("Adding a video", "Добавляю видео"),
-            tr("Added a video", "Добавил видео"),
+            tr("Adding a video", "Добавляет ролик"),
+            tr("Added a video", "Ролик добавлен"),
         ),
         StepKind::Show => (
-            tr("Showing the place", "Показываю место"),
-            tr("Showed the place", "Показал место"),
+            tr("Showing the place", "Показывает место"),
+            tr("Showed the place", "Место показано"),
         ),
-        StepKind::Stop => (tr("Stopping", "Останавливаю"), tr("Stopped", "Остановил")),
+        StepKind::Stop => (
+            tr("Stopping", "Останавливает"),
+            tr("Stopped", "Остановлено"),
+        ),
         StepKind::SaveToLibrary => (
-            tr("Saving to the library", "Сохраняю в библиотеку"),
-            tr("Saved to the library", "Сохранил в библиотеку"),
+            tr("Saving to the library", "Сохраняет в библиотеку"),
+            tr("Saved to the library", "Сохранено в библиотеку"),
         ),
         StepKind::Undo => (
-            tr("Undoing", "Отменяю"),
-            tr("Undid a change", "Отменил изменение"),
+            tr("Undoing", "Отменяет правку"),
+            tr("Undid a change", "Правка отменена"),
         ),
         StepKind::Edit(EditKind::Clips) => (
-            tr("Changing the clips", "Меняю клипы"),
-            tr("Changed the clips", "Изменил клипы"),
+            tr("Changing the clips", "Расставляет клипы"),
+            tr("Changed the clips", "Клипы расставлены"),
         ),
         StepKind::Edit(EditKind::Color) => (
-            tr("Setting the color", "Настраиваю цвет"),
-            tr("Set the color", "Настроил цвет"),
+            tr("Setting the color", "Настраивает цвет"),
+            tr("Set the color", "Цвет настроен"),
         ),
         StepKind::Edit(EditKind::Effects) => (
-            tr("Changing the effects", "Меняю эффекты"),
-            tr("Changed the effects", "Изменил эффекты"),
+            tr("Changing the effects", "Меняет эффекты"),
+            tr("Changed the effects", "Эффекты изменены"),
         ),
         StepKind::Edit(EditKind::Transitions) => (
-            tr("Changing the transitions", "Меняю переходы"),
-            tr("Changed the transitions", "Изменил переходы"),
+            tr("Changing the transitions", "Меняет переходы"),
+            tr("Changed the transitions", "Переходы изменены"),
         ),
         StepKind::Edit(EditKind::Text) => (
-            tr("Changing the text", "Меняю текст"),
-            tr("Changed the text", "Изменил текст"),
+            tr("Changing the text", "Меняет текст"),
+            tr("Changed the text", "Текст изменён"),
         ),
         StepKind::Edit(EditKind::Captions) => (
-            tr("Changing the captions", "Меняю субтитры"),
-            tr("Changed the captions", "Изменил субтитры"),
+            tr("Changing the captions", "Меняет субтитры"),
+            tr("Changed the captions", "Субтитры изменены"),
         ),
         StepKind::Edit(EditKind::Sound) => (
-            tr("Changing the sound", "Меняю звук"),
-            tr("Changed the sound", "Изменил звук"),
+            tr("Changing the sound", "Меняет звук"),
+            tr("Changed the sound", "Звук изменён"),
         ),
         StepKind::Edit(EditKind::Other) => (
-            tr("Changing the video", "Меняю видео"),
-            tr("Changed the video", "Изменил видео"),
+            tr("Changing the video", "Меняет ролик"),
+            tr("Changed the video", "Ролик изменён"),
         ),
     };
 
@@ -1964,7 +2041,18 @@ impl Render for ChatView {
                     }))
                     .children(self.waiting.as_ref().map(|waiting| {
                         let text = waiting.text.clone().into();
-                        bubble("waiting-message", text, theme::muted())
+                        let when = tr(
+                            "Will be sent when the agent is done",
+                            "Уйдёт, когда агент закончит",
+                        );
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(4.0))
+                            .child(bubble("waiting-message", text, theme::muted()))
+                            .child(div().text_color(theme::muted()).child(when))
                     }))
                     .children(super::created::unanswered_payment(cx))
                     .children(unread_settings_warning(cx)),
