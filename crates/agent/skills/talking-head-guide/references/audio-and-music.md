@@ -1,3 +1,4 @@
+<!-- Changed by the Video Editor project: shortened. -->
 ## Background Music
 
 ### Goal

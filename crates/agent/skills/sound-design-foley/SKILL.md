@@ -203,7 +203,7 @@ Perspective controls credibility:
 When handing off to an editor, mixer, or automated mix stage, provide:
 
 - spotting list with timecodes and priorities;
-- asset manifest with filename, source/license, prompt or recording notes, duration, sample rate, channels, and intended use;
+- asset manifest with filename, source/license, duration, sample rate, channels, and intended use;
 - stems grouped as DX/dialogue/narration, MX/music, FX, Foley, ambience, UI/product, designed sweeteners, and optional M&E when localization is expected;
 - sync notes for frame-locked events and acceptable slip range;
 - loop instructions for ambience beds;
@@ -216,7 +216,7 @@ For localization, keep dialogue/narration separate from music and effects. If th
 
 ## Loudness, safety, and accessibility
 
-Do not invent one universal loudness target. Ask for or infer the delivery context, then follow that platform, broadcaster, client, or festival spec. If no spec exists, make a conservative web/social rough mix and document that it is not a formal delivery master.
+Do not invent one universal loudness target. infer the delivery context, then follow that platform, broadcaster, client, or festival spec. If no spec exists, make a conservative web/social rough mix and document that it is not a formal delivery master.
 
 Use ITU-R BS.1770-style loudness and true-peak measurement when possible. EBU R 128 is relevant for many broadcast workflows; Netflix and other platforms publish their own delivery specs. These are not interchangeable.
 

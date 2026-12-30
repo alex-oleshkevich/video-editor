@@ -2,6 +2,7 @@
 name: talking-head-guide
 description: Guide for editing speech-led videos where spoken delivery or conversation drives the cut — single-speaker talking-head / 口播, two- or multi-speaker interview / 访谈, video podcast, lecture, tutorial, course, and similar formats. Load before analyzing, planning, or performing non-trivial edits of those formats, including speech cleanup (剪口播 / 口播剪辑 / 去口癖 / clean up fillers / smooth speech), pause or repeated-take removal, motion graphics layered onto the footage (口播加 MG / 加动画), B-roll (加 B-roll / add B-roll), music, or captions.
 ---
+<!-- Changed by the Video Editor project: shortened. -->
 
 # Speech-Led Video Editing (Talking Head, Interview, Podcast)
 
@@ -19,15 +20,13 @@ Independent treatments that can be applied to speech-led videos. Pick the ones t
 
 ## What shapes the edit
 
-Beyond picking treatments, a talking-head edit is shaped by several orthogonal variables. When the user's ask is vague, these are what's worth clarifying first:
+Beyond picking treatments, a talking-head edit is shaped by several orthogonal variables.
 
 - **Target** — platform (YouTube / TikTok / Shorts / ...), desired length, aspect ratio
 - **Which treatments to apply** — the treatments above are optional; don't assume all of them apply
 - **Pacing / tone** — tight / energetic / formal / casual; brand or voice preferences if stated.
 
 ## Order of execution
-
-When multiple treatments have been aligned with the user, they depend on each other and must be finalized in dependency order. This section is **only relevant after alignment** — it doesn't tell you what to start with on a fresh request.
 
 The speech timing (set by A-roll editing) anchors everything downstream — MG placement, B-roll cut-covers, music duration, and caption sync all reference the final speech timeline.
 

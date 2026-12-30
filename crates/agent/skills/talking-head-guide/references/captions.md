@@ -1,3 +1,4 @@
+<!-- Changed by the Video Editor project: shortened. -->
 ### Goal
 
 Improve accessibility and engagement with on-screen text.

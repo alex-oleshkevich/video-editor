@@ -1,3 +1,4 @@
+<!-- Changed by the Video Editor project: shortened. -->
 ### Visual identity
 
 Design Style is the video's confirmed visual language. It gives MGs a shared tone, color logic, typography logic, visual density, and motion language. It keeps different MGs in one family without forcing them into the same shape. It does not decide which MGs are useful, when they appear, where they sit, or whether they are transparent / opaque; those remain per-MG editing decisions.

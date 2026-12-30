@@ -33,7 +33,7 @@ Example phrasing: "Documented delivery fact: YouTube recommends BT.709 for SDR u
 
 Color decisions are only meaningful inside a known transform chain.
 
-Ask or infer:
+infer:
 
 - What are the sources? Camera log, raw, display-referred Rec.709, generated MP4, EXR/PNG sequence, screen capture, animation, product render, or unknown social download.
 - What is the target master? SDR Rec.709, HDR PQ, HDR HLG, P3 theatrical/display, web sRGB, or multiple deliverables.
@@ -74,7 +74,7 @@ Use this order unless a project-specific pipeline requires otherwise:
 5. **Secondary fixes.** Protect skin, product, sky, food, UI, clothing, or brand elements with hue/sat/luma qualifiers, masks/windows, curves, or object tracking when needed. Documented fact: Resolve-style secondary grading selects parts of an image by hue, saturation, or luminance; windows can isolate objects spatially ([Blackmagic Design](https://www.blackmagicdesign.com/products/davinciresolve/color), verified 2026-07-10).
 6. **Look pass.** Apply the creative palette and contrast behavior across matched shots. Use stills to compare variants.
 7. **Artifact pass.** Fix banding, chroma noise, flicker, generated texture shimmer, edge halos, over-sharpening, compression blocks, and color discontinuities.
-8. **Delivery/QC pass.** Check scopes, gamut, levels, color tags, caption/graphic contrast, platform crop/safe zones, export settings, and a test upload/transcode when relevant.
+8. **Delivery/QC pass.** Check scopes, gamut, levels, color tags, caption/graphic contrast, platform crop/safe zones, export settings.
 
 ## Shot matching for generated and mixed-source edits
 
@@ -194,7 +194,7 @@ Do not over-grade a broken AI shot into acceptability if the defect will damage 
 
 ## Review scopes and feedback language
 
-Ask what kind of note is needed:
+what kind of note is needed:
 
 - **Look development note:** describes desired mood and palette before final matching.
 - **Correction note:** points out exposure, white balance, cast, contrast, saturation, or shot-match problems.
@@ -227,8 +227,6 @@ For a serious finish, hand off:
 - caption/subtitle files and contrast requirements;
 - timecoded color notes and known exceptions;
 - QC requirements: legal levels, gamut, HDR metadata, bitrate/container/codec, platform specs, review environment.
-
-For AI-generated footage, add prompt/model/source provenance if available, because regeneration may be the cleanest color fix.
 
 ## Finishing QA checklist
 

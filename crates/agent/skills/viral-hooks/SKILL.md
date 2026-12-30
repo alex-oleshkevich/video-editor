@@ -55,7 +55,7 @@ virality. It gives the user proven openings instead of a blank frame.
 Adapt to the ask. Don't interrogate the user. If they want hooks fast,
 skip to step 3 and infer the rest.
 
-1. **Clarify the brief** (ask only for what's missing): the topic or
+1. **the brief**: the topic or
    video idea, the audience, the platform, the goal (reach, saves,
    click-through to long-form), any constraints (no-face, brand voice).
 2. **Pick the angles.** Choose three or more archetypes that fit the
@@ -80,8 +80,7 @@ skip to step 3 and infer the rest.
 - **"Give me hooks for X"** → steps 1 to 4. Return a labeled batch across
   archetypes with all three layers sketched.
 - **"Make this opening stronger"** → critique mode. Identify which layer
-  is weak, name the anti-pattern, then rewrite three variants the user
-  can A/B.
+  is weak, name the anti-pattern.
 - **"What hook archetype fits this idea?"** → match the idea to two or
   three archetypes, explain the tradeoffs, write one example in each so
   the user can feel the difference.

@@ -114,7 +114,7 @@ Documented facts, verified 2026-07-10:
 - ElevenLabs documents Music v2 capabilities such as section-based composition and transitions, and its API docs caution that seed-based consistency is not exact across system updates. Sources: https://elevenlabs.io/docs/overview/capabilities/music and https://elevenlabs.io/docs/api-reference/music/stream
 - Suno's terms, as checked 2026-07-10, contain user-risk, non-infringement disclaimer, and non-unique-output language. Source: https://suno.com/terms-of-service
 
-Production implication: verify the active provider plan, commercial scope, prohibited prompts, indemnity, attribution, retention, similarity, and output terms on the generation date. Preserve prompt, settings, seed if used, model/provider version if available, generation timestamp, and license/terms snapshot.
+Production implication: verify the active provider plan, commercial scope, prohibited prompts, indemnity, attribution, retention, similarity, and output terms on the generation date.
 
 ## AI music prompt anatomy
 
@@ -190,7 +190,6 @@ Minimum cue log for an AI agent to maintain:
 | In/out/duration | Use final picture timecode. |
 | Usage type | Background, feature, theme, visual vocal, source/diegetic, logo, promo, etc. |
 | Rights notes | License scope, attribution, restrictions, platform, term, territory. |
-| Asset path/version | Exact file used in the final mix. |
 
 ## Mix and edit handoff
 
@@ -261,7 +260,7 @@ Before final delivery, verify:
 - No prompt or cue asks for a living artist imitation, copyrighted melody, uncleared lyric, or famous recording soundalike.
 - Needle drops have documented clearance status for composition and master/recording sides, or are blocked from final use.
 - Platform-library tracks are only used within their licensed scope.
-- AI-generated tracks have provider, plan/terms snapshot date, prompt, settings, output ID/path, and usage restrictions recorded.
+- AI-generated tracks have provider, plan/terms snapshot date, and usage restrictions recorded.
 - Cue sheet fields are complete or marked pending; no metadata is invented.
 - Full mix and stems are named clearly and match the final edit.
 - Dialogue/narration remains intelligible on phone speakers and headphones.

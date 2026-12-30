@@ -28,16 +28,13 @@ Two principles run through everything here:
 
 ## Step 1 — Establish four inputs
 
-Don't write until you know these. Infer what you can; ask only what you can't:
+Infer what you can:
 
 - **Platform** — the mechanics are different on each (see `references/platforms.md`).
 - **The asset** — what's in the photo/video/carousel? The caption complements the visual; it
   shouldn't narrate what the eye already sees.
 - **The goal** — awareness, comments, saves, clicks/traffic, community, or conversion.
 - **The topic / point** — what this specific post is about, and the one idea it lands.
-
-If the user gives you only "write a caption for this," ask at most one or two questions
-(usually platform + goal) and proceed.
 
 ## Step 2 — Choose the format, then the goal-driven structure
 
@@ -85,7 +82,7 @@ If the first line is weak, rewrite it before anything else.
 
 ## Edge cases
 
-- **No asset described:** ask what's in it, or write a caption that works for the stated topic
+- **No asset described:** write a caption that works for the stated topic
   and flag that the first line may need tuning to the visual.
 - **Multiple platforms requested:** don't paste the same caption everywhere. Adapt the hook,
   length, hashtags, and CTA to each platform's mechanics

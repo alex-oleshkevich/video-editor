@@ -1,3 +1,4 @@
+<!-- Changed by the Video Editor project: shortened. -->
 # Other A-roll Editing Scenarios
 
 #### Highlight extraction
@@ -18,7 +19,6 @@ Restructure means changing the order of spoken content. It does not mean freely 
 
 Rules:
 
-- First confirm the target structure: chronological, by topic, by question, conclusion-first, tutorial steps, or short-form pacing.
 - Move complete semantic units: complete sentences, ideas, answers, or steps.
 - Do not split one sentence so the first half appears in one place and the second half elsewhere.
 - After moving content, check whether connectors still work, such as "so," "but," "next," or "this."

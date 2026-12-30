@@ -114,7 +114,6 @@ For English and similar space-separated scripts:
 
 For multilingual and mixed-script work:
 
-- Ask for the target language, locale, script, reading direction, and approved translation.
 - Do not force English capitalization, word spacing, or line-break habits onto other scripts.
 - Use proper shaping for Arabic and Indic scripts; do not animate isolated glyphs if shaping changes meaning or readability.
 - For right-to-left text, design the reveal direction and reading order intentionally; do not just mirror an English layout.
@@ -203,16 +202,6 @@ As of verification on 2026-07-10:
 Production rule: if one asset must serve TikTok, Reels, Shorts, and paid ads, design the critical message in a conservative central band and make platform-specific exports for CTAs, captions, and lower thirds.
 
 ## Brand constraints
-
-Before designing, ask for:
-
-- Approved typefaces, fallback fonts, and font licensing for video embedding.
-- Logo clear space and minimum size.
-- Color palette, contrast requirements, and forbidden combinations.
-- Brand voice: calm, witty, premium, aggressive, editorial, playful, institutional.
-- Motion principles: snappy, cinematic, restrained, elastic, mechanical, organic.
-- Required words, legal copy, trademark formatting, punctuation, capitalization, and pronunciation.
-- Localization requirements and markets.
 
 If no brand system exists, create a lightweight one:
 

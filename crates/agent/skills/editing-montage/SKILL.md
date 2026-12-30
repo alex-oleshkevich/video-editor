@@ -50,7 +50,7 @@ Then lock these working decisions:
 - Emotional curve: curiosity to clarity, anxiety to relief, awe to proof, problem to solution, calm authority, escalating hype, playful reveal, investigative discovery.
 - Time budget and aspect ratio: target duration, safe-zone needs, caption strategy, platform constraints, audio-on/audio-off assumption.
 - Source regime: source footage-led, generated clip-led, stills-to-motion, screen/UI-led, avatar-led, mixed media, or music-led.
-- Revision authority: what may change freely, what is locked by client/brand/legal/music/platform, and what requires approval.
+- Revision authority: what may change freely, what is locked by client/brand/legal/music/platform.
 
 If the user only asks "make it snappier," translate that into observable edit changes: shorter shot durations, earlier hook, removed redundancy, stronger audio hits, simpler captions, tighter action matching, or changed story order.
 
@@ -120,9 +120,8 @@ For music/beat-driven edits:
 
 ## Shot selection: assign function, then choose
 
-Log or infer each candidate shot with:
+infer each candidate shot with:
 
-- ID/path/source/provider/seed/version/license/rights status.
 - Duration, usable in/out range, frame rate, resolution, aspect ratio, audio status.
 - Shot type: establishing, wide, medium, close-up, insert, cutaway, reaction, POV, screen capture, graphic, title, transition, product macro, proof shot, texture.
 - Content: subject, action, text visible, brand marks, faces, hands, UI state, object state.
@@ -338,13 +337,12 @@ Every edit decision must be reproducible enough for another agent to revise it.
 
 Maintain an edit inventory:
 
-- Source ID and filename/path.
+- Source ID.
 - Origin: user-supplied, generated, stock, screen-recorded, captured, rendered graphic, archival, licensed.
 - Rights status and usage constraints.
-- Provider/model/tool/version/seed/prompt for generated material when available.
 - Creation date and any verification date for volatile platform/tool facts.
 - Technical specs: frame rate, resolution, color space if known, audio channels, duration.
-- Content notes: people, products, logos, UI states, readable text, sensitive info.
+- Content notes: people, products, logos, UI states, readable text.
 - Usable ranges with reason: good action, bad frames, stable product, caption-safe, logo clean.
 - Rejected ranges with reason: drift, blur, artifacts, continuity failure, legal risk, factual error.
 
