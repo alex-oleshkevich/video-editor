@@ -46,6 +46,9 @@ const OPEN_DELAY: Duration = Duration::from_millis(50);
 const SETTLE: &str = "UPDATE calls SET cost = ?2, units = COALESCE(?3, units) WHERE call_id = ?1";
 const RELEASE: &str = "UPDATE calls SET cost = 0, refused = 1 WHERE call_id = ?1";
 const SET_JOB: &str = "UPDATE calls SET job = ?2 WHERE call_id = ?1";
+// A row with a price was not left unsent, whatever its mark says.
+const RELEASE_UNSENT: &str =
+    "UPDATE calls SET cost = 0, refused = 1 WHERE call_id = ?1 AND cost IS NULL";
 const UNCONFIRMED: &str = "UPDATE calls SET is_unconfirmed = 1 WHERE call_id = ?1";
 const CLEAR_PENDING: &str = "DELETE FROM submitted WHERE call_id = ?1";
 const CLEAR_UNSENT: &str = "DELETE FROM unsent WHERE call_id = ?1";
@@ -245,7 +248,8 @@ pub fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Money held for one paid call. Dropped without a price, it stays counted at its estimate.
+/// Money held for one paid call. Sent and dropped without a price, it stays counted at its
+/// estimate; dropped before it is sent, the next budget check gives it back.
 #[must_use]
 pub struct Reservation {
     ledger: Ledger,
@@ -259,8 +263,9 @@ pub struct Reservation {
     pub(crate) submission: Option<Submission>,
     pub(crate) is_allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(crate) catalog_fetched_at: Option<u64>,
-    /// The lock of a running video job. The system ends it when the process dies.
-    claim: Option<File>,
+    /// Held as long as the call lives, and ended by the system when the process dies: an unsent
+    /// mark with a free lock was surely never sent.
+    _claim: File,
 }
 
 impl Reservation {
@@ -303,9 +308,6 @@ impl Reservation {
     }
 
     pub(crate) fn prepare_receipt(&mut self) -> Result<(), LedgerError> {
-        if !self.claim() {
-            return Err(LedgerError::Receipt);
-        }
         let store = self.ledger.store();
         off_runtime(|| {
             store.receipts.execute(
@@ -364,7 +366,7 @@ impl Reservation {
     pub fn release(self) {
         self.ledger
             .write(RELEASE, vec![Value::from(self.call_id.clone())]);
-        if self.claim.is_some() && matches!(self.ledger.was_free(&self.call_id), Ok(true)) {
+        if matches!(self.ledger.was_free(&self.call_id), Ok(true)) {
             let store = self.ledger.store();
             let _ = off_runtime(|| store.receipts.execute(CLEAR_PENDING, [&self.call_id]));
         }
@@ -373,15 +375,6 @@ impl Reservation {
     /// Where a running video job is asked about; `None` when there is nothing left to fetch.
     pub(crate) fn save_job(&self, job: Option<&str>) -> Result<(), LedgerError> {
         self.ledger.receipt(&self.call_id, "job", job, None, None)
-    }
-
-    /// Keeps other runs of the app and other calls away from the job of this reservation.
-    pub(crate) fn claim(&mut self) -> bool {
-        // A held variant has its lock already; a second try on the same file would be refused.
-        if self.claim.is_none() {
-            self.claim = self.ledger.claim(&self.call_id);
-        }
-        self.claim.is_some()
     }
 
     /// The video is there, but its price never came: the estimate stays counted.
@@ -528,6 +521,7 @@ impl Store {
                     } else {
                         change.execute(SETTLE, params![call_id, cost, units])?;
                         receipts.execute(CLEAR_PENDING, [&call_id])?;
+                        receipts.execute(CLEAR_UNSENT, [&call_id])?;
                         receipts
                             .execute("DELETE FROM generations WHERE call_id = ?1", [&call_id])?;
                     }
@@ -920,7 +914,7 @@ impl Ledger {
         for call_id in query.query_map([], |row| row.get::<_, String>(0))? {
             let call_id = call_id?;
             if let Some(_claim) = self.try_claim(&call_id).map_err(|_| LedgerError::Receipt)? {
-                store.connection.execute(RELEASE, [&call_id])?;
+                store.connection.execute(RELEASE_UNSENT, [&call_id])?;
                 store.receipts.execute(CLEAR_PENDING, [&call_id])?;
                 store.receipts.execute(CLEAR_UNSENT, [&call_id])?;
             }
@@ -1154,7 +1148,7 @@ impl Ledger {
                             submission: None,
                             is_allowed: None,
                             catalog_fetched_at: None,
-                            claim: Some(claim),
+                            _claim: claim,
                         },
                     })
                 },
@@ -1187,30 +1181,11 @@ impl Ledger {
             model: model.model_id.clone(),
             estimate_micro_dollars: estimate,
         };
-        let call_ids: Vec<String> = (0..count).map(|_| Ulid::generate().to_string()).collect();
-        // Locked and marked before the money is held, so a quit in between leaves nothing held.
-        let claims = call_ids
-            .iter()
-            .map(|call_id| self.claim(call_id).ok_or(LedgerError::Receipt))
-            .collect::<Result<Vec<_>, _>>()?;
-        {
-            let store = self.store();
-            for call_id in &call_ids {
-                off_runtime(|| {
-                    let mark = "INSERT INTO unsent (call_id) VALUES (?1)";
-                    store.receipts.execute(mark, [call_id])
-                })?;
-            }
-        }
-        let reservations = self.reserve_calls(charge, &call_ids, estimate, confirmation)?;
+        let reservations = self.reserve_calls(charge, count, estimate, confirmation)?;
 
         Ok(reservations
             .into_iter()
-            .zip(claims)
-            .map(|(mut reservation, claim)| {
-                reservation.claim = Some(claim);
-                Hold(Some(reservation))
-            })
+            .map(|reservation| Hold(Some(reservation)))
             .collect())
     }
 
@@ -1229,8 +1204,7 @@ impl Ledger {
         asked: i64,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reservation, LedgerError> {
-        let call_id = Ulid::generate().to_string();
-        let mut reservations = self.reserve_calls(charge, &[call_id], asked, confirmation)?;
+        let mut reservations = self.reserve_calls(charge, 1, asked, confirmation)?;
 
         reservations.pop().ok_or(LedgerError::NoPrice)
     }
@@ -1238,18 +1212,33 @@ impl Ledger {
     fn reserve_calls(
         &self,
         charge: Charge,
-        call_ids: &[String],
+        count: u32,
         asked_each: i64,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Vec<Reservation>, LedgerError> {
         let each = charge
             .estimate_micro_dollars
             .clamp(0, MAX_CALL_MICRO_DOLLARS);
-        let total = each.saturating_mul(call_ids.len() as i64);
+        let total = each.saturating_mul(i64::from(count));
         let asked = asked_each
             .clamp(0, MAX_CALL_MICRO_DOLLARS)
-            .saturating_mul(call_ids.len() as i64);
+            .saturating_mul(i64::from(count));
+        let call_ids: Vec<String> = (0..count).map(|_| Ulid::generate().to_string()).collect();
         let first = call_ids.first().ok_or(LedgerError::NoPrice)?;
+        // Locked and marked before the money is held, so a quit in between leaves nothing held.
+        let claims = call_ids
+            .iter()
+            .map(|call_id| self.claim(call_id).ok_or(LedgerError::Receipt))
+            .collect::<Result<Vec<_>, _>>()?;
+        {
+            let store = self.store();
+            for call_id in &call_ids {
+                off_runtime(|| {
+                    let mark = "INSERT INTO unsent (call_id) VALUES (?1)";
+                    store.receipts.execute(mark, [call_id])
+                })?;
+            }
+        }
         let (used, spared) = self.write_limits(
             |store| {
                 if !store.pending_receipts.is_empty() {
@@ -1312,7 +1301,7 @@ impl Ledger {
                     };
                     used = Some(yes);
                 }
-                for call_id in call_ids {
+                for call_id in &call_ids {
                     change.execute(
                         "INSERT INTO calls (call_id, task_id, project_id, work, model, at, estimate,
                          accepted_cost)
@@ -1342,7 +1331,8 @@ impl Ledger {
 
         Ok(call_ids
             .iter()
-            .map(|call_id| Reservation {
+            .zip(claims)
+            .map(|(call_id, claim)| Reservation {
                 ledger: self.clone(),
                 call_id: call_id.clone(),
                 model: charge.model.clone(),
@@ -1352,7 +1342,7 @@ impl Ledger {
                 submission: None,
                 is_allowed: None,
                 catalog_fetched_at: None,
-                claim: None,
+                _claim: claim,
             })
             .collect())
     }
