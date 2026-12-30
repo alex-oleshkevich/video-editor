@@ -30,7 +30,7 @@ use crate::language::{decimal, tr};
 use crate::parts::{
     Rows, Segmented, button, field_ring, icon, is_news, plain_button, quiet_button, revealed, rows,
 };
-use crate::session::{CaptionSelection, Session};
+use crate::session::{CaptionSelection, Panel, Session};
 use crate::theme;
 
 const TILE_WIDTH: f32 = 66.0;
@@ -271,10 +271,15 @@ impl TextProperties {
 
         let look = self.shown_look(&target, cx);
         let family = FontFamily::named(look.font.as_deref().unwrap_or_default());
-        self.font.update(cx, |font, cx| {
-            font.set_selected_value(&family.name.into(), window, cx);
-        });
-        if self.shown_family != Some(family.name) {
+        let font_name = family.name.into();
+        if is_new || self.font.read(cx).selected_value() != Some(&font_name) {
+            self.font.update(cx, |font, cx| {
+                font.set_selected_value(&font_name, window, cx);
+            });
+        }
+
+        let is_new_family = self.shown_family != Some(family.name);
+        if is_new_family {
             self.shown_family = Some(family.name);
             let weights = (family.min_weight..=family.max_weight)
                 .step_by(100)
@@ -284,9 +289,11 @@ impl TextProperties {
                 .update(cx, |weight, cx| weight.set_items(weights, window, cx));
         }
         let weight = family.weight(look.weight.unwrap_or(REGULAR));
-        self.weight.update(cx, |state, cx| {
-            state.set_selected_value(&weight, window, cx);
-        });
+        if is_new || is_new_family || self.weight.read(cx).selected_value() != Some(&weight) {
+            self.weight.update(cx, |state, cx| {
+                state.set_selected_value(&weight, window, cx);
+            });
+        }
 
         for (paint, state) in PAINTS.into_iter().zip(&self.colors) {
             let color = color_of(&look, paint);
@@ -759,6 +766,29 @@ impl TextProperties {
             .child(end_here)
             .into_any_element()
     }
+
+    /// An effect layer has its settings on the left, not here.
+    fn layer_pointer(&self, panel: Panel, cx: &mut Context<Self>) -> Div {
+        let open = quiet_button("open-layer-settings", tr("Open them", "Открыть")).on_click(
+            cx.listener(move |view, _, _, cx| {
+                view.session.update(cx, |session, cx| {
+                    session.panel = Some(panel);
+                    cx.notify();
+                });
+            }),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().text_color(theme::muted()).child(tr(
+                "The effect layer is set up in \"Effects\" or \"Color\" on the left.",
+                "Слой эффекта настраивается в «Эффектах» или «Цвете» слева.",
+            )))
+            .child(open)
+    }
 }
 
 impl Render for TextProperties {
@@ -772,6 +802,15 @@ impl Render for TextProperties {
             .pt(px(4.0))
             .pb(px(24.0));
         let Some(target) = self.target(cx) else {
+            if let Some(layer) = self.session.read(cx).selected_effect() {
+                // A layer with a color or a filter alone was set up in "Color".
+                let panel = if layer.kind.is_some() {
+                    Panel::Effects
+                } else {
+                    Panel::Color
+                };
+                return content.child(self.layer_pointer(panel, cx));
+            }
             return content.child(div().text_color(theme::muted()).child(tr(
                 "Select something on the timeline or the picture to set it up.",
                 "Выберите что-нибудь на дорожке или в кадре, чтобы настроить.",

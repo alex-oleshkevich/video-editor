@@ -1459,6 +1459,38 @@ fn a_shorter_swapped_clip_pulls_back_what_lay_on_its_lost_end() {
     assert_eq!(*editor.project(), before);
 }
 
+// What lay above a picture of a swapped clip stays above it.
+// GIVEN a picture on the second of three clips, and above it one over the whole video
+// WHEN that clip is swapped for another of the same length
+// THEN both are placed and stacked as before, and one undo gives the project back
+#[test]
+fn a_swapped_clip_keeps_what_lay_above_its_picture_on_top() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let media_id = editor.project().media[0].media_id;
+    for (start, duration) in [(40, 20), (0, 180)] {
+        let overlay = Overlay::new(media_id, start, duration, false);
+        editor
+            .apply(Operation::AddOverlay { video_id, overlay })
+            .unwrap();
+    }
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        source_start: 0,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(
+        editor.project().videos[0].overlays,
+        before.videos[0].overlays
+    );
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast

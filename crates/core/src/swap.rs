@@ -57,8 +57,10 @@ pub fn swap_clip(
 
     for caption in video.captions.iter().filter(|c| c.start < old_end) {
         let mut caption = caption.clone();
+        // One the cut does not touch keeps every word, also a word of no length.
         let is_left = cuts
             .as_ref()
+            .filter(|_| caption.start + caption.duration > new_end)
             .is_none_or(|cuts| cut_caption(&mut caption, cuts));
         caption.duration = caption.duration.min(end - caption.start);
         let kept = left
@@ -97,28 +99,45 @@ pub fn swap_clip(
             });
         }
     }
+    // AddOverlay puts on top, so once one comes back, all that lay above it are added again.
+    let mut is_restacked = false;
     for overlay in &video.overlays {
-        let Some((start, duration)) = put_back(overlay.start, overlay.duration) else {
-            continue;
-        };
-        let mut overlay = overlay.clone();
-        if let Some(cuts) = &cuts {
-            let media = project.media(overlay.media_id);
-            let source = media.filter(|media| media.kind != MediaKind::Image);
-            cut_silent_overlay(&mut overlay, source, cuts, video.frame_rate);
-        }
-        (overlay.start, overlay.duration) = (start, duration);
         let kept = left
             .overlays
             .iter()
             .find(|k| k.overlay_id == overlay.overlay_id);
-        let is_kept = kept.is_some();
-        if kept != Some(&overlay) {
-            steps.push(if is_kept {
-                Operation::UpdateOverlay { video_id, overlay }
-            } else {
-                Operation::AddOverlay { video_id, overlay }
-            });
+        let back = put_back(overlay.start, overlay.duration).map(|(start, duration)| {
+            let mut overlay = overlay.clone();
+            if let Some(cuts) = &cuts {
+                let media = project.media(overlay.media_id);
+                let source = media.filter(|media| media.kind != MediaKind::Image);
+                cut_silent_overlay(&mut overlay, source, cuts, video.frame_rate);
+            }
+            (overlay.start, overlay.duration) = (start, duration);
+            overlay
+        });
+        // What starts after the old clip is already where the operations moved it.
+        let Some(overlay) = back.or_else(|| kept.cloned()) else {
+            continue;
+        };
+        match kept {
+            Some(kept) if !is_restacked => {
+                if *kept != overlay {
+                    steps.push(Operation::UpdateOverlay { video_id, overlay });
+                }
+            }
+            Some(_) => {
+                let overlay_id = overlay.overlay_id;
+                steps.push(Operation::DeleteOverlay {
+                    video_id,
+                    overlay_id,
+                });
+                steps.push(Operation::AddOverlay { video_id, overlay });
+            }
+            None => {
+                steps.push(Operation::AddOverlay { video_id, overlay });
+                is_restacked = true;
+            }
         }
     }
     for layer in &video.effects {
