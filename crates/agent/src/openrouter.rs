@@ -51,7 +51,6 @@ const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
 const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
-const MAX_CODE_BYTES: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -857,7 +856,7 @@ struct Streamed {
     cost: Option<i64>,
     generation_saved: bool,
     shortfall: Option<Shortfall>,
-    finish_reason: Option<String>,
+    finish_reason: Option<&'static str>,
     prompt_tokens: Option<i64>,
     cached_tokens: Option<i64>,
     completion_tokens: Option<i64>,
@@ -872,18 +871,27 @@ fn is_call(tool_use: &ToolUse) -> bool {
     !tool_use.name.is_empty()
 }
 
-pub(crate) fn is_code_word(text: &str) -> bool {
-    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-    !text.is_empty() && text.len() <= MAX_CODE_BYTES && text.bytes().all(is_part)
+// The index and the id of a block are optional. Without them a signature ends the block.
+fn is_same_thought(last: &Value, piece: &Value) -> bool {
+    let is_same = |name: &str| last[name] == piece[name];
+    let has_other_id = !last["id"].is_null() && !piece["id"].is_null() && !is_same("id");
+    if piece["type"] == "reasoning.encrypted"
+        || !is_same("type")
+        || !is_same("index")
+        || has_other_id
+    {
+        return false;
+    }
+
+    let is_named = !piece["index"].is_null() || (!piece["id"].is_null() && is_same("id"));
+    is_named || last["signature"].as_str().is_none_or(str::is_empty)
 }
 
-// A stream brings one block of thought in pieces of the same index.
+// A stream brings one block of thought in pieces.
 fn add_reasoning(details: &mut Vec<Value>, piece: Value) {
-    let last = details.last_mut().filter(|last| {
-        piece["type"] != "reasoning.encrypted"
-            && last["type"] == piece["type"]
-            && last["index"] == piece["index"]
-    });
+    let last = details
+        .last_mut()
+        .filter(|last| is_same_thought(last, &piece));
     let (Some(Value::Object(last)), Value::Object(fields)) = (last, &piece) else {
         details.push(piece);
         return;
@@ -995,14 +1003,15 @@ impl Streamed {
             }
         }
         if let Some(error) = chunk.error {
-            let named = error.get("code").and_then(Value::as_str);
             let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
-            // A number or a short code word only: the provider's words can quote the prompt.
-            match named.filter(|named| is_code_word(named)) {
-                Some(named) => Span::current().record("stream_code", named),
-                None => Span::current().record("stream_code", code),
-            };
-            return Err(status_error(code.try_into().unwrap_or(0), false));
+            let code = u16::try_from(code).unwrap_or(0);
+            // Only a number of HTTP: the provider's words can quote the prompt.
+            if (400..600).contains(&code) {
+                Span::current().record("stream_code", code);
+            } else {
+                Span::current().record("stream_code", "other");
+            }
+            return Err(status_error(code, false));
         }
         for Choice {
             delta,
@@ -1012,12 +1021,15 @@ impl Streamed {
             if delta.refusal.is_some_and(|refusal| !refusal.is_empty()) {
                 self.shortfall = Some(Shortfall::Refused);
             }
-            if let Some(reason) = finish_reason.filter(|reason| is_code_word(reason)) {
-                let shortfall = match reason.as_str() {
-                    "length" => Some(Shortfall::CutOff),
-                    "content_filter" => Some(Shortfall::Filtered),
-                    "error" => Some(Shortfall::Failed),
-                    _ => None,
+            if let Some(reason) = finish_reason {
+                // The name goes to the log, so it is one of ours and not the provider's text.
+                let (reason, shortfall) = match reason.as_str() {
+                    "stop" => ("stop", None),
+                    "tool_calls" => ("tool_calls", None),
+                    "length" => ("length", Some(Shortfall::CutOff)),
+                    "content_filter" => ("content_filter", Some(Shortfall::Filtered)),
+                    "error" => ("error", Some(Shortfall::Failed)),
+                    _ => ("other", None),
                 };
                 self.shortfall = self.shortfall.or(shortfall);
                 self.finish_reason = Some(reason);

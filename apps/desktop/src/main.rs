@@ -27,7 +27,6 @@ mod settings;
 mod theme;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use anyhow::Result;
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
@@ -65,24 +64,18 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("warn"))
         .add_directive("agent_client_protocol=off".parse()?)
         .add_directive("rmcp=off".parse()?);
-    let log = files::agent_log();
-    let log_problem = log.as_ref().err().map(std::io::Error::kind);
-    let agent_steps = log.ok().map(|file| {
-        fmt::layer()
-            .with_ansi(false)
-            .with_writer(Mutex::new(file))
-            .with_filter(EnvFilter::new(
-                "off,editor_agent::builtin=debug,editor_agent::openrouter=debug",
-            ))
-    });
+    let agent_log = files::AgentLog::start();
+    let agent_steps = fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || agent_log.clone())
+        .with_filter(EnvFilter::new(
+            "off,editor_agent::builtin=debug,editor_agent::openrouter=debug",
+        ));
     // The file goes first: the fields of a span are formatted once, and it takes no colors.
     registry()
         .with(agent_steps)
         .with(fmt::layer().with_filter(filter))
         .init();
-    if let Some(error) = log_problem {
-        tracing::warn!(?error, "the agent log could not be opened");
-    }
 
     let project = std::env::args_os().nth(1).map(PathBuf::from);
     gpui_platform::application()

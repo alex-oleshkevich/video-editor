@@ -43,6 +43,20 @@ fn chat_model() -> Model {
     }
 }
 
+fn cheap_model() -> Model {
+    Model {
+        model_id: "cheap/model".into(),
+        price: Price::Tokens {
+            input: 1_000,
+            output: 1_000,
+            request: 0,
+            long: Vec::new(),
+            cache_writes: Vec::new(),
+        },
+        ..chat_model()
+    }
+}
+
 fn start(server: &Server, folder: &Folder) -> (BuiltinAgent, Receiver<AgentEvent>) {
     BuiltinAgent::start(BuiltinSettings {
         catalog_fetched_at: now(),
@@ -1272,23 +1286,12 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
             "usage": { "cost": 0.0001 },
         })])
     });
-    let cheaper = Model {
-        model_id: "cheap/model".into(),
-        price: Price::Tokens {
-            input: 1_000,
-            output: 1_000,
-            request: 0,
-            long: Vec::new(),
-            cache_writes: Vec::new(),
-        },
-        ..chat_model()
-    };
     let (agent, events) = BuiltinAgent::start(BuiltinSettings {
         catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
-        cheaper: Some(cheaper),
+        cheaper: Some(cheap_model()),
         project_id: "project".into(),
     })
     .unwrap();
@@ -1315,6 +1318,57 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
             .to_string()
             .contains("cut the start")
     );
+}
+
+// The price of the cheaper model is the price of what it gets.
+// GIVEN a turn with a thought of 400 KB, which alone costs more than the $0.10 that is left
+// WHEN the next step is over the limit
+// THEN the cheaper model is offered, and it gets the turn without the thought
+#[test]
+fn the_cheaper_model_is_priced_without_the_thought() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(DOLLAR)).unwrap();
+    let server = Server::start(|request, _| {
+        let delta = if request.body["model"] == "cheap/model" {
+            json!({ "content": "Done." })
+        } else {
+            json!({
+                "reasoning_details": [{ "type": "reasoning.text", "text": "a".repeat(400_000) }],
+                "tool_calls": [{ "index": 0, "id": "call_0",
+                    "function": { "name": "no_such_tool", "arguments": "{}" } }],
+            })
+        };
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.9 } }),
+        ])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: chat_model(),
+        cheaper: Some(cheap_model()),
+        project_id: "project".into(),
+    })
+    .unwrap();
+
+    agent.send(message("cut the start"));
+
+    let offered = loop {
+        if let AgentEvent::Halted(Halt::Budget(_, cheaper)) = events.recv_timeout(WAIT).unwrap() {
+            break cheaper;
+        }
+    };
+    assert!(offered.is_some_and(|price| price <= DOLLAR / 10));
+    events.recv_timeout(WAIT).unwrap();
+    agent.resume_cheaper(None);
+    while !matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Done)
+    ) {}
+    let sent = &server.requests()[1].body;
+    assert_eq!(sent["model"], "cheap/model");
+    assert!(!sent.to_string().contains("reasoning_details"));
 }
 
 // Cancel forgets a stopped task, so a late yes cannot pay for it.
@@ -1750,7 +1804,8 @@ fn edits_until_the_end(events: &Receiver<AgentEvent>) -> (usize, TurnEnd) {
 }
 
 // The model goes on with its own thought after a tool, and hears of the budget there.
-// GIVEN a model whose thought comes in two pieces and an encrypted block, with a tool call
+// GIVEN a model whose thought comes in two pieces, an encrypted block and two signed blocks with
+// no index, with a tool call
 // WHEN the result goes back, and later the person sends another message
 // THEN the thought goes back whole and unchanged, and little reasoning is asked for
 // AND the budget is told in the result, with no message in the name of the person
@@ -1775,6 +1830,10 @@ fn a_thought_goes_back_with_the_result_of_its_tool() {
                 json!({ "type": "reasoning.text", "index": 0, "text": "first.", "signature": "s" }),
             ),
             thought(json!({ "type": "reasoning.encrypted", "index": 1, "data": "e" })),
+            thought(
+                json!({ "type": "reasoning.text", "id": "a", "text": "Cut.", "signature": "t" }),
+            ),
+            thought(json!({ "type": "reasoning.text", "text": "Check.", "signature": "u" })),
             json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
                 "function": { "name": "get_project", "arguments": "{}" } }] } }],
                 "usage": { "cost": 0.0 } }),
@@ -1798,6 +1857,8 @@ fn a_thought_goes_back_with_the_result_of_its_tool() {
         json!([
             { "type": "reasoning.text", "index": 0, "text": "Look first.", "signature": "s" },
             { "type": "reasoning.encrypted", "index": 1, "data": "e" },
+            { "type": "reasoning.text", "id": "a", "text": "Cut.", "signature": "t" },
+            { "type": "reasoning.text", "text": "Check.", "signature": "u" },
         ])
     );
     assert_eq!(result["role"], "tool");

@@ -19,7 +19,7 @@ use crate::edit::{
 };
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
-use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part, is_code_word};
+use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{
@@ -245,10 +245,7 @@ impl Session {
                     match (self.halted.take(), &self.settings.cheaper) {
                         (Some(mut task), Some(cheaper)) => {
                             task.model = cheaper.clone();
-                            if !takes_images(&task.model) {
-                                drop_pictures(&mut task.turn);
-                            }
-                            drop_reasoning(&mut task.turn);
+                            fit_to(&task.model, &mut task.turn);
                             (task, confirmation)
                         }
                         (halted, _) => {
@@ -408,7 +405,7 @@ impl Session {
                 task.turn.push(text);
                 return Ok(TurnEnd::Done);
             }
-            self.use_tools(reply, task).await;
+            self.use_tools(reply, task, &tools).await;
         }
 
         Err(Halt::TooManySteps)
@@ -430,10 +427,14 @@ impl Session {
             let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
             format!("From the editor: budget left for this task: {left}.")
         });
-        let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
-        messages.extend(self.history.iter().flatten().cloned());
-        messages.extend_from_slice(&task.turn);
-        add_line(messages.last_mut(), budget.as_deref());
+        let messages_with = |turn: &[Value]| {
+            let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
+            messages.extend(self.history.iter().flatten().cloned());
+            messages.extend_from_slice(turn);
+            add_line(messages.last_mut(), budget.as_deref());
+            messages
+        };
+        let messages = messages_with(&task.turn);
 
         let model = &task.model;
         let request = |model: &Model| ChatRequest {
@@ -471,7 +472,16 @@ impl Session {
                         .settings
                         .cheaper
                         .as_ref()
-                        .and_then(|cheaper| cheaper.estimate(request(cheaper).usage()))
+                        .and_then(|cheaper| {
+                            let mut turn = task.turn.clone();
+                            fit_to(cheaper, &mut turn);
+                            let messages = messages_with(&turn);
+                            let request = ChatRequest {
+                                messages: &messages,
+                                ..request(cheaper)
+                            };
+                            cheaper.estimate(request.usage())
+                        })
                         .filter(|cheaper| {
                             cheaper < estimate_micro_dollars && cheaper <= left_micro_dollars
                         }),
@@ -530,12 +540,12 @@ impl Session {
         Ok(reply)
     }
 
-    async fn use_tools(&self, reply: Reply, task: &mut Task) {
+    async fn use_tools(&self, reply: Reply, task: &mut Task, tools: &[Value]) {
         let mut calls = Vec::new();
         let mut results = Vec::new();
         let mut frames = Vec::new();
         for tool_use in reply.tool_uses {
-            let (mut text, frames_png) = self.use_tool(&tool_use, task).await;
+            let (mut text, frames_png) = self.use_tool(&tool_use, task, tools).await;
             let is_open_already = tool_use.name == OPEN_SKILL
                 && !text.starts_with(REFUSED)
                 && task.turn.iter().chain(&results).any(|message| {
@@ -579,17 +589,25 @@ impl Session {
     }
 
     // A failed call says so in words, or the model may report it as done.
-    async fn use_tool(&self, tool_use: &ToolUse, task: &mut Task) -> (String, Vec<Vec<u8>>) {
+    async fn use_tool(
+        &self,
+        tool_use: &ToolUse,
+        task: &mut Task,
+        tools: &[Value],
+    ) -> (String, Vec<Vec<u8>>) {
         let started = Instant::now();
         let done = self.run_tool(tool_use, task).await;
         let is_refused = done.is_err();
         let (text, frames_png) =
             done.unwrap_or_else(|reason| (format!("{REFUSED}{reason}"), Vec::new()));
         task.tool_call_count += 1;
-        // The model wrote the name, so it can hold anything.
-        let tool = Some(tool_use.name.as_str()).filter(|name| is_code_word(name));
+        // The model wrote the name, so only a name of ours goes to the log.
+        let mut names = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str());
+        let tool = names.find(|name| *name == tool_use.name);
         debug!(
-            tool,
+            tool = tool.unwrap_or("unknown"),
             arguments_bytes = tool_use.arguments.len(),
             result_bytes = text.len(),
             frame_count = frames_png.len(),
@@ -715,6 +733,14 @@ fn add_line(message: Option<&mut Value>, line: Option<&str>) {
         Value::String(text) => text.push_str(&format!("\n\n{line}")),
         _ => {}
     }
+}
+
+/// What another model can take of a turn that is not over.
+fn fit_to(model: &Model, turn: &mut [Value]) {
+    if !takes_images(model) {
+        drop_pictures(turn);
+    }
+    drop_reasoning(turn);
 }
 
 // Only the steps of one turn need it, and another model may refuse it.
