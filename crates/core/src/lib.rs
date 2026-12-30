@@ -52,12 +52,12 @@ pub use platform::{
     PlatformTable, SHORT_SIDES, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
 };
 pub use project::{
-    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ColorAdjustment, Effect, EffectId,
-    EffectKind, EffectLayer, Filter, FilterKind, GeneratedVariant, MAX_ACTIVE_EFFECT_LAYERS,
-    MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Overlay, OverlayId,
-    PlacedClip, PlacedTransition, ProgressBar, Project, ProjectId, SCHEMA_VERSION, Title, TitleId,
-    TitleStyle, Track, TrackKind, Tracks, Transition, TransitionKind, TransitionSound, Video,
-    VideoId,
+    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
+    Effect, EffectId, EffectKind, EffectLayer, Filter, FilterKind, GeneratedVariant,
+    MAX_ACTIVE_EFFECT_LAYERS, MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
+    Overlay, OverlayId, PlacedClip, PlacedTransition, ProgressBar, Project, ProjectId,
+    SCHEMA_VERSION, Title, TitleId, TitleStyle, Track, TrackKind, Tracks, Transition,
+    TransitionKind, TransitionSound, Video, VideoId,
 };
 pub use review::{
     Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions, speech_scraps,

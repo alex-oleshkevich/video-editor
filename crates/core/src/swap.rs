@@ -1,4 +1,7 @@
-use crate::{Clip, ClipId, Edge, MusicClip, Operation, Project, TrackKind, Video, VideoId};
+use crate::cut::cut_ranges;
+use crate::{
+    Clip, ClipId, ClipLayers, Edge, MusicClip, Operation, Project, TrackKind, Video, VideoId,
+};
 
 /// Whether a result made from `sent` may take its place with no newer edit lost: the clip is
 /// still as it was, and its track is not locked.
@@ -63,6 +66,22 @@ pub fn swap_clip(
 
     if longer < 0 {
         steps.extend(kept_music(video, left, video_id));
+    } else if longer > 0
+        && let Some(variant) = video.generated_variants.iter().find(|variant| {
+            let original = &variant.original;
+            !variant.is_extension
+                && (original.clip_id, original.media_id, original.duration)
+                    == (old_id, new.media_id, new.duration)
+        })
+    {
+        let cut = (start + old.duration, start + new.duration);
+        let restored = restored_layers(project, video_id, old_id, &variant.layers, cut, left)?;
+        Operation::Batch {
+            operations: restored.clone(),
+        }
+        .apply(&mut after)
+        .ok()?;
+        steps.extend(restored);
     }
 
     Some(steps)
@@ -100,4 +119,111 @@ fn kept_music(video: &Video, left: &Video, video_id: VideoId) -> Vec<Operation> 
         }
     })
     .collect()
+}
+
+/// What a shorter result cut from the saved layers comes back, where the person changed nothing
+/// since: the item is still as the same cut leaves the saved one.
+fn restored_layers(
+    project: &Project,
+    video_id: VideoId,
+    clip_id: ClipId,
+    saved: &ClipLayers,
+    (short_end, long_end): (i64, i64),
+    after: &Video,
+) -> Option<Vec<Operation>> {
+    let video = project.video(video_id)?;
+    let placed = video.placed_clip(clip_id)?;
+    let offset = placed.start - saved.start;
+    let mut saved = saved.clone();
+    saved.captions.iter_mut().for_each(|i| i.start += offset);
+    saved.titles.iter_mut().for_each(|i| i.start += offset);
+    saved.overlays.iter_mut().for_each(|i| i.start += offset);
+    saved.effects.iter_mut().for_each(|i| i.start += offset);
+
+    // The saved items on the longer video, cut the way the swap cut them.
+    let mut cut = video.clone();
+    cut.clips[placed.index].duration += long_end - short_end;
+    cut.captions.clone_from(&saved.captions);
+    cut.titles.clone_from(&saved.titles);
+    cut.overlays.clone_from(&saved.overlays);
+    cut.effects.clone_from(&saved.effects);
+    cut.music.clear();
+    cut_ranges(project, &mut cut, &[(short_end, long_end)], |_, _| {});
+
+    let mut steps = Vec::new();
+    let captions = [&cut.captions, &video.captions, &after.captions];
+    for (is, caption) in wanted(&saved.captions, captions, |c| c.caption_id) {
+        if is.as_ref() != Some(&caption) {
+            steps.push(if is.is_some() {
+                Operation::UpdateCaption { video_id, caption }
+            } else {
+                Operation::AddCaption { video_id, caption }
+            });
+        }
+    }
+    let titles = [&cut.titles, &video.titles, &after.titles];
+    for (is, title) in wanted(&saved.titles, titles, |t| t.title_id) {
+        if is.as_ref() != Some(&title) {
+            steps.push(if is.is_some() {
+                Operation::UpdateTitle { video_id, title }
+            } else {
+                Operation::AddTitle { video_id, title }
+            });
+        }
+    }
+    // AddOverlay puts on top, so once one comes back, all that lay above it are added again.
+    let mut is_restacked = false;
+    let overlays = [&cut.overlays, &video.overlays, &after.overlays];
+    for (is, overlay) in wanted(&saved.overlays, overlays, |o| o.overlay_id) {
+        let overlay_id = overlay.overlay_id;
+        if is.is_some() && !is_restacked {
+            if is.as_ref() != Some(&overlay) {
+                steps.push(Operation::UpdateOverlay { video_id, overlay });
+            }
+            continue;
+        }
+        if is.is_some() {
+            steps.push(Operation::DeleteOverlay {
+                video_id,
+                overlay_id,
+            });
+        }
+        is_restacked = true;
+        steps.push(Operation::AddOverlay { video_id, overlay });
+    }
+    let effects = [&cut.effects, &video.effects, &after.effects];
+    for (is, layer) in wanted(&saved.effects, effects, |e| e.effect_id) {
+        if is.as_ref() != Some(&layer) {
+            steps.push(if is.is_some() {
+                Operation::SetEffectLayer { video_id, layer }
+            } else {
+                Operation::AddEffectLayer { video_id, layer }
+            });
+        }
+    }
+
+    Some(steps)
+}
+
+/// For each saved item: how it is after the swap and how it should be. That is as saved where the
+/// person changed nothing, else as it is. One the person removed is left out.
+fn wanted<T: Clone + PartialEq, I: PartialEq>(
+    saved: &[T],
+    [cut, now, after]: [&Vec<T>; 3],
+    id: impl Fn(&T) -> I,
+) -> Vec<(Option<T>, T)> {
+    saved
+        .iter()
+        .filter_map(|item| {
+            let of = |list: &[T]| list.iter().find(|other| id(other) == id(item)).cloned();
+            let is = of(after);
+            let wanted = if of(cut) == of(now) {
+                Some(item.clone())
+            } else {
+                is.clone()
+            };
+
+            Some((is, wanted?))
+        })
+        .collect()
 }

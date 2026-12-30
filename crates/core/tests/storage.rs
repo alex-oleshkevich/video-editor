@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, CaptionWord, Clip, ColorAdjustment, Editor, Effect, EffectId, EffectKind,
-    EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media, MediaId, MediaKind,
-    Operation, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase, Title, TitleId,
-    TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path, save_project,
+    Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor, Effect, EffectId,
+    EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media, MediaId,
+    MediaKind, Operation, Overlay, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase,
+    Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
+    save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -164,6 +165,20 @@ fn a_clip_look_out_of_range_is_refused_on_load() {
                 media_id: original.media_id,
                 original,
                 is_extension: false,
+                layers: Default::default(),
+            });
+        },
+        |project| {
+            let original = project.videos[0].clips[0].clone();
+            let layers = ClipLayers {
+                overlays: vec![Overlay::new(MediaId::new(), 0, 10, false)],
+                ..ClipLayers::default()
+            };
+            project.videos[0].generated_variants.push(GeneratedVariant {
+                media_id: original.media_id,
+                original,
+                is_extension: false,
+                layers,
             });
         },
     ];
@@ -173,6 +188,44 @@ fn a_clip_look_out_of_range_is_refused_on_load() {
         damage(&mut project);
         write_damaged_project(&folder, &project);
     }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// What lay on a clip before a new version is kept in the file.
+// GIVEN a variant with a title saved with it
+// WHEN the project is saved and loaded
+// THEN the title is still saved with the variant
+#[test]
+fn the_layers_saved_with_a_variant_come_back_from_the_file() {
+    let folder = temporary_folder("saved-layers");
+    let mut project = project_with_a_clip_look();
+    let original = project.videos[0].clips[0].clone();
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 0,
+        duration: 10,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: Default::default(),
+    };
+    project.videos[0].generated_variants.push(GeneratedVariant {
+        media_id: original.media_id,
+        original,
+        is_extension: false,
+        layers: ClipLayers {
+            titles: vec![title],
+            ..ClipLayers::default()
+        },
+    });
+
+    save_project(&folder, &project).unwrap();
+
+    assert_eq!(load_project(&folder).unwrap(), project);
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -472,6 +525,7 @@ fn generated_sources_variants_and_cover_survive_a_save() {
                     media_id: variant_id,
                     original: original_clip.clone(),
                     is_extension: false,
+                    layers: Default::default(),
                 }),
             },
         ],

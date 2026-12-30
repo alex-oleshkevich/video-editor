@@ -3061,3 +3061,145 @@ fn the_last_video_is_opened_and_the_first_when_it_is_gone() {
     let opened = editor.project().video_or_first(Some(VideoId::new()));
     assert_eq!(opened.video_id, first_id);
 }
+
+// Going back to the original brings back what the shorter version cut.
+// GIVEN two clips of 90 frames with music under both, a caption with words, a title that runs
+//       over the cut and one that lies wholly in the lost part
+// WHEN the first clip takes a result of 75 frames and then the original again
+// THEN clips, captions, titles and music are as before
+#[test]
+fn going_back_to_the_original_restores_what_the_shorter_version_cut() {
+    let (mut editor, video_id, original, shorter) = project_with_a_shorter_variant();
+    let before = editor.project().videos[0].clone();
+
+    for new in [shorter, original.clone()] {
+        let operations = swap_clip(editor.project(), video_id, original.clip_id, new).unwrap();
+        editor.apply(Operation::Batch { operations }).unwrap();
+    }
+
+    let video = &editor.project().videos[0];
+    assert_eq!(video.clips, before.clips);
+    assert_eq!(video.captions, before.captions);
+    assert_eq!(video.titles, before.titles);
+    assert_eq!(video.music, before.music);
+}
+
+// What the person changed after the swap stays theirs.
+// GIVEN the shorter result on the clip, and a new text for the title that was cut
+// WHEN the clip takes the original again
+// THEN that title keeps the new text and the caption is as before
+#[test]
+fn going_back_keeps_a_hand_edit_made_after_the_swap() {
+    let (mut editor, video_id, original, shorter) = project_with_a_shorter_variant();
+    let before = editor.project().videos[0].clone();
+    let operations = swap_clip(editor.project(), video_id, original.clip_id, shorter).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+    let title = Title {
+        text: "Tea".into(),
+        ..editor.project().videos[0].titles[0].clone()
+    };
+    editor
+        .apply(Operation::UpdateTitle { video_id, title })
+        .unwrap();
+
+    let operations = swap_clip(
+        editor.project(),
+        video_id,
+        original.clip_id,
+        original.clone(),
+    )
+    .unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!(video.titles[0].text, "Tea");
+    assert_eq!(video.captions, before.captions);
+}
+
+/// Returns the clip that was sent and the shorter clip made from its result.
+fn project_with_a_shorter_variant() -> (Editor, VideoId, Clip, Clip) {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let recorded = editor.project().media[0].clone();
+    let original = editor.project().videos[0].clips[0].clone();
+    let word = |start, text: &str| CaptionWord {
+        start,
+        duration: 10,
+        text: text.into(),
+        is_key: false,
+    };
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 60,
+        duration: 45,
+        text: "Fresh coffee".into(),
+        look: None,
+        style: None,
+        words: vec![word(0, "Fresh"), word(30, "coffee")],
+    };
+    let title = |start, duration| Title {
+        title_id: TitleId::new(),
+        start,
+        duration,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        media_id: recorded.media_id,
+        start: 0,
+        duration: 180,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    };
+    let result = Media {
+        media_id: MediaId::new(),
+        ..recorded
+    };
+    let variant = GeneratedVariant {
+        media_id: result.media_id,
+        original: original.clone(),
+        is_extension: false,
+        layers: Default::default(),
+    };
+    let shorter = Clip {
+        media_id: result.media_id,
+        source_start: 0,
+        duration: 75,
+        ..original.clone()
+    };
+    for operation in [
+        Operation::AddCaption { video_id, caption },
+        Operation::AddTitle {
+            video_id,
+            title: title(85, 15),
+        },
+        Operation::AddTitle {
+            video_id,
+            title: title(76, 8),
+        },
+        Operation::AddMusic { video_id, music },
+        Operation::AddMedia { media: result },
+        Operation::RememberVariant {
+            video_id,
+            variant: Box::new(variant),
+        },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+
+    (editor, video_id, original, shorter)
+}

@@ -1004,6 +1004,7 @@ pub fn arrival(
                     media_id: media.media_id,
                     original: change.clip.clone(),
                     is_extension: change.is_extension,
+                    layers: Default::default(),
                 }),
             },
         ],

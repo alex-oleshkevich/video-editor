@@ -9,7 +9,7 @@ use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, Effect, EffectId,
+    Caption, CaptionId, CaptionStyle, Clip, ClipId, ClipLayers, ColorAdjustment, Effect, EffectId,
     EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay,
     OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
 };
@@ -644,17 +644,25 @@ impl Operation {
                 project.videos.retain(|video| video.video_id != *video_id);
             }
             Self::RememberVariant { video_id, variant } => {
-                let variants = &mut video_mut(project, *video_id)?.generated_variants;
+                let video = video_mut(project, *video_id)?;
+                let variants = &mut video.generated_variants;
                 if variants
                     .iter()
                     .all(|saved| saved.media_id != variant.media_id)
                 {
                     let mut variant = GeneratedVariant::clone(variant);
+                    variant.layers = ClipLayers::default();
                     if let Some(first) = variants.iter().find(|saved| {
                         !saved.is_extension && saved.original.clip_id == variant.original.clip_id
                     }) {
                         variant.original = first.original.clone();
+                        variant.layers = first.layers.clone();
                     }
+                    // An extension cuts nothing.
+                    if !variant.is_extension && variant.layers == ClipLayers::default() {
+                        variant.layers = video.layers_on(&variant.original);
+                    }
+                    let variants = &mut video.generated_variants;
                     if variants.len() == MAX_GENERATED_VARIANTS {
                         variants.remove(0);
                     }
