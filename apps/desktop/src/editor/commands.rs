@@ -366,7 +366,7 @@ impl Command {
                 .selected_clip()
                 .is_some_and(|placed| placed.clip.speed_percent == 100),
             Need::Text => session.selected_title().is_some(),
-            Need::Undo => session.editor().can_undo(session.video_id()),
+            Need::Undo => session.can_undo(),
             Need::Redo => session.editor().can_redo(session.video_id()),
             Need::Copied => session.has_copied(),
             Need::PointPlace => point_at_playhead(session, cx).is_some(),

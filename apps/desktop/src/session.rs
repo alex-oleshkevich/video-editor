@@ -281,6 +281,8 @@ pub struct Session {
     /// Whose screen color the next click on the source picture gives.
     pub screen_pick: Option<Target>,
     source_picture_job: Option<Task<()>>,
+    /// No video's history holds a removal: undo takes it from here until the project changes.
+    removed_media: Option<(MediaId, Arc<Project>)>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The wav of a voice take that is not on the timeline yet.
@@ -365,6 +367,7 @@ impl Session {
                 restored_chat: Vec::new(),
                 screen_pick: None,
                 source_picture_job: None,
+                removed_media: None,
                 exports: Vec::new(),
                 message: None,
                 voice_take: None,
@@ -694,8 +697,19 @@ impl Session {
         self.screen_pick = None;
         self.source_picture = None;
         self.source_picture_job = None;
+        let removed = match operation {
+            Operation::SetMediaRemoved {
+                media_id,
+                is_removed: true,
+            } => Some(media_id),
+            _ => None,
+        };
         let result = self.editor.apply(operation);
+        let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
+        if let Some(media_id) = removed {
+            self.removed_media = Some((media_id, self.project().clone()));
+        }
     }
 
     pub fn open_render_edit(
@@ -866,9 +880,20 @@ impl Session {
         self.editor.applied(self.video_id)
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.removed_media.is_some() || self.editor.can_undo(self.video_id)
+    }
+
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.undo(self.video_id);
-        self.finish_edit(Ok(()), window, cx);
+        let Some((media_id, _)) = self.removed_media.take() else {
+            self.editor.undo(self.video_id);
+            return self.finish_edit(Ok(()), window, cx);
+        };
+        let brought_back = Operation::SetMediaRemoved {
+            media_id,
+            is_removed: false,
+        };
+        self.apply(brought_back, window, cx);
     }
 
     pub fn undo_agent_step(
@@ -1193,6 +1218,11 @@ impl Session {
         }
 
         self.done_message = None;
+        if let Some((_, project)) = &self.removed_media
+            && project != self.project()
+        {
+            self.removed_media = None;
+        }
         // What was refused before this edit is old news.
         self.message = None;
 
@@ -2087,7 +2117,8 @@ impl Session {
         let (ready, pictures) = std::sync::mpsc::channel();
         let work = cx.background_spawn(async move {
             editor_media::thumbnails(&path, &positions, THUMBNAIL_HEIGHT, |index, thumbnail| {
-                let _ = ready.send((index, thumbnail));
+                // Nobody waits for the pictures of a closed project.
+                Ok(ready.send((index, thumbnail))?)
             })
         });
 
