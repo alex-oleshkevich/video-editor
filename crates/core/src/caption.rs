@@ -48,6 +48,32 @@ impl Caption {
         words
     }
 
+    /// The phrase over other frames, its words with it.
+    pub fn with_span(&self, start: i64, duration: i64) -> Self {
+        let mut words = self.words.clone();
+        self.follow_span(&mut words, start, duration);
+
+        Self {
+            start,
+            duration,
+            words,
+            ..self.clone()
+        }
+    }
+
+    /// Fits `words`, timed for this phrase, to `start..start + duration`.
+    pub(crate) fn follow_span(&self, words: &mut [CaptionWord], start: i64, duration: i64) {
+        if duration == self.duration {
+            return;
+        }
+        // A start moved alone leaves the sound where it was.
+        if start + duration == self.start + self.duration {
+            move_words(words, 1, 1, start - self.start);
+        }
+        // Words that still fit stay on their sound: a phrase may be held longer to be read.
+        fit_words(words, duration);
+    }
+
     /// The numbers of the key words, counted as the words of `text` are.
     pub fn key_words(&self) -> Vec<usize> {
         let words = self.words.iter().enumerate();
@@ -103,6 +129,8 @@ impl Caption {
             second_words = self.words[index + 1..].to_vec();
             cut = second_words[0].start.clamp(1, self.duration - 1);
             move_words(&mut second_words, 1, 1, cut);
+            clamp_words(&mut first_words, cut);
+            clamp_words(&mut second_words, self.duration - cut);
         }
         let first = Self {
             duration: cut,
@@ -413,6 +441,23 @@ fn shared(old: &[CaptionWord], new: &[&str], words: &mut Vec<CaptionWord>) {
             text: (*text).to_owned(),
             is_key: old.len() == new.len() && old[index].is_key,
         });
+    }
+}
+
+/// Words that run past their caption are squeezed into it, each keeping its share.
+fn fit_words(words: &mut [CaptionWord], duration: i64) {
+    let end = words.iter().map(|word| word.start + word.duration).max();
+    if let Some(end) = end.filter(|&end| end > duration) {
+        move_words(words, duration, end, 0);
+    }
+}
+
+/// Words past the end of a trimmed caption keep their text and are never reached.
+pub(crate) fn clamp_words(words: &mut [CaptionWord], duration: i64) {
+    for word in words {
+        let end = (word.start + word.duration).min(duration);
+        word.start = word.start.min(duration);
+        word.duration = end - word.start;
     }
 }
 

@@ -15,6 +15,8 @@ use icu_properties::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::SaidWords;
+
 macro_rules! fonts {
     ($($file:literal),+ $(,)?) => {
         [$(include_bytes!(concat!("../../../assets/fonts/", $file)).as_slice()),+]
@@ -583,16 +585,22 @@ pub(crate) fn same_place(from: &str, to: &str, at: usize) -> usize {
 /// otherwise the letters share the time of the phrase evenly.
 pub(crate) fn typed_bytes(
     text: &str,
-    words_said: Option<usize>,
+    words_said: Option<SaidWords>,
     word_percent: u32,
     progress_percent: u32,
 ) -> usize {
     match words_said {
         None => share_bytes(text, progress_percent),
-        Some(0) => 0,
-        Some(count) => {
-            let from = word_bytes(text, count - 1);
-            from + share_bytes(&text[from..word_bytes(text, count)], word_percent)
+        Some(SaidWords { count: 0, .. }) => 0,
+        Some(said) => {
+            let from = word_bytes(text, said.count - 1);
+            // Words with no frame after the last one are typed with it, or they never show.
+            let to = if said.is_last {
+                text.len()
+            } else {
+                word_bytes(text, said.count)
+            };
+            from + share_bytes(&text[from..to], word_percent)
         }
     }
 }
