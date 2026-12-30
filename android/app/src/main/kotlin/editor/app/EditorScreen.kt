@@ -58,6 +58,7 @@ val SMALLEST_WIDE = 600.dp
 private val SMALLEST_TABLET = DpSize(840.dp, 560.dp)
 private val SMALLEST_STANDING = 700.dp
 private const val TABLET_RATIO = 1.2f
+private val SMALLEST_TWO_PANES = 1160.dp
 
 /** How much of a phone on its side the video may take. */
 private const val WIDEST_VIDEO = 0.45f
@@ -83,7 +84,6 @@ class EditorParts(
     val captions: Captions,
     val order: ClipOrder,
     val thumbnails: Thumbnails,
-    val waves: Waves,
     val panel: ClipPanel?,
     val addedPercent: Int?,
     val onPanel: (ClipPanel?) -> Unit,
@@ -106,7 +106,6 @@ fun EditorScreen(
     val order = remember(player) { ClipOrder() }
     val filmHeight = with(LocalDensity.current) { FILM_HEIGHT.roundToPx() }
     val thumbnails = remember(player, filmHeight) { Thumbnails(filmHeight) }
-    val waves = remember(player) { Waves() }
     // Another clip can be a photo, which has no speed and no sound.
     var panel by remember(player, player.selected?.clipId) { mutableStateOf<ClipPanel?>(null) }
     BackHandler(player.selected != null) { player.select(null) }
@@ -115,7 +114,7 @@ fun EditorScreen(
     BackHandler(captions.isOpen, captions::back)
 
     val parts = EditorParts(
-        player, captions, order, thumbnails, waves, panel, addedPercent, { panel = it }, onBack, onAddMedia, export, onExport,
+        player, captions, order, thumbnails, panel, addedPercent, { panel = it }, onBack, onAddMedia, export, onExport,
     )
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // `maxWidth` stays old when only the density changes.
@@ -123,7 +122,8 @@ fun EditorScreen(
         when (val layout = editorLayout(width, height)) {
             EditorLayout.Phone -> PhoneEditor(parts)
             EditorLayout.PhoneOnSide -> PhoneOnSideEditor(parts)
-            EditorLayout.Tablet, EditorLayout.StandingTablet -> TabletEditor(parts, layout == EditorLayout.StandingTablet)
+            EditorLayout.Tablet, EditorLayout.StandingTablet ->
+                TabletEditor(parts, layout == EditorLayout.StandingTablet, hasTwoPanes = width >= SMALLEST_TWO_PANES)
         }
     }
 
@@ -153,7 +153,7 @@ private fun PhoneEditor(parts: EditorParts) {
         if (parts.panel == null) TopBar(parts) else Spacer(Modifier.height(8.dp))
         Preview(player, Modifier.weight(1f).fillMaxWidth().padding(horizontal = GUTTER))
         if (parts.panel == null) Transport(player, parts.order) else Spacer(Modifier.height(8.dp))
-        TimelineOrOrder(player, parts.order, parts.thumbnails, parts.waves, Modifier.fillMaxWidth())
+        TimelineOrOrder(player, parts.order, parts.thumbnails, Modifier.fillMaxWidth())
         PhoneTools(parts)
     }
 }
@@ -182,7 +182,7 @@ private fun PhoneOnSideEditor(parts: EditorParts) {
                 } else {
                     Spacer(Modifier.height(GUTTER))
                 }
-                TimelineOrOrder(player, parts.order, parts.thumbnails, parts.waves, Modifier.fillMaxWidth().clipToBounds())
+                TimelineOrOrder(player, parts.order, parts.thumbnails, Modifier.fillMaxWidth().clipToBounds())
                 if (parts.panel == null) Spacer(Modifier.weight(1f)) else Spacer(Modifier.height(8.dp))
                 PhoneTools(parts)
             }

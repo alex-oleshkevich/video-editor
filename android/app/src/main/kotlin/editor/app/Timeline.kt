@@ -125,7 +125,7 @@ class TimelineScale(private val player: Player, private val density: Density, pr
 
 /** The clips as strips of pictures. A finger moves them under the playhead, a tap selects one. */
 @Composable
-fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Modifier = Modifier) {
+fun Timeline(player: Player, thumbnails: Thumbnails, modifier: Modifier = Modifier) {
     var width by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val currentScale by rememberUpdatedState { TimelineScale(player, density, width.toFloat()) }
@@ -138,7 +138,7 @@ fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Mod
     }
 
     val sources = player.info?.clips.orEmpty().filter { it.hasSound }.map { it.path }.distinct()
-    LaunchedEffect(waves, sources) { waves.load(player.info?.clips.orEmpty()) }
+    LaunchedEffect(sources) { Waves.load(player.info?.clips.orEmpty()) }
 
     val scroll = rememberScrollableState { delta ->
         val before = player.position
@@ -169,7 +169,7 @@ fun Timeline(player: Player, thumbnails: Thumbnails, waves: Waves, modifier: Mod
         val scale = currentScale()
         for (clip in scale.visible()) {
             film(clip, scale, thumbnails)
-            if (clip.hasSound) wave(clip, scale, waves)
+            if (clip.hasSound) wave(clip, scale)
         }
         player.selected?.let { selection(scale.left(it), scale.right(it)) }
 
@@ -222,12 +222,12 @@ private fun DrawScope.film(clip: Clip, scale: TimelineScale, thumbnails: Thumbna
     }
 }
 
-private fun DrawScope.wave(clip: Clip, scale: TimelineScale, waves: Waves) {
+private fun DrawScope.wave(clip: Clip, scale: TimelineScale) {
     val bar = BAR_WIDTH.toPx()
     val middle = (FILM_MARGIN + FILM_HEIGHT + WAVE_GAP + WAVE_HEIGHT / 2).toPx()
     val volume = if (clip.isMuted) 0f else clip.volumePercent / FULL_VOLUME
     for ((x, micros) in scale.bars(clip)) {
-        val half = (waves.level(clip.path, micros) * volume).coerceAtMost(1f) * WAVE_HEIGHT.toPx() / 2
+        val half = (Waves.level(clip.path, micros) * volume).coerceAtMost(1f) * WAVE_HEIGHT.toPx() / 2
         drawLine(Palette.handle, Offset(x, middle - half), Offset(x, middle + half), bar, StrokeCap.Round)
     }
 }

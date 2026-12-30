@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -30,6 +31,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -47,7 +49,7 @@ private const val ADD_TOOLS = 6
 
 /** What to add is on the left, or at the bottom when the tablet stands. What is selected is on the right. */
 @Composable
-fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
+fun TabletEditor(parts: EditorParts, isStanding: Boolean, hasTwoPanes: Boolean) {
     val player = parts.player
     Column(Modifier.fillMaxSize().insetsPadding(WindowInsets.safeDrawing)) {
         Row(Modifier.padding(start = 12.dp, end = GUTTER, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -74,10 +76,15 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
                 }
             }
             Preview(player, Modifier.weight(1f).fillMaxHeight().padding(horizontal = GUTTER).padding(top = 8.dp, bottom = 12.dp))
-            Box(Modifier.width(1.dp).fillMaxHeight().background(Palette.rule))
-            val pane = Modifier.width(if (isStanding) STANDING_PANE_WIDTH else PANE_WIDTH).fillMaxHeight()
-            if (isStanding && parts.captions.isOpen) CaptionsPane(player, parts.captions, pane) else SidePane(parts, pane)
+            // The captions of a narrow tablet that lies are already on the left, in the place of this pane.
+            if (isStanding || hasTwoPanes || !parts.captions.isOpen) {
+                Box(Modifier.width(1.dp).fillMaxHeight().background(Palette.rule))
+                val pane = Modifier.width(if (isStanding) STANDING_PANE_WIDTH else PANE_WIDTH).fillMaxHeight()
+                if (isStanding && parts.captions.isOpen) CaptionsPane(player, parts.captions, pane) else SidePane(parts, pane)
+            }
         }
+        // The keyboard takes the place of the timeline, so that the video and the text stay in sight.
+        if (WindowInsets.ime.getBottom(LocalDensity.current) > 0) return@Column
         Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.rule))
         TimelineBar(parts)
         Row(Modifier.padding(bottom = 8.dp).heightIn(min = ORDER_HEIGHT)) {
@@ -85,7 +92,7 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
                 Icon(Icons.film, null, Modifier.size(20.dp), tint = Palette.muted)
                 Text(stringResource(R.string.video_track), style = Type.small)
             }
-            TimelineOrOrder(player, parts.order, parts.thumbnails, parts.waves, Modifier.weight(1f).clipToBounds())
+            TimelineOrOrder(player, parts.order, parts.thumbnails, Modifier.weight(1f).clipToBounds())
         }
         if (isStanding) {
             Row(Modifier.fillMaxWidth().padding(horizontal = GUTTER, vertical = 12.dp)) {

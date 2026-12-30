@@ -100,7 +100,6 @@ fun TimelineOrOrder(
     player: Player,
     order: ClipOrder,
     thumbnails: Thumbnails,
-    waves: Waves,
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -143,7 +142,7 @@ fun TimelineOrOrder(
             )
         },
     ) {
-        if (order.isOpen) Cards(player, order, thumbnails, width) else Timeline(player, thumbnails, waves)
+        if (order.isOpen) Cards(player, order, thumbnails, width) else Timeline(player, thumbnails)
     }
 }
 

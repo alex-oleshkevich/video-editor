@@ -2,22 +2,34 @@ package editor.app
 
 import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** The same number as in `crates/sound/src/waveform.rs`. */
 private const val WAVE_RATE = 50
 private const val WAVE_STEP_MICROS = 1_000_000L / WAVE_RATE
 private const val LOUDEST = 255f
+private const val READ_AT_ONCE = 2
 
-/** How loud the sources are along their way. For the thread of the screen. */
-class Waves {
+/**
+ * How loud the sources are along their way. For the thread of the screen. One for the app: reading
+ * a long sound cannot be stopped, so a project opened again must find it and not start another.
+ */
+object Waves {
+    private val scope = MainScope()
+    private val readers = Dispatchers.IO.limitedParallelism(READ_AT_ONCE)
     private val kept = mutableStateMapOf<String, ByteArray>()
+    private val started = mutableSetOf<String>()
 
-    suspend fun load(clips: List<Clip>) {
-        for (path in clips.filter { it.hasSound }.map { it.path }.distinct()) {
-            if (path in kept) continue
-            // A sound that this phone cannot read has no wave.
-            kept[path] = withContext(Dispatchers.IO) { runCatching { NativeSession.waveform(path) }.getOrDefault(ByteArray(0)) }
+    fun load(clips: List<Clip>) {
+        for (path in clips.filter { it.hasSound }.map { it.path }) {
+            if (!started.add(path)) continue
+            scope.launch {
+                val peaks = withContext(readers) { runCatching { NativeSession.waveform(path) }.getOrNull() }
+                // A sound that this phone cannot read has no wave.
+                if (peaks == null) started -= path else kept[path] = peaks
+            }
         }
     }
 
