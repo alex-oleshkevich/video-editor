@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use editor_agent::{
-    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, Work, dollars,
 };
 use editor_core::{MediaId, VideoId};
 use gpui::{
@@ -37,7 +37,7 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, field_ring, icon, is_news, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::session::{Panel, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
@@ -132,6 +132,7 @@ impl ChatView {
             input
         });
         let jobs = creation::jobs(cx);
+        let mut known_model = None;
         let subscriptions = [
             cx.observe_in(&jobs, window, |chat, _, window, cx| {
                 chat.compare_newest(window, cx);
@@ -146,7 +147,13 @@ impl ChatView {
                 cx.notify();
             }),
             // A model is picked in Settings, maybe from a list fetched since the last read.
-            cx.observe_global::<Settings>(|_, cx| Self::read_catalog(cx)),
+            cx.observe_global::<Settings>(move |_, cx| {
+                let model_id = cx.global::<Settings>().models.get(Work::Chat.name());
+                if is_news(&mut known_model, model_id.cloned()) {
+                    Self::read_catalog(cx);
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                     chat.send(window, cx);

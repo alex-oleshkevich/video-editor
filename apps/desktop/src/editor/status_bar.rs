@@ -146,8 +146,9 @@ impl Render for StatusBar {
         };
         let folder = self.session.read(cx).folder();
         let assistant = self.assistant.read(cx);
+        let is_payment_unanswered = creation::jobs(cx).read(cx).unanswered.is_some();
         // A shown plan waits for "Build".
-        let agent_activity = if assistant.shown_plan(cx).is_some() {
+        let agent_activity = if is_payment_unanswered || assistant.shown_plan(cx).is_some() {
             Some(Activity::Waiting)
         } else {
             activity(assistant, folder, cx)

@@ -481,13 +481,15 @@ pub fn chat_model_name(catalog: Option<&Catalog>, chosen: &BTreeMap<String, Stri
     let Some(model_id) = chosen.get(Work::Chat.name()) else {
         return tr("Auto", "Авто").to_owned();
     };
-    let listed = catalog.and_then(|catalog| {
-        catalog
-            .for_work(Work::Chat)
-            .find(|model| &model.model_id == model_id)
-    });
+    let Some(catalog) = catalog else {
+        return model_id.clone();
+    };
 
-    listed.map_or_else(|| model_id.clone(), |model| short_name(model).to_owned())
+    catalog
+        .for_work(Work::Chat)
+        .find(|model| &model.model_id == model_id)
+        .map_or(tr("Auto", "Авто"), short_name)
+        .to_owned()
 }
 
 // OpenRouter names a model "Vendor: Model".
