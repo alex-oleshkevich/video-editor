@@ -61,7 +61,7 @@ impl Exchange {
             spent_read: None,
             cost_before: 0,
             edited: Vec::new(),
-            has_changed: false,
+            has_undone: false,
             is_writing: false,
             is_slow: false,
             watching: None,

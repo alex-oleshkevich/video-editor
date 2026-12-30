@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
-use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, same_media};
+use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, Submission, same_media};
 use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
@@ -79,6 +79,7 @@ pub fn add_to_closed(
     media: Media,
     change: Option<&Change>,
     asked_by: Option<MessageId>,
+    submission: &Submission,
 ) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
@@ -89,6 +90,10 @@ pub fn add_to_closed(
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
             is_new = true;
+            // A stop can come until the project is written.
+            if let Some(change) = &mut change {
+                change.is_stopped |= submission.is_stopped();
+            }
             let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
             if editor.apply_arrival(author, operation).is_err() {
                 editor

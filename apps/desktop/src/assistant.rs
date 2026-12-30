@@ -291,8 +291,8 @@ pub struct Exchange {
     cost_before: i64,
     /// The videos this message changed; the agent can open another one in between.
     edited: Vec<VideoId>,
-    /// A video is really different: an edit may change nothing, and an undo changes without one.
-    has_changed: bool,
+    /// An undo changes the video and leaves no step of this reply.
+    has_undone: bool,
     pub is_writing: bool,
     /// Nothing has come from the agent for a while.
     pub is_slow: bool,
@@ -335,8 +335,9 @@ impl Exchange {
         matches!(self.state, TurnState::Running | TurnState::Cancelling)
     }
 
-    pub fn has_changed(&self) -> bool {
-        self.has_changed
+    /// Also by a paid file that arrived while the reply runs.
+    pub fn has_changed(&self, session: &Session) -> bool {
+        self.has_undone || videos_changed(self, session).next().is_some()
     }
 
     /// A stopped turn ends as stopped, whatever the agent answers.
@@ -911,7 +912,7 @@ impl Assistant {
             spent_read: None,
             cost_before: 0,
             edited: Vec::new(),
-            has_changed: false,
+            has_undone: false,
             is_writing: false,
             is_slow: false,
             watching: None,
@@ -1230,11 +1231,7 @@ impl Assistant {
                             exchange.problem = Some(Problem::StopNotSaved);
                         }
                         if assistant.stop_reported {
-                            exchange.state = if saved.is_ok() {
-                                TurnState::Cancelled
-                            } else {
-                                TurnState::Failed
-                            };
+                            exchange.end(TurnState::Cancelled);
                         }
                     }
                     cx.notify();
@@ -1250,11 +1247,11 @@ impl Assistant {
         match exchange.state {
             // Nothing went to the agent yet, so it stays.
             TurnState::Running if !has_sent => {
-                exchange.state = if self.saving_stop {
-                    TurnState::Cancelling
+                if self.saving_stop {
+                    exchange.state = TurnState::Cancelling;
                 } else {
-                    TurnState::Cancelled
-                };
+                    exchange.end(TurnState::Cancelled);
+                }
                 self.stop_reported = self.saving_stop;
                 self.preparing = None;
                 self.drop_stopped_task();
@@ -1264,11 +1261,11 @@ impl Assistant {
                 exchange.state = TurnState::Cancelling;
             }
             TurnState::Running | TurnState::Cancelling => {
-                exchange.state = if self.saving_stop {
-                    TurnState::Cancelling
+                if self.saving_stop {
+                    exchange.state = TurnState::Cancelling;
                 } else {
-                    TurnState::Cancelled
-                };
+                    exchange.end(TurnState::Cancelled);
+                }
                 self.stop_reported = self.saving_stop;
                 self.drop_agent();
             }
@@ -1281,7 +1278,10 @@ impl Assistant {
         if let Some(exchange) = self.exchanges.last_mut()
             && exchange.is_busy()
         {
-            exchange.problem = Some(problem);
+            // The warning that the stop was not saved outlives a later failure.
+            if !matches!(exchange.problem, Some(Problem::StopNotSaved)) {
+                exchange.problem = Some(problem);
+            }
             // The save of the stop ends the turn, else a new run would start under it.
             if self.saving_stop && exchange.state == TurnState::Cancelling {
                 self.stop_reported = true;
@@ -2643,7 +2643,9 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(error.to_string()));
                     return;
                 }
-                self.note_change(&project, cx);
+                if let Some(exchange) = self.exchanges.last_mut() {
+                    exchange.has_undone = true;
+                }
                 let text = format!(
                     "Undone. {}",
                     length_text(session.read(cx).project(), video_id)
@@ -2796,13 +2798,6 @@ impl Assistant {
         self.edited(&project, &operation, note, false, reply, cx);
     }
 
-    fn note_change(&mut self, before: &Project, cx: &App) {
-        let is_changed = before.videos != self.session.read(cx).project().videos;
-        if let Some(exchange) = self.exchanges.last_mut() {
-            exchange.has_changed |= is_changed;
-        }
-    }
-
     fn edited(
         &mut self,
         project: &Project,
@@ -2812,18 +2807,18 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
-        self.note_change(project, cx);
+        let edited = self.session.read(cx).project().clone();
         let Some(exchange) = self.exchanges.last_mut() else {
             return;
         };
         let video_id = exchange.video_id;
         // A rename may touch a video that is not the open one.
         let touched = operation.video_id().ok().flatten().unwrap_or(video_id);
-        if !exchange.edited.contains(&touched) {
+        let is_changed = project.video(touched) != edited.video(touched);
+        if is_changed && !exchange.edited.contains(&touched) {
             exchange.edited.push(touched);
         }
 
-        let edited = self.session.read(cx).project().clone();
         let frames = project
             .video(video_id)
             .zip(edited.video(video_id))
@@ -2889,10 +2884,11 @@ impl Assistant {
         cx.spawn(async move |assistant, cx| {
             let first_run = Arc::clone(&run);
             let mut found = cx.background_spawn(async move { first_run() }).await;
-            let _ = assistant.update(cx, |assistant, cx| {
+            // The step runs until the last look, so a stop during the watch cuts it.
+            let release = |assistant: &mut Self, cx: &mut Context<Self>| {
                 assistant.exchanges[exchange_index].steps[step_index].running -= 1;
                 cx.notify();
-            });
+            };
 
             let mut has_watched = false;
             let mut has_waited = false;
@@ -2906,6 +2902,7 @@ impl Assistant {
                 });
                 match next.unwrap_or(NextWatch::Stopped) {
                     NextWatch::Stopped => {
+                        let _ = assistant.update(cx, release);
                         let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         return;
                     }
@@ -2939,6 +2936,7 @@ impl Assistant {
                 }
             };
 
+            let _ = assistant.update(cx, release);
             let _ = reply.send(match found {
                 Ok((mut text, frames_png, _)) => {
                     if let Some(why) = missing {
@@ -3238,7 +3236,10 @@ impl Assistant {
                     });
                 match raised {
                     Ok(task_limit) => {
-                        assistant.task_limit = task_limit;
+                        let last = assistant.exchanges.last();
+                        if last.is_some_and(|last| last.task_id == offered.task_id) {
+                            assistant.task_limit = task_limit;
+                        }
                         if let Some(call_id) = accepted_call {
                             creation::jobs(cx)
                                 .update(cx, |jobs, cx| jobs.cost_accepted(&call_id, cx));
