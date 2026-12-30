@@ -58,8 +58,8 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
                            with suggest, with its time and the reason.";
-const ACTS_AT_ONCE_NOTE: &str = "\nPlans are off: apply the edits, and call propose_plan only if \
-                                 the person asks for a plan.";
+const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: apply the edits, and call propose_plan \
+                                 only if the person asks for a plan.";
 const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
                                    creation only when they asked in this request to create \
                                    something. Put your own idea in suggest, with its price in \
@@ -183,6 +183,8 @@ pub struct Step {
     pub percent: Option<u32>,
     /// A stop came before it ended.
     pub is_cut: bool,
+    /// How long the reply was when the step began, in bytes: the chat shows it there.
+    pub reply_len: usize,
 }
 
 /// A manual edit stopped the turn.
@@ -2879,16 +2881,19 @@ impl Assistant {
 
     fn step(&mut self, kind: StepKind, cx: &mut Context<Self>) -> Option<(usize, usize)> {
         let exchange_index = self.exchanges.len().checked_sub(1)?;
-        let steps = &mut self.exchanges[exchange_index].steps;
+        let exchange = &mut self.exchanges[exchange_index];
+        let reply_len = exchange.reply.len();
+        let steps = &mut exchange.steps;
         if steps
             .last()
-            .is_none_or(|step| step.kind != kind || step.is_cut)
+            .is_none_or(|step| step.kind != kind || step.is_cut || step.reply_len != reply_len)
         {
             steps.push(Step {
                 kind,
                 running: 0,
                 percent: None,
                 is_cut: false,
+                reply_len,
             });
         }
         cx.notify();

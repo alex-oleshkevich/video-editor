@@ -110,8 +110,8 @@ pub struct ChatView {
     unfolded: HashSet<(usize, usize)>,
     /// The reply whose return the person was asked about.
     returning: Option<usize>,
-    /// The finished replies whose steps the person opened.
-    opened_steps: HashSet<usize>,
+    /// The groups of steps the person opened: the reply, and where in its text the group is.
+    opened_steps: HashSet<(usize, usize)>,
     /// What the input says while it is empty.
     placeholder: &'static str,
     /// The jobs that were seen as done: what was done before the chat opened is not news.
@@ -618,24 +618,13 @@ impl ChatView {
         let folder = self.session.read(cx).folder();
         let is_asking = self.jobs.read(cx).of_task(folder, &task_id).any(Job::asks);
         // While it waits for the person there is nothing to wait for on their side.
-        let steps = (exchange.is_busy() && !is_asking)
-            .then(|| steps(exchange))
-            .flatten();
-        let done_steps = (!exchange.is_busy())
-            .then(|| self.done_steps(index, exchange, cx))
-            .flatten();
-        let reply = (!exchange.reply.is_empty()).then(|| {
-            div()
-                .id(("reply", index))
-                .mt(px(20.0))
-                .line_height(px(22.0))
-                .child(formatted(index, exchange.reply.clone().into()))
-        });
+        let shows_steps = !(exchange.is_busy() && is_asking);
+        let reply = self.reply(index, exchange, shows_steps, cx);
         let assistant = self.assistant.read(cx);
         let advises_only = cx.global::<Settings>().advises_only;
         let suggestions = (index + 1 == assistant.exchanges.len()
             && exchange.state == TurnState::Done
-            && reply.is_some()
+            && !exchange.reply.is_empty()
             && !exchange.suggestions.is_empty())
         .then(|| {
             div().mt(px(12.0)).flex().flex_col().gap(px(4.0)).children(
@@ -691,9 +680,7 @@ impl ChatView {
             .flex_none()
             .children((index == 0).then(|| self.request_pictures(cx)).flatten())
             .child(question)
-            .children(done_steps)
             .children(reply)
-            .children(steps)
             .children((!made.is_empty()).then(|| {
                 div()
                     .mt(px(16.0))
@@ -732,20 +719,81 @@ impl ChatView {
             .children(self.send_again(index, exchange, cx))
     }
 
-    /// A stopped last reply shows its steps; any other ended one folds them into one row.
-    fn done_steps(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
+    /// What the agent wrote and did, in order. The steps between two texts fold into one row;
+    /// a reply that runs, or was stopped last, also shows the step it is at.
+    fn reply(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        shows_steps: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
             && exchange.state == TurnState::Cancelled
             && !exchange.is_restored;
-        if is_stopped_last {
-            return steps(exchange);
+        let is_open_ended = exchange.is_busy() || is_stopped_last;
+        let is_blank = |from: usize, to: usize| exchange.reply[from..to].trim().is_empty();
+        let mut groups: Vec<(usize, Vec<AnyElement>)> = Vec::new();
+        for (reply_len, row) in step_rows(exchange) {
+            match groups.last_mut() {
+                Some((start, rows)) if is_blank(*start, reply_len) => rows.push(row),
+                _ => groups.push((reply_len, vec![row])),
+            }
         }
-        let count = (exchange.steps.iter().filter(|step| !step.is_cut).count()
-            + usize::from(watching_state(exchange).is_some())
-            + usize::from(is_pause_shown(exchange))) as u64;
-        if count == 0 {
-            return None;
+        if !shows_steps {
+            groups.clear();
         }
+
+        let text = |from: usize, to: usize| {
+            (!is_blank(from, to)).then(|| {
+                let text = exchange.reply[from..to].trim().to_owned();
+
+                div()
+                    .id(SharedString::from(format!("reply-{index}-{from}")))
+                    .mt(px(20.0))
+                    .line_height(px(22.0))
+                    .child(formatted(index, from, text.into()))
+                    .into_any_element()
+            })
+        };
+        let mut shown = Vec::new();
+        let mut from = 0;
+        let group_count = groups.len();
+        for (number, (start, mut rows)) in groups.into_iter().enumerate() {
+            shown.extend(text(from, start));
+            from = start;
+            let is_last = number + 1 == group_count;
+            let current = (is_open_ended && is_blank(start, exchange.reply.len()))
+                .then(|| rows.pop())
+                .flatten();
+            // The time of the whole turn, on its last row.
+            let seconds = (is_last && !is_open_ended).then_some(exchange.worked_seconds);
+            let folded =
+                (!rows.is_empty()).then(|| self.folded_steps((index, start), rows, seconds, cx));
+            shown.push(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .children(folded)
+                    .children(current)
+                    .into_any_element(),
+            );
+        }
+        shown.extend(text(from, exchange.reply.len()));
+
+        shown
+    }
+
+    /// "N steps": the rows under it show once the person opens it.
+    fn folded_steps(
+        &self,
+        group: (usize, usize),
+        rows: Vec<AnyElement>,
+        seconds: Option<u64>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let count = rows.len() as u64;
         let label: SharedString = match Language::current() {
             Language::English if count == 1 => "1 step".into(),
             Language::English => format!("{count} steps").into(),
@@ -754,13 +802,14 @@ impl ChatView {
                 format!("{count} {unit}").into()
             }
         };
-        let is_opened = self.opened_steps.contains(&index);
+        let is_opened = self.opened_steps.contains(&group);
         let chevron = if is_opened {
             "chevron-down"
         } else {
             "chevron-right"
         };
-        let row = plain_button(("steps", index), label.clone())
+        let id = SharedString::from(format!("steps-{}-{}", group.0, group.1));
+        let row = plain_button(id, label.clone())
             .aria_expanded(is_opened)
             .w_full()
             .h(px(STEP_HEIGHT))
@@ -768,8 +817,8 @@ impl ChatView {
             .text_color(theme::muted())
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if !chat.opened_steps.remove(&index) {
-                    chat.opened_steps.insert(index);
+                if !chat.opened_steps.remove(&group) {
+                    chat.opened_steps.insert(group);
                 }
                 cx.notify();
             }))
@@ -783,16 +832,13 @@ impl ChatView {
                     .child(icon(chevron, px(14.0), theme::muted())),
             )
             .child(div().flex_1())
-            .child(clock_text(exchange.worked_seconds as i64));
+            .children(seconds.map(|seconds| clock_text(seconds as i64)));
 
-        Some(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_col()
-                .child(row)
-                .children(is_opened.then(|| steps(exchange)).flatten()),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(rows.into_iter().filter(|_| is_opened))
     }
 
     fn plan(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
@@ -1735,22 +1781,19 @@ fn selectable(text: SharedString) -> Label {
 }
 
 // The text of an agent is not trusted: it is formatted, but opens and loads nothing.
-fn formatted(index: usize, text: SharedString) -> TextView {
-    TextView::markdown(("reply-text", index), text)
+fn formatted(index: usize, from: usize, text: SharedString) -> TextView {
+    let id = SharedString::from(format!("reply-text-{index}-{from}"));
+
+    TextView::markdown(id, text)
         .selectable(true)
         .markdown_extensions(MarkdownExtensions::default().raw_html(false))
         .link(|_, _| None)
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-fn steps(exchange: &Exchange) -> Option<Div> {
-    let rows = step_rows(exchange);
-
-    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
-}
-
-fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
-    let mut rows: Vec<AnyElement> = exchange
+/// Each row with the length of the reply when its step began.
+fn step_rows(exchange: &Exchange) -> Vec<(usize, AnyElement)> {
+    let mut rows: Vec<(usize, AnyElement)> = exchange
         .steps
         .iter()
         // A step that a stop cut off was not done.
@@ -1763,24 +1806,35 @@ fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
                 Some(percent) => format!("{label} · {percent}%").into(),
                 None => SharedString::from(label),
             };
-            step_row(index, text, is_running)
+            (step.reply_len, step_row(index, text, is_running))
         })
         .collect();
 
     if let Some(is_running) = watching_state(exchange) {
         let text = watching_text(is_running).into();
-        rows.push(step_row(rows.len(), text, is_running));
+        let row = step_row(rows.len(), text, is_running);
+        let reply_len = rows
+            .last()
+            .map_or(exchange.reply.len(), |(reply_len, _)| *reply_len);
+        // A watch that ended came before the newest step, so it must not stand as the current one.
+        let position = if is_running {
+            rows.len()
+        } else {
+            rows.len().saturating_sub(1)
+        };
+        rows.insert(position, (reply_len, row));
     }
     if is_pause_shown(exchange) {
         let text = tr(
             "Paused: you are changing the video",
             "Пауза: вы меняете ролик",
         );
-        rows.push(marked_row(
+        let row = marked_row(
             icon("pause", px(16.0), theme::text()).into_any_element(),
             text.into(),
             theme::text(),
-        ));
+        );
+        rows.push((exchange.reply.len(), row));
     }
 
     rows
