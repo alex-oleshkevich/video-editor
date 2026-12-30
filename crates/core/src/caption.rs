@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::operation::checked_text;
-use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video};
+use crate::project::{Caption, CaptionId, CaptionWord, MediaId, MusicClip, Project, Video};
 
 pub(crate) const MAX_PAUSE_MICROS: i64 = 600_000;
 const HOLD_MICROS: i64 = 300_000;
@@ -26,6 +26,8 @@ struct Heard<'a> {
     source_start: i64,
     start: i64,
     end: i64,
+    /// The frame a caption of this word cannot be held past.
+    until: i64,
     text: &'a str,
 }
 
@@ -245,7 +247,7 @@ pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
 }
 
 /// A stretch of a source as the video plays it.
-struct Played {
+struct Played<'a> {
     media_id: MediaId,
     /// In ticks of the source.
     source_start: i64,
@@ -253,7 +255,7 @@ struct Played {
     start: i64,
     duration: i64,
     speed_percent: u32,
-    is_voice: bool,
+    voice: Option<&'a MusicClip>,
 }
 
 /// Captions for what the clips and the voice sounds of the video play, in the order of the
@@ -269,7 +271,7 @@ pub fn captions_from_speech(
         start: music.start,
         duration: music.duration.min(video.duration() - music.start),
         speed_percent: 100,
-        is_voice: true,
+        voice: Some(music),
     });
     let clips = video
         .placed_clips()
@@ -280,7 +282,7 @@ pub fn captions_from_speech(
             start: placed.start,
             duration: placed.clip.duration,
             speed_percent: placed.clip.speed_percent,
-            is_voice: false,
+            voice: None,
         });
 
     let mut words: Vec<Heard> = Vec::new();
@@ -288,20 +290,23 @@ pub fn captions_from_speech(
     // Voices go first: where two speak at once, the captions follow the first one.
     for played in voices.chain(clips) {
         // Clips play one after another, so only a voice can speak over one.
-        let earlier = if played.is_voice {
+        let earlier = if played.voice.is_some() {
             words.len()
         } else {
             voice_words
         };
         for word in heard_words(project, video, speech, &played) {
+            let is_silenced = played
+                .voice
+                .is_some_and(|music| music.is_silent_over(word.start..word.end));
             let is_spoken_over = words[..earlier]
                 .iter()
                 .any(|said| word.start < said.end && said.start < word.end);
-            if !is_spoken_over {
+            if !is_silenced && !is_spoken_over {
                 words.push(word);
             }
         }
-        if played.is_voice {
+        if played.voice.is_some() {
             voice_words = words.len();
         }
     }
@@ -333,6 +338,11 @@ fn heard_words<'a>(
         played.start + rate.nearest_frame(shown).min(played.duration)
     };
     let last_frame = played.start + played.duration - 1;
+    // A voice is not captioned after its sound; a clip may hold its last words into the next one.
+    let until = match played.voice {
+        Some(_) => played.start + played.duration,
+        None => video.duration(),
+    };
     let mut words = Vec::new();
     for word in spoken {
         // A word a cut goes through stays with the side that has most of it.
@@ -345,6 +355,7 @@ fn heard_words<'a>(
             source_start: word.start,
             start,
             end: frame(word.end).max(start + 1),
+            until,
             text,
         }));
     }
@@ -380,7 +391,8 @@ fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
             .get(index + 1)
             .map_or(video.duration(), |next| next[0].start);
         let end = group.iter().map(|word| word.end).max().unwrap_or(start);
-        let duration = ((end + hold).min(next) - start).max(1);
+        let until = group.iter().map(|word| word.until).max().unwrap_or(next);
+        let duration = ((end + hold).min(next).min(until) - start).max(1);
         captions.push(Caption {
             caption_id: CaptionId::new(),
             start,

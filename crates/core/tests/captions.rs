@@ -130,11 +130,12 @@ fn words_are_heard_where_the_clips_play_them() {
 }
 
 // A voiceover on an audio track is captioned from its own sound.
-// GIVEN a 5 s clip and a voice sound that starts at 1 s and plays its file from 2 s
+// GIVEN a 5 s clip and a 1 s voice sound that starts at 1 s and plays its file from 2 s
 // AND speech in that file at 2.0 s and 2.6 s, and clip speech at 0.2 s and 1.1 s
 // WHEN captions are made from the speech of both
 // THEN the words of the voice are heard at 1 s and 1.6 s of the video
 // AND the clip word the voice speaks over is left out
+// AND the last caption of the voice ends with its sound, at 2 s
 #[test]
 fn a_voiceover_is_heard_where_its_sound_plays_it() {
     let (mut project, media_id) = project_with_clips(&[(0, 150, 100)]);
@@ -150,7 +151,7 @@ fn a_voiceover_is_heard_where_its_sound_plays_it() {
         music_id: MusicId::new(),
         media_id: voice_id,
         start: 30,
-        duration: 60,
+        duration: 30,
         source_start: 2_000_000,
         volume_percent: 100,
         fade_in: 0,
@@ -175,6 +176,8 @@ fn a_voiceover_is_heard_where_its_sound_plays_it() {
     let made = captions_from_speech(&project, &project.videos[0], &speech);
 
     assert_eq!(timed_words(&made), [(6, "клип"), (30, "Это"), (48, "кофе")]);
+    let last = &made[made.len() - 1];
+    assert_eq!(last.start + last.duration, 60);
 }
 
 // A sentence too long for one caption is cut in the middle.

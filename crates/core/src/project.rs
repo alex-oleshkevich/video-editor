@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -739,6 +740,14 @@ pub struct MusicClip {
 }
 
 impl MusicClip {
+    /// Whether its volume is zero all through these frames of the video.
+    pub fn is_silent_over(&self, frames: Range<i64>) -> bool {
+        let still = self.volume_percent as f32;
+        let mut frames = frames.map(|frame| frame - self.start);
+
+        frames.all(|at| value_at(&self.keyframes, Property::VolumePercent, at, still) == 0.0)
+    }
+
     /// The volume points after the head moved by `head` frames: they stay on the same moments of
     /// the sound.
     pub fn keyframes_from(&self, head: i64) -> Vec<Keyframe> {

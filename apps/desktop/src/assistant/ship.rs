@@ -439,8 +439,9 @@ impl Assistant {
                             let captions = captions_from_speech(project, video, &heard);
                             ensure!(!captions.is_empty(), "No speech was heard in these files");
                             let note = format!(
-                                "{} captions are on the video. Mark their key words with set_caption key_word_indices",
-                                captions.len()
+                                "{} captions are on the video; they replaced {}. Mark their key words with set_caption key_word_indices",
+                                captions.len(),
+                                video.captions.len()
                             );
                             let operation = video.replace_captions(captions);
                             Ok((operation, Some(note)))
