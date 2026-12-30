@@ -2092,7 +2092,8 @@ impl Render for TimelineView {
             .find(|row| shown.get(row.kind, row.track).is_none())
             .copied();
         let mut scroll_y = self.rows_scroll.offset.get();
-        // The room is brought into view once, when the drag starts: then only the wheel scrolls.
+        // Once, when the drag starts, the room is brought into view and the video row is kept near
+        // its place. Then only the wheel scrolls.
         let lane_row = (self.room == Some(TrackKind::Overlays))
             .then(|| rows.get(TrackKind::Overlays, 0))
             .flatten();
@@ -2100,7 +2101,8 @@ impl Render for TimelineView {
             && let Some(row) = new_row.or(lane_row)
         {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
-            scroll_y = scroll_y.max(lowest).min(row.top);
+            let pushed_down = rows.main_top() - shown.main_top();
+            scroll_y = (scroll_y + pushed_down).max(lowest).min(row.top);
         }
         let scroll_y = scroll_y.min(self.max_scroll_y(&rows));
         self.rows_scroll.offset.set(scroll_y);
