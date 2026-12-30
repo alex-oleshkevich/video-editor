@@ -1192,6 +1192,7 @@ impl ChatView {
 
         plain_button("chat-model", name.clone())
             .h(px(28.0))
+            .flex_shrink()
             .min_w_0()
             .px(px(8.0))
             .rounded(px(6.0))
