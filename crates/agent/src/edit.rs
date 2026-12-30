@@ -6,7 +6,7 @@ use editor_core::{
     MusicId, Operation, Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform,
     PlatformTable, Project, Property, SQUARE_FRAME, SoundItem, StickerKind, TALL_FRAME, Target,
     TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind, Transition,
-    TransitionKind, TransitionSound, Video, VideoId, WIDE_FRAME, framed, value_at,
+    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, WIDE_FRAME, framed, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -190,9 +190,32 @@ pub struct SetProgressBar {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleChoice {
+    Calm,
+    Upbeat,
+    Film,
+    Clean,
+    None,
+}
+
+impl StyleChoice {
+    fn style(self) -> Option<VideoStyle> {
+        match self {
+            Self::Calm => Some(VideoStyle::Calm),
+            Self::Upbeat => Some(VideoStyle::Upbeat),
+            Self::Film => Some(VideoStyle::Film),
+            Self::Clean => Some(VideoStyle::Clean),
+            Self::None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetLook {
-    pub style: editor_core::VideoStyle,
+    #[schemars(description = "none takes the style of the whole video off")]
+    pub style: StyleChoice,
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
 }
@@ -1069,6 +1092,11 @@ impl EditRequest {
                     "give both from_ms and to_ms, or neither"
                 );
                 let range = from_ms.zip(to_ms);
+                let style = style.style();
+                ensure!(
+                    style.is_some() || range.is_none(),
+                    "none takes off the style of the whole video: leave out from_ms and to_ms"
+                );
                 Operation::SetLook {
                     video_id,
                     style,

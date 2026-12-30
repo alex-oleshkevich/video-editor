@@ -180,6 +180,7 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::SetLook { range: Some(_), .. } => {
             tr("Styled a range", "Применён стиль к отрезку")
         }
+        Operation::SetLook { style: None, .. } => tr("Took the style off", "Стиль снят"),
         Operation::SetLook { .. } => tr("Styled the whole video", "Применён стиль ко всему видео"),
         Operation::AddEffectLayer { .. } => tr("Added an effect layer", "Добавлен слой эффекта"),
         Operation::SetEffectLayer { .. } => tr("Changed an effect layer", "Изменён слой эффекта"),

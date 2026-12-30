@@ -7,16 +7,16 @@ use editor_agent::{
     CatalogKind, CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay,
     DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, OpenSkill,
     SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
-    SetEffect, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show, SplitClip, Spoken,
-    TrimClip, beat_cut, correct_note, cut_said, cut_waste, describe_catalog, describe_project,
-    describe_view, load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste,
-    word_cut, word_id,
+    SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
+    SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note, cut_said, cut_waste,
+    describe_catalog, describe_project, describe_view, load_notes, said_words, same_media,
+    save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
     ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
     MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId,
+    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
 };
 use serde_json::json;
 
@@ -474,6 +474,35 @@ fn every_edit_request_does_what_it_says() {
         source_from_ms: None,
     }));
     assert_eq!(quieter.music[0].volume_percent, 30);
+}
+
+// set_look with none takes the style of the whole video off.
+// GIVEN a video with a style
+// WHEN set_look gets the style none, and then the same with a range
+// THEN the video has no style, and the range is refused
+#[test]
+fn set_look_takes_the_style_off() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    sample.project.videos[0].style = Some(VideoStyle::Calm);
+    let request = |range: serde_json::Value| {
+        let mut call = json!({"style": "none"});
+        call.as_object_mut()
+            .unwrap()
+            .extend(range.as_object().unwrap().clone());
+        EditRequest::SetLook(arguments::<SetLook>(call))
+    };
+
+    let plain = edited(&sample, request(json!({}))).unwrap();
+    let refused =
+        request(json!({"from_ms": 0, "to_ms": 1000})).operation(&sample.project, video_id);
+
+    assert_eq!(plain.style, None);
+    assert!(refused.is_err());
+    assert_eq!(
+        arguments::<SetLook>(json!({"style": "none"})).style,
+        StyleChoice::None
+    );
 }
 
 // The agent cannot make an edit that does not name one real thing.
