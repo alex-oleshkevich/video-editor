@@ -11,7 +11,7 @@ use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
 use super::{EditorView, Overlay, TITLE_HEIGHT};
 use crate::language::{Language, tr};
-use crate::parts::{button, clock_text, icon, popover_surface};
+use crate::parts::{button, clock_text, drop_in, icon, popover_surface};
 use crate::theme;
 
 const LIST_WIDTH: f32 = 320.0;
@@ -225,7 +225,6 @@ impl EditorView {
                 editor.go_to_row(open, window, cx);
             }))
             .absolute()
-            .top(TITLE_HEIGHT)
             .left(px(8.0))
             .w(px(LIST_WIDTH))
             .px(px(8.0))
@@ -261,7 +260,7 @@ impl EditorView {
             .left_0()
             .size_full()
             .child(around)
-            .child(popover)
+            .child(drop_in("videos-in", TITLE_HEIGHT, popover))
             .into_any_element()
     }
 

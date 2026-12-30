@@ -46,7 +46,7 @@ mod transition_properties;
 mod transitions_panel;
 mod video_list;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use editor_core::{Edge, Split, VideoId};
 
@@ -63,7 +63,7 @@ use gpui::{
 use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
-use crate::parts::{BUTTON_SIZE, icon, icon_button, quiet_button};
+use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
 use crate::session::{AddTo, ExportSummary, LeftArea, Panel, Session};
 use crate::settings::{Page, Settings};
 use crate::theme;
@@ -291,6 +291,8 @@ pub struct EditorView {
     /// The row the keys come back to after a rename or a question.
     listed_row: Option<(VideoId, FocusHandle)>,
     videos_scroll: ScrollHandle,
+    /// What the rail, the left panel, the agent and the timeline show, and since when.
+    areas: Option<[(Option<usize>, Option<Instant>); 4]>,
     /// Run from the palette in this session, the last one first.
     recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
@@ -418,6 +420,7 @@ impl EditorView {
             renaming_video: None,
             listed_row: None,
             videos_scroll: ScrollHandle::new(),
+            areas: None,
             recent_commands: Vec::new(),
             files: None,
             full_screen: None,
@@ -789,6 +792,7 @@ impl EditorView {
 
                 Some(
                     crate::parts::dialog_shade(
+                        "export-in",
                         cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                         dialog.clone().into_any_element(),
                     )
@@ -799,6 +803,7 @@ impl EditorView {
             }
             Overlay::Result(dialog) => Some(
                 crate::parts::dialog_shade(
+                    "result-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     dialog.clone().into_any_element(),
                 )
@@ -807,6 +812,7 @@ impl EditorView {
             Overlay::Videos(focus) => Some(self.video_list(focus, cx)),
             Overlay::Palette { palette, .. } => Some(
                 crate::parts::dialog_shade(
+                    "palette-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     palette.clone().into_any_element(),
                 )
@@ -818,21 +824,25 @@ impl EditorView {
             ),
             Overlay::Shortcuts(focus) => Some(
                 crate::parts::dialog_shade(
+                    "shortcuts-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     shortcuts::list(focus, cx),
                 )
                 .into_any_element(),
             ),
             Overlay::Queue(queue) => Some(
-                div()
-                    .absolute()
-                    .top(TITLE_HEIGHT)
-                    .right(px(24.0))
-                    .on_mouse_down_out(
-                        cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                    )
-                    .child(queue.clone())
-                    .into_any_element(),
+                crate::parts::drop_in(
+                    "queue-in",
+                    TITLE_HEIGHT,
+                    div()
+                        .absolute()
+                        .right(px(24.0))
+                        .on_mouse_down_out(
+                            cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                        )
+                        .child(queue.clone()),
+                )
+                .into_any_element(),
             ),
         }
     }
@@ -868,7 +878,7 @@ impl EditorView {
         let copying = session
             .importing()
             .filter(|_| !session.video().clips.is_empty())
-            .map(|(name, percent)| copying_notice(name.clone(), *percent));
+            .map(|(name, percent)| fade_in("copying-in", copying_notice(name.clone(), *percent)));
         // A change that is not on the disk matters more than any other news, and stays until it is.
         let is_unsaved = session.is_unsaved();
         let message = if is_unsaved {
@@ -907,7 +917,7 @@ impl EditorView {
                 ))
             };
 
-            crate::parts::popover_surface()
+            let notice = crate::parts::popover_surface()
                 .pl(px(16.0))
                 .pr(px(8.0))
                 .min_h(px(48.0))
@@ -916,8 +926,14 @@ impl EditorView {
                 .items_center()
                 .gap(px(12.0))
                 .child(icon(mark, px(20.0), theme::text()))
-                .child(div().w(px(360.0)).whitespace_normal().child(message))
-                .child(button.mx_0().px(px(8.0)))
+                // Not the whole notice: under a new id the button would lose the focus.
+                .child(fade_in(
+                    message.clone(),
+                    div().w(px(360.0)).whitespace_normal().child(message),
+                ))
+                .child(button.mx_0().px(px(8.0)));
+
+            fade_in("message-in", notice)
         });
 
         (copying.is_some() || message.is_some()).then(|| {
@@ -1059,6 +1075,36 @@ impl Render for EditorView {
         let timeline_height = px(timeline_height(window, cx));
         // Where the areas over the status bar end.
         let areas_bottom = STATUS_HEIGHT + timeline_height;
+        // What the selected item is may change under the properties without a new veil.
+        let left_content = if left.has_properties() {
+            Some(0)
+        } else {
+            left.panel().map(|panel| panel as usize + 1)
+        };
+        let shown = [
+            left.is_shown().then_some(0),
+            left_content,
+            has_agent.then_some(0),
+            has_timeline.then_some(0),
+        ];
+        let areas = self
+            .areas
+            .get_or_insert_with(|| shown.map(|content| (content, None)));
+        for (area, content) in areas.iter_mut().zip(shown) {
+            if area.0 != content {
+                *area = (content, Some(Instant::now()));
+            }
+        }
+        let [rail_veil, left_veil, agent_veil, timeline_veil] = [
+            ("rail-veil", 0),
+            ("left-veil", 1),
+            ("agent-veil", 2),
+            ("timeline-veil", 3),
+        ]
+        .map(|(name, index)| {
+            let (content, since) = areas[index];
+            veil((name, content.unwrap_or_default()), since?)
+        });
         let overlay = self.overlay(window, cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
@@ -1374,6 +1420,7 @@ impl Render for EditorView {
                         .left_0()
                         .w(RAIL_WIDTH)
                         .child(self.rail.clone().cached(fill.clone()))
+                        .children(rail_veil)
                 }))
                 .children(panel.map(|panel| {
                     div()
@@ -1385,6 +1432,7 @@ impl Render for EditorView {
                         .border_r_1()
                         .border_color(theme::line())
                         .child(panel)
+                        .children(left_veil)
                 }))
                 .child(
                     div()
@@ -1436,6 +1484,7 @@ impl Render for EditorView {
                                 .min_h_0()
                                 .child(self.chat.clone().cached(fill.clone())),
                         )
+                        .children(agent_veil)
                 }))
                 .children(has_timeline.then(|| {
                     div()
@@ -1448,6 +1497,7 @@ impl Render for EditorView {
                         .border_color(theme::line())
                         .child(self.timeline.clone().cached(fill.clone()))
                         .child(moving_parts)
+                        .children(timeline_veil)
                 }))
                 .children(has_timeline.then(|| {
                     div()

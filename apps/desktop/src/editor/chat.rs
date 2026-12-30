@@ -10,10 +10,10 @@ use editor_agent::{
 };
 use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnimationElement, AnyElement, App, AppContext, Context, Div, ElementId, Entity,
+    FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -37,7 +37,7 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, fade_in, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::session::{Panel, RequestFiles, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
@@ -343,27 +343,40 @@ impl ChatView {
         })
     }
 
+    /// A request sent again shows its jobs once, under the newest reply.
+    fn has_newer_reply(&self, index: usize, cx: &App) -> bool {
+        let exchanges = &self.assistant.read(cx).exchanges;
+        let task_id = exchanges[index].task_id();
+
+        exchanges[index + 1..]
+            .iter()
+            .any(|later| later.task_id() == task_id)
+    }
+
     /// The questions about a price that the jobs of this message wait on.
-    fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
+    fn questions(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Vec<AnimationElement<Div>> {
+        if self.has_newer_reply(index, cx) {
+            return Vec::new();
+        }
         let folder = self.session.read(cx).folder();
 
         task_questions(folder, &exchange.task_id(), cx)
             .into_iter()
-            .map(|card| card.mt(px(20.0)))
+            .map(|(job_id, card)| fade_in(("question-in", job_id), card.mt(px(20.0))))
             .collect()
     }
 
     /// What the agent's creations are doing, when no card asks about them.
     fn job_rows(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
-        let exchanges = &self.assistant.read(cx).exchanges;
-        let task_id = exchanges[index].task_id();
-        // A request sent again shows them once, under the newest reply.
-        if exchanges[index + 1..]
-            .iter()
-            .any(|later| later.task_id() == task_id)
-        {
+        if self.has_newer_reply(index, cx) {
             return Vec::new();
         }
+        let task_id = self.assistant.read(cx).exchanges[index].task_id();
         let folder = self.session.read(cx).folder();
 
         self.jobs
@@ -692,7 +705,7 @@ impl ChatView {
             exchange.question.clone(),
             theme::text(),
         );
-        let questions = self.questions(exchange, cx);
+        let questions = self.questions(index, exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
         let steps = (exchange.is_busy() && questions.is_empty()).then(|| steps(exchange));

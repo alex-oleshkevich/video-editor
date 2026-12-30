@@ -75,6 +75,13 @@ Draw for a window of **1440 × 850**: a 13-inch MacBook with its Dock. Then chec
 - **Scroll**: the scrollbar is thin, sits on the edge of the area and shows only while needed. The
   main button of a form is visible without scrolling at 1440 × 850.
 
+## Motion
+
+- What appears takes 150 ms (`parts.rs`): a dialog rises, a popup comes down, a control slides.
+- Never make input wait. No motion on close, on hover, on a list item or on a size change.
+- Do not fade or move a `.cached()` panel: put `veil` over it.
+- A new control stands in its place. An open popup does not play again when its content changes.
+
 ## Agent
 
 Each question stops the person's work. `docs/agents.md` and the Safety rules say what needs a yes;
