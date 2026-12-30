@@ -54,7 +54,6 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let video_id = self.video_id;
         // Asked again once the canvas is written, at the moment it was aimed at.
         let shown = self.shown(Dropped::Sticker, landing, place);
         let aim = self.aim_at(place.frame);
@@ -75,8 +74,7 @@ impl Session {
                     });
                     match found {
                         Some((frame, Ok(landing)))
-                            if session.video_id == video_id
-                                && shown.is_still(landing, frame, session.video()) =>
+                            if shown.is_still(landing, frame, session.video()) =>
                         {
                             session.insert_sticker(kind, landing, window, cx);
                         }

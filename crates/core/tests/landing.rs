@@ -514,6 +514,7 @@ fn an_effect_goes_on_the_clip_under_the_pointer() {
 // THEN the layers are 90 frames from 60 and 30 frames from 270
 // AND below the video's row it is refused
 // AND so it is on the video's row before the start and at the end of the video
+// AND above the clips before the start
 #[test]
 fn an_effect_above_the_clips_becomes_a_layer() {
     let project = project_with_clips(&[300]);
@@ -530,6 +531,7 @@ fn an_effect_above_the_clips_becomes_a_layer() {
     assert_eq!(landed(60, below), Err(Refused::NoClip));
     assert_eq!(landed(60, on_row(None)), Err(Refused::NoClip));
     assert_eq!(landed(-1, on_video), Err(Refused::NoClip));
+    assert_eq!(landed(-1, ABOVE_THE_CLIPS), Err(Refused::NoClip));
     assert_eq!(landed(300, on_video), Err(Refused::NoClip));
 }
 

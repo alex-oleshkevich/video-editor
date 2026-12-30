@@ -338,12 +338,14 @@ fn effect_landing(video: &Video, pointed: Pointed) -> Result<Landing, Refused> {
     let frame = match pointed.over {
         // The playhead can stand past the last frame, which still shows the last clip.
         Over::Picture { .. } => pointed.frame.clamp(0, end - 1),
+        // The head of a track is no moment of the video.
+        Over::Timeline { .. } if pointed.frame < 0 => return Err(Refused::NoClip),
         Over::Timeline {
             is_above_main: true,
             ..
         } => {
-            let start = pointed.frame.clamp(0, end - 1);
-            let length = video.frame_rate.micros_to_frames(LAYER_MICROS);
+            let start = pointed.frame.min(end - 1);
+            let length = video.frame_rate.nearest_frame(LAYER_MICROS);
             let duration = length.min(end - start);
             if video.tracks.effects.is_locked {
                 return Err(Refused::Locked(TrackKind::Effects, 0));

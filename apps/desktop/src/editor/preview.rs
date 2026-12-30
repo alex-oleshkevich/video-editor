@@ -1432,7 +1432,9 @@ impl Render for PreviewView {
                     .text_color(theme::white())
                     .child(div().min_w_0().truncate().child(held.name.clone()))
             });
-        let caption_frame = self.selected_caption_box(cx).filter(|_| marks.is_none());
+        let caption_frame = self
+            .selected_caption_box(cx)
+            .filter(|_| marks.is_none() && !is_held);
         let preview = cx.weak_entity();
         let measured = cx.weak_entity();
 

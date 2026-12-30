@@ -205,7 +205,7 @@ impl TimelineView {
         } else if x < HEADS_WIDTH {
             -1
         } else {
-            scale.frame(x)
+            scale.frame(x).max(0)
         };
         let mut pointed = Pointed {
             frame,
