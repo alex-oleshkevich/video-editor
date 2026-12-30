@@ -5,16 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, Clip, FrameRate, GreenScreen, Keyframe, MediaKind, Operation, Overlay,
-    Placement, ProgressBar, Property, Target, Title, TrackKind, VideoId, media_path, value_at,
+    CameraKind, CaptionId, CaptionStyle, Clip, Dropped, Editor, FrameRate, GreenScreen, Keyframe,
+    Landing, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar, Project, Property,
+    Refused, Target, Title, TitleStyle, TrackKind, VideoId, media_path, value_at,
 };
 use editor_engine::{PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_corners};
 use gpui::{
-    App, AppContext, Bounds, Context, Corners, CursorStyle, Div, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage, SharedString,
-    Size, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
-    point, prelude::FluentBuilder, px, size,
+    AnyElement, App, AppContext, Bounds, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage,
+    SharedString, Size, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    canvas, div, point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::menu::ContextMenuExt;
 
@@ -22,6 +23,10 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
+use super::dragged::{
+    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, REASON_ROOM, TAG_HEIGHT,
+    refusal_tag, show_refused,
+};
 use super::menus;
 use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
@@ -29,7 +34,7 @@ use crate::files;
 use crate::language::{Language, tr};
 use crate::parts::{icon, raised_button};
 use crate::playback::Playback;
-use crate::session::{CaptionSelection, Session};
+use crate::session::{CaptionSelection, HeldOverVideo, Session, new_title};
 use crate::theme;
 
 pub const COLOR_PICK_CONTEXT: &str = "ColorPick";
@@ -242,6 +247,21 @@ struct Aim {
     back: Option<FocusHandle>,
 }
 
+#[derive(Clone, Copy)]
+enum HeldStyle {
+    Title(TitleStyle),
+    Captions,
+}
+
+/// The title drawn under the pointer, and the project it was drawn into.
+#[derive(Clone)]
+struct HeldTitle {
+    title: Title,
+    landing: Landing,
+    base: Arc<Project>,
+    video_id: VideoId,
+}
+
 pub struct PreviewView {
     session: Entity<Session>,
     playback: Entity<Playback>,
@@ -258,6 +278,13 @@ pub struct PreviewView {
     pub(super) is_full_screen: bool,
     loading: Option<Task<()>>,
     show_loading: bool,
+    /// What is held over the video cannot be let go there.
+    is_refusing: bool,
+    /// The title drawn under the pointer while a style of text is held. It is in no project.
+    /// A style over this view, kept to work out again when the video moves on under it.
+    held: Option<(HeldStyle, Point<Pixels>)>,
+    held_title: Option<HeldTitle>,
+    held_refusal: Option<(Point<Pixels>, Refused)>,
     _changed: [Subscription; 2],
 }
 
@@ -283,7 +310,268 @@ impl PreviewView {
             is_full_screen: false,
             loading: None,
             show_loading: false,
+            is_refusing: false,
+            held: None,
+            held_title: None,
+            held_refusal: None,
         }
+    }
+
+    fn refuse(
+        &mut self,
+        is_refused: bool,
+        reason: Option<(Point<Pixels>, Refused)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        show_refused(is_refused, self.is_refusing, window, cx);
+        self.is_refusing = is_refused;
+        if self.held_refusal != reason {
+            self.held_refusal = reason;
+            cx.notify();
+        }
+    }
+
+    fn refuse_sound(
+        &mut self,
+        (position, bounds): (Point<Pixels>, Bounds<Pixels>),
+        kind: MediaKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_refused = kind == MediaKind::Audio && bounds.contains(&position);
+        let reason = is_refused.then_some((position, Refused::SoundOnVideo));
+        self.refuse(is_refused, reason, window, cx);
+    }
+
+    fn hold(
+        &mut self,
+        style: HeldStyle,
+        (position, bounds): (Point<Pixels>, Bounds<Pixels>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.held = bounds.contains(&position).then_some((style, position));
+        if self.held.is_none() {
+            self.put_back(window, cx);
+            self.set_held_over(None, cx);
+            self.refuse(false, None, window, cx);
+        }
+        self.refresh_held(window, cx);
+    }
+
+    /// The crop screen and a picture of a source hide the video, so nothing is dropped on them.
+    fn is_covered(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+
+        crop::is_cropping(session, cx)
+            || session.source_picture.is_some()
+            || session.screen_pick.is_some()
+    }
+
+    pub(super) fn can_take_drop(&self, position: Point<Pixels>, cx: &App) -> bool {
+        self.is_over_picture(position) && !self.is_covered(cx)
+    }
+
+    /// Shows what the drop would do at this moment.
+    fn refresh_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((style, position)) = self.held else {
+            return;
+        };
+        let is_over = self.is_over_picture(position);
+        let can_take = self.can_take_drop(position, cx);
+        match style {
+            HeldStyle::Title(style) if can_take => {
+                self.draw_title(style, position, window, cx);
+            }
+            HeldStyle::Title(_) => {
+                self.put_back(window, cx);
+                self.refuse(is_over, None, window, cx);
+            }
+            HeldStyle::Captions => {
+                let target = can_take.then(|| self.visible_phrase(cx));
+                let refused = target.and_then(Result::err);
+                let is_refused = is_over && (!can_take || refused.is_some());
+                let reason = refused.map(|refused| (position, refused));
+                self.refuse(is_refused, reason, window, cx);
+                let phrase = target.and_then(Result::ok);
+                self.set_held_over(phrase.map(HeldOverVideo::Phrase), cx);
+            }
+        }
+    }
+
+    /// Draws the title under the pointer. Only the player gets a project with it: the project of
+    /// the session, which is saved, exported and read by the agent, stays as it is.
+    fn draw_title(
+        &mut self,
+        style: TitleStyle,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let video = session.video();
+        let video_id = video.video_id;
+        let pointed = Pointed {
+            frame: self.playback.read(cx).frame(),
+            track: None,
+            is_over_the_video: true,
+            is_following: false,
+        };
+        let title = Dropped::Title {
+            is_on_timeline: false,
+        };
+        let landing = match session.project().landing(video, title, pointed) {
+            Ok(landing) => landing,
+            Err(refused) => {
+                self.put_back(window, cx);
+                self.refuse(true, Some((position, refused)), window, cx);
+                return;
+            }
+        };
+        let base = session.project().clone();
+        self.refuse(false, None, window, cx);
+
+        let at = position - self.place.origin;
+        let along = |at: Pixels, length: Pixels| {
+            near_middle((f32::from(at) / f32::from(length).max(1.0) * 1000.0).round() as i32)
+        };
+        let center = (
+            along(at.x, self.place.size.width),
+            along(at.y, self.place.size.height),
+        );
+        let is_shown = self.held_title.as_ref().is_some_and(|held| {
+            Arc::ptr_eq(&held.base, &base)
+                && held.video_id == video_id
+                && held.landing == landing
+                && (held.title.center_x, held.title.center_y) == center
+        });
+        if is_shown {
+            return;
+        }
+
+        let title = new_title(style, landing, center);
+
+        let mut editor = Editor::new((*base).clone());
+        let operation = Operation::AddTitle {
+            video_id,
+            title: title.clone(),
+        };
+        if editor.apply(operation).is_err() {
+            return;
+        }
+        self.held_title = Some(HeldTitle {
+            title,
+            landing,
+            base,
+            video_id,
+        });
+        self.set_held_over(Some(HeldOverVideo::Title(landing)), cx);
+        let project = editor.project().clone();
+        self.playback.update(cx, |playback, cx| {
+            playback.draw_project(project, video_id, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Gives the player the project of the session again.
+    fn put_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_title.take().is_none() {
+            return;
+        }
+        self.set_held_over(None, cx);
+        let session = self.session.read(cx);
+        let (project, video_id) = (session.project().clone(), session.video_id());
+        self.playback.update(cx, |playback, cx| {
+            playback.draw_project(project, video_id, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn set_held_over(&mut self, held: Option<HeldOverVideo>, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            if session.held_over_video != held {
+                session.held_over_video = held;
+                cx.notify();
+            }
+        });
+    }
+
+    fn drop_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
+        self.held = None;
+        let Some(held) = self.held_title.clone() else {
+            return;
+        };
+        // An edit since the last frame leaves the held title worked out for what is gone.
+        let session = self.session.read(cx);
+        let is_current =
+            Arc::ptr_eq(&held.base, session.project()) && held.video_id == session.video_id();
+        self.put_back(window, cx);
+        if !is_current {
+            return;
+        }
+        self.session.update(cx, |session, cx| {
+            let center = (held.title.center_x, held.title.center_y);
+            session.add_title_to_type(style, Some(held.landing), center, window, cx);
+        });
+    }
+
+    pub(super) fn is_over_picture(&self, position: Point<Pixels>) -> bool {
+        self.place.contains(&position)
+    }
+
+    /// The phrase in the frame, which is what a caption style held over the video changes.
+    fn visible_phrase(&self, cx: &App) -> Result<CaptionId, Refused> {
+        let video = self.session.read(cx).video();
+        if video.tracks.captions.is_locked {
+            return Err(Refused::Locked(TrackKind::Captions, 0));
+        }
+        let frame = self.playback.read(cx).frame();
+        let phrase = video.caption_at(frame);
+
+        phrase
+            .filter(|_| !video.tracks.captions.is_hidden)
+            .map(|caption| caption.caption_id)
+            .ok_or(Refused::NoPhraseInFrame)
+    }
+
+    fn drop_caption_style(
+        &mut self,
+        style: CaptionStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.session.read(cx).held_over_video;
+        self.held = None;
+        self.refuse(false, None, window, cx);
+        self.set_held_over(None, cx);
+        let Some(HeldOverVideo::Phrase(phrase)) = shown else {
+            return;
+        };
+        self.session.update(cx, |session, cx| {
+            session.set_caption_style(style, Some(phrase), window, cx);
+        });
+    }
+
+    fn refusal_over_video(&self, cx: &App) -> Option<AnyElement> {
+        let (position, refused) = self.held_refusal?;
+        let at = position - self.origin;
+        let reason = self.session.read(cx).refused_drop(refused);
+        // `fit` centers the picture, so this is the width of the preview.
+        let width = (self.place.center().x - self.origin.x) * 2.0;
+        let room = px(REASON_ROOM).min(width);
+
+        Some(
+            refusal_tag(refused, reason)
+                .left(at.x.min(width - room))
+                .top((at.y - px(TAG_HEIGHT + 2.0)).max(px(0.0)))
+                // A long track name breaks into lines.
+                .max_w(room)
+                .h_auto()
+                .min_h(px(TAG_HEIGHT))
+                .whitespace_normal()
+                .into_any_element(),
+        )
     }
 
     fn update_loading(&mut self, waiting: bool, cx: &mut Context<Self>) {
@@ -380,9 +668,7 @@ impl PreviewView {
         let video = session.video();
         let is_on = |start: i64, duration: i64| (start..start + duration).contains(&frame);
 
-        let is_covered = crop::is_cropping(session, cx)
-            || session.source_picture.is_some()
-            || session.screen_pick.is_some();
+        let is_covered = self.is_covered(cx);
         let clip = video
             .clip_at(frame)
             .filter(|_| !is_covered && !video.tracks.get(TrackKind::Main, 0).is_hidden)
@@ -765,6 +1051,19 @@ fn follow_mouse(preview: &WeakEntity<PreviewView>, window: &mut Window) {
 
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.held = None;
+            self.is_refusing = false;
+            self.held_refusal = None;
+            // The drag ended elsewhere, or Esc let it go.
+            if self.held_title.is_some() {
+                cx.defer_in(window, Self::put_back);
+            } else if self.session.read(cx).held_over_video.is_some() {
+                cx.defer_in(window, |preview, _, cx| preview.set_held_over(None, cx));
+            }
+        } else if self.held.is_some() {
+            cx.defer_in(window, Self::refresh_held);
+        }
         let session = self.session.read(cx);
         let source_picture = session.source_picture.clone();
         let screen_pick = session.screen_pick;
@@ -815,6 +1114,8 @@ impl Render for PreviewView {
                 .into_iter()
                 .find(|item| item.is_same(&selected))
         });
+        let held = self.held_title.clone().map(|held| Item::Title(held.title));
+        let is_held = held.is_some();
         let is_clip_unframed = self.is_clip_held(cx)
             || self
                 .session
@@ -823,11 +1124,12 @@ impl Render for PreviewView {
                 .tracks
                 .get(TrackKind::Main, 0)
                 .is_locked;
-        let item_frame = selected
+        let item_frame = held
+            .or(selected)
             .filter(|_| marks.is_none())
             .filter(|item| !matches!(item, Item::Clip(..)) || !is_clip_unframed)
             .map(|item| {
-                let is_moved = self.drag.as_ref().is_some_and(|drag| !drag.is_resize);
+                let is_moved = is_held || self.drag.as_ref().is_some_and(|drag| !drag.is_resize);
                 let (x, y) = item.center();
                 let guides = (is_moved && x == MIDDLE, is_moved && y == MIDDLE);
                 let is_clip = matches!(item, Item::Clip(..));
@@ -962,6 +1264,41 @@ impl Render for PreviewView {
         div()
             .size_full()
             .relative()
+            .on_drag_move(cx.listener(
+                |preview, event: &DragMoveEvent<DraggedTitle>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    let style = event.drag(cx).0;
+                    preview.hold(HeldStyle::Title(style), over, window, cx);
+                },
+            ))
+            .on_drag_move(cx.listener(
+                |preview, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    preview.hold(HeldStyle::Captions, over, window, cx);
+                },
+            ))
+            .on_drop(
+                cx.listener(|preview, style: &DraggedCaptionStyle, window, cx| {
+                    preview.drop_caption_style(style.0, window, cx);
+                }),
+            )
+            .on_drop(cx.listener(|preview, title: &DraggedTitle, window, cx| {
+                preview.drop_title(title.0, window, cx);
+            }))
+            .on_drag_move(cx.listener(
+                |preview, event: &DragMoveEvent<DraggedMedia>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    let kind = event.drag(cx).0.kind;
+                    preview.refuse_sound(over, kind, window, cx);
+                },
+            ))
+            .on_drag_move(
+                cx.listener(|preview, event: &DragMoveEvent<DraggedFile>, window, cx| {
+                    let over = (event.event.position, event.bounds);
+                    let kind = event.drag(cx).kind;
+                    preview.refuse_sound(over, kind, window, cx);
+                }),
+            )
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1089,6 +1426,7 @@ impl Render for PreviewView {
             .children(zoom_label)
             .children(compare_parts)
             .children(crop_frame)
+            .children(self.refusal_over_video(cx))
             .children(hidden_input)
             .children(hint.map(|hint| {
                 div()

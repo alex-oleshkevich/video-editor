@@ -1,0 +1,274 @@
+#![allow(clippy::unwrap_used)]
+
+use editor_core::{
+    Clip, Dropped, Landing, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Pointed,
+    Project, Refused, TimeBase, Track, TrackKind,
+};
+
+const SOURCE_TICKS: i64 = 10_000_000;
+
+// Sound lands at the dropped time, on the pointed track when it has room.
+// GIVEN a video of 300 frames with music at frames 0 to 90 on the first track
+// WHEN a sound of 60 frames is dropped on that track at frames 100 and 30
+// THEN at 100 it lands on the first track, and at 30 on the second one
+// AND once the first track is locked, a drop on it is refused
+#[test]
+fn a_dropped_sound_lands_where_there_is_room() {
+    let mut project = project_with_clips(&[300]);
+    let media_id = project.media[0].media_id;
+    project.videos[0].music.push(music_on(media_id, 0, 90));
+    let sound = Dropped::Sound { length: 60 };
+    let on_first = |frame| Pointed {
+        frame,
+        track: Some((TrackKind::Music, 0)),
+        is_over_the_video: false,
+        is_following: false,
+    };
+    let landed = |project: &Project, frame| {
+        let landing = project.landing(&project.videos[0], sound, on_first(frame));
+        landing.map(|landing| (landing.start, landing.duration, landing.track))
+    };
+    assert_eq!(landed(&project, 100), Ok((100, 60, 0)));
+    assert_eq!(landed(&project, 30), Ok((30, 60, 1)));
+
+    let locked = Track {
+        is_locked: true,
+        ..Track::default()
+    };
+    project.videos[0].tracks.music = vec![locked];
+    assert_eq!(
+        landed(&project, 100),
+        Err(Refused::Locked(TrackKind::Music, 0))
+    );
+}
+
+// A video joins the video at the nearest cut, or lies over it when dropped above.
+// GIVEN a video of two clips of 100 frames
+// WHEN a video of 60 frames is dropped at frame 90 on the video's row and above it
+// THEN on the row it is a clip at the cut, frame 100
+// AND above it lies over the video from frame 90
+#[test]
+fn a_dropped_video_lands_on_the_row_it_was_let_go_on() {
+    let mut project = project_with_clips(&[100, 100]);
+    // The second clip goes on where the first ends, so there is no jump to cover.
+    project.videos[0].clips[1].source_start = 4_333_333;
+    let picture = Dropped::Picture {
+        length: 60,
+        is_loop: false,
+        is_footage: true,
+    };
+    let landed = |is_over_the_video| {
+        let pointed = Pointed {
+            frame: 90,
+            track: None,
+            is_over_the_video,
+            is_following: false,
+        };
+        project.landing(&project.videos[0], picture, pointed)
+    };
+    let clip = Landing {
+        kind: TrackKind::Main,
+        track: 0,
+        start: 100,
+        duration: 60,
+        is_cover: false,
+    };
+
+    assert_eq!(landed(false), Ok(clip));
+    assert_eq!(
+        landed(true),
+        Ok(Landing {
+            kind: TrackKind::Overlays,
+            start: 90,
+            ..clip
+        })
+    );
+}
+
+// A title on the timeline keeps the time it is dropped at; over the video it keeps its length.
+// GIVEN a video of 300 frames at 30 frames a second
+// WHEN a text style is dropped on the timeline at frames 60, 240 and 290
+// THEN the titles are 90 frames at 60, 60 frames at 240 and 30 frames at 270
+// AND over the video at frame 290 it is 90 frames at 210
+// AND with no clips at all it is refused
+#[test]
+fn a_dropped_title_starts_and_lasts_by_where_it_is_dropped() {
+    let mut project = project_with_clips(&[300]);
+    let landed = |project: &Project, frame, is_on_timeline| {
+        let pointed = Pointed {
+            frame,
+            track: None,
+            is_over_the_video: false,
+            is_following: false,
+        };
+        let title = Dropped::Title { is_on_timeline };
+        let landing = project.landing(&project.videos[0], title, pointed);
+        landing.map(|landing| (landing.start, landing.duration))
+    };
+    assert_eq!(landed(&project, 60, true), Ok((60, 90)));
+    assert_eq!(landed(&project, 240, true), Ok((240, 60)));
+    assert_eq!(landed(&project, 290, true), Ok((270, 30)));
+    assert_eq!(landed(&project, 290, false), Ok((210, 90)));
+
+    project.videos[0].clips.clear();
+    assert_eq!(landed(&project, 0, true), Err(Refused::NoVideo));
+}
+
+// A sound dropped at the very end starts earlier, so that it can be seen.
+// GIVEN a video of 300 frames at 30 frames a second
+// WHEN a sound of 60 frames is dropped at frame 300
+// THEN it starts at frame 270 and lasts 30
+// AND a sound of 10 frames dropped there starts at frame 290 and lasts 10
+#[test]
+fn a_sound_dropped_at_the_end_stays_long_enough_to_see() {
+    let project = project_with_clips(&[300]);
+    let pointed = Pointed {
+        frame: 300,
+        track: None,
+        is_over_the_video: false,
+        is_following: false,
+    };
+    let landed = |length| {
+        let sound = Dropped::Sound { length };
+        let landing = project.landing(&project.videos[0], sound, pointed);
+        landing.map(|landing| (landing.start, landing.duration))
+    };
+
+    assert_eq!(landed(60), Ok((270, 30)));
+    assert_eq!(landed(10), Ok((290, 10)));
+}
+
+// The files after the first of a drop follow one another to the end of the video.
+// GIVEN a video of 300 frames
+// WHEN a sound of 60 frames is dropped at frame 225 and two more follow it
+// THEN the first takes frames 225 to 285
+// AND the second starts at 285 and is cut to 15 frames
+// AND the third finds no room
+#[test]
+fn the_files_after_the_first_follow_it_and_stop_at_the_end() {
+    let project = project_with_clips(&[300]);
+    let landed = |frame, is_following| {
+        let pointed = Pointed {
+            frame,
+            track: None,
+            is_over_the_video: false,
+            is_following,
+        };
+        let sound = Dropped::Sound { length: 60 };
+        let landing = project.landing(&project.videos[0], sound, pointed);
+        landing.map(|landing| (landing.start, landing.duration))
+    };
+
+    assert_eq!(landed(225, false), Ok((225, 60)));
+    assert_eq!(landed(285, true), Ok((285, 15)));
+    assert_eq!(landed(300, true), Err(Refused::NoRoom));
+}
+
+// Footage covers a jump only once it is known to have no green screen.
+// GIVEN a video with a jump at frame 100
+// WHEN footage of 600 frames is dropped above the video at frame 90
+// THEN with no green screen it covers frames 70 to 130
+// AND with one, or before the file is read, it lies from frame 90 to the end
+// AND so it does when it follows another file of the drop
+#[test]
+fn footage_covers_a_jump_only_without_a_green_screen() {
+    let project = project_with_clips(&[100, 100]);
+    let footage = Dropped::Picture {
+        length: 600,
+        is_loop: false,
+        is_footage: true,
+    };
+    let pointed = Pointed {
+        frame: 90,
+        track: None,
+        is_over_the_video: true,
+        is_following: false,
+    };
+    let landed = |dropped| {
+        let landing = project.landing(&project.videos[0], dropped, pointed);
+        landing.map(|landing| (landing.start, landing.duration, landing.is_cover))
+    };
+
+    let screened = |has_screen| landed(footage.with_green_screen(has_screen));
+    assert_eq!(screened(Some(false)), Ok((70, 60, true)));
+    assert_eq!(screened(Some(true)), Ok((90, 110, false)));
+    assert_eq!(screened(None), Ok((90, 110, false)));
+
+    let following = Pointed {
+        is_following: true,
+        ..pointed
+    };
+    let landing = project.landing(&project.videos[0], footage, following);
+    assert_eq!(landing.map(|landing| landing.is_cover), Ok(false));
+}
+
+// A sound has nowhere to go when every music track is taken at that time.
+// GIVEN 32 music tracks that all play at frames 0 to 90
+// WHEN a sound is dropped at frame 30
+// THEN it is refused, and at frame 100 it lands
+#[test]
+fn a_drop_with_every_track_taken_is_refused() {
+    let mut project = project_with_clips(&[300]);
+    let media_id = project.media[0].media_id;
+    project.videos[0].music = (0..MAX_TRACKS)
+        .map(|track| music_on(media_id, track, 90))
+        .collect();
+    let landed = |frame| {
+        let pointed = Pointed {
+            frame,
+            track: None,
+            is_over_the_video: false,
+            is_following: false,
+        };
+        let sound = Dropped::Sound { length: 60 };
+        let landing = project.landing(&project.videos[0], sound, pointed);
+        landing.map(|landing| landing.start)
+    };
+
+    assert_eq!(landed(30), Err(Refused::NoFreeTrack));
+    assert_eq!(landed(100), Ok(100));
+}
+
+fn music_on(media_id: MediaId, track: u32, duration: i64) -> MusicClip {
+    MusicClip {
+        music_id: MusicId::new(),
+        media_id,
+        start: 0,
+        duration,
+        source_start: 0,
+        volume_percent: 80,
+        fade_in: 0,
+        fade_out: 0,
+        track,
+        is_ducked: false,
+        is_voice: false,
+        is_denoised: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+    }
+}
+
+fn project_with_clips(durations: &[i64]) -> Project {
+    let mut project = Project::new("Кофе");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "coffee.mp4".into(),
+        file: "sources/coffee.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: SOURCE_TICKS,
+        width: 1080,
+        height: 1920,
+        has_audio: true,
+        is_hdr: false,
+        is_generated: false,
+        is_removed: false,
+    });
+    project.videos[0].clips = durations
+        .iter()
+        .map(|duration| Clip::new(media_id, 1_000_000, *duration))
+        .collect();
+
+    project
+}
