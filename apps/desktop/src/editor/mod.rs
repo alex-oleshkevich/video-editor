@@ -912,15 +912,14 @@ impl EditorView {
                 .items_center()
                 .gap(px(12.0))
                 .child(icon(mark, px(20.0), theme::text()))
-                .child(
-                    div()
-                        .w(px(360.0))
-                        .whitespace_normal()
-                        .child(message.clone()),
-                )
+                // Not the whole notice: under a new id the button would lose the focus.
+                .child(fade_in(
+                    message.clone(),
+                    div().w(px(360.0)).whitespace_normal().child(message),
+                ))
                 .child(button.mx_0().px(px(8.0)));
 
-            fade_in(message, notice)
+            fade_in("message-in", notice)
         });
 
         (copying.is_some() || message.is_some()).then(|| {

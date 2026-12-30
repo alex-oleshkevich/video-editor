@@ -310,8 +310,26 @@ impl ChatView {
         })
     }
 
+    /// A request sent again shows its jobs once, under the newest reply.
+    fn has_newer_reply(&self, index: usize, cx: &App) -> bool {
+        let exchanges = &self.assistant.read(cx).exchanges;
+        let task_id = exchanges[index].task_id();
+
+        exchanges[index + 1..]
+            .iter()
+            .any(|later| later.task_id() == task_id)
+    }
+
     /// The questions about a price that the jobs of this message wait on.
-    fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<AnimationElement<Div>> {
+    fn questions(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Vec<AnimationElement<Div>> {
+        if self.has_newer_reply(index, cx) {
+            return Vec::new();
+        }
         let folder = self.session.read(cx).folder();
 
         task_questions(folder, &exchange.task_id(), cx)
@@ -322,15 +340,10 @@ impl ChatView {
 
     /// What the agent's creations are doing, when no card asks about them.
     fn job_rows(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
-        let exchanges = &self.assistant.read(cx).exchanges;
-        let task_id = exchanges[index].task_id();
-        // A request sent again shows them once, under the newest reply.
-        if exchanges[index + 1..]
-            .iter()
-            .any(|later| later.task_id() == task_id)
-        {
+        if self.has_newer_reply(index, cx) {
             return Vec::new();
         }
+        let task_id = self.assistant.read(cx).exchanges[index].task_id();
         let folder = self.session.read(cx).folder();
 
         self.jobs
@@ -537,7 +550,7 @@ impl ChatView {
             exchange.question.clone(),
             theme::text(),
         );
-        let questions = self.questions(exchange, cx);
+        let questions = self.questions(index, exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
         let steps = (exchange.is_busy() && questions.is_empty()).then(|| steps(exchange));
