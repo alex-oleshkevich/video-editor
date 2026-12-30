@@ -272,8 +272,13 @@ class Player(context: Context, folder: File, private val cover: File) {
     fun typeCaption(captionId: String, text: String) =
         drag(Gesture(Control.Text, captionId)) { isSameDrag -> typeCaption(captionId, text, isSameDrag) }
 
-    /** Deletes a phrase that was erased at `step` of the history. An undo or a redo after that has its own words. */
-    fun deleteErased(captionId: String, step: Int) = edit { if (historySteps == step) deleteCaption(captionId) }
+    /**
+     * Deletes a phrase that was erased at `step` of the history, in one step with the letters before the last one.
+     * An undo or a redo after that has its own words.
+     */
+    fun deleteErased(captionId: String, step: Int) = drag(Gesture(Control.Text, captionId)) { isSameDrag ->
+        if (historySteps == step) deleteCaption(captionId, isSameDrag)
+    }
 
     fun markWord(captionId: String, index: Int) = edit { markWord(captionId, index) }
 

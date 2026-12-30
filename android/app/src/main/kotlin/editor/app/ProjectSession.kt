@@ -209,7 +209,8 @@ class ProjectSession private constructor(private var handle: Long) : Closeable {
     fun typeCaption(captionId: String, text: String, isSameDrag: Boolean) =
         edit { NativeSession.typeCaption(handle, captionId, text, isSameDrag) }
 
-    fun deleteCaption(captionId: String) = apply("delete_caption") { put("caption_id", captionId) }
+    fun deleteCaption(captionId: String, isSameDrag: Boolean) =
+        apply("delete_caption", isSameDrag) { put("caption_id", captionId) }
 
     fun markWord(captionId: String, index: Int) = edit { NativeSession.markWord(handle, captionId, index) }
 
