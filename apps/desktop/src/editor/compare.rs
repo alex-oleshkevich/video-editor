@@ -24,6 +24,8 @@ const LABEL_INSET: Pixels = px(12.0);
 
 /// The picture before a change on the left of a divider, the current one on the right.
 pub struct Compare {
+    /// The snapshot and the video that the picture belongs to.
+    of: Option<(Arc<Project>, VideoId)>,
     /// The frame number and picture size the old picture was asked for.
     wanted: Option<(i64, (u32, u32))>,
     picture: Option<Arc<RenderImage>>,
@@ -35,6 +37,7 @@ pub struct Compare {
 impl Default for Compare {
     fn default() -> Self {
         Self {
+            of: None,
             wanted: None,
             picture: None,
             is_rendering: false,
@@ -54,6 +57,13 @@ impl Compare {
         window: &Window,
         cx: &mut Context<PreviewView>,
     ) {
+        if !self.is_of(&project, video_id) {
+            *self = Self {
+                of: Some((project.clone(), video_id)),
+                split: self.split,
+                ..Self::default()
+            };
+        }
         let scale = window.scale_factor();
         let pixels = |length: Pixels| (f32::from(length) * scale).round() as u32;
         let wanted = (frame, (pixels(place.size.width), pixels(place.size.height)));
@@ -63,6 +73,7 @@ impl Compare {
         self.wanted = Some(wanted);
         self.is_rendering = true;
 
+        let snapshot = project.clone();
         cx.spawn(async move |preview, cx| {
             let (frame, (width, height)) = wanted;
             let picture = cx
@@ -74,12 +85,22 @@ impl Compare {
                 })
                 .await;
             let _ = preview.update(cx, |preview, cx| {
+                let compare = &preview.compare;
+                if !compare.is_of(&snapshot, video_id) || compare.wanted != Some(wanted) {
+                    return;
+                }
                 preview.compare.picture = picture;
                 preview.compare.is_rendering = false;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn is_of(&self, project: &Arc<Project>, video_id: VideoId) -> bool {
+        self.of
+            .as_ref()
+            .is_some_and(|(of, id)| Arc::ptr_eq(of, project) && *id == video_id)
     }
 
     pub fn move_to(&mut self, x: Pixels, place: Bounds<Pixels>) {
