@@ -1984,7 +1984,11 @@ impl Assistant {
                     session.update(cx, |session, cx| session.add_named_video(name, window, cx));
                 self.follow_video(added, cx);
                 let text = format!("Added and opened video {added}");
-                self.answer(StepKind::AddVideo, text, Vec::new(), reply, cx);
+                self.step(StepKind::AddVideo, cx);
+                let _ = reply.send(ToolReply::Changed {
+                    text,
+                    video_id: added,
+                });
             }
             ToolAction::Show(show) => {
                 let open = session.read(cx);
@@ -2854,7 +2858,7 @@ impl Assistant {
         let note = note.map(|note| format!(" {note}.")).unwrap_or_default();
         let text = format!("{}.{note}", sentence(operation));
         let kind = StepKind::Edit(edit_kind(operation));
-        self.report_changes(kind, text, project.clone(), video_id, reply, cx);
+        self.report_changes(kind, text, project.clone(), touched, reply, cx);
     }
 
     /// The reply to an edit says what the agent needs for the next one, so it reads no project again.
@@ -2867,16 +2871,17 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
-        if self.step(kind, cx).is_none() {
+        self.step(kind, cx);
+        let Some(open_video_id) = self.exchanges.last().map(|exchange| exchange.video_id) else {
             return;
-        }
+        };
         let after = self.session.read(cx).project().clone();
         cx.background_spawn(async move {
             let length = length_text(&after, video_id);
             let changes = describe_changes(&before, &after, video_id);
-            let _ = reply.send(ToolReply::Done {
+            let _ = reply.send(ToolReply::Changed {
                 text: format!("{text} {length}. Changes: {changes}"),
-                frames_png: Vec::new(),
+                video_id: open_video_id,
             });
         })
         .detach();

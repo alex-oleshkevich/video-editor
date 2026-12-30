@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use anyhow::{Result, ensure};
+use editor_core::VideoId;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
 
@@ -78,8 +79,10 @@ struct Task {
     turn: Vec<Value>,
     has_words: bool,
     return_count: u32,
-    /// How many times each edit was made, by the name of the tool and its arguments.
-    edit_counts: HashMap<String, u32>,
+    /// The video of the last edit or choice; `None` before the first one.
+    video_id: Option<VideoId>,
+    /// How many times each edit was made in each video. A new video belongs to none.
+    edit_counts: HashMap<(Option<VideoId>, String), u32>,
     is_looping: bool,
 }
 
@@ -315,6 +318,7 @@ impl Session {
             turn: vec![json!({ "role": "user", "content": content })],
             has_words: false,
             return_count: 0,
+            video_id: None,
             edit_counts: HashMap::new(),
             is_looping: false,
         }
@@ -327,7 +331,11 @@ impl Session {
         mut confirmation: Option<&mut Confirmation>,
     ) -> Result<TurnEnd, Halt> {
         let tools = tool_definitions();
-        for _ in 0..MAX_STEPS {
+        for step in 0.. {
+            // An agent in a loop still gets its last words.
+            if step >= MAX_STEPS && !task.is_looping {
+                break;
+            }
             if task.submission.is_stopped() {
                 return Ok(TurnEnd::Cancelled);
             }
@@ -350,9 +358,10 @@ impl Session {
                     return Ok(TurnEnd::Failed);
                 }
             };
-            // It was told to finish with words.
+            // Words from before the loop do not tell how it ended.
             if task.is_looping {
                 reply.tool_uses.clear();
+                task.has_words = false;
             }
             task.has_words |= !reply.text.trim().is_empty();
             let is_silent = reply.tool_uses.is_empty() && !task.has_words;
@@ -451,9 +460,13 @@ impl Session {
             return Err(Halt::Api(ApiError::Network));
         };
         let submission = task.submission.clone();
-        let (body, reservation) = Client::chat_body(
+        let (mut body, reservation) = Client::chat_body(
             reserved.checked(submission.clone(), self.settings.catalog_fetched_at),
         );
+        // The list of tools stays: OpenRouter wants it in each request with results of tools.
+        if task.is_looping {
+            body["tool_choice"] = json!("none");
+        }
         let client = self.settings.client.clone();
         let task_id = task.task_id.clone();
         let events = self.events.clone();
@@ -555,25 +568,22 @@ impl Session {
                 .map(|text| (text.to_owned(), Vec::new()))
                 .map_err(|error| error.to_string());
         }
-        let edit = format!("{} {}", tool_use.name, Value::Object(arguments.clone()));
         let action = action(&tool_use.name, arguments)
             .map_err(|error| error.to_string())?
             .ok_or("unknown tool")?;
 
         let is_return = matches!(action, ToolAction::Undo | ToolAction::ReturnToStep(_));
-        let is_edit = matches!(
-            action,
-            ToolAction::Edit(_)
-                | ToolAction::Cut(_)
-                | ToolAction::Insert(_)
-                | ToolAction::AddSticker(_)
-                | ToolAction::AutoColor { .. }
-                | ToolAction::MatchColor(_)
-                | ToolAction::EvenLoudness { .. }
-        );
-        let same_edits = task.edit_counts.get(&edit).copied().unwrap_or(0);
-        task.is_looping |= (is_return && task.return_count >= MAX_RETURNS)
-            || (is_edit && same_edits >= MAX_SAME_EDITS);
+        let is_new_video = matches!(action, ToolAction::AddVideo { .. });
+        let chosen_video_id = match action {
+            ToolAction::SelectVideo { video_id } => Some(video_id),
+            _ => None,
+        };
+        // The checked values: the model may write the same arguments in another order.
+        let edit = format!("{action:?}");
+        let key = (task.video_id.filter(|_| !is_new_video), edit.clone());
+        let same_edits = task.edit_counts.get(&key).copied().unwrap_or(0);
+        task.is_looping |=
+            (is_return && task.return_count >= MAX_RETURNS) || same_edits >= MAX_SAME_EDITS;
         if task.is_looping {
             return Err(LOOPING.to_owned());
         }
@@ -586,12 +596,18 @@ impl Session {
             .map_err(|_| "the editor is closed")?;
         match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
             Ok(Ok(ToolReply::Done { text, frames_png })) => {
+                task.video_id = chosen_video_id.or(task.video_id);
+                Ok((text, frames_png))
+            }
+            Ok(Ok(ToolReply::Changed { text, video_id })) => {
+                task.video_id = Some(video_id);
                 if is_return {
                     task.return_count += 1;
-                } else if is_edit {
-                    task.edit_counts.insert(edit, same_edits + 1);
+                } else {
+                    let key = (task.video_id.filter(|_| !is_new_video), edit);
+                    *task.edit_counts.entry(key).or_default() += 1;
                 }
-                Ok((text, frames_png))
+                Ok((text, Vec::new()))
             }
             Ok(Ok(ToolReply::Refused(reason))) => Err(reason),
             _ => Err("the editor did not answer".to_owned()),

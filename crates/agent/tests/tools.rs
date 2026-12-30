@@ -708,6 +708,30 @@ fn an_edit_says_what_it_changed() {
     assert_eq!(deleted["length_ms"], 5000);
 }
 
+// The list of changes stays short for the model, however much an edit changes.
+// GIVEN a video that gets 1000 markers and 1000 captions in one edit
+// WHEN the changes are described
+// THEN they take less than 40,000 bytes, some captions are there and a note names get_project
+#[test]
+fn a_long_list_of_changes_is_cut_off() {
+    let before = sample().project;
+    let mut after = before.clone();
+    let video = &mut after.videos[0];
+    video.markers = (0..1000).collect();
+    let caption = video.captions[0].clone();
+    video.captions.extend((0..1000).map(|_| Caption {
+        caption_id: CaptionId::new(),
+        ..caption.clone()
+    }));
+
+    let text = describe_changes(&before, &after, before.videos[0].video_id);
+
+    assert!(text.len() < 40_000);
+    let changes: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(changes["new_captions"][0]["caption_id"].is_string());
+    assert!(changes["note"].as_str().unwrap().contains("get_project"));
+}
+
 /// The arguments of a tool call as the agent sends them.
 fn arguments<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
     serde_json::from_value(value).unwrap()

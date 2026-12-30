@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::cut::word_id;
@@ -18,8 +19,8 @@ const MAX_LISTED_WORDS: usize = 3000;
 // The view goes with every message, so what it names and quotes is capped.
 const MAX_DESCRIBED_ITEMS: usize = 10;
 const MAX_QUOTED_CHARS: usize = 80;
-// Enough for the captions of a few minutes of speech; `get_project` lists the rest.
-const MAX_LISTED_CHANGES: usize = 200;
+// About 200 new captions, a few minutes of speech; `get_project` lists the rest.
+const MAX_CHANGES_BYTES: usize = 32_000;
 
 /// What the person has on the screen when they send a message.
 #[derive(Clone)]
@@ -158,9 +159,10 @@ pub fn describe_changes(before: &Project, after: &Project, video_id: VideoId) ->
         }
         let old_items = before[list].as_array().map_or(&[][..], Vec::as_slice);
         let new_items = after[list].as_array().map_or(&[][..], Vec::as_slice);
+        let (old_by_id, new_by_id) = (by_id(old_items, id), by_id(new_items, id));
         let (mut added, mut changed, mut moved_captions) = (Vec::new(), Vec::new(), 0);
         for item in new_items {
-            let Some(old) = old_items.iter().find(|old| old[id] == item[id]) else {
+            let Some(old) = item[id].as_str().and_then(|item_id| old_by_id.get(item_id)) else {
                 added.push(item.clone());
                 continue;
             };
@@ -175,17 +177,15 @@ pub fn describe_changes(before: &Project, after: &Project, video_id: VideoId) ->
         }
         let deleted = old_items
             .iter()
-            .map(|old| &old[id])
-            .filter(|old_id| new_items.iter().all(|item| item[id] != **old_id))
-            .cloned()
+            .map(|old| old[id].clone())
+            .filter(|old_id| {
+                old_id
+                    .as_str()
+                    .is_some_and(|id| !new_by_id.contains_key(id))
+            })
             .collect();
 
-        for (what, mut items) in [("new", added), ("changed", changed), ("deleted", deleted)] {
-            if items.len() > MAX_LISTED_CHANGES {
-                items.truncate(MAX_LISTED_CHANGES);
-                let note = "Too many changes to list: get_project shows them all.";
-                changes.insert("note".to_owned(), json!(note));
-            }
+        for (what, items) in [("new", added), ("changed", changed), ("deleted", deleted)] {
             if !items.is_empty() {
                 changes.insert(format!("{what}_{list}"), items.into());
             }
@@ -195,7 +195,33 @@ pub fn describe_changes(before: &Project, after: &Project, video_id: VideoId) ->
         }
     }
 
+    let (mut room, mut is_cut_off) = (MAX_CHANGES_BYTES, false);
+    let mut fits = |value: &Value| {
+        let left = room.checked_sub(value.to_string().len());
+        is_cut_off |= left.is_none();
+        room = left.unwrap_or(room);
+        left.is_some()
+    };
+    changes.retain(|_, value| match value {
+        Value::Array(items) => {
+            items.retain(&mut fits);
+            !items.is_empty()
+        }
+        value => fits(value),
+    });
+    if is_cut_off {
+        let note = "Too many changes to list: get_project shows them all.";
+        changes.insert("note".to_owned(), json!(note));
+    }
+
     Value::from(changes).to_string()
+}
+
+fn by_id<'a>(items: &'a [Value], id: &str) -> HashMap<&'a str, &'a Value> {
+    let named = items
+        .iter()
+        .filter_map(|item| Some((item[id].as_str()?, item)));
+    named.collect()
 }
 
 fn changed_fields(before: &Value, after: &Value) -> Map<String, Value> {

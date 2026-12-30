@@ -1232,6 +1232,9 @@ impl EditorTools {
                     .collect();
                 CallToolResult::success(content)
             }
+            Ok(Ok(ToolReply::Changed { text, .. })) => {
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
             Ok(Ok(ToolReply::Refused(reason))) => refused(reason),
             _ => refused("the editor did not answer"),
         }

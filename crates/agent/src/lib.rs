@@ -352,5 +352,10 @@ pub enum ToolReply {
         text: String,
         frames_png: Vec<Vec<u8>>,
     },
+    /// An edit is made, and `video_id` is the video the agent works on after it.
+    Changed {
+        text: String,
+        video_id: VideoId,
+    },
     Refused(String),
 }
