@@ -275,8 +275,8 @@ pub struct Session {
     /// Whose screen color the next click on the source picture gives.
     pub screen_pick: Option<Target>,
     source_picture_job: Option<Task<()>>,
-    /// Just taken out of the media: no video's history holds that, so undo takes it from here.
-    removed_media: Option<MediaId>,
+    /// No video's history holds a removal: undo takes it from here until the project changes.
+    removed_media: Option<(MediaId, Arc<Project>)>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The wav of a voice take that is not on the timeline yet.
@@ -701,8 +701,9 @@ impl Session {
         let result = self.editor.apply(operation);
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
-        // Set last: finishing an edit forgets the removal before it.
-        self.removed_media = removed.or(self.removed_media);
+        if let Some(media_id) = removed {
+            self.removed_media = Some((media_id, self.project().clone()));
+        }
     }
 
     pub fn open_render_edit(
@@ -865,7 +866,7 @@ impl Session {
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(media_id) = self.removed_media.take() else {
+        let Some((media_id, _)) = self.removed_media.take() else {
             return self.undo_video(self.video_id, window, cx);
         };
         let brought_back = Operation::SetMediaRemoved {
@@ -1190,7 +1191,11 @@ impl Session {
         }
 
         self.done_message = None;
-        self.removed_media = None;
+        if let Some((_, project)) = &self.removed_media
+            && project != self.project()
+        {
+            self.removed_media = None;
+        }
         // What was refused before this edit is old news.
         self.message = None;
 
