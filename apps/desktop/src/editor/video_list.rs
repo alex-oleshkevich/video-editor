@@ -1,9 +1,9 @@
 use editor_core::{Operation, Video, VideoId};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, actions, div, img,
-    prelude::*, px,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, actions,
+    div, img, prelude::*, px,
 };
 use gpui_component::WindowExt;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
@@ -248,7 +248,15 @@ impl EditorView {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
+                    // The first click of the two was on the name in the title bar.
+                    if event.click_count == 2 {
+                        editor.go_to_row(open, window, cx);
+                        editor.rename_video(open_id, window, cx);
+                    } else {
+                        editor.close_overlay(window, cx);
+                    }
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
