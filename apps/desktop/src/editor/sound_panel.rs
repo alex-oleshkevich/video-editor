@@ -126,8 +126,8 @@ impl SoundPanel {
         .pr(px(12.0))
         .gap(px(12.0))
         .when(is_current, |row| row.bg(theme::raised()))
-        .on_drag(dragged, move |_, _, _, cx| {
-            cx.new(|_| DragGhost(name.clone()))
+        .on_drag(dragged, move |_, grabbed, _, cx| {
+            cx.new(|_| DragGhost(name.clone(), grabbed))
         })
         .on_click(cx.listener(move |panel, _, window, cx| {
             panel.session.update(cx, |session, cx| {

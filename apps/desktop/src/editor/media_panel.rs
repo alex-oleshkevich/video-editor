@@ -181,8 +181,8 @@ impl MediaPanel {
                     }))
                     .child(clock_text(seconds))
                     .child(div().min_w_0().truncate().child(text))
-                    .on_drag(dragged, move |_, _, _, cx| {
-                        cx.new(|_| DragGhost(name.clone()))
+                    .on_drag(dragged, move |_, grabbed, _, cx| {
+                        cx.new(|_| DragGhost(name.clone(), grabbed))
                     })
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.session.update(cx, |session, cx| {
@@ -349,8 +349,8 @@ impl MediaPanel {
                     panel.insert(&clicked, window, cx);
                 }
             }))
-            .on_drag(dragged, move |_, _, _, cx| {
-                cx.new(|_| DragGhost(name.clone()))
+            .on_drag(dragged, move |_, grabbed, _, cx| {
+                cx.new(|_| DragGhost(name.clone(), grabbed))
             })
             .children(media_tile_content(media, picture))
             .when(is_selected, |tile| {

@@ -7,8 +7,8 @@ use editor_core::{
     TitleStyle, TransitionKind,
 };
 use gpui::{
-    App, Context, CursorStyle, Div, IntoElement, ParentElement, Render, RenderImage, SharedString,
-    Styled, Window, div, px,
+    App, Context, CursorStyle, Div, IntoElement, ParentElement, Pixels, Point, Render, RenderImage,
+    SharedString, Styled, Window, div, px,
 };
 
 use crate::parts::icon;
@@ -18,8 +18,8 @@ use crate::theme;
 pub const TAG_HEIGHT: f32 = 20.0;
 /// The width kept for a refusal, so that it stays inside the view.
 pub const REASON_ROOM: f32 = 440.0;
-/// A refusal stands this far under the pointer: the name of what is held can reach that low.
-pub const REASON_BELOW: f32 = 24.0;
+/// How far from the pointer the name of what is held starts, past the cursor.
+const GHOST_GAP: f32 = 14.0;
 
 /// The small tag beside something held, placed and coloured by the caller.
 pub fn tag() -> Div {
@@ -160,20 +160,28 @@ pub fn show_refused(is_refused: bool, was_refused: bool, window: &mut Window, cx
     }
 }
 
-/// What follows the pointer while something is dragged.
-pub struct DragGhost(pub SharedString);
+/// The name that follows the pointer while something is dragged, and where the tile was grabbed.
+pub struct DragGhost(pub SharedString, pub Point<Pixels>);
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let name = div()
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(6.0))
             .bg(theme::raised())
             .border_1()
             .border_color(theme::accent())
+            .whitespace_nowrap()
             .text_size(px(11.0))
             .text_color(theme::text())
-            .child(self.0.clone())
+            .child(self.0.clone());
+
+        // GPUI draws this where the tile was, so the name is moved to under the pointer: what
+        // the video and the timeline say stands above it.
+        div()
+            .pl(self.1.x + px(GHOST_GAP))
+            .pt(self.1.y + px(GHOST_GAP))
+            .child(name)
     }
 }

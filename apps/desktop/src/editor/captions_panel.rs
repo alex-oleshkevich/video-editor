@@ -968,8 +968,8 @@ impl CaptionsPanel {
             .items_start()
             .gap(px(4.0))
             .hover(|tile| tile.opacity(0.9))
-            .on_drag(Dragged::CaptionStyle(style), move |_, _, _, cx| {
-                cx.new(|_| DragGhost(name.text().into()))
+            .on_drag(Dragged::CaptionStyle(style), move |_, grabbed, _, cx| {
+                cx.new(|_| DragGhost(name.text().into(), grabbed))
             })
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {

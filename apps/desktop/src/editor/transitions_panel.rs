@@ -247,8 +247,8 @@ impl Render for TransitionsPanel {
                         }
                         cx.notify();
                     }))
-                    .on_drag(Dragged::Transition(kind), move |_, _, _, cx| {
-                        cx.new(|_| DragGhost(name.text().into()))
+                    .on_drag(Dragged::Transition(kind), move |_, grabbed, _, cx| {
+                        cx.new(|_| DragGhost(name.text().into(), grabbed))
                     })
                     .on_click(cx.listener(move |panel, _, window, cx| {
                         panel.session.update(cx, |session, cx| {

@@ -480,8 +480,8 @@ impl LibraryView {
         plain_button(gpui::SharedString::from(library_id.to_string()), label)
             .track_focus(focus)
             .when_some(dragged, |tile, (name, dragged)| {
-                tile.on_drag(dragged, move |_, _, _, cx| {
-                    cx.new(|_| DragGhost(name.clone()))
+                tile.on_drag(dragged, move |_, grabbed, _, cx| {
+                    cx.new(|_| DragGhost(name.clone(), grabbed))
                 })
             })
             .aria_selected(self.selected == Some(library_id))
