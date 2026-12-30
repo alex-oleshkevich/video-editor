@@ -105,6 +105,12 @@ impl From<reqwest::Error> for ApiError {
     }
 }
 
+// An error goes to the log with its code, and a provider can put any number there: 0 is any other.
+fn http_code(code: u64) -> u16 {
+    let code = u16::try_from(code).ok();
+    code.filter(|code| (300..600).contains(code)).unwrap_or(0)
+}
+
 fn status_error(code: u16, is_key_limit: bool) -> ApiError {
     match code {
         401 => ApiError::KeyRefused,
@@ -388,7 +394,7 @@ impl Client {
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
-                    Span::current().record("http_status", status.as_u16());
+                    Span::current().record("http_status", http_code(status.as_u16().into()));
                     // https://openrouter.ai/docs/api_reference/errors-and-debugging
                     let (error, generation_id, is_unrouted) = refusal(response).await;
                     let is_free = is_unrouted
@@ -1003,14 +1009,8 @@ impl Streamed {
             }
         }
         if let Some(error) = chunk.error {
-            let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
-            let code = u16::try_from(code).unwrap_or(0);
-            // Only a number of HTTP: the provider's words can quote the prompt.
-            if (400..600).contains(&code) {
-                Span::current().record("stream_code", code);
-            } else {
-                Span::current().record("stream_code", "other");
-            }
+            let code = http_code(error.get("code").and_then(Value::as_u64).unwrap_or(0));
+            Span::current().record("stream_code", code);
             return Err(status_error(code, false));
         }
         for Choice {
@@ -1237,7 +1237,7 @@ fn retry_after(response: &Response) -> Duration {
 }
 
 async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
-    let code = response.status().as_u16();
+    let code = http_code(response.status().as_u16().into());
     let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();

@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1321,25 +1321,32 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
 }
 
 // The price of the cheaper model is the price of what it gets.
-// GIVEN a turn with a thought of 400 KB, which alone costs more than the $0.10 that is left
-// WHEN the next step is over the limit
+// GIVEN a limit a little over the first step, which costs most of it and brings a long thought
+// WHEN the next step is over the limit, and the thought alone costs the cheaper model more than
+// what is left
 // THEN the cheaper model is offered, and it gets the turn without the thought
 #[test]
 fn the_cheaper_model_is_priced_without_the_thought() {
     let folder = Folder::new();
-    set_limits(&folder.ledger(), limits(DOLLAR)).unwrap();
-    let server = Server::start(|request, _| {
-        let delta = if request.body["model"] == "cheap/model" {
-            json!({ "content": "Done." })
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |request, _| {
+        let estimate = estimate.load(Ordering::SeqCst);
+        let (delta, cost) = if request.body["model"] == "cheap/model" {
+            (json!({ "content": "Done." }), 0)
         } else {
-            json!({
-                "reasoning_details": [{ "type": "reasoning.text", "text": "a".repeat(400_000) }],
+            let thought = "a".repeat(estimate as usize);
+            let delta = json!({
+                "reasoning_details": [{ "type": "reasoning.text", "text": thought }],
                 "tool_calls": [{ "index": 0, "id": "call_0",
                     "function": { "name": "no_such_tool", "arguments": "{}" } }],
-            })
+            });
+            (delta, estimate / 100 * 95)
         };
+        let usage = json!({ "cost": cost as f64 / DOLLAR as f64 });
         Answer::Events(vec![
-            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.9 } }),
+            json!({ "choices": [{ "delta": delta }], "usage": usage }),
         ])
     });
     let (agent, events) = BuiltinAgent::start(BuiltinSettings {
@@ -1351,16 +1358,34 @@ fn the_cheaper_model_is_priced_without_the_thought() {
         project_id: "project".into(),
     })
     .unwrap();
-
-    agent.send(message("cut the start"));
-
-    let offered = loop {
-        if let AgentEvent::Halted(Halt::Budget(_, cheaper)) = events.recv_timeout(WAIT).unwrap() {
-            break cheaper;
+    let halted = || {
+        loop {
+            if let AgentEvent::Halted(halt) = events.recv_timeout(WAIT).unwrap() {
+                events.recv_timeout(WAIT).unwrap();
+                break halt;
+            }
         }
     };
-    assert!(offered.is_some_and(|price| price <= DOLLAR / 10));
-    events.recv_timeout(WAIT).unwrap();
+
+    agent.send(message("cut the start"));
+    let Halt::Budget(
+        LedgerError::OverLimit {
+            estimate_micro_dollars: estimate,
+            ..
+        },
+        None,
+    ) = halted()
+    else {
+        panic!("the first step fits under the limit");
+    };
+    first_estimate.store(estimate, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(estimate / 100 * 105)).unwrap();
+    agent.resume(None);
+
+    assert!(matches!(
+        halted(),
+        Halt::Budget(LedgerError::OverLimit { .. }, Some(_))
+    ));
     agent.resume_cheaper(None);
     while !matches!(
         events.recv_timeout(WAIT).unwrap(),
