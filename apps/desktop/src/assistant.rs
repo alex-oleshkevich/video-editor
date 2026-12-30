@@ -3719,10 +3719,6 @@ fn plan_consent_requires_a_shown_plan_in_the_open_video() {
     ));
 }
 
-// Typed consent accepts an affirmative phrase as a statement or exclamation.
-// GIVEN a shown plan for the open video
-// WHEN the person types an affirmative statement, question, or quotation
-// THEN only an unqualified statement or exclamation counts as consent
 // An edit that is in the video is never answered as refused.
 // GIVEN frames that could not be drawn
 // WHEN the reply is for an edit
@@ -3739,6 +3735,10 @@ fn a_failed_preview_does_not_refuse_an_applied_edit() {
     assert!(matches!(failed(false), ToolReply::Refused(_)));
 }
 
+// Typed consent accepts an affirmative phrase as a statement or exclamation.
+// GIVEN a shown plan for the open video
+// WHEN the person types an affirmative statement, question, or quotation
+// THEN only an unqualified statement or exclamation counts as consent
 #[test]
 fn plan_confirmation_requires_an_unqualified_yes() {
     for text in [
