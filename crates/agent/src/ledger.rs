@@ -1230,15 +1230,6 @@ impl Ledger {
             .iter()
             .map(|call_id| self.claim(call_id).ok_or(LedgerError::Receipt))
             .collect::<Result<Vec<_>, _>>()?;
-        {
-            let store = self.store();
-            for call_id in &call_ids {
-                off_runtime(|| {
-                    let mark = "INSERT INTO unsent (call_id) VALUES (?1)";
-                    store.receipts.execute(mark, [call_id])
-                })?;
-            }
-        }
         let (used, spared) = self.write_limits(
             |store| {
                 if !store.pending_receipts.is_empty() {
@@ -1247,6 +1238,10 @@ impl Ledger {
                 store.replay(Duration::ZERO)?;
                 self.check_unanswered(store)?;
                 let _ = store.flush(Duration::ZERO);
+                for call_id in &call_ids {
+                    let mark = "INSERT OR IGNORE INTO unsent (call_id) VALUES (?1)";
+                    store.receipts.execute(mark, [call_id])?;
+                }
                 Ok(())
             },
             |change| {

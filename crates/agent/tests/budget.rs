@@ -37,7 +37,7 @@ fn two_parallel_reservations_cannot_both_take_the_last_money() {
             let reserve = |ledger: editor_agent::Ledger| {
                 let mut charge = charge("a/model", 600_000);
                 charge.task_id = task.clone();
-                scope.spawn(move || ledger.reserve(charge, None).map(drop))
+                scope.spawn(move || ledger.reserve(charge, None))
             };
             let both = [reserve(first.clone()), reserve(second.clone())];
             both.map(|call| call.join().unwrap())
