@@ -1753,11 +1753,21 @@ fn update_music(
     Ok(())
 }
 
-/// The voiceover a caption is read from: a voice tied to no clip that plays under its middle.
+/// The voiceover a caption is read from: a voice that is heard, is tied to no clip and plays under
+/// the middle of the phrase. Words heard in a source are speech of a clip, never of a voiceover.
 fn voiceover_of<'a>(video: &'a Video, caption: &Caption) -> Option<&'a MusicClip> {
+    if caption.has_heard_words() {
+        return None;
+    }
     let middle = caption.start + caption.duration / 2;
     video.music.iter().find(|music| {
-        music.is_voice
+        let track = video.tracks.get(TrackKind::Music, music.track);
+        let is_heard = !track.is_silent()
+            && track.volume_percent > 0
+            && (music.volume_percent > 0 || !music.keyframes.is_empty());
+
+        is_heard
+            && music.is_voice
             && music.anchor_clip_id.is_none()
             && (music.start..music.start + music.duration).contains(&middle)
     })
@@ -1765,7 +1775,7 @@ fn voiceover_of<'a>(video: &'a Video, caption: &Caption) -> Option<&'a MusicClip
 
 /// Puts the captions of a voiceover where its sound is after an edit of the picture.
 pub(crate) fn keep_captions_with_voice(before: &Video, after: &mut Video) {
-    let end = after.duration();
+    let video_end = after.duration();
     for caption in &before.captions {
         let Some(voice) = voiceover_of(before, caption) else {
             continue;
@@ -1779,6 +1789,12 @@ pub(crate) fn keep_captions_with_voice(before: &Video, after: &mut Video) {
             continue;
         };
         let start = (now.start + caption.start - voice.start).max(0);
+        // A voice the edit cut short takes the end of its captions with it.
+        let end = if now.duration < voice.duration {
+            video_end.min(now.start + now.duration)
+        } else {
+            video_end
+        };
 
         after
             .captions

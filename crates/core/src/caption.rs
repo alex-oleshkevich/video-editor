@@ -48,6 +48,31 @@ impl Caption {
         words
     }
 
+    /// Whether the word times were heard in a source. A subtitle file spreads them over the phrase
+    /// by their count, and a key mark on a phrase written by hand by their length.
+    pub(crate) fn has_heard_words(&self) -> bool {
+        // One word tells nothing by itself: a heard one ends before its phrase does.
+        let end = match self.words.as_slice() {
+            [] => return false,
+            [_] => self.duration,
+            [.., last] => last.start + last.duration,
+        };
+        let by_length = Self {
+            duration: end,
+            words: Vec::new(),
+            ..self.clone()
+        }
+        .timed_words();
+        let times = |word: &CaptionWord| (word.start, word.duration);
+        let count = self.words.len() as i64;
+        let is_by_count = (0..).zip(&self.words).all(|(index, word)| {
+            let start = index * end / count;
+            times(word) == (start, (index + 1) * end / count - start)
+        });
+
+        !is_by_count && self.words.iter().map(times).ne(by_length.iter().map(times))
+    }
+
     /// The phrase over other frames, its words with it.
     pub fn with_span(&self, start: i64, duration: i64) -> Self {
         let mut words = self.words.clone();

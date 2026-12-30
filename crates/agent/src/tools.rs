@@ -471,7 +471,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<CutSilence>(
             "cut_silence",
             "Cuts the pauses in speech out of the whole video. Words are never cut; captions, \
-             text, memes and sounds stay with their picture.",
+             text, memes and sounds stay with their picture, and captions of a voiceover with its \
+             voice.",
         ),
         tool::<CutWords>(
             "cut_words",

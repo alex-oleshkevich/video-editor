@@ -285,26 +285,24 @@ fn kept_voice_captions(
     let mut wanted = left.clone();
     keep_captions_with_voice(video, &mut wanted);
 
-    let moved = wanted
+    // An update would move the words along with the start, so a changed one is deleted and added.
+    let gone = left
         .captions
-        .into_iter()
-        .filter(|caption| !left.captions.contains(caption));
-    Ok(moved
-        .flat_map(|caption| {
-            // An update would move the words along with the start.
-            let delete = left
-                .captions
-                .iter()
-                .any(|other| other.caption_id == caption.caption_id)
-                .then_some(Operation::DeleteCaption {
-                    video_id,
-                    caption_id: caption.caption_id,
-                });
-            delete
-                .into_iter()
-                .chain([Operation::AddCaption { video_id, caption }])
-        })
-        .collect())
+        .iter()
+        .filter(|caption| !wanted.captions.contains(caption))
+        .map(|caption| Operation::DeleteCaption {
+            video_id,
+            caption_id: caption.caption_id,
+        });
+    let back = wanted
+        .captions
+        .iter()
+        .filter(|caption| !left.captions.contains(caption))
+        .map(|caption| Operation::AddCaption {
+            video_id,
+            caption: caption.clone(),
+        });
+    Ok(gone.chain(back).collect())
 }
 
 /// What a shorter result cut from the saved layers comes back as far as the new length lets it,

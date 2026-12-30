@@ -787,6 +787,102 @@ fn a_shorter_swapped_clip_leaves_the_voiceover_caption_with_its_voice() {
     assert_eq!(caption_starts(&editor), [5, 45, 90]);
 }
 
+// A shorter swap deletes a voiceover caption that its voice no longer reaches.
+// GIVEN a voiceover from frame 40 to the end, with captions at frames 100 and 170
+// WHEN the first clip, of 30 frames, is swapped for one of 10 frames
+// THEN the caption at frame 100 stays
+// AND the caption at frame 170, past the new end, is gone
+#[test]
+fn a_shorter_swapped_clip_deletes_a_voiceover_caption_past_the_end() {
+    let (mut editor, video_id) = narrated_clips();
+    let mut music = editor.project().videos[0].music[0].clone();
+    (music.start, music.duration) = (40, 140);
+    editor
+        .apply(Operation::UpdateMusic { video_id, music })
+        .unwrap();
+    add_caption(&mut editor, video_id, 170);
+    let old = editor.project().videos[0].clips[0].clone();
+    let new = Clip {
+        duration: 10,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(editor.project(), video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(caption_starts(&editor), [5, 100]);
+}
+
+// A voiceover caption ends where the edit leaves its voice.
+// GIVEN a voiceover of 60 frames, captions at frames 35 and 45 and music at frame 70 on its track
+// WHEN frames 10 to 40 are cut out, and the music moves to frame 40
+// THEN the caption at frame 35 ends at frame 40
+// AND the caption at frame 45 is gone
+#[test]
+fn a_voiceover_caption_is_cut_with_its_shortened_voice() {
+    let (mut editor, video_id) = narrated_clips();
+    let music = MusicClip {
+        music_id: MusicId::new(),
+        start: 70,
+        duration: 30,
+        is_voice: false,
+        ..editor.project().videos[0].music[0].clone()
+    };
+    editor
+        .apply(Operation::AddMusic { video_id, music })
+        .unwrap();
+    add_caption(&mut editor, video_id, 35);
+    add_caption(&mut editor, video_id, 45);
+
+    editor
+        .apply(Operation::CutRanges {
+            video_id,
+            ranges: vec![(10, 40)],
+        })
+        .unwrap();
+
+    let spans: Vec<_> = editor.project().videos[0]
+        .captions
+        .iter()
+        .map(|caption| (caption.start, caption.duration))
+        .collect();
+    assert_eq!(spans, [(5, 10), (35, 5), (70, 10)]);
+}
+
+// A caption of recognised speech stays with its clip also after it lay under a voiceover.
+// GIVEN a caption with heard word times at frame 100 on the third clip, and a voiceover at the start
+// WHEN the third clip is moved to the start and then back
+// THEN the caption is at frame 100 again
+#[test]
+fn a_speech_caption_comes_back_with_its_clip_from_under_a_voiceover() {
+    let (mut editor, video_id) = narrated_clips();
+    let mut caption = editor.project().videos[0].captions[1].clone();
+    caption.text = "Мелем прямо".into();
+    caption.words = [(0, "Мелем"), (5, "прямо")]
+        .into_iter()
+        .map(|(start, text)| CaptionWord {
+            start,
+            duration: 4,
+            text: text.into(),
+            is_key: false,
+        })
+        .collect();
+    editor
+        .apply(Operation::UpdateCaption { video_id, caption })
+        .unwrap();
+    let clip_id = editor.project().videos[0].clips[2].clip_id;
+    let move_to = |to_index| Operation::MoveClip {
+        video_id,
+        clip_id,
+        to_index,
+    };
+
+    editor.apply(move_to(0)).unwrap();
+    editor.apply(move_to(2)).unwrap();
+
+    assert_eq!(caption_starts(&editor), [5, 100]);
+}
+
 // A caption that gets a new time takes its new place in the list.
 // GIVEN captions at frames 5 and 40
 // WHEN the first one is moved to frame 60
