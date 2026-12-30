@@ -17,6 +17,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
+use crate::live::OpenSession;
 use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Usage, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
@@ -252,7 +253,7 @@ pub fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
 /// estimate; dropped before it is sent, the next budget check gives it back.
 #[must_use]
 pub struct Reservation {
-    ledger: Ledger,
+    pub(crate) ledger: Ledger,
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
@@ -602,6 +603,8 @@ pub struct Ledger {
     store: Arc<Mutex<Store>>,
     file: Arc<Path>,
     wait: Duration,
+    /// The live speech sessions that are not paid yet, by call id.
+    pub(crate) dictations: Arc<Mutex<BTreeMap<String, OpenSession>>>,
 }
 
 impl Ledger {
@@ -691,6 +694,7 @@ impl Ledger {
             })),
             file: file.into(),
             wait: WRITE_WAIT,
+            dictations: Arc::default(),
         })
     }
 

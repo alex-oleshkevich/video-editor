@@ -12,7 +12,7 @@ use editor_agent::{
     ChatRequest, Checked, Client, Confirmation, Dictated, EditRequest, Grouping, Halt,
     ImageRequest, Ledger, LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable,
     Shortfall, Submission, ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage, VideoRequest,
-    Work, audio_channel, in_background, search,
+    Work, audio_channel, cancel_channel, in_background, search,
 };
 use editor_core::MediaId;
 use futures_util::{SinkExt, StreamExt};
@@ -1992,9 +1992,12 @@ async fn dictated_words_arrive_and_the_open_seconds_are_paid() {
     sender.send(vec![1, 2]).unwrap();
     drop(sender);
     let mut heard = Vec::new();
+    let (_cancel, cancelled) = cancel_channel();
 
     client
-        .dictate(checked(reserved), audio, |new| heard.push(new.clone()))
+        .dictate(checked(reserved), audio, cancelled, |new| {
+            heard.push(new.clone());
+        })
         .await
         .unwrap();
 
@@ -2029,15 +2032,83 @@ async fn a_refused_live_session_gives_the_money_back() {
     let call_id = reserved.call_id().to_owned();
     let (sender, audio) = audio_channel();
     sender.send(vec![1, 2]).unwrap();
+    let (_cancel, cancelled) = cancel_channel();
 
     let result = server
         .client()
-        .dictate(checked(reserved), audio, |_| {})
+        .dictate(checked(reserved), audio, cancelled, |_| {})
         .await;
 
     assert!(matches!(result, Err(ApiError::NoLiveAccess)), "{result:?}");
     assert!(ledger.was_free(&call_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// A dictation that was cancelled opens no paid session.
+// GIVEN a hold for a session, sound that waits to be sent, and a dictation that was cancelled
+// WHEN the session would open
+// THEN no request reaches the server
+// AND the money held for the session is given back
+#[tokio::test]
+async fn a_cancelled_dictation_opens_no_session() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Status(403));
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (cancel, cancelled) = cancel_channel();
+    drop(cancel);
+
+    server
+        .client()
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await
+        .unwrap();
+
+    assert!(server.requests().is_empty());
+    assert!(ledger.was_free(&call_id).unwrap());
+}
+
+// A quit pays for the open session, and pays once.
+// GIVEN an open live session
+// WHEN the app quits
+// THEN the session is paid before it has ended
+// AND its later end does not change what was paid
+#[tokio::test]
+async fn a_quit_pays_for_the_open_session() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (quitting, paid_call) = (ledger.clone(), call_id.clone());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let accept = |_: &Request, response: Response| Ok(response);
+        let mut socket = accept_hdr_async(stream, accept).await.unwrap();
+        socket.next().await.unwrap().unwrap();
+        quitting.settle_open_dictation();
+        assert!(quitting.was_settled(&paid_call).unwrap());
+        let paid = quitting.cost_of(&paid_call).unwrap();
+        socket.close(None).await.unwrap();
+        while socket.next().await.is_some() {}
+        paid
+    });
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (_cancel, cancelled) = cancel_channel();
+
+    let result = client
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::Disconnected)), "{result:?}");
+    let paid = server.await.unwrap();
+    assert_eq!(ledger.cost_of(&call_id).unwrap(), paid);
 }
 
 // The built-in agent says why a turn has no whole answer, and runs nothing of a cut one.

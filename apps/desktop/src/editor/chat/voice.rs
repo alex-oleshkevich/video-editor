@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use editor_agent::{
-    ApiError, AudioReceiver, Confirmation, Dictated, LedgerError, Submission, Thoroughness,
-    TranscribeRequest, Work, audio_channel, dollars, in_background, off_runtime,
+    ApiError, AudioReceiver, CancelReceiver, CancelSender, Confirmation, Dictated, LedgerError,
+    Submission, Thoroughness, TranscribeRequest, Work, audio_channel, cancel_channel, dollars,
+    in_background, off_runtime,
 };
 use editor_core::MessageId;
 use editor_engine::{MAX_SPEECH_SECONDS, RecordFailure, Recording};
@@ -60,6 +61,7 @@ pub(super) struct Live {
     written: String,
     started: Instant,
     _watch: Task<()>,
+    _cancel: CancelSender,
 }
 
 pub(super) enum Failure {
@@ -118,6 +120,7 @@ impl From<ApiError> for Failure {
 /// `confirmed` is the price the person pressed.
 async fn dictate(
     audio: AudioReceiver,
+    cancelled: CancelReceiver,
     heard: Arc<Mutex<Dictated>>,
     project_id: String,
     chosen: BTreeMap<String, String>,
@@ -146,7 +149,7 @@ async fn dictate(
         *heard.lock().unwrap_or_else(PoisonError::into_inner) = new.clone();
     };
 
-    Ok(client.dictate(checked, audio, on_heard).await?)
+    Ok(client.dictate(checked, audio, cancelled, on_heard).await?)
 }
 
 fn words(heard: &Mutex<Dictated>) -> Dictated {
@@ -174,7 +177,15 @@ impl ChatView {
         let heard = Arc::<Mutex<Dictated>>::default();
         let project_id = self.session.read(cx).project().project_id.to_string();
         let chosen = cx.global::<Settings>().models.clone();
-        let session = in_background(dictate(audio, heard.clone(), project_id, chosen, confirmed));
+        let (cancel, cancelled) = cancel_channel();
+        let session = in_background(dictate(
+            audio,
+            cancelled,
+            heard.clone(),
+            project_id,
+            chosen,
+            confirmed,
+        ));
         let ours = heard.clone();
         // Detached: a session that is left behind still ends and is settled.
         cx.spawn_in(window, async move |chat, cx| {
@@ -198,6 +209,7 @@ impl ChatView {
             written: String::new(),
             started: Instant::now(),
             _watch: watch,
+            _cancel: cancel,
         };
         self.dictation = Dictation::Listening(live, recording);
         cx.notify();
@@ -309,9 +321,13 @@ impl ChatView {
         });
     }
 
-    /// The microphone stops, what was heard stays, and the session ends by itself.
+    /// The microphone stops, what was heard stays, and the session is cancelled.
     /// `false` when there was nothing to drop.
-    pub(super) fn drop_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(in crate::editor) fn drop_dictation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if matches!(self.dictation, Dictation::Idle) {
             return false;
         }

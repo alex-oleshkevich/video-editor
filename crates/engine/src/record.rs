@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -45,8 +45,8 @@ impl Recording {
         Self::spawn(|stop, level| record(path, stop, level))
     }
 
-    /// Speech for recognition: `on_piece` gets short pieces of mono PCM16 at 16 kHz, five minutes
-    /// of them at most. Nothing is written to the disk.
+    /// Speech for recognition: `on_piece` gets short pieces of mono PCM16 at 16 kHz, for five minutes
+    /// at most. Nothing is written to the disk.
     pub fn start_speech(on_piece: impl FnMut(Vec<u8>) + Send + 'static) -> io::Result<Self> {
         Self::spawn(|stop, level| record_speech(stop, level, on_piece))
     }
@@ -175,18 +175,21 @@ fn record_speech(
 ) -> Result<(), RecordFailure> {
     let microphone = open_microphone(level)?;
     let is_lost = || microphone.is_lost.load(Ordering::Relaxed);
-    let most = (MAX_SPEECH_SECONDS * SPEECH_RATE) as usize * BYTES_PER_SAMPLE as usize;
+    let until = Instant::now() + Duration::from_secs(MAX_SPEECH_SECONDS.into());
     let mut resampler = Resampler::new(microphone.rate);
     let mut piece = Vec::with_capacity(SPEECH_PIECE_BYTES);
-    let mut sent = 0;
-    while sent < most && !stop.load(Ordering::Relaxed) && !is_lost() {
-        let Ok(frames) = microphone.pieces.recv_timeout(LOOK_AGAIN) else {
-            continue;
+    while Instant::now() < until && !stop.load(Ordering::Relaxed) && !is_lost() {
+        let frames = match microphone.pieces.recv_timeout(LOOK_AGAIN) {
+            Ok(frames) => frames,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                microphone.is_lost.store(true, Ordering::Relaxed);
+                continue;
+            }
         };
         for frame in frames.chunks_exact(microphone.channels.into()) {
             resampler.take(mean(frame), |sample| piece.extend(pcm(sample)));
             if piece.len() >= SPEECH_PIECE_BYTES {
-                sent += piece.len();
                 on_piece(std::mem::replace(
                     &mut piece,
                     Vec::with_capacity(SPEECH_PIECE_BYTES),

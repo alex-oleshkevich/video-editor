@@ -27,7 +27,7 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Enter, Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -1405,15 +1405,26 @@ impl ChatView {
             .children(self.selection_chip(cx))
             .children(self.dictation_status(cx))
             .child(
-                div().min_w_0().py(px(5.0)).child(
-                    Textarea::new(&self.message)
-                        // What is heard is written here: an edit would be written over.
-                        .readonly(self.is_dictating())
-                        .appearance(false)
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
-                ),
+                div()
+                    .min_w_0()
+                    .py(px(5.0))
+                    // A readonly field handles no Enter, so it arrives here.
+                    .when(self.is_dictating(), |field| {
+                        field.on_action(cx.listener(|chat, enter: &Enter, window, cx| {
+                            if !enter.shift {
+                                chat.send(window, cx);
+                            }
+                        }))
+                    })
+                    .child(
+                        Textarea::new(&self.message)
+                            // What is heard is written here: an edit would be written over.
+                            .readonly(self.is_dictating())
+                            .appearance(false)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
+                    ),
             )
             .child(
                 div()
