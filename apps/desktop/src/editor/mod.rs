@@ -848,9 +848,11 @@ impl EditorView {
                     div()
                         .absolute()
                         .right(px(24.0))
-                        .on_mouse_down_out(
-                            cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                        )
+                        // The pressed thing decides where the focus goes.
+                        .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
+                            editor.overlay = None;
+                            cx.notify();
+                        }))
                         .child(queue.clone()),
                 )
                 .into_any_element(),
