@@ -1,5 +1,5 @@
 use editor_agent::{Scope, dollars};
-use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
+use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip, version_ceiling};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::*, px,
@@ -332,6 +332,7 @@ pub fn use_variant(
     let mut change = change.clone();
     if let Some(current) = current {
         change.clip = current;
+        change.clip.duration = version_ceiling(&project, change.video_id, &change.clip);
     }
     let new = project
         .media(media_id)

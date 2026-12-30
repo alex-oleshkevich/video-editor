@@ -8,6 +8,7 @@ use editor_core::{
     Split, Sticker, StickerAppearance, StickerKind, Target, TextAnimation, TextLook, TimeBase,
     Title, TitleId, TitleStyle, Track, TrackKind, Transition, TransitionKind, TransitionSound,
     Video, VideoId, VideoStyle, can_replace, sent_range, split_screen, swap_clip, value_at,
+    version_ceiling,
 };
 
 const SOURCE_TICKS: i64 = 10_000_000;
@@ -3116,6 +3117,134 @@ fn going_back_keeps_a_hand_edit_made_after_the_swap() {
     assert_eq!(video.captions, before.captions);
 }
 
+// A caption that the cut moved comes back with its words where they were.
+// GIVEN a caption from frame 85 to 105 with a word at frame 90, over the end of the first clip
+// WHEN the clip takes a result of 75 frames and then the original again
+// THEN the caption and its word are as before
+#[test]
+fn going_back_puts_the_words_of_a_moved_caption_where_they_were() {
+    let (mut editor, video_id) = project_with_clips(&[90, 90]);
+    let original = editor.project().videos[0].clips[0].clone();
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start: 85,
+        duration: 20,
+        text: "coffee".into(),
+        look: None,
+        style: None,
+        words: vec![CaptionWord {
+            start: 5,
+            duration: 10,
+            text: "coffee".into(),
+            is_key: false,
+        }],
+    };
+    editor
+        .apply(Operation::AddCaption { video_id, caption })
+        .unwrap();
+    let shorter = remember_result(&mut editor, video_id, &original, 75);
+    let before = editor.project().videos[0].captions.clone();
+
+    for new in [shorter, original.clone()] {
+        let operations = swap_clip(editor.project(), video_id, original.clip_id, new).unwrap();
+        editor.apply(Operation::Batch { operations }).unwrap();
+    }
+
+    assert_eq!(editor.project().videos[0].captions, before);
+}
+
+// A clip cut since the swap keeps its length, so no footage shows twice.
+// GIVEN the shorter result on the first clip, split at frame 30
+// WHEN the first piece takes the original again
+// THEN the clips keep their lengths and the captions and titles stay as they are
+#[test]
+fn going_back_after_a_split_keeps_the_length_of_the_piece() {
+    let (mut editor, video_id, original, shorter) = project_with_a_shorter_variant();
+    let operations = swap_clip(editor.project(), video_id, original.clip_id, shorter).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id: original.clip_id,
+            at: 30,
+        })
+        .unwrap();
+    let before = editor.project().videos[0].clone();
+
+    let operations = swap_clip(
+        editor.project(),
+        video_id,
+        original.clip_id,
+        original.clone(),
+    )
+    .unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!(durations(&editor), [30, 45, 90]);
+    assert_eq!(video.captions, before.captions);
+    assert_eq!(video.titles, before.titles);
+}
+
+// Another result may be as long as the original, unless the person trimmed the clip.
+// GIVEN a clip of 90 frames that shows the whole of a result of 75
+// WHEN the length another result may take is asked for, before and after a trim of 5 frames
+// THEN it is 90 frames, then the 70 the clip has
+#[test]
+fn another_result_may_be_as_long_as_the_original() {
+    let (mut editor, video_id, original, shorter) = project_with_a_shorter_variant();
+    let operations = swap_clip(editor.project(), video_id, original.clip_id, shorter).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+    let ceiling = |editor: &Editor| {
+        let clip = &editor.project().videos[0].clips[0];
+        version_ceiling(editor.project(), video_id, clip)
+    };
+    assert_eq!(ceiling(&editor), 90);
+
+    editor
+        .apply(Operation::TrimClip {
+            video_id,
+            clip_id: original.clip_id,
+            edge: Edge::End,
+            by: -5,
+        })
+        .unwrap();
+
+    assert_eq!(ceiling(&editor), 70);
+}
+
+/// Remembers a result of the clip as long as its file, and gives the clip made from it.
+fn remember_result(editor: &mut Editor, video_id: VideoId, original: &Clip, frames: i64) -> Clip {
+    let result = Media {
+        media_id: MediaId::new(),
+        duration: TimeBase::MICROS.ticks_of_frames(frames, FrameRate::THIRTY, 100),
+        ..editor.project().media[0].clone()
+    };
+    let variant = GeneratedVariant {
+        media_id: result.media_id,
+        original: original.clone(),
+        is_extension: false,
+        layers: Default::default(),
+    };
+    let shorter = Clip {
+        media_id: result.media_id,
+        source_start: 0,
+        duration: frames,
+        ..original.clone()
+    };
+    for operation in [
+        Operation::AddMedia { media: result },
+        Operation::RememberVariant {
+            video_id,
+            variant: Box::new(variant),
+        },
+    ] {
+        editor.apply(operation).unwrap();
+    }
+
+    shorter
+}
+
 /// Returns the clip that was sent and the shorter clip made from its result.
 fn project_with_a_shorter_variant() -> (Editor, VideoId, Clip, Clip) {
     let (mut editor, video_id) = project_with_clips(&[90, 90]);
@@ -3165,22 +3294,6 @@ fn project_with_a_shorter_variant() -> (Editor, VideoId, Clip, Clip) {
         keyframes: Vec::new(),
         anchor_clip_id: None,
     };
-    let result = Media {
-        media_id: MediaId::new(),
-        ..recorded
-    };
-    let variant = GeneratedVariant {
-        media_id: result.media_id,
-        original: original.clone(),
-        is_extension: false,
-        layers: Default::default(),
-    };
-    let shorter = Clip {
-        media_id: result.media_id,
-        source_start: 0,
-        duration: 75,
-        ..original.clone()
-    };
     for operation in [
         Operation::AddCaption { video_id, caption },
         Operation::AddTitle {
@@ -3192,14 +3305,10 @@ fn project_with_a_shorter_variant() -> (Editor, VideoId, Clip, Clip) {
             title: title(76, 8),
         },
         Operation::AddMusic { video_id, music },
-        Operation::AddMedia { media: result },
-        Operation::RememberVariant {
-            video_id,
-            variant: Box::new(variant),
-        },
     ] {
         editor.apply(operation).unwrap();
     }
+    let shorter = remember_result(&mut editor, video_id, &original, 75);
 
     (editor, video_id, original, shorter)
 }
