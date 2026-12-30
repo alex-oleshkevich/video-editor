@@ -329,15 +329,14 @@ impl Model {
                 },
             ) => {
                 let (input, output) = per_token(self, input_tokens)?;
-                let (listed, _) = self.token_prices(input_tokens)?;
                 // A call may write its whole input to the cache, at any provider it may reach.
-                let write = cache_writes
+                let input = cache_writes
                     .iter()
                     .filter(|(from, _)| input_tokens >= *from)
-                    .fold(listed, |most, (_, write)| most.max(*write));
-                let input = (u128::from(input) * u128::from(write.max(1)))
-                    .div_ceil(u128::from(listed.max(1)));
-                let input = Pico::try_from(input).unwrap_or(Pico::MAX);
+                    .try_fold(input, |most, (from, write)| {
+                        let (listed, _) = self.token_prices(*from)?;
+                        Some(most.max(as_cache_write(input, *write, listed)?))
+                    })?;
                 times(input_tokens, input) + times(output_tokens, output) + u128::from(*request)
             }
             (Price::Song(song), Usage::Song) => u128::from(*song),
@@ -393,6 +392,19 @@ impl Model {
             },
         })
     }
+}
+
+/// `None`: a write that costs money where plain input is free has no price to scale by.
+fn as_cache_write(input: Pico, write: Pico, listed: Pico) -> Option<Pico> {
+    if write <= listed {
+        return Some(input);
+    }
+    if listed == 0 {
+        return None;
+    }
+    let scaled = (u128::from(input) * u128::from(write)).div_ceil(u128::from(listed));
+
+    Pico::try_from(scaled).ok()
 }
 
 fn video_pico(
