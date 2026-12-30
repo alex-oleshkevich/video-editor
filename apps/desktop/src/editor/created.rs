@@ -1,4 +1,4 @@
-use editor_agent::{Scope, Thoroughness, dollars};
+use editor_agent::{Scope, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
@@ -8,12 +8,21 @@ use gpui::{
 use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
 use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
-use crate::language::tr;
-use crate::parts::{button, icon, quiet_button};
+use crate::language::{Language, tr};
+use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
 use crate::theme;
 
-const MICRO_DOLLARS_PER_DOLLAR: i64 = 1_000_000;
+/// The button that agrees to a price, which is that of all the variants together.
+pub(super) fn create_label(variants: u32, total_micro_dollars: i64) -> String {
+    let price = price_up(total_micro_dollars);
+    if variants > 1 {
+        let videos = tr("videos for", "варианта за");
+        format!("{} {variants} {videos} {price}", tr("Create", "Создать"))
+    } else {
+        format!("{} {price}", tr("Create for", "Создать за"))
+    }
+}
 
 /// The price a job stopped on, with the answers to it. The Create tab and the chat both show it.
 pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
@@ -30,6 +39,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
             new_model,
         } => {
             let price = price_up(*estimate_micro_dollars);
+            let create = create_label(job.variants, *estimate_micro_dollars);
             let mut text = format!("{} {price}", tr("This costs up to", "Это стоит до"));
             if let Some(model) = new_model {
                 text = format!(
@@ -37,14 +47,16 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                     tr("Another model now:", "Теперь другая модель:")
                 );
             }
+            let allowed = jobs.clone();
+            let allow = primary_button(("job-allow", job_id as usize), create)
+                .whitespace_nowrap()
+                .on_click(move |_, _, cx| {
+                    allowed.update(cx, |jobs, cx| jobs.allow(job_id, cx));
+                });
             (
                 text,
                 vec![
-                    act(
-                        "job-allow",
-                        format!("{} {price}", tr("Create for", "Создать за")),
-                        Jobs::allow,
-                    ),
+                    allow,
                     act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
                 ],
             )
@@ -80,23 +92,43 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                     Jobs::discard,
                 ),
             ];
-            if job.thoroughness != Thoroughness::Fast {
-                let label = tr("Cheaper model", "Модель дешевле").into();
+            if let Some(price) = job.cheaper_micro_dollars() {
+                let label = tr("Cheaper model", "Модель дешевле");
+                let label = format!("{label}, {}", price_up(price));
                 actions.insert(1, act("job-cheaper", label, Jobs::use_cheaper_model));
             }
             (text, actions)
         }
-        State::CostIncreased { cost, .. } => (
-            cost_increased(*cost),
-            vec![
-                act(
-                    "accept-cost",
-                    tr("Continue", "Продолжить").into(),
-                    Jobs::raise_limit,
+        State::CostIncreased { cost, estimate, .. } => {
+            // With no price to show, the run that follows asks for one and buys nothing.
+            let (go_on, explained) = match job.agreed_price() {
+                Some(price) => (
+                    create_label(job.variants, price),
+                    tr(
+                        "The Create button accepts that charge and buys this. Remove drops this \
+                         request, and the next paid request asks again",
+                        "Кнопка «Создать» принимает то списание и покупает это. «Убрать» снимает \
+                         этот запрос, а следующий платный спросит снова",
+                    ),
                 ),
-                act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
-            ],
-        ),
+                None => (
+                    tr("Continue", "Продолжить").to_owned(),
+                    tr(
+                        "Continue accepts that charge and asks for the price of this. Remove \
+                         drops this request, and the next paid request asks again",
+                        "«Продолжить» принимает то списание и спрашивает цену этого. «Убрать» \
+                         снимает этот запрос, а следующий платный спросит снова",
+                    ),
+                ),
+            };
+            (
+                format!("{} {explained}", earlier_charge(*cost, *estimate)),
+                vec![
+                    act("accept-cost", go_on, Jobs::raise_limit),
+                    act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
+                ],
+            )
+        }
         _ => return None,
     };
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
@@ -109,6 +141,19 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
     ))
 }
 
+/// What keeps spending stopped: a charge of before, not the request that shows it.
+pub fn earlier_charge(cost: i64, estimate: i64) -> String {
+    let (cost, estimate) = (price_up(cost), price_up(estimate));
+    match Language::current() {
+        Language::English => {
+            format!("An earlier paid request cost {cost}, more than the estimate of {estimate}.")
+        }
+        Language::Russian => {
+            format!("Прошлый платный запрос стоил {cost}, это больше оценки {estimate}.")
+        }
+    }
+}
+
 pub fn cost_increased(cost: i64) -> String {
     format!(
         "{} {}.",
@@ -116,7 +161,7 @@ pub fn cost_increased(cost: i64) -> String {
             "A charge exceeded the estimate and came to",
             "Списание превысило оценку и составило"
         ),
-        dollars(cost)
+        price_up(cost)
     )
 }
 
@@ -165,12 +210,11 @@ pub fn unanswered_payment(cx: &App) -> Option<Div> {
             "Расходы приостановлены. Учтите полную оценку в бюджете, чтобы продолжить.",
         )
     };
-    let amount = format!(
-        "${}.{:06}",
-        estimate / MICRO_DOLLARS_PER_DOLLAR,
-        estimate % MICRO_DOLLARS_PER_DOLLAR,
+    let label = format!(
+        "{} {}",
+        crate::language::tr("Count", "Учесть"),
+        price_up(estimate)
     );
-    let label = format!("{} {amount}", crate::language::tr("Count", "Учесть"));
     Some(card(
         "warning",
         title.into(),
@@ -255,6 +299,10 @@ pub fn show_version(
     cx: &mut App,
 ) {
     session.update(cx, |session, cx| {
+        // A copy of a video has the same clip ids, and the change is of the video it was made in.
+        if session.video_id() != change.video_id {
+            return;
+        }
         let clips = &session.video().clips;
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;

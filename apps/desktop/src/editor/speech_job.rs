@@ -12,6 +12,7 @@ use editor_media::{
 };
 
 use crate::files;
+use crate::language::Language;
 
 // A cancelled job can still be winding down: the next one waits for it.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -238,6 +239,7 @@ pub fn prefetch(
         let options = model.map(|model| SpeechOptions {
             model: files::models_folder().join(model.file),
             language: None,
+            own_language: Some(Language::current().code().to_owned()),
             cache_folder: Some(files::speech_cache_folder()),
             on_piece: Some(&on_piece),
             is_background: true,
@@ -266,6 +268,7 @@ fn recognise_sources<T: Send + 'static>(
         let options = SpeechOptions {
             model: files::models_folder().join(model.file),
             language: language.map(str::to_owned),
+            own_language: Some(Language::current().code().to_owned()),
             cache_folder: Some(files::speech_cache_folder()),
             on_piece: (count == 1.0).then_some(&on_piece),
             is_background: false,

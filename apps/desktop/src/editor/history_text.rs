@@ -57,7 +57,9 @@ pub fn edit_kind(operation: &Operation) -> EditKind {
             _ => operations.first().map_or(EditKind::Other, edit_kind),
         },
         Operation::AddMedia { .. }
+        | Operation::SetMediaRemoved { .. }
         | Operation::AddVideo { .. }
+        | Operation::DeleteVideo { .. }
         | Operation::RestoreVideo { .. }
         | Operation::RememberVariant { .. }
         | Operation::RenameVideo { .. }
@@ -87,7 +89,7 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::AddMedia { media } => {
             return named(tr("Added a file", "Добавлен файл"), &media.name);
         }
-        Operation::AddVideo { video } => {
+        Operation::AddVideo { video, .. } => {
             return named(tr("New video", "Новое видео"), &video.name);
         }
         Operation::CutRanges { ranges, .. } => {
@@ -175,6 +177,9 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::SetProgressBar { .. } => {
             tr("Set the progress bar", "Настроена полоса прогресса")
         }
+        Operation::SetLook { range: Some(_), .. } => {
+            tr("Styled a range", "Применён стиль к отрезку")
+        }
         Operation::SetLook { .. } => tr("Styled the whole video", "Применён стиль ко всему видео"),
         Operation::AddEffectLayer { .. } => tr("Added an effect layer", "Добавлен слой эффекта"),
         Operation::SetEffectLayer { .. } => tr("Changed an effect layer", "Изменён слой эффекта"),
@@ -186,6 +191,12 @@ pub fn sentence(operation: &Operation) -> String {
             return named(tr("Changed text", "Изменён текст"), &title.text);
         }
         Operation::DeleteTitle { .. } => tr("Removed text", "Убран текст"),
+        Operation::AddOverlay { overlay, .. } if overlay.sticker.is_some() => {
+            tr("Added a sticker", "Добавлен стикер")
+        }
+        Operation::UpdateOverlay { overlay, .. } if overlay.sticker.is_some() => {
+            tr("Changed a sticker", "Изменён стикер")
+        }
         Operation::AddOverlay { .. } => tr("Added on top of the video", "Добавлено поверх видео"),
         Operation::UpdateOverlay { .. } => {
             tr("Changed what is on top", "Изменено то, что поверх видео")
@@ -203,6 +214,8 @@ pub fn sentence(operation: &Operation) -> String {
         Operation::DeleteTrack { .. } => tr("Deleted a track", "Удалена дорожка"),
         Operation::UpdateMusic { .. } => tr("Changed the music", "Изменена музыка"),
         Operation::SetMarkers { .. } => tr("Changed the markers", "Изменены метки"),
+        Operation::SetMediaRemoved { .. } => tr("Changed the files", "Изменены файлы"),
+        Operation::DeleteVideo { .. } => tr("Deleted a video", "Видео удалено"),
         Operation::RestoreVideo { .. } => tr("Opened a render's edit", "Открыт монтаж рендера"),
         Operation::RememberVariant { .. } => tr("Saved a variant", "Вариант сохранён"),
         Operation::SetKeyframes { .. } => tr("Changed the animation", "Изменена анимация"),
@@ -228,6 +241,14 @@ pub fn sentence(operation: &Operation) -> String {
             | [last] => {
                 return sentence(last);
             }
+            [
+                Operation::UpdateCaption { .. },
+                Operation::AddCaption { .. },
+            ] => tr("Split a phrase", "Фраза разделена"),
+            [
+                Operation::UpdateCaption { .. },
+                Operation::DeleteCaption { .. },
+            ] => tr("Joined two phrases", "Фразы соединены"),
             _ => return batch_sentence(operations),
         },
     };
@@ -240,6 +261,40 @@ fn batch_sentence(operations: &[Operation]) -> String {
     let Some(first) = operations.first() else {
         return several.into();
     };
+    // Speech and subtitle files bring captions in one batch with the removal of the old ones.
+    let is_captions = operations.iter().all(|operation| {
+        matches!(
+            operation,
+            Operation::AddCaption { .. }
+                | Operation::DeleteCaption { .. }
+                | Operation::SetCaptionSettings { .. }
+        )
+    });
+    let added: Vec<&Operation> = operations
+        .iter()
+        .filter(|operation| matches!(operation, Operation::AddCaption { .. }))
+        .collect();
+    if is_captions && !added.is_empty() {
+        let count = added.len();
+        return match (added.as_slice(), Language::current()) {
+            ([only], _) => sentence(only),
+            (_, Language::English) => format!("Added {count} captions"),
+            (_, Language::Russian) => format!("Добавлено субтитров: {count}"),
+        };
+    }
+    // Two phrases joined into one remove the second and change the first.
+    let changed: Vec<&Operation> = operations
+        .iter()
+        .filter(|operation| matches!(operation, Operation::UpdateCaption { .. }))
+        .collect();
+    if is_captions && !changed.is_empty() {
+        let count = changed.len();
+        return match (changed.as_slice(), Language::current()) {
+            ([only], _) => sentence(only),
+            (_, Language::English) => format!("Changed {count} captions"),
+            (_, Language::Russian) => format!("Изменено субтитров: {count}"),
+        };
+    }
     if operations
         .iter()
         .any(|operation| discriminant(operation) != discriminant(first))

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use editor_core::{FrameRate, Project, VideoId};
+use editor_core::{FrameRate, Project, VideoId, folder_inside};
 use editor_media::{Content, ExportSettings, Exporter};
 use editor_render::{Output, RenderedFrame};
 
@@ -63,8 +63,8 @@ pub fn sample_picture_size(
     };
 
     // Inside the project, not in the shared temporary folder: it is the person's footage.
-    let cache = folder.join("cache");
-    std::fs::create_dir_all(&cache)?;
+    // A foreign project can hold a link there: the sample would be written somewhere else.
+    let cache = folder_inside(folder, "cache")?;
     let number = NEXT_SAMPLE.fetch_add(1, Ordering::Relaxed);
     let path = cache.join(format!("size-sample-{}-{number}.mp4", std::process::id()));
     let settings = ExportSettings {

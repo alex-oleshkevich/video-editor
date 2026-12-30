@@ -167,7 +167,7 @@ impl ProjectFiles {
     }
 
     fn sources(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.session.read(cx).project().media.len();
+        let count = self.session.read(cx).project().listed_media().count();
         if count == 0 {
             let add_files = primary_button("add-files", tr("Add files", "Добавить файлы"))
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -186,7 +186,7 @@ impl ProjectFiles {
             count.div_ceil(TILES_PER_ROW),
             cx.processor(|view, range: Range<usize>, _, cx| {
                 let session = view.session.read(cx);
-                let media = &session.project().media;
+                let media: Vec<&Media> = session.project().listed_media().collect();
                 range
                     .map(|row| {
                         let tiles = media

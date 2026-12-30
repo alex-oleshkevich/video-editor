@@ -1,14 +1,14 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+pub use editor_core::{FRAME_RATES, SHORT_SIDES};
 use editor_core::{FrameRate, Platform, Video};
 use editor_media::{AudioCodec, Content, ExportSettings, VideoCodec};
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 
-pub const SHORT_SIDES: [u32; 5] = [540, 720, 1080, 1440, 2160];
-/// `None` keeps the rate of the project.
-pub const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
+use crate::session::part_name;
+
 /// `None` lets the quality decide.
 pub const VIDEO_MEGABITS: [Option<u32>; 8] = [
     None,
@@ -122,7 +122,8 @@ pub fn platform_files(
         let name = platform.name();
         if platform == Platform::Stories && !stories.is_empty() {
             files.extend(stories.iter().enumerate().map(|(index, frames)| {
-                (format!("{name} {}", index + 1).into(), Some(frames.clone()))
+                let part = part_name(name, index + 1, stories.len());
+                (part, Some(frames.clone()))
             }));
         } else {
             files.push((name.into(), None));

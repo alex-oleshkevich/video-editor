@@ -13,7 +13,7 @@ use editor_media::{Decoder, MaskCache};
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, FrameScene, Incoming, MAX_SHOWN_OVERLAYS, Output,
     OverlayFrame, Picture, RenderedFrame, SceneFrames, ScreenColor, clip_ticks, frame_scene,
-    needs_surround, overlay_ticks, screen_color, shown_clip, shown_overlays,
+    needs_surround, overlay_ticks, screen_color, shown_clip, shown_overlays, sticker_frame,
 };
 
 /// Neighbour clips and their background images stay open, so playing over a cut never waits for a
@@ -131,7 +131,7 @@ impl FrameMaker {
             incoming: transition
                 .map(|placed| anyhow::Ok((self.clip_frame(video, placed.to, frame)?, placed)))
                 .transpose()?,
-            overlays: self.overlay_frames(video, frame, output)?,
+            overlays: self.overlay_frames(video, frame, (width, height), output)?,
         };
         let scene = frame_scene(video, frame, width, &frames, self.is_clean);
 
@@ -223,6 +223,7 @@ impl FrameMaker {
             .iter()
             .filter(|overlay| (frame..=frame + second).contains(&overlay.start))
             .filter(|overlay| !self.broken_overlays.contains(&overlay.overlay_id))
+            .filter(|overlay| overlay.sticker.is_none())
             .filter_map(|overlay| {
                 let media = project.media(overlay.media_id)?;
                 let ticks = overlay_ticks(video, media, overlay, 0);
@@ -279,6 +280,7 @@ impl FrameMaker {
         &mut self,
         video: &'a Video,
         frame: i64,
+        size: (u32, u32),
         output: Output,
     ) -> Result<Vec<OverlayFrame<'a>>> {
         let shown = if self.is_clean {
@@ -290,6 +292,16 @@ impl FrameMaker {
         self.missing_overlay = None;
         let mut frames = Vec::with_capacity(shown.len());
         for overlay in shown {
+            if let Some(sticker) = overlay.sticker {
+                let drawing = sticker_frame(overlay, sticker, frame - overlay.start, size)?;
+                frames.push(OverlayFrame {
+                    overlay,
+                    frame: Arc::new(drawing),
+                    screen: ScreenColor::default(),
+                    mask: None,
+                });
+                continue;
+            }
             if output == Output::Bgra8 && self.broken_overlays.contains(&overlay.overlay_id) {
                 self.missing_overlay = Some(overlay.media_id);
                 continue;

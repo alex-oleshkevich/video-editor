@@ -100,17 +100,22 @@ pub fn init(cx: &mut App) {
             copying.is_cancelled.store(true, Ordering::Relaxed);
             copying.is_done.clone()
         });
-        let executor = cx.background_executor().clone();
-        cx.background_spawn(async move {
-            while is_done
-                .as_ref()
-                .is_some_and(|is_done| !is_done.load(Ordering::Acquire))
-            {
-                executor.timer(QUIT_POLL).await;
-            }
-        })
+        copy_end(is_done, cx)
     })
     .detach();
+}
+
+/// For a quit handler: a cancelled copy removes what it wrote before the app goes.
+pub(crate) fn copy_end(is_done: Option<Arc<AtomicBool>>, cx: &App) -> Task<()> {
+    let executor = cx.background_executor().clone();
+    cx.background_spawn(async move {
+        while is_done
+            .as_ref()
+            .is_some_and(|is_done| !is_done.load(Ordering::Acquire))
+        {
+            executor.timer(QUIT_POLL).await;
+        }
+    })
 }
 
 pub fn copies(cx: &App) -> Entity<Copies> {
@@ -194,7 +199,7 @@ impl Copies {
     }
 }
 
-fn bar_frame() -> Div {
+pub(crate) fn bar_frame() -> Div {
     div()
         .h(px(BAR_HEIGHT))
         .flex_none()

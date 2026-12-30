@@ -586,14 +586,24 @@ async fn stop_while_the_reservation_waits_sends_nothing() {
 
 // Only a documented refusal releases a rejected POST.
 // GIVEN a $0.30 reservation
-// WHEN the provider replies with 402 or 422
-// THEN 402 releases it and 422 leaves the estimate counted
+// WHEN the provider replies with 402, 422, a 404 or a 404 that found no provider under the price
+// THEN 402 and the routing 404 release it and the others leave the estimate counted
 #[tokio::test]
 async fn only_documented_refusals_release_the_estimate() {
-    for (status, refused) in [(400, true), (402, true), (422, false)] {
+    let unrouted = json!({
+        "error": { "code": 404, "metadata": { "failed_routing_step": "Filter by Max Price" } },
+        "request_id": "gen-unrouted",
+    });
+    for (status, body, refused) in [
+        (400, json!(null), true),
+        (402, json!(null), true),
+        (422, json!(null), false),
+        (404, json!(null), false),
+        (404, unrouted, true),
+    ] {
         let folder = Folder::new();
         let ledger = folder.ledger();
-        let server = Server::start(move |_, _| Answer::Status(status));
+        let server = Server::start(move |_, _| Answer::Refusal(status, body.clone()));
         let request = video(&ledger);
         let call_id = request.call_id().to_owned();
 
@@ -610,6 +620,124 @@ async fn only_documented_refusals_release_the_estimate() {
             if refused { 0 } else { 300_000 }
         );
     }
+}
+
+// Watching asks for little reasoning, and no provider may charge more than the estimate used.
+// GIVEN a model at $2 / $10 a million tokens, and $4 / $20 from the first input token on
+// WHEN a watching request is sent
+// THEN it asks for minimal reasoning
+// AND it caps the price at $8 / $40, twice what is listed
+#[tokio::test]
+async fn a_watching_request_caps_reasoning_and_price() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    let model = media_model(Price::Tokens {
+        input: 2_000_000,
+        output: 10_000_000,
+        request: 0,
+        long: vec![(1, 4_000_000, 20_000_000)],
+    });
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: true,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+
+    server
+        .client()
+        .chat(checked(reserved), |_| {})
+        .await
+        .unwrap();
+
+    let body = &server.requests()[0].body;
+    assert_eq!(body["reasoning"], json!({ "effort": "minimal" }));
+    assert_eq!(
+        body["provider"],
+        json!({ "max_price": { "prompt": 8.0, "completion": 40.0 } })
+    );
+}
+
+// The money held covers the most that the sent price cap allows.
+// GIVEN a model listed far under $0.30 / $1.20 a million tokens
+// WHEN a chat of at most 1000 output tokens is sent
+// THEN the price is capped at $0.30 / $1.20
+// AND the estimate is the whole request at that price
+#[tokio::test]
+async fn the_reservation_covers_the_price_cap() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    let model = media_model(Price::Tokens {
+        input: 1_000,
+        output: 1_000,
+        request: 0,
+        long: Vec::new(),
+    });
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let estimate = reserved.estimate_micro_dollars();
+
+    server
+        .client()
+        .chat(checked(reserved), |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(
+        server.requests()[0].body["provider"],
+        json!({ "max_price": { "prompt": 0.3, "completion": 1.2 } })
+    );
+    // A token is at most one byte; dollars a million tokens are micro-dollars a token.
+    let input_tokens = messages[0].to_string().len() as i64;
+    assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
+}
+
+// A chat is asked about by its listed price and limited by the most it can cost.
+// GIVEN a chat listed at about $0.01 that can cost about $0.02, and a question above $0.015
+// WHEN it is reserved
+// THEN no question is asked
+// AND with a task limit of $0.015 it is refused
+#[test]
+fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = || ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let model = chat_model();
+    let mut asking = limits(DOLLAR);
+    asking.confirm_above = Some(15_000);
+    set_limits(&ledger, asking).unwrap();
+
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request(), None)
+        .unwrap();
+    assert!(reserved.estimate_micro_dollars() > 15_000);
+    reserved.release();
+
+    set_limits(&ledger, limits(15_000)).unwrap();
+    assert!(matches!(
+        ledger.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::OverLimit { .. })
+    ));
 }
 
 #[tokio::test]
@@ -634,7 +762,8 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         server.client().chat(checked(reserved), |_| {}).await,
         Err(ApiError::ModelRefused(400))
     ));
-    let reopened = folder.ledger();
+    // This test keeps the lookup lock on purpose, so a refused call does not wait a minute.
+    let reopened = folder.ledger().with_wait(Duration::from_secs(1));
     assert_eq!(
         reopened.unanswered_payment().unwrap(),
         Some((call_id.clone(), estimate))
@@ -883,7 +1012,8 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         let job = if request.line.contains("/content") {
             return Answer::Bytes(b"mp4".to_vec());
         } else if request.line.starts_with("POST") {
-            json!({ "status": "pending", "polling_url": format!("{base}videos/job") })
+            json!({ "status": "pending", "polling_url": format!("{base}videos/job"),
+                "generation_id": "gen-video" })
         } else if done.load(Ordering::SeqCst) {
             json!({ "status": "completed", "unsigned_urls": [format!("{base}videos/job/content")],
                 "usage": { "cost": 0.25 } })
@@ -912,6 +1042,16 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
         () = polling => {}
     }
     writer.execute_batch("COMMIT").unwrap();
+    // A job that never ends can still be looked up by its id.
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    let generation: String = receipts
+        .query_row(
+            "SELECT generation_id FROM generations WHERE call_id = ?1",
+            [&call_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, "gen-video");
 
     is_done.store(true, Ordering::SeqCst);
     let reopened = folder.ledger();
@@ -945,7 +1085,7 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 #[test]
 fn a_stopped_task_goes_on_with_the_cheaper_model() {
     let folder = Folder::new();
-    set_limits(&folder.ledger(), limits(DOLLAR / 100)).unwrap();
+    set_limits(&folder.ledger(), limits(DOLLAR / 20)).unwrap();
     let server = Server::start(|_, _| {
         Answer::Events(vec![json!({
             "choices": [{ "delta": { "content": "Done." } }],
@@ -1362,4 +1502,16 @@ fn a_message_shares_its_budget_with_what_the_request_already_cost() {
         ))
     ));
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_model_that_needs_a_picture_takes_no_order_without_one() {
+    let model = Model {
+        required_inputs: vec!["text".into(), "image".into()],
+        frame_images: vec!["first_frame".into()],
+        ..chat_model()
+    };
+
+    assert!(!model.accepts_frames(false, false));
+    assert!(model.accepts_frames(true, false));
 }

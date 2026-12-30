@@ -55,6 +55,19 @@ impl ProposePlan {
     }
 }
 
+/// Steps read back from a saved chat, cut to what a new plan may hold: the file may be anyone's.
+pub fn saved_steps(texts: Vec<String>) -> Vec<PlanStep> {
+    texts
+        .into_iter()
+        .take(MAX_STEPS)
+        .map(|text| PlanStep {
+            text: text.chars().take(MAX_STEP_CHARS).collect(),
+            media_id: None,
+            at_ms: None,
+        })
+        .collect()
+}
+
 /// How far the agent has changed the video for one message.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Changes {
@@ -119,6 +132,11 @@ impl ChangesByVideo {
     pub fn of(&self, video_id: VideoId) -> Changes {
         let counted = self.0.iter().find(|(counted, _)| *counted == video_id);
         counted.map_or_else(Changes::default, |(_, changes)| *changes)
+    }
+
+    /// A video the agent made during the message starts empty.
+    pub fn add_video(&mut self, video_id: VideoId) {
+        self.0.push((video_id, Changes::default()));
     }
 
     pub fn add_clips(&mut self, video_id: VideoId, count: u32) {

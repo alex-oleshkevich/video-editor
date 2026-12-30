@@ -1,14 +1,14 @@
-use std::collections::HashSet;
+use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use editor_core::{Media, MediaId, MediaKind, can_replace_source};
+use editor_core::{Media, MediaKind, Operation, can_replace_source};
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, KeyboardButton, ObjectFit, ParentElement, Render,
-    StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Task, WeakEntity,
-    Window, div, img, prelude::*, px, uniform_list,
+    ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Task,
+    WeakEntity, Window, div, img, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
@@ -18,8 +18,7 @@ use super::dragged::{DragGhost, DraggedMedia};
 use super::media_match::{self, Moment};
 use super::panel::panel_header;
 use super::scene_dialog;
-use super::{EditorView, ReplaceSource};
-use crate::files;
+use super::{EditorView, PlaceOverVideo, ReplaceSource};
 use crate::language::tr;
 use crate::library::LibraryView;
 use crate::parts::{
@@ -48,13 +47,12 @@ pub struct MediaPanel {
     library: Option<Entity<LibraryView>>,
     shown: usize,
     create: Option<Entity<CreateTab>>,
-    saved: HashSet<MediaId>,
-    selected: Option<MediaId>,
     search: Entity<InputState>,
     hits: Arc<Vec<Moment>>,
     query: Option<Task<()>>,
     has_notes: bool,
     analysis_revision: usize,
+    scroll: ScrollHandle,
     _search_changed: Subscription,
     _session_changed: Subscription,
 }
@@ -80,7 +78,10 @@ impl MediaPanel {
             query: None,
             has_notes: false,
             analysis_revision: session.read(cx).analysis_revision,
-            _session_changed: cx.observe(&session, |panel, session, cx| {
+            _session_changed: cx.observe_in(&session, window, |panel, session, window, cx| {
+                if session.update(cx, |session, _| mem::take(&mut session.is_media_revealed)) {
+                    panel.show_added(window, cx);
+                }
                 let revision = session.read(cx).analysis_revision;
                 if panel.analysis_revision != revision {
                     panel.analysis_revision = revision;
@@ -93,8 +94,7 @@ impl MediaPanel {
             library: None,
             shown: PROJECT_TAB,
             create: None,
-            saved: HashSet::new(),
-            selected: None,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -123,7 +123,10 @@ impl MediaPanel {
         self.query = Some(cx.spawn(async move |panel, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let (hits, has_notes) = cx
-                .background_spawn(async move { media_match::find(&folder, &project.media, &query) })
+                .background_spawn(async move {
+                    let media: Vec<Media> = project.listed_media().cloned().collect();
+                    media_match::find(&folder, &media, &query)
+                })
                 .await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.hits = Arc::new(hits);
@@ -199,10 +202,7 @@ impl MediaPanel {
                         let Some(media) = session.project().media(media_id).cloned() else {
                             return;
                         };
-                        let index = session
-                            .selected_clip()
-                            .map_or(session.video().clips.len(), |placed| placed.index + 1);
-                        session.add_source_range(&media, index, Some(&range), window, cx);
+                        session.insert_media(&media, Some(&range), window, cx);
                     });
                 })),
             )
@@ -269,51 +269,28 @@ impl MediaPanel {
         cx.notify();
     }
 
-    fn save_to_library(&mut self, media: &Media, cx: &mut Context<Self>) {
-        let Some(path) = self.session.read(cx).media_file(media) else {
-            return;
-        };
-        let media_id = media.media_id;
-        let name = media.name.clone();
-        let is_generated = media.is_generated;
-        if !self.saved.insert(media_id) {
-            return;
-        }
-        cx.notify();
-
-        cx.spawn(async move |panel, cx| {
-            let saved = cx
-                .background_spawn(async move {
-                    files::save_to_library(&path, name, false, is_generated)
-                })
-                .await;
-            if saved.is_err() {
-                tracing::warn!(%media_id, "cannot save to the library");
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.saved.remove(&media_id);
-                    panel.session.update(cx, |session, cx| {
-                        session.message = Some(
-                            tr(
-                                "Could not save to the library. Check the free disk space",
-                                "Не удалось сохранить в библиотеку. Проверьте место на диске",
-                            )
-                            .into(),
-                        );
-                        cx.notify();
-                    });
-                });
-            }
-        })
-        .detach();
+    /// The files just added are at the end of the project's own tab.
+    fn show_added(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = PROJECT_TAB;
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.scroll.scroll_to_bottom();
     }
 
-    /// After the selected clip, or at the end.
+    fn save_to_library(&mut self, media: &Media, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            let Some(path) = session.media_file(media) else {
+                return;
+            };
+            if let Some(saving) = session.save_to_library(media, path, cx) {
+                saving.detach();
+            }
+        });
+    }
+
     fn insert(&mut self, media: &Media, window: &mut Window, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
-            let index = session
-                .selected_clip()
-                .map_or(session.video().clips.len(), |placed| placed.index + 1);
-            session.add_to_timeline(media, index, window, cx);
+            session.insert_media(media, None, window, cx);
         });
     }
 
@@ -324,12 +301,12 @@ impl MediaPanel {
             .and_then(|strip| strip.at(0))
             .cloned();
         let media_id = media.media_id;
-        let is_selected = self.selected == Some(media_id);
+        let is_selected = session.chosen_media_id == Some(media_id);
         let (clicked, added, inserted) = (media.clone(), media.clone(), media.clone());
         let dragged = DraggedMedia(media.clone(), None);
         let panel = cx.weak_entity();
         let saved = media.clone();
-        let is_saved = self.saved.contains(&media.media_id);
+        let is_saved = session.library_saves.contains_key(&media.media_id);
 
         let tile = button(("media", index), media.name.clone())
             .relative()
@@ -339,15 +316,26 @@ impl MediaPanel {
             .bg(theme::raised())
             .aria_selected(is_selected)
             .when(media.kind != MediaKind::Audio, |tile| {
+                let over = media.clone();
                 tile.on_action(cx.listener(move |panel, _: &ReplaceSource, window, cx| {
                     panel.session.update(cx, |session, cx| {
                         session.replace_source(media_id, window, cx);
                     });
                 }))
+                .on_action(cx.listener(
+                    move |panel, _: &PlaceOverVideo, window, cx| {
+                        panel.session.update(cx, |session, cx| {
+                            session.add_overlay(over.clone(), window, cx);
+                        });
+                    },
+                ))
             })
             // A click only selects, so that nothing lands on the timeline by accident.
             .on_click(cx.listener(move |panel, event: &ClickEvent, window, cx| {
-                panel.selected = Some(media_id);
+                panel.session.update(cx, |session, cx| {
+                    session.chosen_media_id = Some(media_id);
+                    cx.notify();
+                });
                 let is_enter = matches!(
                     event,
                     ClickEvent::Keyboard(key) if key.button == KeyboardButton::Enter
@@ -355,7 +343,6 @@ impl MediaPanel {
                 if is_enter || event.click_count() == 2 {
                     panel.insert(&clicked, window, cx);
                 }
-                cx.notify();
             }))
             .on_drag(dragged, |dragged, _, _, cx| {
                 cx.new(|_| DragGhost(dragged.0.name.clone().into()))
@@ -436,15 +423,28 @@ impl MediaPanel {
             .context_menu(move |menu, _, cx| {
                 let replacement = inserted.media_id;
                 let (described, described_panel) = (inserted.clone(), panel.clone());
-                let can_replace = inserted.kind != MediaKind::Audio;
+                let is_visual = inserted.kind != MediaKind::Audio;
                 let inserted_media = inserted.clone();
-                let replace_panel = panel.clone();
+                let (replace_panel, remove_panel) = (panel.clone(), panel.clone());
+                let (over_panel, over_media) = (panel.clone(), inserted.clone());
                 let (panel, inserted) = (panel.clone(), inserted.clone());
                 let name = tr("Add to the timeline", "Добавить на таймлайн");
                 let menu = menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
                     let _ = panel.update(cx, |panel, cx| panel.insert(&inserted, window, cx));
                 }));
-                if can_replace {
+                let menu = if is_visual {
+                    let is_empty = over_panel.upgrade().is_some_and(|panel| {
+                        panel.read(cx).session.read(cx).video().duration() == 0
+                    });
+                    let name = tr("Over the video", "Поверх видео");
+                    let item = PopupMenuItem::new(name).disabled(is_empty);
+                    let menu = menu.item(item.on_click(move |_, window, cx| {
+                        let _ = over_panel.update(cx, |panel, cx| {
+                            panel.session.update(cx, |session, cx| {
+                                session.add_overlay(over_media.clone(), window, cx);
+                            });
+                        });
+                    }));
                     let is_too_short = replace_panel.upgrade().is_some_and(|panel| {
                         let session = panel.read(cx).session.read(cx);
                         session.selected_clip().is_some_and(|placed| {
@@ -462,7 +462,10 @@ impl MediaPanel {
                             "Заменить исходник выбранного клипа",
                         )
                     };
-                    let item = PopupMenuItem::new(name).disabled(is_too_short);
+                    let has_no_clip = replace_panel.upgrade().is_some_and(|panel| {
+                        panel.read(cx).session.read(cx).selected_clip().is_none()
+                    });
+                    let item = PopupMenuItem::new(name).disabled(is_too_short || has_no_clip);
                     let menu = menu.item(item.on_click(move |_, window, cx| {
                         let _ = replace_panel.update(cx, |panel, cx| {
                             panel.session.update(cx, |session, cx| {
@@ -479,7 +482,28 @@ impl MediaPanel {
                     }))
                 } else {
                     menu
-                }
+                };
+                let is_used = remove_panel.upgrade().is_some_and(|panel| {
+                    let session = panel.read(cx).session.read(cx);
+                    session.project().is_media_used(replacement)
+                });
+                let name = if is_used {
+                    tr("The file is in a video", "Файл стоит в видео")
+                } else {
+                    tr("Remove from project", "Убрать из проекта")
+                };
+                let item = PopupMenuItem::new(name).disabled(is_used);
+                menu.item(item.on_click(move |_, window, cx| {
+                    let _ = remove_panel.update(cx, |panel, cx| {
+                        panel.session.update(cx, |session, cx| {
+                            let removed = Operation::SetMediaRemoved {
+                                media_id: replacement,
+                                is_removed: true,
+                            };
+                            session.apply(removed, window, cx);
+                        });
+                    });
+                }))
             })
             .into_any_element()
     }
@@ -487,8 +511,7 @@ impl MediaPanel {
     fn project_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let project = self.session.read(cx).project().clone();
         let tiles: Vec<AnyElement> = project
-            .media
-            .iter()
+            .listed_media()
             .enumerate()
             .map(|(index, media)| self.tile(index, media, cx))
             .collect();
@@ -515,6 +538,7 @@ impl MediaPanel {
             .id("project-media")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .child(
                 div()
                     .px(px(20.0))

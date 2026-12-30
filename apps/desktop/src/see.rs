@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use editor_agent::{
     ChatRequest, Confirmation, Halt, MAX_WATCHED_SCENES, Model, PaidRequest, SceneNote, Searchable,
     Submission, Thoroughness, Work, in_background, load_notes, notes_from_reply, off_runtime,
-    read_key, save_notes, search, watch_messages,
+    read_key, reads_higher, save_notes, search, watch_messages,
 };
 use editor_core::{
     Clip, FrameRate, Media, MediaId, MediaKind, Project, Video, VideoId, media_path,
@@ -25,6 +25,8 @@ const FRAME_HEIGHT: u32 = 384;
 const MAX_LISTED_SCENES: usize = 50;
 const MAX_OFFERED_MEDIA: usize = 8;
 const NOTE_TOKENS: u64 = 100;
+// The watching models always reason, and that counts against the answer limit.
+const NOTE_REASONING_TOKENS: u64 = 2000;
 const MAX_NOTED_CLIPS: usize = 40;
 const MAX_CLIP_NOTES: usize = 12;
 const DARK_BRIGHTNESS_PERCENT: f32 = 18.0;
@@ -258,8 +260,7 @@ fn cover_shots(folder: &Path, project: &Project, video: &Video) -> Vec<String> {
 
     let mut shots = Vec::new();
     for media in project
-        .media
-        .iter()
+        .listed_media()
         .filter(|media| media.is_footage() && !take.contains(&media.media_id))
     {
         let used = shown(media);
@@ -489,8 +490,7 @@ fn scene_cards(analysis: &Analysis, notes: Option<&[SceneNote]>) -> Vec<Value> {
 pub fn find(folder: &Path, project: &Project, query: &str) -> (String, Vec<MediaId>) {
     let mut undescribed = Vec::new();
     let media: Vec<Searchable> = project
-        .media
-        .iter()
+        .listed_media()
         .map(|media| {
             let notes = load_notes(folder, media.media_id);
             if notes.is_none() && media.kind != MediaKind::Audio {
@@ -786,7 +786,7 @@ fn request(to_watch: &ToWatch) -> ChatRequest<'_> {
     ChatRequest {
         messages: &to_watch.messages,
         tools: &[],
-        max_output_tokens: NOTE_TOKENS * to_watch.spans.len() as u64,
+        max_output_tokens: NOTE_TOKENS * to_watch.spans.len() as u64 + NOTE_REASONING_TOKENS,
         is_watching: true,
     }
 }
@@ -834,7 +834,7 @@ pub async fn watch(
                 .map_err(|error| problem(Halt::Api(error)))?;
             let cost = reply.cost_micro_dollars.unwrap_or(estimate);
             total.fetch_add(cost, Ordering::Relaxed);
-            if cost > estimate {
+            if reads_higher(cost, estimate) {
                 overage.fetch_max(cost, Ordering::Relaxed);
             }
 

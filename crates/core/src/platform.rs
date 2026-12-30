@@ -28,7 +28,9 @@ pub const PORTRAIT_FRAME: (u32, u32) = (1080, 1350);
 pub const SQUARE_FRAME: (u32, u32) = (1080, 1080);
 pub const WIDE_FRAME: (u32, u32) = (1920, 1080);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
     Reels,
@@ -122,6 +124,11 @@ pub struct PlatformChanges {
     pub sticker_place: Option<(u32, u32)>,
 }
 
+/// The short sides an export can have, as in "1080p".
+pub const SHORT_SIDES: [u32; 5] = [540, 720, 1080, 1440, 2160];
+/// The frame rates of an export; `None` keeps the rate of the project.
+pub const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
+
 /// Kept in the app settings, because platforms change their rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -210,12 +217,13 @@ impl PlatformTable {
     }
 }
 
-/// Splits a video into parts of at most `longest` frames. A cut falls in the last pause that fits,
-/// else on the last clip boundary, and never inside a word.
+/// Splits a video into parts of at most `longest` frames. A cut falls on the last end of a sentence
+/// that fits, else in the last pause, else on the last clip boundary, and never inside a word.
 pub fn parts(
     length: i64,
     longest: i64,
     words: &[Range<i64>],
+    sentences: &[i64],
     pauses: &[Range<i64>],
     boundaries: &[i64],
 ) -> Vec<Range<i64>> {
@@ -241,7 +249,12 @@ pub fn parts(
             .map(|pause| ((pause.start + pause.end) / 2).min(limit))
             .filter(is_usable)
             .max();
-        let cut = in_pauses
+        let cut = sentences
+            .iter()
+            .copied()
+            .filter(is_usable)
+            .max()
+            .or(in_pauses)
             .or_else(|| boundaries.iter().copied().filter(is_usable).max())
             .unwrap_or_else(|| {
                 let mut frame = limit;

@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use editor_core::{MediaId, Operation, Platform, Project, Video, VideoId, check_post};
+use editor_core::{
+    MAX_HASHTAGS, MAX_POST_CHARS, MediaId, Operation, Platform, Project, Video, VideoId, check_post,
+};
 use editor_engine::{cover_picture, video_pictures};
 use gpui::{
     App, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
@@ -17,7 +19,7 @@ use super::{
     DIALOG_KEY_CONTEXT, EditorView, NextControl, PreviousControl, export_choice, move_dialog_focus,
 };
 use crate::files::render_image;
-use crate::language::tr;
+use crate::language::{Language, tr};
 use crate::media_library::size_text;
 use crate::parts::{
     clock_text, icon, icon_button, plain_button, primary_button, quiet_button, raised_button,
@@ -33,6 +35,7 @@ const MILLIS_PER_SECOND: i64 = 1000;
 const DIALOG_WIDTH: f32 = 800.0;
 const COVER_WIDTH: f32 = 216.0;
 const COVER_HEIGHT: f32 = 332.0;
+const SHOWN_TAG_CHARS: usize = 16;
 
 pub struct ExportResult {
     session: Entity<Session>,
@@ -48,7 +51,7 @@ pub struct ExportResult {
     files: Vec<PathBuf>,
     sizes: Vec<Option<u64>>,
     copied: bool,
-    invalid: bool,
+    refusal: Option<String>,
     _changed: [Subscription; 2],
 }
 
@@ -193,7 +196,7 @@ impl ExportResult {
             files,
             sizes: Vec::new(),
             copied: false,
-            invalid: false,
+            refusal: None,
             _changed: changed,
         }
     }
@@ -201,28 +204,22 @@ impl ExportResult {
     fn changed<T>(&mut self, _: Entity<T>, event: &InputEvent, cx: &mut Context<Self>) {
         if matches!(event, InputEvent::Change) {
             self.copied = false;
-            self.invalid = false;
+            self.refusal = None;
             cx.notify();
         }
     }
 
     pub(super) fn save(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let text = self.text.read(cx).value().trim().to_owned();
-        let tags: Vec<_> = self
-            .tags
+        // A pasted tab or carriage return is not something the person can see and remove.
+        let text = self
+            .text
             .read(cx)
             .value()
-            .split_whitespace()
-            .map(|tag| {
-                if tag.starts_with('#') {
-                    tag.to_owned()
-                } else {
-                    format!("#{tag}")
-                }
-            })
-            .collect();
+            .replace(|c: char| c.is_control() && c != '\n', " ");
+        let text = text.trim().to_owned();
+        let tags = hashtags(&self.tags.read(cx).value());
         if check_post(&text, &tags).is_err() {
-            self.invalid = true;
+            self.refusal = Some(passed_limit(&text, &tags));
             cx.notify();
             return false;
         }
@@ -254,6 +251,40 @@ impl ExportResult {
             }
         }
         true
+    }
+}
+
+/// A tag is a run of letters, digits and `_`; everything else separates tags.
+fn hashtags(typed: &str) -> Vec<String> {
+    typed
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| format!("#{tag}"))
+        .collect()
+}
+
+/// Which limit of `check_post` a refused post is over.
+fn passed_limit(text: &str, tags: &[String]) -> String {
+    if text.chars().count() > MAX_POST_CHARS {
+        return tr(
+            "The text is over 2200 characters",
+            "Текст длиннее 2200 знаков",
+        )
+        .into();
+    }
+    if tags.len() > MAX_HASHTAGS {
+        return tr("There are more than 30 hashtags", "Хештегов больше 30").into();
+    }
+
+    let longest = tags.iter().max_by_key(|tag| tag.chars().count());
+    let start: String = longest
+        .into_iter()
+        .flat_map(|tag| tag.chars())
+        .take(SHOWN_TAG_CHARS)
+        .collect();
+    match Language::current() {
+        Language::English => format!("{start}… is over 64 characters"),
+        Language::Russian => format!("{start}… длиннее 64 знаков"),
     }
 }
 
@@ -294,6 +325,16 @@ impl Render for ExportResult {
         let close = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
         };
+        // Done stays open on a refused post; X and Escape close whatever was typed.
+        let done = cx.listener(|result, _: &ClickEvent, window, cx| {
+            if !result.save(false, window, cx) {
+                return;
+            }
+            let editor = result.editor.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
+            });
+        });
         let cover = div()
             .w(px(COVER_WIDTH))
             .flex_none()
@@ -447,12 +488,7 @@ impl Render for ExportResult {
                     .aria_label(tr("Post text", "Текст поста")),
             )
             .child(Input::new(&self.tags).aria_label(tr("Hashtags", "Хештеги")))
-            .when(self.invalid, |post| {
-                post.child(tr(
-                    "Check the text and hashtags",
-                    "Проверьте текст и хештеги",
-                ))
-            })
+            .children(self.refusal.clone())
             .child(
                 raised_button(
                     "copy-post",
@@ -592,7 +628,27 @@ impl Render for ExportResult {
             .child(
                 primary_button("done-result", tr("Done", "Готово"))
                     .self_end()
-                    .on_click(close),
+                    .on_click(done),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use editor_core::check_post;
+
+    use super::hashtags;
+
+    // Hashtags are taken however they are typed.
+    // GIVEN the typed line "кофе, #утро реклама! new_day"
+    // WHEN it is split into tags
+    // THEN the tags are #кофе, #утро, #реклама and #new_day
+    // AND the post passes the project's check
+    #[test]
+    fn punctuation_separates_hashtags() {
+        let tags = hashtags("кофе, #утро реклама! new_day");
+
+        assert_eq!(tags, ["#кофе", "#утро", "#реклама", "#new_day"]);
+        assert!(check_post("", &tags).is_ok());
     }
 }

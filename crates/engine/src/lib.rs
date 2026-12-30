@@ -10,7 +10,7 @@ pub use audio::FileSound;
 pub use editor_media::ExportFailure;
 pub use editor_render::{
     Bounds, FONT_FILES, Letter, TitleRuler, caption_layer, clip_corners, clip_covers,
-    overlay_bounds, overlay_corners,
+    overlay_bounds, overlay_corners, overlay_ticks, sticker_sample,
 };
 pub use export::{ExportJob, ExportReadFailure, ExportStatus, free_path};
 pub use frames::{

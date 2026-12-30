@@ -41,6 +41,7 @@ impl ChatView {
                 | Problem::FastCaption { caption_id, .. } => {
                     format!(" · caption_id {caption_id}")
                 }
+                Problem::MusicPastEnd { music_id } => format!(" · music_id {music_id}"),
                 _ => String::new(),
             };
             let request = format!(

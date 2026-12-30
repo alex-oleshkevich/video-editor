@@ -7,8 +7,10 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
+use crate::operation::Operation;
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
+use crate::sticker::Sticker;
 use crate::storage::{MAX_FRAME_SIDE, MIN_FRAME_SIDE};
 use crate::style::{StyleOverride, VideoStyle};
 use crate::text_animation::TextAnimation;
@@ -96,6 +98,9 @@ pub struct Media {
     pub is_hdr: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub is_generated: bool,
+    /// Taken out of the media list. A video that uses the file still lists and plays it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub is_removed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -494,8 +499,14 @@ pub struct EffectLayer {
     pub effect_id: EffectId,
     pub start: i64,
     pub duration: i64,
-    pub kind: EffectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EffectKind>,
+    /// Of the effect only.
     pub strength_percent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub color: ColorAdjustment,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
 }
@@ -505,17 +516,21 @@ impl EffectLayer {
         self.start + self.duration
     }
 
-    pub fn effect_at(&self, frame: i64) -> Effect {
-        Effect {
-            kind: self.kind,
-            strength_percent: value_at(
-                &self.keyframes,
-                Property::EffectStrengthPercent,
-                frame - self.start,
-                self.strength_percent as f32,
-            )
-            .round() as u32,
-        }
+    pub fn effect_at(&self, frame: i64) -> Option<Effect> {
+        self.kind.map(|kind| Effect {
+            kind,
+            strength_percent: self.strength_at(frame),
+        })
+    }
+
+    pub fn strength_at(&self, frame: i64) -> u32 {
+        value_at(
+            &self.keyframes,
+            Property::EffectStrengthPercent,
+            frame - self.start,
+            self.strength_percent as f32,
+        )
+        .round() as u32
     }
 
     pub fn with_span(&self, start: i64, duration: i64, head: i64) -> Self {
@@ -825,6 +840,9 @@ pub struct Overlay {
     /// Steady noise is taken out of its sound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_denoised: bool,
+    /// Drawn in place of its media, which is then the sticker canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<Sticker>,
 }
 
 impl Overlay {
@@ -846,6 +864,7 @@ impl Overlay {
             fade_in: 0,
             fade_out: 0,
             is_denoised: false,
+            sticker: None,
         }
     }
 }
@@ -990,6 +1009,19 @@ impl Project {
         self.media.iter().find(|media| media.media_id == media_id)
     }
 
+    pub fn is_media_used(&self, media_id: MediaId) -> bool {
+        self.videos
+            .iter()
+            .any(|video| video.media_ids().any(|used| used == media_id))
+    }
+
+    /// The media of the project as a person and the agent see it: no canvas of the stickers.
+    pub fn listed_media(&self) -> impl Iterator<Item = &Media> {
+        self.media.iter().filter(|media| {
+            !media.is_sticker_canvas() && (!media.is_removed || self.is_media_used(media.media_id))
+        })
+    }
+
     /// The same project with one video on another frame grid, for an export at another frame rate.
     pub fn with_frame_rate(&self, video_id: VideoId, frame_rate: FrameRate) -> Self {
         let mut project = self.clone();
@@ -1004,12 +1036,40 @@ impl Project {
         project
     }
 
+    /// The video to open: this one, or the first when the project no longer has it.
+    pub fn video_or_first(&self, video_id: Option<VideoId>) -> &Video {
+        video_id
+            .and_then(|video_id| self.video(video_id))
+            .unwrap_or(&self.videos[0])
+    }
+
     pub fn video(&self, video_id: VideoId) -> Option<&Video> {
         self.videos.iter().find(|video| video.video_id == video_id)
     }
 }
 
 impl Video {
+    /// Every file the video shows or plays, its cover and what its variants keep.
+    pub fn media_ids(&self) -> impl Iterator<Item = MediaId> + '_ {
+        let clips = self.clips.iter().flat_map(|clip| {
+            let background = match clip.background {
+                Some(ClipBackground::Image { media_id }) => Some(media_id),
+                _ => None,
+            };
+            [Some(clip.media_id), background].into_iter().flatten()
+        });
+        let variants = self
+            .generated_variants
+            .iter()
+            .flat_map(|variant| [variant.media_id, variant.original.media_id]);
+
+        clips
+            .chain(self.music.iter().map(|music| music.media_id))
+            .chain(self.overlays.iter().map(|overlay| overlay.media_id))
+            .chain(variants)
+            .chain(self.cover_media_id)
+    }
+
     /// The rows of one kind: those that were added and those something is on.
     pub fn track_count(&self, kind: TrackKind) -> u32 {
         let (listed, last_used) = match kind {
@@ -1210,6 +1270,9 @@ impl Video {
             }
         }
         for overlay in &mut self.overlays {
+            if let Some(sticker) = &mut overlay.sticker {
+                sticker.appear_frames = convert(sticker.appear_frames);
+            }
             move_span(&mut overlay.start, &mut overlay.duration);
             for keyframe in &mut overlay.keyframes {
                 keyframe.at = convert(keyframe.at);
@@ -1331,6 +1394,26 @@ impl Video {
         let is_free = self.caption_center_y.is_none() && self.height > self.width;
 
         is_free.then_some(CAPTION_CENTER_Y)
+    }
+
+    /// The first phrase of a video also moves the captions to their usual place.
+    pub fn add_caption(&self, caption: Caption) -> Operation {
+        let video_id = self.video_id;
+        let added = Operation::AddCaption { video_id, caption };
+        match self.default_caption_center_y() {
+            Some(center_y) if self.captions.is_empty() => Operation::Batch {
+                operations: vec![
+                    added,
+                    Operation::SetCaptionSettings {
+                        video_id,
+                        words_per_line: self.words_per_line,
+                        center_y: Some(center_y),
+                        key_look: self.caption_key_look.clone(),
+                    },
+                ],
+            },
+            _ => added,
+        }
     }
 
     pub fn shown_key_look(&self) -> TextLook {

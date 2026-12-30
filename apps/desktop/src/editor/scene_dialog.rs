@@ -45,17 +45,23 @@ pub(super) fn open(session: Entity<Session>, media: &Media, window: &mut Window,
     let media_id = media.media_id;
     let list = cx.new(|cx| SceneDescriptions::new(session, folder, media_id, window, cx));
 
-    window.open_alert_dialog(cx, move |dialog, _, _| {
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
         let saved = list.clone();
+        let has_notes = list.read(cx).rows.iter().flatten().next().is_some();
+        let ok_text = if has_notes {
+            tr("Save", "Сохранить")
+        } else {
+            tr("Close", "Закрыть")
+        };
         dialog
-            .confirm()
             .centered()
             .width(px(DIALOG_WIDTH))
             .title(title.clone())
             .child(list.clone())
             .button_props(
                 DialogButtonProps::default()
-                    .ok_text(tr("Save", "Сохранить"))
+                    .show_cancel(has_notes)
+                    .ok_text(ok_text)
                     .cancel_text(tr("Cancel", "Отмена")),
             )
             .on_ok(move |_, _, cx| {

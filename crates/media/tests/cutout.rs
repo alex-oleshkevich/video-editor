@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -52,6 +54,40 @@ fn a_broken_mask_file_is_no_mask() {
     assert!(cache.load(media_id, 7).is_none());
     fs::write(&path, [runs.as_slice(), &[255, 0]].concat()).expect("too long");
     assert!(cache.load(media_id, 7).is_none());
+}
+
+// GIVEN a project from somebody else whose mask folder, or the folder of one source, is a link
+// WHEN a mask is saved and the cache is trimmed to nothing
+// THEN nothing is written through the link and what is behind it stays
+#[cfg(unix)]
+#[test]
+fn a_linked_mask_folder_is_left_alone() {
+    let temp = TempDir::new("linked");
+    let media_id = MediaId::new();
+    let values = left_half();
+
+    for linked in [
+        "cache/cutout-1".to_owned(),
+        format!("cache/cutout-1/{media_id}"),
+    ] {
+        let project = temp.0.join(linked.len().to_string());
+        let target = project.join("elsewhere");
+        let held = [target.join("x.mask"), target.join("sub/x.mask")];
+        fs::create_dir_all(target.join("sub")).expect("target");
+        for file in &held {
+            fs::write(file, "theirs").expect("their file");
+        }
+        let link = project.join(&linked);
+        fs::create_dir_all(link.parent().expect("parent")).expect("parents");
+        symlink(&target, &link).expect("link");
+        let cache = MaskCache::of_project(&project);
+
+        assert!(cache.save(media_id, 7, &values).is_err());
+        cache.trim(0);
+        assert!(cache.load(media_id, 7).is_none());
+        assert!(held.iter().all(|file| file.is_file()));
+        assert_eq!(fs::read_dir(&target).expect("target").count(), 2);
+    }
 }
 
 /// Keeps the left half of every picture and counts how often it was asked.
