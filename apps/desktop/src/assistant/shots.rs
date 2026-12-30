@@ -116,6 +116,8 @@ impl Assistant {
         {
             exchange.creations.push(submission.clone());
         }
+        // The yes of the press: "Advice only" chosen after it takes it back.
+        let yes = settings::advice().yes();
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
@@ -125,7 +127,7 @@ impl Assistant {
                 let job = planned.ok().filter(|_| !is_stopped).map(|planned| {
                     let asked_by = AskedBy {
                         message_id,
-                        yes: Some(settings::advice().yes()),
+                        yes: Some(yes),
                         // The person pressed a price: a dearer one asks.
                         skips_questions: None,
                     };
