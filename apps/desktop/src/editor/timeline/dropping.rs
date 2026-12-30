@@ -157,8 +157,9 @@ impl TimelineView {
             self.session
                 .update(cx, |session, cx| session.read_green_screen(file, cx));
         }
-        self.scroll_after_drag
-            .get_or_insert(self.rows_scroll.offset.get());
+        if self.scroll_after_drag.is_none() {
+            self.scroll_after_drag = Some(self.scroll_below_main(cx));
+        }
         // A drag from a panel reports here while still over the panel, so the room is made then.
         let has_video = self.session.read(cx).video().duration() > 0;
         let room = held.room().filter(|_| has_video);
@@ -282,7 +283,7 @@ impl TimelineView {
         cx: &mut Context<Self>,
     ) {
         let phrase = self.dropping.as_ref().and_then(|dropping| dropping.phrase);
-        if self.take_drop().is_none() {
+        if self.take_drop(cx).is_none() {
             return;
         }
         let style = style.0;
@@ -302,12 +303,18 @@ impl TimelineView {
     }
 
     /// Where the pointer was and the block that was shown: nothing where it is refused.
-    fn take_drop(&mut self) -> Option<(Pointed, Option<Landing>)> {
-        let dropping = self.dropping.take()?;
-        if dropping.landed().is_some() {
-            self.scroll_after_drag = Some(self.rows_scroll.offset.get());
-        }
-        (!dropping.is_refused()).then(|| (dropping.pointed, dropping.landed()))
+    fn take_drop(&mut self, cx: &App) -> Option<(Pointed, Option<Landing>)> {
+        let below_main = self.scroll_below_main(cx);
+        let dropping = self
+            .dropping
+            .take()
+            .filter(|dropping| !dropping.is_refused())?;
+        self.scroll_after_drag = Some(below_main);
+        Some((dropping.pointed, dropping.landed()))
+    }
+
+    fn scroll_below_main(&self, cx: &App) -> f32 {
+        self.rows_scroll.offset.get() - self.rows_of(self.session.read(cx)).main_top()
     }
 
     pub(super) fn drop_media(
@@ -316,7 +323,7 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, Some(landing))) = self.take_drop() else {
+        let Some((_, Some(landing))) = self.take_drop(cx) else {
             return;
         };
         let DraggedMedia(media, moment) = media.clone();
@@ -331,7 +338,7 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, Some(landing))) = self.take_drop() else {
+        let Some((_, Some(landing))) = self.take_drop(cx) else {
             return;
         };
         let style = title.0;
@@ -359,7 +366,7 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((place, shown)) = self.take_drop() else {
+        let Some((place, shown)) = self.take_drop(cx) else {
             return;
         };
         let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();

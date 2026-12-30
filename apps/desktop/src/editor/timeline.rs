@@ -274,7 +274,8 @@ pub struct TimelineView {
     /// The kind of what is held, for which the rows make room until the drag ends.
     room: Option<TrackKind>,
     is_room_new: bool,
-    /// Where the rows are scrolled to when the drag ends: as before it, or as at the drop.
+    /// How far below the video row the view starts when the drag ends: as before it, or as at the
+    /// drop.
     scroll_after_drag: Option<f32>,
     edge_scrolled_at: Option<Instant>,
     is_snapping: bool,
@@ -2160,9 +2161,11 @@ impl Render for TimelineView {
             self.rows_shown = rows.list.len();
         }
         if !cx.has_active_drag()
-            && let Some(scroll_y) = self.scroll_after_drag.take()
+            && let Some(below_main) = self.scroll_after_drag.take()
         {
-            self.rows_scroll.offset.set(scroll_y);
+            self.rows_scroll
+                .offset
+                .set((rows.main_top() + below_main).max(0.0));
         }
         let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
