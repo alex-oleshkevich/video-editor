@@ -93,6 +93,16 @@ pub struct Tile<'a> {
 }
 
 impl Dragged {
+    /// A sound or a transition has no place in the frame.
+    pub fn is_timeline_only(&self) -> bool {
+        match self {
+            Self::Transition(_) => true,
+            Self::Media { media, .. } => media.kind == MediaKind::Audio,
+            Self::File(file) => file.kind == MediaKind::Audio,
+            Self::Title(_) | Self::CaptionStyle(_) | Self::Sticker(_) | Self::Effect(_) => false,
+        }
+    }
+
     /// `None` for what is not a file.
     pub fn tile(&self, rate: FrameRate) -> Option<Tile<'_>> {
         match self {

@@ -52,9 +52,10 @@ use editor_core::{Edge, Split, VideoId};
 
 use gpui::profiler::{FrameDurationSnapshot, InputLatencySnapshot};
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString,
-    StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
+    AnyElement, App, AppContext, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable, Global, InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Point,
+    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div,
+    prelude::*, px,
 };
 use gpui::{
     ClickEvent, CursorStyle, DragMoveEvent, Empty, ScrollHandle, StatefulInteractiveElement, Task,
@@ -109,6 +110,8 @@ const SEEK_HEIGHT: f32 = 22.0;
 const LOWEST_CENTER: f32 = 254.0 + PLAYBACK_HEIGHT;
 const PALETTE_TOP: f32 = 64.0;
 const RECENT_COMMANDS: usize = 5;
+/// How close to the bottom of the editor something held opens a hidden timeline.
+const TIMELINE_OPENS_WITHIN: f32 = 40.0;
 const RESIZE_REACH: Pixels = px(6.0);
 pub const RAIL_WIDTH: Pixels = px(72.0);
 pub const PANEL_RIGHT: Pixels = px(372.0);
@@ -332,13 +335,39 @@ pub fn toggle_playback(session: &Entity<Session>, window: &mut Window, cx: &mut 
 /// Marks the drag of the timeline's top edge.
 struct ResizeTimeline;
 
+/// A hidden timeline that a drag opened. The setting stays as the person left it.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum OpenedForDrag {
+    #[default]
+    No,
+    Held,
+    Kept,
+}
+
+impl Global for OpenedForDrag {}
+
+fn opened_for_drag(cx: &App) -> OpenedForDrag {
+    cx.try_global().copied().unwrap_or_default()
+}
+
+pub fn is_timeline_shown(cx: &App) -> bool {
+    !cx.global::<Settings>().is_timeline_hidden || opened_for_drag(cx) != OpenedForDrag::No
+}
+
+/// A drop on a timeline that the drag opened leaves it open.
+fn keep_opened_timeline(cx: &mut App) {
+    if opened_for_drag(cx) == OpenedForDrag::Held {
+        cx.set_global(OpenedForDrag::Kept);
+    }
+}
+
 /// The height of the timeline as the person left it, kept where the window has room for it, and
 /// none while it is hidden.
 pub fn timeline_height(window: &Window, cx: &App) -> f32 {
-    let settings = cx.global::<Settings>();
-    if settings.is_timeline_hidden {
+    if !is_timeline_shown(cx) {
         return 0.0;
     }
+    let settings = cx.global::<Settings>();
     let wanted = settings.timeline_height.unwrap_or(TIMELINE_HEIGHT);
     let room = window_room(window).height - TITLE_HEIGHT - STATUS_HEIGHT;
     let most = f32::from(room) - LOWEST_CENTER;
@@ -855,12 +884,43 @@ impl EditorView {
 
     fn change_areas(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         Settings::change(change, cx);
-        // Drawn from its cache, and its room depends on the timeline.
+        self.redraw_areas(cx);
+    }
+
+    fn redraw_areas(&mut self, cx: &mut Context<Self>) {
+        // Drawn from their caches, and their room depends on the timeline.
         self.rail.update(cx, |_, cx| cx.notify());
+        self.status_bar.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
+    fn set_opened_for_drag(&mut self, opened: OpenedForDrag, cx: &mut Context<Self>) {
+        if opened_for_drag(cx) != opened {
+            cx.set_global(opened);
+            self.redraw_areas(cx);
+        }
+    }
+
+    fn open_timeline_for_drag(
+        &mut self,
+        is_at_once: bool,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        // No timeline is drawn in full screen.
+        if self.full_screen.is_some() || is_timeline_shown(cx) {
+            return;
+        }
+        let is_at_bottom =
+            bounds.contains(&position) && bounds.bottom() - position.y <= px(TIMELINE_OPENS_WITHIN);
+        if is_at_once || is_at_bottom {
+            self.set_opened_for_drag(OpenedForDrag::Held, cx);
+        }
+    }
+
     fn show_timeline(&mut self, cx: &mut Context<Self>) {
+        self.set_opened_for_drag(OpenedForDrag::No, cx);
         self.change_areas(|settings| settings.is_timeline_hidden = false, cx);
     }
 
@@ -1070,8 +1130,13 @@ impl Render for EditorView {
                 .update(cx, |timeline, cx| timeline.let_go(window, cx));
             self.preview
                 .update(cx, |preview, cx| preview.let_go(window, cx));
+            // No drop on it took what opened it.
+            if opened_for_drag(cx) == OpenedForDrag::Held {
+                cx.set_global(OpenedForDrag::No);
+                cx.defer_in(window, |editor, _, cx| editor.redraw_areas(cx));
+            }
         }
-        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let has_timeline = is_timeline_shown(cx);
         let has_agent = !cx.global::<Settings>().is_agent_hidden;
         let chat_width = chat_width(cx);
         let playback_height = if has_timeline {
@@ -1190,7 +1255,13 @@ impl Render for EditorView {
                 editor
                     .timeline
                     .update(cx, |timeline, cx| timeline.forget_drop(window, cx));
-                editor.change_areas(|settings| settings.is_timeline_hidden ^= true, cx);
+                let was_shown = is_timeline_shown(cx);
+                // What opened it would open it again.
+                if was_shown {
+                    cx.stop_active_drag(window);
+                }
+                editor.set_opened_for_drag(OpenedForDrag::No, cx);
+                editor.change_areas(|settings| settings.is_timeline_hidden = was_shown, cx);
             }))
             .on_action(cx.listener(|editor, _: &ToggleAgent, _, cx| {
                 editor.change_areas(|settings| settings.is_agent_hidden ^= true, cx);
@@ -1348,6 +1419,19 @@ impl Render for EditorView {
             .on_action(cx.listener(|editor, _: &ShowShortcuts, window, cx| {
                 editor.show_shortcuts(window, cx);
             }))
+            .on_drag_move(
+                cx.listener(|editor, event: &DragMoveEvent<Dragged>, _, cx| {
+                    let is_at_once = event.drag(cx).is_timeline_only();
+                    let position = event.event.position;
+                    editor.open_timeline_for_drag(is_at_once, position, event.bounds, cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|editor, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let position = event.event.position;
+                    editor.open_timeline_for_drag(false, position, event.bounds, cx);
+                }),
+            )
             .on_drag_move(cx.listener(
                 |editor, event: &DragMoveEvent<ResizeTimeline>, window, cx| {
                     let bottom = window_room(window).height + window_paddings(window).top;

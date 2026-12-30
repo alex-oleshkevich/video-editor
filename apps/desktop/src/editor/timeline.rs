@@ -32,6 +32,7 @@ use gpui_component::menu::ContextMenuExt;
 use super::captions_panel::subtitle_file;
 use super::crop;
 use super::dragged;
+use super::is_timeline_shown;
 use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
@@ -2782,7 +2783,7 @@ impl Render for PlayControls {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
 
-        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let has_timeline = is_timeline_shown(cx);
         let time = div()
             .absolute()
             .left(px(16.0))

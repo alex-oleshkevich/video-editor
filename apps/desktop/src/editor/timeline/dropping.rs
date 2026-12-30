@@ -14,6 +14,7 @@ use super::super::captions_panel::{import_subtitle_file, subtitle_file};
 use super::super::dragged::TAG_HEIGHT;
 use super::super::dragged::{Dragged, REASON_ROOM, refusal_tag, show_refused, tag};
 use super::super::effects_panel::effect_name;
+use super::super::keep_opened_timeline;
 use super::super::text_panel::sticker_name;
 use super::rows::{FILM_HEIGHT, Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, MARK_SIZE, ROWS_TOP, START, Scale, TimelineView};
@@ -316,6 +317,7 @@ impl TimelineView {
         let Some(dropping) = self.take_drop(cx) else {
             return;
         };
+        keep_opened_timeline(cx);
         let (pointed, phrase) = (dropping.pointed, dropping.phrase);
         let landing = dropping.landed();
         match (dragged, dropping.held, landing) {
@@ -439,6 +441,7 @@ impl TimelineView {
         let Some(dropping) = self.take_drop(cx) else {
             return;
         };
+        keep_opened_timeline(cx);
         if let Some(path) = subtitle_file(&paths) {
             import_subtitle_file(self.session.clone(), path.clone(), window, cx);
             return;
