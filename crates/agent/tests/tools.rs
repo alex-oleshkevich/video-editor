@@ -6,8 +6,8 @@ use editor_agent::{
     AddClip, AddMeme, AddSound, AddSticker, AddText, AlreadyOnBeat, Animate, CUT_MARGIN_MICROS,
     CatalogKind, CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay,
     DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, OpenSkill,
-    SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
-    SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
+    ReturnToStep, SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions,
+    SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
     SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note, cut_said, cut_waste,
     describe_catalog, describe_project, describe_view, load_notes, said_words, same_media,
     save_notes, silence_cut, sounded, waste, word_cut, word_id,
@@ -238,6 +238,18 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
 
 fn durations(video: &Video) -> Vec<i64> {
     video.clips.iter().map(|clip| clip.duration).collect()
+}
+
+// A return takes a numeric step ID or start.
+// GIVEN the step IDs "123", "start" and "step 3"
+// WHEN the tool checks each ID
+// THEN it accepts the first two and refuses the third
+#[test]
+fn a_return_accepts_only_step_ids_and_start() {
+    for (step_id, is_valid) in [("123", true), ("start", true), ("step 3", false)] {
+        let request: ReturnToStep = serde_json::from_value(json!({ "step_id": step_id })).unwrap();
+        assert_eq!(request.check().is_ok(), is_valid);
+    }
 }
 
 // Format and fit are one edit and a locked main track refuses it.

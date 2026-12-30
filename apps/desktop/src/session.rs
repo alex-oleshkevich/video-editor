@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::Result;
-use editor_agent::{CopyClipSettings, EditRequest, same_media};
+use anyhow::{Context as _, Result};
+use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, same_media};
 use editor_core::{
-    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_MUSIC_VOLUME,
-    DEFAULT_PICTURE_MICROS, Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, MAX_TRACKS,
-    Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation,
-    OperationError, Overlay, OverlayId, PlacedClip, Project, ProjectHold, SaveQueue, StorageError,
-    Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
+    Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
+    Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
+    MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay,
+    OverlayId, PlacedClip, Project, ProjectHold, Refused, SaveQueue, StorageError, Target,
+    TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -32,7 +32,7 @@ use crate::editor::track_name;
 use crate::files;
 use crate::language::{Language, tr};
 use crate::playback::Playback;
-use crate::settings::Settings;
+use crate::settings::{AgentKind, Settings};
 
 mod left_area;
 mod range;
@@ -42,10 +42,8 @@ pub use sticker::write_canvas;
 
 pub use left_area::LeftArea;
 pub use range::range_within;
-pub use selection::DropPlace;
+pub use selection::{TITLE_CENTER, new_music, new_title, phrase_in_style};
 
-// A shot dropped over a jump lasts this long around it.
-const DROPPED_COVER_MICROS: i64 = 2_000_000;
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
 const MIN_THUMBNAIL_MICROS: i64 = 500_000;
@@ -80,19 +78,21 @@ pub fn add_to_closed(
     project_id: &str,
     media: Media,
     change: Option<&Change>,
+    asked_by: Option<MessageId>,
 ) -> Result<bool, StorageError> {
     let mut change = change.cloned();
     if let Some(change) = &mut change {
         change.is_placed = false;
     }
+    let author = asked_by.map_or(Author::Person, Author::Agent);
     let mut is_new = false;
     SAVES.change_editor(folder, project_id, |editor| {
         if editor.project().media(media.media_id).is_none() {
             is_new = true;
             let (operation, _) = arrival(editor.project(), change.as_ref(), None, media.clone());
-            if editor.apply(operation).is_err() {
+            if editor.apply_arrival(author, operation).is_err() {
                 editor
-                    .apply(Operation::AddMedia { media })
+                    .apply_arrival(author, Operation::AddMedia { media })
                     .map_err(|error| StorageError::Damaged(error.to_string()))?;
             }
         }
@@ -208,6 +208,12 @@ pub enum ExportSummary {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum HeldOverVideo {
+    Title(Landing),
+    Phrase(CaptionId),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CaptionSelection {
     Phrase(CaptionId),
@@ -220,6 +226,23 @@ pub enum AddTo {
     Media,
     /// The video: after this clip or at its end; a sound starts at the playhead.
     Video(Option<ClipId>),
+    /// Media, and the end is told in `request_files`.
+    Request,
+}
+
+/// What was typed on the first screen.
+pub struct StartingRequest {
+    pub text: String,
+    /// The agent the person saw when they pressed send. `None`: the text only fills the input.
+    pub agent: Option<(AgentKind, Option<AgentCommand>)>,
+}
+
+/// What became of the files the first request came with.
+pub enum RequestFiles {
+    Copying,
+    Here(Vec<MediaId>),
+    /// Stopped, or none of them arrived.
+    Lost,
 }
 
 /// One open project: the document, the selection and the background work around it.
@@ -247,6 +270,9 @@ pub struct Session {
     pub hatched: Option<Arc<[(i64, i64)]>>,
     /// Set for a title that was just added: its words wait to be typed over.
     pub is_typing_requested: bool,
+    /// What the timeline shows of a style held over the video.
+    pub held_over_video: Option<HeldOverVideo>,
+    green_screens: HashMap<PathBuf, Option<bool>>,
     /// Set when files have just been added to the media: the panel shows them.
     pub is_media_revealed: bool,
     /// The change being made is typing: what only repeats the words may draw after a pause.
@@ -270,7 +296,9 @@ pub struct Session {
     /// The files of the project that went to the library since it was opened.
     pub library_saves: HashMap<MediaId, LibrarySave>,
     /// What the person asked for when making the project, for the chat to take.
-    pub starting_idea: String,
+    pub starting_request: Option<StartingRequest>,
+    /// Written only when an `AddTo::Request` import ends.
+    pub request_files: RequestFiles,
     /// The chat saved with the project, for the chat to take.
     pub restored_chat: Vec<ChatMessage>,
     /// Whose screen color the next click on the source picture gives.
@@ -337,6 +365,8 @@ impl Session {
                 left: cx.global::<Settings>().left,
                 hatched: None,
                 is_typing_requested: false,
+                held_over_video: None,
+                green_screens: HashMap::new(),
                 is_media_revealed: false,
                 is_typed: false,
                 is_look_only: false,
@@ -357,7 +387,8 @@ impl Session {
                 source_moment: None,
                 chosen_media_id: None,
                 library_saves: HashMap::new(),
-                starting_idea: String::new(),
+                starting_request: None,
+                request_files: RequestFiles::Copying,
                 restored_chat: Vec::new(),
                 screen_pick: None,
                 source_picture_job: None,
@@ -644,6 +675,31 @@ impl Session {
         media_path(&self.folder, &media.file)
     }
 
+    /// Asks once for each file, off the UI thread, whether it has a green screen.
+    pub fn read_green_screen(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if self.green_screens.contains_key(file) {
+            return;
+        }
+        self.green_screens.insert(file.to_owned(), None);
+        let (folder, file) = (self.folder.clone(), file.to_owned());
+        cx.spawn(async move |session, cx| {
+            let path = file.clone();
+            let found = cx
+                .background_spawn(async move { read_screen(&folder, &path) })
+                .await;
+            let _ = session.update(cx, |session, cx| {
+                session.green_screens.insert(file, found.ok());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `None` until the file is read, and when it cannot be.
+    pub fn green_screen(&self, file: &Path) -> Option<bool> {
+        self.green_screens.get(file).copied().flatten()
+    }
+
     /// The clips a color, a filter or an effect goes to: the selected ones, or the one on the screen.
     pub fn look_targets(&self, cx: &App) -> Vec<ClipId> {
         let picked = self.picked_clips();
@@ -794,6 +850,38 @@ impl Session {
         }
     }
 
+    /// Why nothing can be let go at that place of the timeline.
+    pub fn refused_drop(&self, refused: Refused) -> String {
+        match refused {
+            Refused::NoVideo => tr("Add a video first", "Сначала добавьте видео").to_owned(),
+            Refused::Locked(kind, index) => self.locked_message(kind, index),
+            Refused::NoPhrase | Refused::NoPhraseInFrame if self.video().captions.is_empty() => {
+                tr("There are no captions yet", "Субтитров пока нет").to_owned()
+            }
+            Refused::NoPhrase => tr(
+                "Drop it on a phrase or on the track name",
+                "Бросьте на фразу или на название дорожки",
+            )
+            .to_owned(),
+            Refused::NoPhraseInFrame => {
+                tr("No phrase in the frame now", "В кадре сейчас нет фразы").to_owned()
+            }
+            Refused::NoRoom => tr(
+                "There is no room left in the video",
+                "В видео не осталось места",
+            )
+            .to_owned(),
+            Refused::NoFreeTrack => tr(
+                "No free track at this time",
+                "В это время нет свободной дорожки",
+            )
+            .to_owned(),
+            Refused::SoundOnVideo => {
+                tr("Drop a sound on the timeline", "Звук бросают на таймлайн").to_owned()
+            }
+        }
+    }
+
     fn locked_message(&self, kind: TrackKind, index: u32) -> String {
         let name = track_name(self.video(), kind, index);
         format!(
@@ -878,14 +966,22 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.editor
-            .apply_as(Author::Agent(message_id), operation)
-            .map_err(|error| match error {
-                OperationError::LockedTrack(kind, index) => {
-                    anyhow::Error::msg(self.locked_message(kind, index))
-                }
-                error => error.into(),
-            })?;
+        let result = self.editor.apply_as(Author::Agent(message_id), operation);
+        self.finish_agent_edit(result, window, cx)
+    }
+
+    fn finish_agent_edit(
+        &mut self,
+        result: Result<(), OperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        result.map_err(|error| match error {
+            OperationError::LockedTrack(kind, index) => {
+                anyhow::Error::msg(self.locked_message(kind, index))
+            }
+            error => error.into(),
+        })?;
         self.finish_edit(Ok(()), window, cx);
 
         Ok(())
@@ -901,7 +997,8 @@ impl Session {
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((media_id, _)) = self.removed_media.take() else {
-            return self.undo_video(self.video_id, window, cx);
+            self.editor.undo(self.video_id);
+            return self.finish_edit(Ok(()), window, cx);
         };
         let brought_back = Operation::SetMediaRemoved {
             media_id,
@@ -910,9 +1007,15 @@ impl Session {
         self.apply(brought_back, window, cx);
     }
 
-    pub fn undo_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.undo(video_id);
-        self.finish_edit(Ok(()), window, cx);
+    pub fn undo_agent_step(
+        &mut self,
+        message_id: MessageId,
+        video_id: VideoId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let result = self.editor.undo_as(Author::Agent(message_id), video_id);
+        self.finish_agent_edit(result, window, cx)
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -920,19 +1023,24 @@ impl Session {
         self.finish_edit(Ok(()), window, cx);
     }
 
-    pub fn go_to(&mut self, applied: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.go_to_video(self.video_id, applied, window, cx);
-    }
-
-    pub fn go_to_video(
+    pub fn return_to(
         &mut self,
+        author: Author,
         video_id: VideoId,
-        applied: usize,
+        step_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.editor.go_to(video_id, applied);
-        self.finish_edit(Ok(()), window, cx);
+    ) -> Result<()> {
+        let result = self.editor.return_to(author, video_id, step_id);
+        if result.is_ok() {
+            self.removed_media = None;
+        }
+
+        if author != Author::Person {
+            return self.finish_agent_edit(result, window, cx);
+        }
+        self.finish_operation(result, window, cx);
+        Ok(())
     }
 
     pub fn add_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1404,6 +1512,7 @@ impl Session {
         let stop = self.start_import(cx);
         // The person may open another video while the files are copied.
         let video_id = self.video_id;
+        let has_paths = !paths.is_empty();
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
@@ -1411,9 +1520,9 @@ impl Session {
             let mut step = None;
             let mut after = match to {
                 AddTo::Video(after) => after,
-                AddTo::Media => None,
+                AddTo::Media | AddTo::Request => None,
             };
-            let mut has_added_media = false;
+            let mut added = Vec::new();
             // Music is cut to the length of the video, so sounds wait for the pictures.
             let mut sounds = Vec::new();
             for path in paths {
@@ -1436,9 +1545,9 @@ impl Session {
                     }
                     Ok(media) => {
                         let _ = session.update_in(cx, |session, window, cx| match to {
-                            AddTo::Media => {
+                            AddTo::Media | AddTo::Request => {
                                 session.add_source(&media, window, cx);
-                                has_added_media = true;
+                                added.push(media.media_id);
                             }
                             AddTo::Video(_) => {
                                 session.join_step(&mut step, video_id, cx, |session, cx| {
@@ -1467,9 +1576,17 @@ impl Session {
             });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
-                if has_added_media {
+                if !added.is_empty() {
                     session.show_panel(Some(Panel::Media), cx);
                     session.is_media_revealed = true;
+                }
+                if matches!(to, AddTo::Request) {
+                    let is_lost = stop.load(Ordering::Relaxed) || (has_paths && added.is_empty());
+                    session.request_files = if is_lost {
+                        RequestFiles::Lost
+                    } else {
+                        RequestFiles::Here(added)
+                    };
                 }
                 if has_source_folder_error {
                     session.message = Some(
@@ -1519,12 +1636,12 @@ impl Session {
         video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
-    ) {
+    ) -> bool {
         let before = self.newest_step(video_id);
         add(self, cx);
         let added = self.newest_step(video_id);
         if added == before {
-            return;
+            return false;
         }
         // An edit the person made while the files were copied stays a step of its own.
         if step.is_some() && *step == before {
@@ -1532,6 +1649,8 @@ impl Session {
             self.save_soon(cx);
         }
         *step = added;
+
+        true
     }
 
     fn newest_step(&self, video_id: VideoId) -> Option<SystemTime> {
@@ -1581,7 +1700,7 @@ impl Session {
     ) {
         let index = match self.selected_clip() {
             Some(placed) => placed.index + 1,
-            None => cut_near(self.video(), self.playback.read(cx).frame()),
+            None => self.video().cut_near(self.playback.read(cx).frame()),
         };
         self.add_source(media, window, cx);
         let count = self.video().clips.len();
@@ -1633,7 +1752,7 @@ impl Session {
         let place = place.filter(|place| place.video_id == self.video_id);
         let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
-        let result = match self.editor.apply_as(author, operation) {
+        let result = match self.editor.apply_arrival(author, operation) {
             Err(error) => {
                 let mut change = change.cloned();
                 if let Some(change) = &mut change {
@@ -1644,9 +1763,10 @@ impl Session {
                 }
                 let (keep, _) =
                     arrival(self.editor.project(), change.as_ref(), None, media.clone());
-                self.editor
-                    .apply_as(author, keep)
-                    .or_else(|_| self.editor.apply_as(author, Operation::AddMedia { media }))
+                self.editor.apply_arrival(author, keep).or_else(|_| {
+                    self.editor
+                        .apply_arrival(author, Operation::AddMedia { media })
+                })
             }
             result => result,
         };
@@ -1740,6 +1860,17 @@ impl Session {
         self.add_source_range(media, index, None, window, cx);
     }
 
+    /// Where a source starts and what it is to the timeline.
+    pub fn dropped(media: &Media, rate: FrameRate, range: Option<&Range<i64>>) -> (i64, Dropped) {
+        let (source_start, length) = Self::source_range(media, rate, range);
+        let dropped = match Dropped::file(media.kind, &media.file, length) {
+            Dropped::Picture { .. } if range.is_some() => Dropped::Moment { length },
+            dropped => dropped,
+        };
+
+        (source_start, dropped)
+    }
+
     fn source_range(media: &Media, rate: FrameRate, range: Option<&Range<i64>>) -> (i64, i64) {
         if media.kind == MediaKind::Image {
             return (0, media_frames(media, rate));
@@ -1784,25 +1915,10 @@ impl Session {
             // At the very end one frame of it would be left.
             let shortest = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
             let from = playhead.min(video.duration() - length.min(shortest));
-            let (start, duration, track) = video.place_for_music(from, length);
+            let span = video.place_for_music(from, length);
             Operation::AddMusic {
                 video_id,
-                music: MusicClip {
-                    music_id: MusicId::new(),
-                    media_id: media.media_id,
-                    start,
-                    duration,
-                    source_start,
-                    volume_percent: DEFAULT_MUSIC_VOLUME,
-                    fade_in: 0,
-                    fade_out: 0,
-                    track,
-                    is_ducked: true,
-                    is_voice: false,
-                    is_denoised: false,
-                    keyframes: Vec::new(),
-                    anchor_clip_id: None,
-                },
+                music: new_music(media.media_id, source_start, span),
             }
         } else {
             Operation::InsertClip {
@@ -1816,57 +1932,6 @@ impl Session {
     /// Puts a video or a picture of the project above the video, at the playhead.
     pub fn add_overlay(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
         let playhead = self.playback.read(cx).frame();
-        self.add_overlay_at(media, playhead, false, window, cx);
-    }
-
-    /// `is_dropped`: the person dragged it here, so over a jump it becomes a cover shot.
-    fn add_overlay_at(
-        &mut self,
-        media: Media,
-        playhead: i64,
-        is_dropped: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(path) = self.media_file(&media) else {
-            return;
-        };
-        // Without a drag it comes in as a meme does, with its sound under the voice.
-        let meme_sound = (!is_dropped && media.has_audio)
-            .then(|| media.time_base.ticks_to_micros(media.duration));
-
-        cx.spawn_in(window, async move |session, cx| {
-            let measured = cx
-                .background_spawn(async move {
-                    let volume = meme_sound
-                        .map(|micros| meme_volume(&path, micros))
-                        .transpose()?;
-                    anyhow::Ok((has_green_screen(&path)?, volume))
-                })
-                .await;
-            let _ = session.update_in(cx, |session, window, cx| match measured {
-                Ok(measured) => {
-                    session.insert_overlay(&media, playhead, measured, is_dropped, window, cx);
-                }
-                Err(error) => {
-                    tracing::info!(error = format!("{error:#}"), "overlay refused");
-                    session.message = Some(refused_text(std::slice::from_ref(&media.name)));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn insert_overlay(
-        &mut self,
-        media: &Media,
-        playhead: i64,
-        (has_screen, volume_percent): (bool, Option<u32>),
-        is_dropped: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let video = self.video();
         let end = video.duration();
         if end == 0 || media.kind == MediaKind::Audio {
@@ -1878,29 +1943,85 @@ impl Session {
         let length = if media.is_loop() {
             picture_length
         } else {
-            media_frames(media, video.frame_rate)
+            media_frames(&media, video.frame_rate)
         };
-        let start = if is_dropped {
-            playhead.clamp(0, end - 1)
-        } else {
-            // At the very end it starts earlier, long enough to be seen and grabbed.
-            playhead.min(end - length.min(picture_length)).max(0)
+        // At the very end it starts earlier, long enough to be seen and grabbed.
+        let start = playhead.min(end - length.min(picture_length)).max(0);
+        let landing = Landing {
+            kind: TrackKind::Overlays,
+            track: 0,
+            start,
+            duration: length.min(end - start),
+            is_cover: false,
         };
-        let mut overlay = Overlay::new(media.media_id, start, length.min(end - start), has_screen);
+        self.add_overlay_at(media, landing, false, window, cx);
+    }
+
+    /// `is_dropped`: the person dragged it here. Without that it comes in as a meme does, with its
+    /// sound under the voice.
+    fn add_overlay_at(
+        &mut self,
+        media: Media,
+        landing: Landing,
+        is_dropped: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.media_file(&media) else {
+            return;
+        };
+        let meme_sound = (!is_dropped && media.has_audio)
+            .then(|| media.time_base.ticks_to_micros(media.duration));
+        let known_screen = self.green_screen(&media.file);
+
+        // The person may open another video while the file is read.
+        let video_id = self.video_id;
+        cx.spawn_in(window, async move |session, cx| {
+            let measured = cx
+                .background_spawn(async move {
+                    let volume = meme_sound
+                        .map(|micros| meme_volume(&path, micros))
+                        .transpose()?;
+                    let has_screen = known_screen.map_or_else(|| has_green_screen(&path), Ok)?;
+                    anyhow::Ok((has_screen, volume))
+                })
+                .await;
+            let _ = session.update_in(cx, |session, window, cx| match measured {
+                Ok(measured) if session.video_id == video_id => {
+                    session.insert_overlay(&media, landing, measured, window, cx);
+                }
+                Ok(_) => {
+                    let message = tr(
+                        "Another video was opened, so nothing was added over it",
+                        "Открыто другое видео, поэтому поверх него ничего не добавлено",
+                    );
+                    session.message = Some(message.into());
+                    cx.notify();
+                }
+                Err(error) => {
+                    tracing::info!(error = format!("{error:#}"), "overlay refused");
+                    session.message = Some(refused_text(std::slice::from_ref(&media.name)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Adds the overlay where `landing` says. The green screen only sets how it is keyed.
+    fn insert_overlay(
+        &mut self,
+        media: &Media,
+        landing: Landing,
+        (has_screen, volume_percent): (bool, Option<u32>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let video = self.video();
+        let (start, duration) = (landing.start, landing.duration);
+        let mut overlay = Overlay::new(media.media_id, start, duration, has_screen);
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
-        let cover = length.min(video.frame_rate.micros_to_frames(DROPPED_COVER_MICROS));
-        let join = self
-            .project()
-            .joins(video)
-            .into_iter()
-            .find(|join| (join - start).abs() <= cover / 2);
-        if let Some(join) = join
-            && is_dropped
-            && media.is_footage()
-            && !has_screen
-        {
-            overlay.start = (join - cover / 2).max(0);
-            overlay.duration = cover.min(end - overlay.start);
+        if landing.is_cover {
             overlay.make_cover(video, media);
         } else {
             let size = (media.width, media.height);
@@ -2685,9 +2806,26 @@ pub fn one_step(mut operations: Vec<Operation>) -> Option<Operation> {
 }
 
 fn media_frames(media: &Media, frame_rate: FrameRate) -> i64 {
-    let micros = match media.kind {
+    let micros = media.time_base.ticks_to_micros(media.duration);
+    source_frames(media.kind, micros, frame_rate)
+}
+
+/// `file` is a source of the project or a file of the library. It is read, so call it off the UI
+/// thread.
+fn read_screen(folder: &Path, file: &Path) -> Result<bool> {
+    if file.is_absolute() {
+        return has_green_screen(file);
+    }
+    let source = media_path(folder, file).context("the source is outside the project")?;
+
+    has_green_screen(&source)
+}
+
+/// How long a whole file of this kind is on the timeline.
+pub fn source_frames(kind: MediaKind, micros: i64, frame_rate: FrameRate) -> i64 {
+    let micros = match kind {
         MediaKind::Image => DEFAULT_PICTURE_MICROS,
-        MediaKind::Video | MediaKind::Audio => media.time_base.ticks_to_micros(media.duration),
+        MediaKind::Video | MediaKind::Audio => micros,
     };
     frame_rate.micros_to_frames(micros).max(1)
 }
@@ -2847,14 +2985,6 @@ pub fn lost_source(project: &Project, video_id: VideoId, folder: &Path) -> Optio
         .filter_map(|(at, media_id)| Some((at, project.media(media_id)?)))
         .find(|(_, media)| !folder.join(&media.file).exists())
         .map(|(at, media)| (at, files::source_name(media)))
-}
-
-/// The place in the main track of the cut nearest to `frame`.
-fn cut_near(video: &Video, frame: i64) -> usize {
-    video
-        .placed_clips()
-        .take_while(|placed| placed.start + placed.clip.duration / 2 < frame)
-        .count()
 }
 
 pub fn source_too_short() -> &'static str {

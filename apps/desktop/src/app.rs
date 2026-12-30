@@ -15,8 +15,8 @@ use crate::language::tr;
 use crate::media_library::MediaLibrary;
 use crate::parts::{dialog_shade, popover_surface, primary_button, quiet_button, window_bar};
 use crate::playback::Playback;
-use crate::projects::{ProjectsView, centered_text, duplication};
-use crate::session::{AddTo, Session, refused_text};
+use crate::projects::{ProjectsView, RequestForm, centered_text, duplication, suggested_format};
+use crate::session::{AddTo, Session, StartingRequest, refused_text};
 use crate::settings::{Page, Settings, SettingsView};
 use crate::{files, session, theme};
 
@@ -28,6 +28,8 @@ pub struct Workspace {
     opening: Option<Task<()>>,
     closing: Option<Task<()>>,
     close_question: Option<CloseQuestion>,
+    /// Kept for the life of the window, so what was typed survives a visit elsewhere.
+    request_form: Entity<RequestForm>,
 }
 
 /// Open while the person decides whether closing may lose work.
@@ -191,11 +193,15 @@ enum Screen {
 
 impl Workspace {
     pub fn new(project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let weak = cx.weak_entity();
+        let request_form = cx.new(|cx| RequestForm::new(weak, window, cx));
+        let projects = Self::projects(request_form.clone(), None, window, cx);
         let mut workspace = Self {
-            screen: Screen::Projects(Self::projects(None, window, cx)),
+            screen: Screen::Projects(projects),
             opening: None,
             closing: None,
             close_question: None,
+            request_form,
         };
         let open = OpenWorkspace(cx.weak_entity());
         cx.set_global(open);
@@ -211,12 +217,13 @@ impl Workspace {
     }
 
     fn projects(
+        request_form: Entity<RequestForm>,
         message: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ProjectsView> {
         let workspace = cx.weak_entity();
-        cx.new(|cx| ProjectsView::new(workspace, message, window, cx))
+        cx.new(|cx| ProjectsView::new(workspace, request_form, message, window, cx))
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -306,6 +313,13 @@ impl Workspace {
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.close_question.take().map(|question| question.reason) {
             Some(CloseReason::Busy(Some(session), true)) => {
+                if let Screen::Editor(editor) = &self.screen
+                    && let Some(text) =
+                        editor.update(cx, |editor, cx| editor.take_first_request(cx))
+                {
+                    self.request_form
+                        .update(cx, |form, cx| form.set_text(text, window, cx));
+                }
                 self.closing = Some(session.update(cx, |session, cx| session.close(cx)));
                 self.open_projects(window, cx);
             }
@@ -411,9 +425,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Started here: a copy that ends before the task runs must not send the first request.
+        let closed = session
+            .as_ref()
+            .map(|session| session.update(cx, |session, cx| session.close(cx)));
         self.closing = Some(cx.spawn_in(window, async move |workspace, cx| {
-            if let Some(session) = &session {
-                session.update(cx, |session, cx| session.close(cx)).await;
+            if let Some(closed) = closed {
+                closed.await;
             }
             let failed = cx
                 .background_spawn(async { session::write_waiting() })
@@ -488,22 +506,27 @@ impl Workspace {
                 open_error(&error).to_owned()
             })
         };
-        self.start(load, paths, String::new(), window, cx);
+        self.start(load, paths, None, window, cx);
     }
 
     pub fn create(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_video(paths, None, String::new(), window, cx);
+        self.create_video(paths, None, None, None, window, cx);
     }
 
     pub fn create_video(
         &mut self,
         paths: Vec<PathBuf>,
         format: Option<((u32, u32), Option<Platform>)>,
-        idea: String,
+        // Files not looked at yet, when nothing has settled the format.
+        unread: Option<Vec<PathBuf>>,
+        request: Option<StartingRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let offered = paths.clone();
+        let is_for_agent = request
+            .as_ref()
+            .is_some_and(|request| request.agent.is_some());
         let load = move || {
             let first = offered.iter().find(|path| files::is_importable(path));
             // A project is not made for files that would all be refused.
@@ -525,6 +548,7 @@ impl Workspace {
                     name.to_string_lossy().into_owned()
                 });
 
+            let format = format.or_else(|| suggested_format(&unread?, is_for_agent));
             files::create_project(&files::projects_folder(), &name, format)
                 .and_then(|(folder, _)| {
                     let folder = folder.canonicalize()?;
@@ -540,7 +564,7 @@ impl Workspace {
                     .to_owned()
                 })
         };
-        self.start(load, paths, idea, window, cx);
+        self.start(load, paths, request, window, cx);
     }
 
     /// Reads or makes a project and its playback in the background, then shows the editor.
@@ -548,7 +572,7 @@ impl Workspace {
         &mut self,
         load: impl FnOnce() -> Result<(PathBuf, OpenedProject, bool), String> + Send + 'static,
         paths: Vec<PathBuf>,
-        idea: String,
+        request: Option<StartingRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -582,16 +606,33 @@ impl Workspace {
                     if is_outside {
                         Settings::remember_project(folder.clone(), cx);
                     }
+                    let is_from_form = request.is_some();
+                    let has_agent = request
+                        .as_ref()
+                        .is_some_and(|request| request.agent.is_some());
+                    let to = if has_agent {
+                        AddTo::Request
+                    } else {
+                        AddTo::Video(None)
+                    };
+                    if has_agent {
+                        Settings::change(|settings| settings.is_agent_hidden = false, cx);
+                    }
                     let session = Session::open(folder, opened, video_id, playback, cx);
                     session.update(cx, |session, cx| {
-                        session.starting_idea = idea;
+                        session.starting_request = request;
                         session.restored_chat = chat;
-                        session.import(paths, AddTo::Video(None), window, cx);
+                        session.import(paths, to, window, cx);
                     });
                     workspace.show_editor(session, window, cx);
+                    if is_from_form {
+                        let form = workspace.request_form.clone();
+                        form.update(cx, |form, cx| form.clear(window, cx));
+                    }
                 }
                 Err(message) => {
-                    let view = Self::projects(Some(message), window, cx);
+                    let form = workspace.request_form.clone();
+                    let view = Self::projects(form, Some(message), window, cx);
                     workspace.screen = Screen::Projects(view);
                     cx.notify();
                 }
@@ -625,7 +666,8 @@ impl Workspace {
     }
 
     fn open_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Screen::Projects(Self::projects(None, window, cx));
+        let form = self.request_form.clone();
+        self.screen = Screen::Projects(Self::projects(form, None, window, cx));
         cx.notify();
     }
 }

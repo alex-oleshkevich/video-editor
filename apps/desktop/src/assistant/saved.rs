@@ -61,7 +61,7 @@ impl Exchange {
             shots: Vec::new(),
             export_notices: Vec::new(),
             review: None,
-            changes: ChangesByVideo::new([]),
+            changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: false,
             is_restored: true,

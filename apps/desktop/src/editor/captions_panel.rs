@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,15 +13,17 @@ use editor_core::{
 };
 use editor_media::{LOCAL_MODELS, Model, speech_runs_here};
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    ListAlignment, ListState, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, accesskit::Role, div, list, prelude::*, px, relative, rgb,
+    AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    IntoElement, ListAlignment, ListState, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, accesskit::Role, div, list,
+    prelude::*, px, relative, rgb,
 };
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{Sizable, Size, WindowExt};
 
+use super::dragged::{DragGhost, DraggedCaptionStyle};
 use super::panel::panel_header;
 use super::speech_job::{
     Heard, Job, audible, fetch_model, installed_model, recognise, replace_captions,
@@ -43,6 +46,7 @@ const SPEECH_TAB: usize = 2;
 /// The list starts with the file buttons and ends with "add", so that all of it scrolls.
 const ROWS_AROUND_PHRASES: usize = 2;
 const BYTES_PER_MB: u64 = 1_000_000;
+const SUBTITLE_EXTENSIONS: [&str; 3] = ["srt", "vtt", "ass"];
 /// The codes Whisper knows, with names short enough for one row.
 const LANGUAGES: [(Option<&str>, Label); 5] = [
     (None, Label("Auto", "Авто")),
@@ -442,14 +446,12 @@ impl CaptionsPanel {
 
     fn import_subtitles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
-        let video = session.read(cx).video();
-        let (video_id, rate, duration) = (video.video_id, video.frame_rate, video.duration());
-        cx.spawn_in(window, async move |panel, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let Some(file) = rfd::AsyncFileDialog::new()
                 .set_title(tr("Import subtitles", "Импорт субтитров"))
                 .add_filter(
                     tr("Subtitle files", "Файлы субтитров"),
-                    &["srt", "vtt", "ass"],
+                    &SUBTITLE_EXTENSIONS,
                 )
                 .pick_file()
                 .await
@@ -457,120 +459,7 @@ impl CaptionsPanel {
                 return;
             };
             let path = file.path().to_owned();
-            let imported = cx
-                .background_spawn(async move {
-                    let extension = path
-                        .extension()
-                        .and_then(|value| value.to_str())
-                        .ok_or(SubtitleError::Invalid)?
-                        .to_ascii_lowercase();
-                    let format = match extension.as_str() {
-                        "srt" => SubtitleFormat::Srt,
-                        "vtt" => SubtitleFormat::Vtt,
-                        "ass" => SubtitleFormat::Ass,
-                        _ => return Err(SubtitleError::Invalid),
-                    };
-                    if !path.is_file() {
-                        return Err(SubtitleError::Invalid);
-                    }
-                    let file = File::open(path).map_err(|_| SubtitleError::Invalid)?;
-                    read_subtitles(file, format, rate, duration)
-                })
-                .await;
-            let (captions, was_cut) = match imported {
-                Ok((captions, was_cut)) if !captions.is_empty() => (captions, was_cut),
-                result => {
-                    let message = match result {
-                        Ok((_, true)) => tr(
-                            "All subtitles are past the end of the video. Choose the subtitle file made for this video.",
-                            "Все субтитры начинаются после конца видео. Выберите файл субтитров от этого видео.",
-                        ),
-                        Ok((_, false)) => tr(
-                            "The file has no usable subtitles. Choose another SRT or VTT file.",
-                            "В файле нет подходящих субтитров. Выберите другой файл SRT или VTT.",
-                        ),
-                        Err(SubtitleError::Encoding) => tr(
-                            "Save the subtitle file as UTF-8 and try again.",
-                            "Сохраните файл субтитров в UTF-8 и повторите импорт.",
-                        ),
-                        Err(SubtitleError::Invalid) => tr(
-                            "Choose a readable SRT or VTT file.",
-                            "Выберите исправный файл SRT или VTT.",
-                        ),
-                    };
-                    subtitle_notice(&session, message, cx);
-                    return;
-                }
-            };
-            let apply = move |panel: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                let video = panel.session.read(cx).video();
-                if (video.video_id, video.frame_rate, video.duration())
-                    != (video_id, rate, duration)
-                {
-                    subtitle_notice(
-                        &panel.session,
-                        tr(
-                            "The video changed. Try importing again.",
-                            "Видео изменилось. Повторите импорт.",
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-                let first_caption_id = captions[0].caption_id;
-                panel.edited = None;
-                panel.session.update(cx, |session, cx| {
-                    let operation = replace_captions(session.project(), video_id, captions);
-                    session.apply(operation, window, cx);
-                });
-                if was_cut
-                    && panel
-                        .session
-                        .read(cx)
-                        .video()
-                        .captions
-                        .iter()
-                        .any(|caption| caption.caption_id == first_caption_id)
-                {
-                    subtitle_notice(
-                        &panel.session,
-                        tr(
-                            "Subtitles beyond the video were cut or skipped. Check the last phrases.",
-                            "Лишние субтитры обрезаны или пропущены. Проверьте последние фразы.",
-                        ),
-                        cx,
-                    );
-                }
-            };
-            let _ = panel.update_in(cx, |panel, window, cx| {
-                if panel.session.read(cx).video().captions.is_empty() {
-                    apply(panel, window, cx);
-                    return;
-                }
-                let panel = cx.entity().downgrade();
-                let apply = Rc::new(Cell::new(Some(apply)));
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let (panel, apply) = (panel.clone(), apply.clone());
-                    alert
-                        .centered()
-                        .confirm()
-                        .title(tr(
-                            "Replace the captions in this video?",
-                            "Заменить субтитры в этом видео?",
-                        ))
-                        .button_props(
-                            DialogButtonProps::default()
-                                .ok_text(tr("Replace", "Заменить"))
-                                .cancel_text(tr("Cancel", "Отмена")),
-                        )
-                        .on_ok(move |_, window, cx| {
-                            if let Some(apply) = apply.take() {
-                                let _ = panel.update(cx, |panel, cx| apply(panel, window, cx));
-                            }
-                            true
-                        })
-                });
-            });
+            let _ = cx.update(|window, cx| import_subtitle_file(session, path, window, cx));
         })
         .detach();
     }
@@ -1078,15 +967,12 @@ impl CaptionsPanel {
             .items_start()
             .gap(px(4.0))
             .hover(|tile| tile.opacity(0.9))
+            .on_drag(DraggedCaptionStyle(style), move |_, _, _, cx| {
+                cx.new(|_| DragGhost(name.text().into()))
+            })
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {
-                    let operation = Operation::SetCaptionStyle {
-                        video_id: session.video_id(),
-                        style,
-                        look: TextLook::default(),
-                    };
-                    session.apply(operation, window, cx);
-                    session.select_captions(CaptionSelection::Track, cx);
+                    session.set_caption_style(style, None, window, cx);
                 });
             }))
             .child(sample)
@@ -1252,6 +1138,148 @@ fn style_sample(style: CaptionStyle, key: &TextLook) -> Div {
             .child(div().w(px(2.0)).h(px(15.0)).bg(theme::white())),
         CaptionStyle::Handwriting => line.font_family("Caveat").text_size(px(20.0)).child(both),
     }
+}
+
+/// The file, when what was dropped is one file of subtitles.
+pub(super) fn subtitle_file(paths: &[PathBuf]) -> Option<&PathBuf> {
+    let [path] = paths else {
+        return None;
+    };
+    let extension = path.extension()?.to_str()?;
+
+    SUBTITLE_EXTENSIONS
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+        .then_some(path)
+}
+
+/// Reads a subtitle file and puts it in place of the captions, after asking when there are some.
+pub(super) fn import_subtitle_file(
+    session: Entity<Session>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let video = session.read(cx).video();
+    let (video_id, rate, duration) = (video.video_id, video.frame_rate, video.duration());
+    window
+        .spawn(cx, async move |cx| {
+            let imported = cx
+                .background_spawn(async move {
+                    let extension = path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .ok_or(SubtitleError::Invalid)?
+                        .to_ascii_lowercase();
+                    let format = match extension.as_str() {
+                        "srt" => SubtitleFormat::Srt,
+                        "vtt" => SubtitleFormat::Vtt,
+                        "ass" => SubtitleFormat::Ass,
+                        _ => return Err(SubtitleError::Invalid),
+                    };
+                    if !path.is_file() {
+                        return Err(SubtitleError::Invalid);
+                    }
+                    let file = File::open(path).map_err(|_| SubtitleError::Invalid)?;
+                    read_subtitles(file, format, rate, duration)
+                })
+                .await;
+            let (captions, was_cut) = match imported {
+                Ok((captions, was_cut)) if !captions.is_empty() => (captions, was_cut),
+                result => {
+                    let message = match result {
+                        Ok((_, true)) => tr(
+                            "All subtitles are past the end of the video. Choose the subtitle file made for this video.",
+                            "Все субтитры начинаются после конца видео. Выберите файл субтитров от этого видео.",
+                        ),
+                        Ok((_, false)) => tr(
+                            "The file has no usable subtitles. Choose another SRT or VTT file.",
+                            "В файле нет подходящих субтитров. Выберите другой файл SRT или VTT.",
+                        ),
+                        Err(SubtitleError::Encoding) => tr(
+                            "Save the subtitle file as UTF-8 and try again.",
+                            "Сохраните файл субтитров в UTF-8 и повторите импорт.",
+                        ),
+                        Err(SubtitleError::Invalid) => tr(
+                            "Choose a readable SRT or VTT file.",
+                            "Выберите исправный файл SRT или VTT.",
+                        ),
+                    };
+                    subtitle_notice(&session, message, cx);
+                    return;
+                }
+            };
+            let apply = {
+                let session = session.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let video = session.read(cx).video();
+                    if (video.video_id, video.frame_rate, video.duration())
+                        != (video_id, rate, duration)
+                    {
+                        subtitle_notice(
+                            &session,
+                            tr(
+                                "The video changed. Try importing again.",
+                                "Видео изменилось. Повторите импорт.",
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                    let first_caption_id = captions[0].caption_id;
+                    session.update(cx, |session, cx| {
+                        let operation = replace_captions(session.project(), video_id, captions);
+                        session.apply(operation, window, cx);
+                    });
+                    if was_cut
+                        && session
+                            .read(cx)
+                            .video()
+                            .captions
+                            .iter()
+                            .any(|caption| caption.caption_id == first_caption_id)
+                    {
+                        subtitle_notice(
+                            &session,
+                            tr(
+                                "Subtitles beyond the video were cut or skipped. Check the last phrases.",
+                                "Лишние субтитры обрезаны или пропущены. Проверьте последние фразы.",
+                            ),
+                            cx,
+                        );
+                    }
+                }
+            };
+            let _ = cx.update(|window, cx| {
+                if session.read(cx).video().captions.is_empty() {
+                    apply(window, cx);
+                    return;
+                }
+                let apply = Rc::new(Cell::new(Some(apply)));
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let apply = apply.clone();
+                    alert
+                        .centered()
+                        .confirm()
+                        .title(tr(
+                            "Replace the captions in this video?",
+                            "Заменить субтитры в этом видео?",
+                        ))
+                        .button_props(
+                            DialogButtonProps::default()
+                                .ok_text(tr("Replace", "Заменить"))
+                                .cancel_text(tr("Cancel", "Отмена")),
+                        )
+                        .on_ok(move |_, window, cx| {
+                            if let Some(apply) = apply.take() {
+                                apply(window, cx);
+                            }
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
 }
 
 fn subtitle_notice(session: &Entity<Session>, message: &str, cx: &mut impl AppContext) {
