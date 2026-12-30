@@ -1250,6 +1250,48 @@ fn a_shorter_swapped_clip_shortens_what_lay_up_to_the_end() {
     assert_eq!(*editor.project(), before);
 }
 
+// What lies on a later clip moves with it when a shorter version takes the place of a clip.
+// GIVEN a caption at frame 100 and a title at frame 120, both on the third of three clips
+// WHEN the second clip is swapped for one that is 5 frames shorter
+// THEN they start at frames 95 and 115, on the same pictures of the third clip
+// AND one undo gives the project back
+#[test]
+fn what_is_on_a_later_clip_moves_with_it_when_a_swap_shortens() {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    add_caption(&mut editor, video_id, 100);
+    let title = Title {
+        title_id: TitleId::new(),
+        start: 120,
+        duration: 30,
+        text: "Coffee".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: TextLook::default(),
+        track: 0,
+        animation: TextAnimation::default(),
+    };
+    editor
+        .apply(Operation::AddTitle { video_id, title })
+        .unwrap();
+    let before = editor.project().clone();
+    let old = before.videos[0].clips[1].clone();
+    let new = Clip {
+        duration: 55,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(&before, video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    let video = &editor.project().videos[0];
+    assert_eq!(video.captions[0].start, 95);
+    assert_eq!(video.titles[0].start, 115);
+    editor.undo(video_id);
+    assert_eq!(*editor.project(), before);
+}
+
 // Keyframes keep their place on the picture through split, trim and speed.
 // GIVEN a clip of 90 frames that grows from 50 to 150 percent between frames 0 and 60
 // WHEN it is split at frame 30, the second half loses 10 frames of its head, and plays twice as fast
