@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use editor_core::VideoId;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc as commands, oneshot};
+use tracing::{Instrument, Span, debug, info, info_span};
 
 use crate::cut::{CutRequest, CutToBeat, CutWords};
 use crate::edit::{
@@ -17,7 +19,7 @@ use crate::edit::{
 };
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
-use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
+use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part, is_code_word};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{
@@ -83,6 +85,8 @@ struct Task {
     model: Model,
     turn: Vec<Value>,
     has_words: bool,
+    step_count: u32,
+    tool_call_count: u32,
     return_count: u32,
     /// The video of the last edit or choice; `None` before the first one.
     video_id: Option<VideoId>,
@@ -244,6 +248,7 @@ impl Session {
                             if !takes_images(&task.model) {
                                 drop_pictures(&mut task.turn);
                             }
+                            drop_reasoning(&mut task.turn);
                             (task, confirmation)
                         }
                         (halted, _) => {
@@ -261,8 +266,12 @@ impl Session {
                 }
             };
 
+            let started = Instant::now();
+            let span = info_span!("agent_turn", task_id = %task.task_id);
             let end = {
-                let answer = self.answer(&mut task, confirmation.as_mut());
+                let answer = self
+                    .answer(&mut task, confirmation.as_mut())
+                    .instrument(span.clone());
                 tokio::pin!(answer);
                 loop {
                     tokio::select! {
@@ -277,6 +286,16 @@ impl Session {
                     }
                 }
             };
+
+            info!(
+                parent: &span,
+                step_count = task.step_count,
+                tool_call_count = task.tool_call_count,
+                is_looping = task.is_looping,
+                duration_ms = started.elapsed().as_millis() as u64,
+                end = ?end.as_ref().unwrap_or(&TurnEnd::Failed),
+                "turn ended"
+            );
 
             let end = match end {
                 Ok(end) => {
@@ -297,6 +316,7 @@ impl Session {
     fn remember(&mut self, mut turn: Vec<Value>) {
         drop_pictures(&mut turn);
         drop_guides(&mut turn);
+        drop_reasoning(&mut turn);
         self.history.push_back(turn);
 
         let size = |turn: &Vec<Value>| -> usize { turn.iter().map(|m| m.to_string().len()).sum() };
@@ -323,6 +343,8 @@ impl Session {
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
             has_words: false,
+            step_count: 0,
+            tool_call_count: 0,
             return_count: 0,
             video_id: None,
             edit_counts: HashMap::new(),
@@ -403,16 +425,15 @@ impl Session {
             .settings
             .ledger
             .left(&task.task_id, &self.settings.project_id);
-        // It goes last and stays: a change to an earlier message would end the cache.
+        // It ends the last message and stays there: a change to an earlier one would end the cache.
         let budget = left.ok().map(|left| {
             let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
-            let content = format!("From the editor: budget left for this task: {left}.");
-            json!({ "role": "user", "content": content })
+            format!("From the editor: budget left for this task: {left}.")
         });
         let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
         messages.extend(self.history.iter().flatten().cloned());
         messages.extend_from_slice(&task.turn);
-        messages.extend(budget.clone());
+        add_line(messages.last_mut(), budget.as_deref());
 
         let model = &task.model;
         let request = |model: &Model| ChatRequest {
@@ -458,7 +479,8 @@ impl Session {
                 };
                 Halt::Budget(refusal, cheaper)
             })?;
-        task.turn.extend(budget);
+        add_line(task.turn.last_mut(), budget.as_deref());
+        task.step_count += 1;
         let estimate = reserved.estimate_micro_dollars();
 
         let Ok(runtime) = RUNTIME.as_ref() else {
@@ -480,19 +502,22 @@ impl Session {
         paying.fetch_add(1, Ordering::Release);
         // A cancelled turn drops the join handle, so the submitted request can still settle.
         let reply = runtime
-            .spawn(async move {
-                let reply = client
-                    .chat_paid(body, reservation, None, |text| {
-                        if !submission.is_stopped() {
-                            let _ = events.send(AgentEvent::Text(text.to_owned()));
-                        }
-                    })
-                    .await;
-                report_spent(&events, &task_id);
-                // After the report: whoever sees no call out has it already.
-                paying.fetch_sub(1, Ordering::Release);
-                reply
-            })
+            .spawn(
+                async move {
+                    let reply = client
+                        .chat_paid(body, reservation, None, |text| {
+                            if !submission.is_stopped() {
+                                let _ = events.send(AgentEvent::Text(text.to_owned()));
+                            }
+                        })
+                        .await;
+                    report_spent(&events, &task_id);
+                    // After the report: whoever sees no call out has it already.
+                    paying.fetch_sub(1, Ordering::Release);
+                    reply
+                }
+                .instrument(Span::current()),
+            )
             .await
             .unwrap_or(Err(ApiError::Network));
         let reply = reply.map_err(Halt::from)?;
@@ -513,11 +538,10 @@ impl Session {
             let (mut text, frames_png) = self.use_tool(&tool_use, task).await;
             let is_open_already = tool_use.name == OPEN_SKILL
                 && !text.starts_with(REFUSED)
-                && task
-                    .turn
-                    .iter()
-                    .chain(&results)
-                    .any(|message| message["content"] == text.as_str());
+                && task.turn.iter().chain(&results).any(|message| {
+                    let content = message["content"].as_str();
+                    content.is_some_and(|content| content.starts_with(&text))
+                });
             if is_open_already {
                 text = "This guide is already open above.".to_owned();
             }
@@ -534,8 +558,11 @@ impl Session {
             frames.extend(frames_png);
         }
 
-        task.turn
-            .push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
+        let mut answer = json!({ "role": "assistant", "content": reply.text, "tool_calls": calls });
+        if !reply.reasoning_details.is_empty() {
+            answer["reasoning_details"] = reply.reasoning_details.into();
+        }
+        task.turn.push(answer);
         task.turn.append(&mut results);
         // A tool result takes text only, so the frames follow as a message.
         if !frames.is_empty() {
@@ -553,10 +580,25 @@ impl Session {
 
     // A failed call says so in words, or the model may report it as done.
     async fn use_tool(&self, tool_use: &ToolUse, task: &mut Task) -> (String, Vec<Vec<u8>>) {
-        match self.run_tool(tool_use, task).await {
-            Ok(done) => done,
-            Err(reason) => (format!("{REFUSED}{reason}"), Vec::new()),
-        }
+        let started = Instant::now();
+        let done = self.run_tool(tool_use, task).await;
+        let is_refused = done.is_err();
+        let (text, frames_png) =
+            done.unwrap_or_else(|reason| (format!("{REFUSED}{reason}"), Vec::new()));
+        task.tool_call_count += 1;
+        // The model wrote the name, so it can hold anything.
+        let tool = Some(tool_use.name.as_str()).filter(|name| is_code_word(name));
+        debug!(
+            tool,
+            arguments_bytes = tool_use.arguments.len(),
+            result_bytes = text.len(),
+            frame_count = frames_png.len(),
+            is_refused,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "tool call finished"
+        );
+
+        (text, frames_png)
     }
 
     async fn run_tool(
@@ -662,6 +704,24 @@ fn report_spent(events: &Sender<AgentEvent>, task_id: &str) {
 
 fn takes_images(model: &Model) -> bool {
     model.inputs.iter().any(|input| input == "image")
+}
+
+fn add_line(message: Option<&mut Value>, line: Option<&str>) {
+    let (Some(message), Some(line)) = (message, line) else {
+        return;
+    };
+    match &mut message["content"] {
+        Value::Array(parts) => parts.push(json!({ "type": "text", "text": line })),
+        Value::String(text) => text.push_str(&format!("\n\n{line}")),
+        _ => {}
+    }
+}
+
+// Only the steps of one turn need it, and another model may refuse it.
+fn drop_reasoning(turn: &mut [Value]) {
+    for message in turn.iter_mut().filter_map(Value::as_object_mut) {
+        message.remove("reasoning_details");
+    }
 }
 
 fn drop_pictures(turn: &mut [Value]) {

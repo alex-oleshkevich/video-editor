@@ -177,6 +177,8 @@ pub struct ToolUse {
 pub struct Reply {
     pub text: String,
     pub tool_uses: Vec<ToolUse>,
+    /// Sent back unchanged with the results of the tools, or the model loses its train of thought.
+    pub reasoning_details: Vec<Value>,
     /// Set when the provider says the answer is not a whole one.
     pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
@@ -461,9 +463,12 @@ impl Client {
             }
         }
         // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
-        if request.is_watching {
-            body["reasoning"] = json!({ "effort": "minimal" });
-        }
+        let effort = if request.is_watching {
+            "minimal"
+        } else {
+            "low"
+        };
+        body["reasoning"] = json!({ "effort": effort });
         // OpenRouter routes to any provider, also to one far above the listed price.
         if let Some((input, output)) = reservation.token_prices {
             let per_million = |pico: u64| pico as f64 / PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION;
@@ -487,6 +492,7 @@ impl Client {
         deadline: Option<Duration>,
         mut on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
+        let started = Instant::now();
         let (response, reservation) = self
             .submit("chat/completions", &body, deadline, reservation)
             .await?;
@@ -502,15 +508,21 @@ impl Client {
         )
         .await?;
         tracing::info!(
+            model = body["model"].as_str(),
             finish_reason = reply.finish_reason,
             prompt_tokens = reply.prompt_tokens,
+            cached_tokens = reply.cached_tokens,
             completion_tokens = reply.completion_tokens,
+            text_bytes = reply.text.len(),
+            tool_call_count = reply.tool_uses.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
             "chat answered"
         );
 
         Ok(Reply {
             text: reply.text,
             tool_uses: reply.tool_uses.into_values().filter(is_call).collect(),
+            reasoning_details: reply.reasoning_details,
             shortfall: reply.shortfall,
             cost_micro_dollars: reply.cost,
         })
@@ -840,12 +852,14 @@ impl Client {
 struct Streamed {
     text: String,
     tool_uses: BTreeMap<usize, ToolUse>,
+    reasoning_details: Vec<Value>,
     audio: Vec<u8>,
     cost: Option<i64>,
     generation_saved: bool,
     shortfall: Option<Shortfall>,
     finish_reason: Option<String>,
     prompt_tokens: Option<i64>,
+    cached_tokens: Option<i64>,
     completion_tokens: Option<i64>,
 }
 
@@ -858,9 +872,35 @@ fn is_call(tool_use: &ToolUse) -> bool {
     !tool_use.name.is_empty()
 }
 
-fn is_code_word(text: &str) -> bool {
+pub(crate) fn is_code_word(text: &str) -> bool {
     let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
     !text.is_empty() && text.len() <= MAX_CODE_BYTES && text.bytes().all(is_part)
+}
+
+// A stream brings one block of thought in pieces of the same index.
+fn add_reasoning(details: &mut Vec<Value>, piece: Value) {
+    let last = details.last_mut().filter(|last| {
+        piece["type"] != "reasoning.encrypted"
+            && last["type"] == piece["type"]
+            && last["index"] == piece["index"]
+    });
+    let (Some(Value::Object(last)), Value::Object(fields)) = (last, &piece) else {
+        details.push(piece);
+        return;
+    };
+    for (name, value) in fields {
+        match (last.get_mut(name), value) {
+            (_, Value::Null) => {}
+            (Some(Value::String(text)), Value::String(more))
+                if matches!(name.as_str(), "text" | "summary") =>
+            {
+                text.push_str(more);
+            }
+            _ => {
+                last.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -884,6 +924,7 @@ struct Delta {
     content: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<Vec<ToolDelta>>,
+    reasoning_details: Option<Vec<Value>>,
     audio: Option<AudioDelta>,
 }
 
@@ -910,7 +951,13 @@ struct UsageBlock {
     cost: Option<Box<RawValue>>,
     total_tokens: Option<i64>,
     prompt_tokens: Option<i64>,
+    prompt_tokens_details: Option<PromptTokens>,
     completion_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokens {
+    cached_tokens: Option<i64>,
 }
 
 impl UsageBlock {
@@ -936,6 +983,8 @@ impl Streamed {
         if let Some(usage) = chunk.usage {
             self.prompt_tokens = usage.prompt_tokens;
             self.completion_tokens = usage.completion_tokens;
+            let details = usage.prompt_tokens_details.as_ref();
+            self.cached_tokens = details.and_then(|details| details.cached_tokens);
             if let Some(cost) = usage.cost() {
                 self.cost = Some(cost);
                 if cost > 0 && record_cost {
@@ -981,6 +1030,9 @@ impl Streamed {
             if let Some(data) = delta.audio.and_then(|audio| audio.data) {
                 self.audio
                     .extend(unbase64(&data).ok_or(ApiError::Unreadable)?);
+            }
+            for piece in delta.reasoning_details.into_iter().flatten() {
+                add_reasoning(&mut self.reasoning_details, piece);
             }
             for call in delta.tool_calls.into_iter().flatten() {
                 if call.index >= MAX_TOOL_CALLS {

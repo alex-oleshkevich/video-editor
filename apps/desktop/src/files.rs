@@ -23,6 +23,7 @@ pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 // shortcut: each tab of the media library lists at most this many, page it when one outgrows that.
 const MAX_LIBRARY_ITEMS: usize = 20_000;
 // A file is handed to the system only under one of these, so a project cannot start a program.
@@ -136,6 +137,18 @@ pub fn speech_cache_folder() -> PathBuf {
         std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from)
     };
     cache.join("video-editor").join("speech")
+}
+
+/// Steps of the built-in agent: ids, sizes and times, no content. One older file is kept.
+pub fn agent_log() -> std::io::Result<File> {
+    let folder = data_folder().join("logs");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join("agent.log");
+    if path.metadata().is_ok_and(|log| log.len() > MAX_LOG_BYTES) {
+        std::fs::rename(&path, folder.join("agent.old.log"))?;
+    }
+
+    File::options().create(true).append(true).open(path)
 }
 
 fn data_folder() -> PathBuf {

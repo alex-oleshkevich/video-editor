@@ -27,11 +27,14 @@ mod settings;
 mod theme;
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, fmt, registry};
 
 use crate::app::Workspace;
 use crate::assets::Assets;
@@ -62,7 +65,24 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("warn"))
         .add_directive("agent_client_protocol=off".parse()?)
         .add_directive("rmcp=off".parse()?);
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let log = files::agent_log();
+    let log_problem = log.as_ref().err().map(std::io::Error::kind);
+    let agent_steps = log.ok().map(|file| {
+        fmt::layer()
+            .with_ansi(false)
+            .with_writer(Mutex::new(file))
+            .with_filter(EnvFilter::new(
+                "off,editor_agent::builtin=debug,editor_agent::openrouter=debug",
+            ))
+    });
+    // The file goes first: the fields of a span are formatted once, and it takes no colors.
+    registry()
+        .with(agent_steps)
+        .with(fmt::layer().with_filter(filter))
+        .init();
+    if let Some(error) = log_problem {
+        tracing::warn!(?error, "the agent log could not be opened");
+    }
 
     let project = std::env::args_os().nth(1).map(PathBuf::from);
     gpui_platform::application()

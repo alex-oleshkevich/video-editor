@@ -200,7 +200,8 @@ fn a_tool_call_ends_in_an_edit_and_a_settled_cost() {
     let messages = second["messages"].as_array().unwrap();
     assert_eq!(&messages[..first.len()], first);
     let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
-    assert_eq!(result["content"], "1 clip removed");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.starts_with("1 clip removed"));
     let totals = folder.ledger().totals(Grouping::Work, None).unwrap();
     assert_eq!(totals[0].micro_dollars, 2_001);
 }
@@ -1748,6 +1749,62 @@ fn edits_until_the_end(events: &Receiver<AgentEvent>) -> (usize, TurnEnd) {
     }
 }
 
+// The model goes on with its own thought after a tool, and hears of the budget there.
+// GIVEN a model whose thought comes in two pieces and an encrypted block, with a tool call
+// WHEN the result goes back, and later the person sends another message
+// THEN the thought goes back whole and unchanged, and little reasoning is asked for
+// AND the budget is told in the result, with no message in the name of the person
+// AND the next turn sends the thought no more
+#[test]
+fn a_thought_goes_back_with_the_result_of_its_tool() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Answer::Events(vec![
+                json!({ "choices": [{ "delta": { "content": "Done." } }], "usage": { "cost": 0.0 } }),
+            ]);
+        }
+        let thought =
+            |detail| json!({ "choices": [{ "delta": { "reasoning_details": [detail] } }] });
+        Answer::Events(vec![
+            thought(
+                json!({ "type": "reasoning.text", "index": 0, "text": "Look ", "signature": null }),
+            ),
+            thought(
+                json!({ "type": "reasoning.text", "index": 0, "text": "first.", "signature": "s" }),
+            ),
+            thought(json!({ "type": "reasoning.encrypted", "index": 1, "data": "e" })),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
+                "function": { "name": "get_project", "arguments": "{}" } }] } }],
+                "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    for text in ["cut it", "one more"] {
+        agent.send(message(text));
+        assert_eq!(edits_until_the_end(&events), (0, TurnEnd::Done));
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests[1].body["reasoning"], json!({ "effort": "low" }));
+    let sent = requests[1].body["messages"].as_array().unwrap();
+    let [.., answer, result] = sent.as_slice() else {
+        panic!("the result did not go back");
+    };
+    assert_eq!(
+        answer["reasoning_details"],
+        json!([
+            { "type": "reasoning.text", "index": 0, "text": "Look first.", "signature": "s" },
+            { "type": "reasoning.encrypted", "index": 1, "data": "e" },
+        ])
+    );
+    assert_eq!(result["role"], "tool");
+    assert!(result["content"].as_str().unwrap().contains("budget left"));
+    assert!(!requests[2].body.to_string().contains("reasoning_details"));
+}
+
 // The same setting in several videos is no loop.
 // GIVEN a model that opens four videos in turn and turns the progress bar on in each
 // WHEN the person asks for it
@@ -1993,7 +2050,8 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
 
     let history = sent(3, "tool");
     assert_eq!(history.len(), 3);
-    assert_eq!(history[1]["content"], "three clips");
+    let looked = history[1]["content"].as_str().unwrap();
+    assert!(looked.starts_with("three clips"));
     for (result, call_id) in history.iter().zip(["call_0", "call_0", "call_1"]) {
         assert_eq!(result["tool_call_id"], call_id);
         assert!(
