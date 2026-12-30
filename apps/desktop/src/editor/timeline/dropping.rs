@@ -23,6 +23,9 @@ use crate::parts::{clock_text, icon};
 use crate::session::{FileDropped, HeldOverVideo, Session};
 use crate::theme;
 
+/// Between the name of a clip and its "Muted" mark.
+const CLIP_WORDS_TOP: f32 = 20.0;
+const CLIP_WORDS_HEIGHT: f32 = 14.0;
 /// How close to a side of the timeline something held makes it scroll.
 const EDGE_ZONE: f32 = 40.0;
 const EDGE_PIXELS_PER_SECOND: f32 = 600.0;
@@ -542,7 +545,7 @@ impl TimelineView {
         let has_wave = self
             .held_sound()
             .is_some_and(|(_, media_id, _)| session.peaks(media_id).is_some());
-        // The clip under it has its name at the top and "Muted" at the bottom left.
+        // The clip under it has its name at the top and "Muted" at the bottom.
         let is_on_clip = matches!(landing.on, LandsOn::Clip(_));
         let block = div()
             .absolute()
@@ -562,7 +565,7 @@ impl TimelineView {
                         .h_full()
                         .flex()
                         .items_center()
-                        .when(is_on_clip, |words| words.items_end().justify_end())
+                        .when(is_on_clip, |words| words.items_start())
                         .text_size(px(11.0))
                         .text_color(theme::text())
                         .child(
@@ -571,6 +574,9 @@ impl TimelineView {
                                 .truncate()
                                 .when(is_on_clip, |words| {
                                     words
+                                        .mt(px(CLIP_WORDS_TOP))
+                                        .h(px(CLIP_WORDS_HEIGHT))
+                                        .line_height(px(CLIP_WORDS_HEIGHT))
                                         .px(px(4.0))
                                         .rounded(px(4.0))
                                         .bg(theme::accent())
@@ -742,9 +748,10 @@ impl TimelineView {
                     .text_color(theme::white())
                     .child(text)
             }
+            // By the pointer, not the rows: the name of what is held starts under it.
             Some(Err(refused)) => refusal_tag(refused, session.refused_drop(refused))
                 .left(px(x.min(self.width - REASON_ROOM).max(START)))
-                .top(px(above(y))),
+                .top(px((y - TAG_HEIGHT - 2.0).max(0.0))),
             None => {
                 let text = match dropping.held {
                     Held::CaptionStyle if dropping.phrase.is_some() => {
