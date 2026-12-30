@@ -99,6 +99,7 @@ private fun App(model: AppModel) {
             is Screen.Editor -> {
                 EditorScreen(
                     screen.player,
+                    screen.captions,
                     model.addedPercent,
                     Exports.of(screen.projectId),
                     onBack = model::back,

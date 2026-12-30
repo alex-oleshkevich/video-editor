@@ -34,6 +34,13 @@ object Type {
         },
     )
 
+    @OptIn(ExperimentalTextApi::class)
+    private fun semiBold(font: Int) = FontFamily(
+        Font(font, FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.SemiBold.weight))),
+    )
+    val typewriter = semiBold(R.font.jetbrains_mono)
+    val handwriting = semiBold(R.font.caveat)
+
     val title = TextStyle(Palette.text, 24.sp, FontWeight.SemiBold, fontFamily = golos, lineHeight = 32.sp)
     val heading = TextStyle(Palette.text, 16.sp, FontWeight.SemiBold, fontFamily = golos, lineHeight = 24.sp)
     val body = TextStyle(Palette.text, 16.sp, fontFamily = golos, lineHeight = 22.sp)

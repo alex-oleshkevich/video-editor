@@ -1,7 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video};
+use crate::operation::Operation;
+use crate::project::{Caption, CaptionId, CaptionWord, MediaId, Project, Video, VideoId};
 
 pub(crate) const MAX_PAUSE_MICROS: i64 = 600_000;
 const HOLD_MICROS: i64 = 300_000;
@@ -10,6 +11,7 @@ const MAX_CAPTION_CHARS: usize = 40;
 const MAX_LINES: usize = 2;
 const LONG_WORD_LETTERS: usize = 7;
 const SHORT_PHRASE_WORDS: usize = 4;
+const CAPTION_SECONDS: i64 = 3;
 
 /// A word heard in a source, with times in microseconds of that source.
 #[derive(Clone, Debug)]
@@ -182,6 +184,78 @@ pub fn captions_from_speech(
     words.sort_by_key(|word| word.start);
 
     grouped(video, &words)
+}
+
+/// New captions in place of the old ones, as one step of the history.
+pub fn replace_captions(project: &Project, video_id: VideoId, captions: Vec<Caption>) -> Operation {
+    let placed = project.video(video_id).and_then(place_captions);
+    let old = project.video(video_id).into_iter();
+    let deleted = old
+        .flat_map(|video| &video.captions)
+        .map(|caption| Operation::DeleteCaption {
+            video_id,
+            caption_id: caption.caption_id,
+        });
+    let added = captions
+        .into_iter()
+        .map(|caption| Operation::AddCaption { video_id, caption });
+
+    Operation::Batch {
+        operations: deleted.chain(added).chain(placed).collect(),
+    }
+}
+
+/// A phrase written by hand from `start` on, at most `CAPTION_SECONDS` long and up to the next one.
+/// `None` when there is no room.
+pub fn add_caption(video: &Video, start: i64, text: &str) -> Option<(CaptionId, Operation)> {
+    let longest = video
+        .frame_rate
+        .micros_to_frames(CAPTION_SECONDS * 1_000_000);
+    let next = video
+        .captions
+        .iter()
+        .map(|caption| caption.start)
+        .find(|next| *next > start)
+        .unwrap_or(video.duration());
+    let caption = Caption {
+        caption_id: CaptionId::new(),
+        start,
+        duration: longest.min(next - start),
+        text: text.to_owned(),
+        look: None,
+        style: None,
+        words: Vec::new(),
+    };
+    if caption.duration < 1 {
+        return None;
+    }
+
+    let caption_id = caption.caption_id;
+    let added = Operation::AddCaption {
+        video_id: video.video_id,
+        caption,
+    };
+    let placed = video.captions.is_empty().then(|| place_captions(video));
+    let operation = match placed.flatten() {
+        Some(place) => Operation::Batch {
+            operations: vec![added, place],
+        },
+        None => added,
+    };
+
+    Some((caption_id, operation))
+}
+
+/// The first captions of a tall video keep off the buttons of the platforms.
+fn place_captions(video: &Video) -> Option<Operation> {
+    video
+        .default_caption_center_y()
+        .map(|center_y| Operation::SetCaptionSettings {
+            video_id: video.video_id,
+            words_per_line: video.words_per_line,
+            center_y: Some(center_y),
+            key_look: video.caption_key_look.clone(),
+        })
 }
 
 fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {

@@ -1528,6 +1528,7 @@ dependencies = [
  "editor-media",
  "editor-render",
  "editor-sound",
+ "editor-speech",
  "jni",
  "realfft",
  "serde",
@@ -1598,14 +1599,13 @@ dependencies = [
  "ebur128",
  "editor-core",
  "editor-sound",
+ "editor-speech",
  "ffmpeg-next",
  "realfft",
  "reqwest",
  "serde",
  "serde_json",
  "tracing",
- "ulid",
- "whisper-rs",
 ]
 
 [[package]]
@@ -1630,6 +1630,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "editor-core",
+]
+
+[[package]]
+name = "editor-speech"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor-core",
+ "serde",
+ "serde_json",
+ "whisper-rs",
 ]
 
 [[package]]

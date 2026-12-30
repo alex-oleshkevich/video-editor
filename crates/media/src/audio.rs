@@ -5,11 +5,12 @@ use anyhow::{Context as _, Result, anyhow};
 use editor_core::{MediaId, TimeBase};
 pub use editor_sound::{PEAKS_PER_SECOND, SAMPLE_RATE};
 use editor_sound::{SoundBuffer, SoundFile};
+use editor_speech::level_db;
 use ffmpeg::format::context::Input;
 use ffmpeg::{codec, decoder, frame};
 use ffmpeg_next as ffmpeg;
 
-use crate::analysis::{Analysis, level_db};
+use crate::analysis::Analysis;
 use crate::denoise::Denoiser;
 use crate::probe;
 use crate::raw::{Resampler, read_packet};

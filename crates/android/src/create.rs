@@ -99,6 +99,7 @@ fn media(source: Source) -> Result<Media> {
         has_audio: source.has_audio,
         is_hdr: source.is_hdr,
         is_generated: false,
+        is_removed: false,
     })
 }
 

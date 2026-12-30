@@ -30,9 +30,10 @@ bind_java_type! {
 }
 
 /// The decoder of the phone, which is a Java object.
-struct PhoneDecoder(Global<SoundDecoder<'static>>);
+pub(crate) struct PhoneDecoder(Global<SoundDecoder<'static>>);
 
-type Mixer = AudioMixer<BlockSound<PhoneDecoder>>;
+pub(crate) type PhoneSound = BlockSound<PhoneDecoder>;
+type Mixer = AudioMixer<PhoneSound>;
 
 impl BlockDecoder for PhoneDecoder {
     fn open(path: &Path) -> Result<Option<Self>> {
@@ -111,7 +112,7 @@ pub extern "system" fn Java_editor_app_NativeSession_waveform<'local>(
     unowned_env
         .with_env(|env| -> Result<_, Failure> {
             let path = path.try_to_string(env)?;
-            let peaks = waveform::<BlockSound<PhoneDecoder>>(Path::new(&path))?;
+            let peaks = waveform::<PhoneSound>(Path::new(&path))?;
             Ok(env.byte_array_from_slice(&peaks)?)
         })
         .resolve::<ThrowRuntimeExAndDefault>()

@@ -1,21 +1,23 @@
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Context;
 use editor_android::{
-    Block, BlockDecoder, BlockSound, Chroma, Luma, Session, Source, create_project, pack_nv12,
-    rgba_as_nv12, save, ticks_per_second, unpack_plane,
+    Block, BlockDecoder, BlockSound, Chroma, HeardPart, Listening, Luma, Recogniser, Session,
+    Source, create_project, pack_nv12, rgba_as_nv12, save, ticks_per_second, unpack_plane,
 };
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipBackground, Edge, GreenScreen, Media, MediaId,
-    MediaKind, MusicClip, MusicId, Operation, Overlay, Placement, Project, Transition,
+    MediaKind, MusicClip, MusicId, Operation, Overlay, Placement, Project, SpokenWord, Transition,
     TransitionKind, load_project, save_project,
 };
 use editor_engine::video_pictures;
-use editor_media::{AudioMixer, Decoder, SAMPLE_RATE, probe};
+use editor_media::{AudioMixer, Decoder, SAMPLE_RATE, SpeechOptions, analyze, probe};
 use editor_render::{Output, RenderedFrame};
 
 const WIDTH: u32 = 180;
@@ -351,6 +353,140 @@ fn edits_are_undone_and_saved() {
     assert_eq!(lengths(&session), [10, 14, 24, 24]);
     session.redo().expect("redo");
     assert_eq!(lengths(&session), [6, 14, 24, 24]);
+
+    // A save of another test writes what still waits here, and this folder is gone by then.
+    save().expect("save");
+}
+
+// GIVEN words heard in a clip that starts one second into its source
+// WHEN they become captions, a word is typed, another is marked, and all is undone
+// THEN the times follow the clip, the typed words keep them, and silence changes nothing
+#[test]
+fn captions_come_from_speech_and_are_edited() {
+    let dir = TempDir::new("captions");
+    let mut project = Project::new("captions");
+    let media_id = add_media(
+        &mut project,
+        &dir.0,
+        ("talk.mov", MediaKind::Video),
+        "testsrc2=s=180x320:r=30",
+        &["-t", "3"],
+    );
+    project.media[0].has_audio = true;
+    let second = project.media[0].time_base.micros_to_ticks(1_000_000);
+    project.videos[0].clips = vec![Clip::new(media_id, second, 60)];
+    save_project(&dir.0, &project).expect("save");
+    let mut session = Session::open(&dir.0).expect("open");
+
+    let parts = session.heard_parts().expect("parts");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(
+        (parts[0].from_micros, parts[0].to_micros),
+        (1_000_000, 3_000_000)
+    );
+    let word = |start: i64, text: &str| SpokenWord {
+        start,
+        end: start + 400_000,
+        text: text.to_owned(),
+    };
+    let silence = HashMap::from([(media_id, Vec::new())]);
+    assert!(!session.put_captions(&silence).expect("silence"));
+    let heard = HashMap::from([(
+        media_id,
+        vec![word(1_500_000, "Льём"), word(2_000_000, "малако")],
+    )]);
+    assert!(session.put_captions(&heard).expect("captions"));
+
+    let caption_id = session.info().expect("info").captions[0].caption_id;
+    session
+        .type_caption(caption_id, "Льём молоко", false)
+        .expect("type");
+    session.mark_word(caption_id, 1).expect("mark");
+    let info = session.info().expect("info");
+    let [caption] = info.captions.as_slice() else {
+        panic!("one phrase, not {}", info.captions.len());
+    };
+    assert_eq!(caption.start, 15);
+    let words: Vec<_> = caption
+        .words
+        .iter()
+        .map(|word| (word.text.as_str(), word.is_key))
+        .collect();
+    assert_eq!(words, [("Льём", false), ("молоко", true)]);
+    save().expect("save");
+    let saved = load_project(&dir.0).expect("load");
+    let times: Vec<_> = saved.videos[0].captions[0]
+        .words
+        .iter()
+        .map(|word| (word.start, word.duration))
+        .collect();
+    assert_eq!(times, [(0, 12), (15, 12)]);
+
+    for _ in 0..3 {
+        session.undo().expect("undo");
+    }
+    assert!(session.info().expect("info").captions.is_empty());
+
+    // A save of another test writes what still waits here, and this folder is gone by then.
+    save().expect("save");
+}
+
+// GIVEN a speech model and a recording of 44.1 kHz mono, named in EDITOR_SPEECH_MODEL and
+// EDITOR_SPEECH_SAMPLE
+// WHEN the phone and the desktop recognise it
+// THEN they hear the same words at the same times, but for a rare one that neither is sure of
+#[test]
+#[ignore = "needs EDITOR_SPEECH_MODEL and EDITOR_SPEECH_SAMPLE"]
+fn words_are_the_ones_of_the_desktop() {
+    const CLOSE_MICROS: i64 = 30_000;
+    const WORDS_FOR_ONE_DIFFERENT: usize = 20;
+    let variable = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let (model, sample) = (
+        variable("EDITOR_SPEECH_MODEL"),
+        variable("EDITOR_SPEECH_SAMPLE"),
+    );
+    let dir = TempDir::new("words");
+    let options = SpeechOptions {
+        model: model.clone(),
+        language: None,
+        own_language: None,
+        cache_folder: None,
+        on_piece: None,
+        is_background: true,
+    };
+    let cancel = AtomicBool::new(false);
+    let analysis = analyze(&sample, Some(&options), &cancel, &mut |_| {}).expect("desktop");
+    let expected = analysis.transcript.expect("words").words;
+
+    let part = HeardPart {
+        media_id: MediaId::new(),
+        path: sample,
+        from_micros: 0,
+        to_micros: analysis.time_base.ticks_to_micros(analysis.duration),
+    };
+    let recogniser = Recogniser {
+        model,
+        language: None,
+        own_language: None,
+        cache_folder: dir.0.join("cache"),
+    };
+    let listening = Listening::default();
+    listening
+        .listen::<BlockSound<Blocks>>(std::slice::from_ref(&part), &recogniser)
+        .expect("phone");
+    let heard = listening.heard().remove(&part.media_id).expect("words");
+
+    let progress = listening.progress();
+    assert_eq!(progress.done_micros, progress.total_micros);
+    assert!(expected.len() > 5);
+    assert_eq!(heard.len(), expected.len());
+    let pairs = || heard.iter().zip(&expected);
+    let different = pairs().filter(|(word, expected)| word.text != expected.text);
+    assert!(different.count() <= expected.len() / WORDS_FOR_ONE_DIFFERENT);
+    for (word, expected) in pairs() {
+        let start = analysis.time_base.ticks_to_micros(expected.start);
+        assert!((word.start - start).abs() <= CLOSE_MICROS, "{}", word.text);
+    }
 }
 
 /// Blocks of mono sound, as a phone decoder gives them.

@@ -1,6 +1,6 @@
 use editor_core::TimeBase;
 
-use super::{Span, Word};
+use crate::{Span, Word};
 
 // Quiet shorter than this is a breath between words.
 const MIN_QUIET_BLOCKS: usize = 20;
@@ -43,7 +43,7 @@ const FILLER_WORDS: &[&str] = &[
     "actually",
 ];
 
-pub(crate) fn level_db(samples: &[f32]) -> f32 {
+pub fn level_db(samples: &[f32]) -> f32 {
     let power = samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32;
 
     10.0 * power.max(1e-12).log10()
@@ -68,7 +68,7 @@ pub fn quiet_level(levels: &[f32]) -> f32 {
 }
 
 /// Ranges of quiet blocks in a run of block levels.
-pub(super) fn quiet_runs(levels: &[f32]) -> Vec<(usize, usize)> {
+pub fn quiet_runs(levels: &[f32]) -> Vec<(usize, usize)> {
     let threshold = quiet_level(levels);
 
     let mut runs = Vec::new();

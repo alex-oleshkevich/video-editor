@@ -13,6 +13,7 @@ anyhow.workspace = true
 editor-core.workspace = true
 editor-render.workspace = true
 editor-sound.workspace = true
+editor-speech.workspace = true
 realfft.workspace = true
 serde.workspace = true
 

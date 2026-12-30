@@ -64,11 +64,19 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
         }
         Row(Modifier.weight(1f)) {
             if (!isStanding) {
-                Box(Modifier.width(RAIL_WIDTH).padding(8.dp)) { MediaButton(parts, Modifier.fillMaxWidth()) }
+                Column(Modifier.width(RAIL_WIDTH).padding(8.dp), Arrangement.spacedBy(8.dp)) {
+                    MediaButton(parts, Modifier.fillMaxWidth())
+                    CaptionsButton(parts, Modifier.fillMaxWidth())
+                }
+                if (parts.captions.isOpen) {
+                    CaptionsPane(player, parts.captions, Modifier.width(PANE_WIDTH).fillMaxHeight())
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(Palette.rule))
+                }
             }
             Preview(player, Modifier.weight(1f).fillMaxHeight().padding(horizontal = GUTTER).padding(top = 8.dp, bottom = 12.dp))
             Box(Modifier.width(1.dp).fillMaxHeight().background(Palette.rule))
-            SidePane(parts, Modifier.width(if (isStanding) STANDING_PANE_WIDTH else PANE_WIDTH).fillMaxHeight())
+            val pane = Modifier.width(if (isStanding) STANDING_PANE_WIDTH else PANE_WIDTH).fillMaxHeight()
+            if (isStanding && parts.captions.isOpen) CaptionsPane(player, parts.captions, pane) else SidePane(parts, pane)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.rule))
         TimelineBar(parts)
@@ -82,7 +90,8 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean) {
         if (isStanding) {
             Row(Modifier.fillMaxWidth().padding(horizontal = GUTTER, vertical = 12.dp)) {
                 MediaButton(parts, Modifier.weight(1f))
-                Spacer(Modifier.weight(ADD_TOOLS - 1f))
+                CaptionsButton(parts, Modifier.weight(1f))
+                Spacer(Modifier.weight(ADD_TOOLS - 2f))
             }
         }
     }

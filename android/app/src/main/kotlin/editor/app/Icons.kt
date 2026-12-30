@@ -13,6 +13,10 @@ private const val STROKE = 1.5f
 
 object Icons {
     val back = outline("M12 5l-5 5 5 5")
+    val captions = outline(
+        "M5.25 4.25h9.5a2.5 2.5 0 0 1 2.5 2.5v6.5a2.5 2.5 0 0 1-2.5 2.5h-9.5a2.5 2.5 0 0 1-2.5-2.5v-6.5" +
+            "a2.5 2.5 0 0 1 2.5-2.5zM6 10h2.5M11 10h3M6 12.75h5M13.5 12.75h.5",
+    )
     val check = outline("M4.5 10.5l3.5 3.5 7.5-8")
     val chevron = outline("M8 6l4 4-4 4")
     val close = outline("M5.5 5.5l9 9M14.5 5.5l-9 9")

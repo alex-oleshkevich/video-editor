@@ -5,12 +5,12 @@ use anyhow::{Context as _, Result};
 use ebur128::{EbuR128, Mode};
 use editor_core::{PixelLayout, TimeBase, Transfer, VideoFrame, apple_log_to_srgb};
 use editor_sound::SoundFile;
+use editor_speech::{Span, SpeechOptions, Transcript, check_cancel, level_db, quiet_runs};
 use serde::{Deserialize, Serialize};
 
+use super::Scene;
 use super::beats::{Beats, Onsets};
-use super::pauses::{level_db, quiet_runs};
-use super::speech::{Transcriber, Transcript};
-use super::{Scene, Span, SpeechOptions, check_cancel};
+use super::speech::Listener;
 use crate::audio::{AudioReader, SAMPLE_RATE};
 use crate::decoder::{Decoder, row_bytes};
 
@@ -321,8 +321,8 @@ pub(super) fn listen(
     progress: &mut dyn FnMut(i64),
 ) -> Result<Heard> {
     let ticks = |micros: i64| time_base.micros_to_ticks(micros);
-    let mut transcriber = speech
-        .map(|options| Transcriber::new(options, cancel))
+    let mut listener = speech
+        .map(|options| Listener::new(options, cancel))
         .transpose()?;
     let mut onsets = Onsets::new();
     let mut levels = Vec::new();
@@ -352,8 +352,8 @@ pub(super) fn listen(
 
             levels.push(level_db(&mono));
             onsets.push(&mono);
-            if let Some(transcriber) = &mut transcriber {
-                transcriber.push(&block)?;
+            if let Some(listener) = &mut listener {
+                listener.push(&block)?;
             }
             progress(micros);
         }
@@ -384,8 +384,8 @@ pub(super) fn listen(
         duration,
         quiet,
         beats: onsets.beats(time_base),
-        transcript: transcriber
-            .map(|transcriber| transcriber.finish(time_base))
+        transcript: listener
+            .map(|listener| listener.finish(time_base))
             .transpose()?,
     })
 }

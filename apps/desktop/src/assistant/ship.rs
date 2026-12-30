@@ -7,7 +7,7 @@ use anyhow::{anyhow, ensure};
 use editor_agent::{CREATION_TIMEOUT, ToolReply, describe_review, describe_transcript};
 use editor_core::{
     MediaId, MessageId, Platform, PlatformTable, Project, Video, VideoId, captions_from_speech,
-    media_path,
+    media_path, replace_captions,
 };
 use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
@@ -15,9 +15,7 @@ use gpui::{AppContext, Context, Window};
 
 use super::{Assistant, STOPPED, StepKind};
 use crate::cut;
-use crate::editor::speech_job::{
-    audible, installed_model, recognise, recognise_with, replace_captions,
-};
+use crate::editor::speech_job::{audible, installed_model, recognise, recognise_with};
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
 use crate::files;
 use crate::review;

@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use editor_core::{
-    Clip, ClipBackground, ClipId, Edge, Editor, FrameRate, Media, MediaId, MediaKind, Operation,
-    OperationError, PlacedClip, Platform, PlatformTable, Project, ProjectHold, SaveQueue, Video,
-    VideoFrame, VideoId, media_path, parts,
+    Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Edge, Editor, FrameRate, Media,
+    MediaId, MediaKind, Operation, OperationError, PlacedClip, Platform, PlatformTable, Project,
+    ProjectHold, Rgb, SaveQueue, SpokenWord, Video, VideoFrame, VideoId, add_caption,
+    captions_from_speech, find_key_words, media_path, parts, replace_captions,
 };
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, Output, OverlayFrame, RenderedFrame, SceneFrames,
@@ -17,9 +18,23 @@ use editor_sound::{AudioMixer, SoundFile};
 use serde::{Deserialize, Serialize};
 
 use crate::create::{Source, insert_sources};
+use crate::speech::HeardPart;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const YOUTUBE: &str = "YouTube";
+const WHITE: Rgb = 0xFF_FFFF;
+/// In the order of the panel. The outline is offered only while the video has it.
+const CAPTION_STYLES: [CaptionStyle; 9] = [
+    CaptionStyle::Marker,
+    CaptionStyle::Accent,
+    CaptionStyle::CurrentWord,
+    CaptionStyle::OneWord,
+    CaptionStyle::Plate,
+    CaptionStyle::Typewriter,
+    CaptionStyle::Handwriting,
+    CaptionStyle::Plain,
+    CaptionStyle::Outline,
+];
 
 static SAVES: SaveQueue = SaveQueue::new();
 
@@ -55,6 +70,34 @@ pub struct ProjectInfo {
     pub can_undo: bool,
     pub can_redo: bool,
     pub platforms: Vec<ShownPlatform>,
+    pub captions: Vec<ShownCaption>,
+    pub caption_style: CaptionStyle,
+    pub caption_styles: Vec<ShownStyle>,
+}
+
+/// A style that the captions can have.
+#[derive(Debug, Serialize)]
+pub struct ShownStyle {
+    pub style: CaptionStyle,
+    pub key_color: Rgb,
+    /// The color is behind the key words, not in their letters.
+    pub is_key_marked: bool,
+}
+
+/// A phrase of the captions. Its place is in frames.
+#[derive(Debug, Serialize)]
+pub struct ShownCaption {
+    pub caption_id: CaptionId,
+    pub start: i64,
+    pub duration: i64,
+    pub text: String,
+    pub words: Vec<ShownWord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShownWord {
+    pub text: String,
+    pub is_key: bool,
 }
 
 /// A place to publish the video.
@@ -171,6 +214,9 @@ impl Session {
             can_undo: self.editor.can_undo(video.video_id),
             can_redo: self.editor.can_redo(video.video_id),
             platforms: platforms(video),
+            captions: video.captions.iter().map(shown_caption).collect(),
+            caption_style: video.caption_style,
+            caption_styles: caption_styles(video),
         })
     }
 
@@ -241,6 +287,120 @@ impl Session {
         insert_sources(&mut self.editor, index, sources)?;
         self.keep();
         Ok(())
+    }
+
+    /// What to listen to for the captions: each source once, from the first moment that is heard
+    /// in the video to the last one.
+    pub fn heard_parts(&self) -> Result<Vec<HeardPart>> {
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let mut parts: Vec<HeardPart> = Vec::new();
+        for clip in video
+            .clips
+            .iter()
+            .filter(|clip| video.is_clip_audible(clip))
+        {
+            let media = media(project, clip.media_id)?;
+            if !media.has_audio {
+                continue;
+            }
+            let micros = |frames| {
+                let ticks = clip.source_ticks_at(frames, video.frame_rate, media.time_base);
+                media.time_base.ticks_to_micros(ticks)
+            };
+            let (from_micros, to_micros) = (micros(0), micros(clip.duration));
+            let known = parts.iter_mut().find(|part| part.media_id == clip.media_id);
+            if let Some(part) = known {
+                part.from_micros = part.from_micros.min(from_micros);
+                part.to_micros = part.to_micros.max(to_micros);
+            } else {
+                parts.push(HeardPart {
+                    media_id: clip.media_id,
+                    path: self.path(media)?,
+                    from_micros,
+                    to_micros,
+                });
+            }
+        }
+
+        Ok(parts)
+    }
+
+    /// Puts captions made from the words of each source in place of the old ones. Returns `false`
+    /// and changes nothing when there are no words.
+    pub fn put_captions(&mut self, heard: &HashMap<MediaId, Vec<SpokenWord>>) -> Result<bool> {
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let captions = captions_from_speech(project, video, heard);
+        if captions.is_empty() {
+            return Ok(false);
+        }
+
+        let operation = replace_captions(project, video.video_id, captions);
+        self.apply(operation, false)?;
+        Ok(true)
+    }
+
+    /// Adds a phrase written by hand. `None` when there is no room for it.
+    pub fn add_caption(&mut self, frame: i64, text: &str) -> Result<Option<CaptionId>> {
+        let video = first_video(self.editor.project())?;
+        let Some((caption_id, operation)) = add_caption(video, frame, text) else {
+            return Ok(None);
+        };
+
+        self.apply(operation, false)?;
+        Ok(Some(caption_id))
+    }
+
+    /// The words that stay keep their times.
+    pub fn type_caption(
+        &mut self,
+        caption_id: CaptionId,
+        text: &str,
+        is_same_drag: bool,
+    ) -> Result<()> {
+        let caption = self.caption(caption_id)?.with_text(text);
+        self.update_captions(vec![caption], is_same_drag)
+    }
+
+    /// Makes a word a key word, or a plain one again.
+    pub fn mark_word(&mut self, caption_id: CaptionId, index: usize) -> Result<()> {
+        let caption = self.caption(caption_id)?;
+        let mut keys = caption.key_words();
+        match keys.iter().position(|&key| key == index) {
+            Some(at) => {
+                keys.remove(at);
+            }
+            None => keys.push(index),
+        }
+        self.update_captions(vec![caption.with_key_words(&keys)], false)
+    }
+
+    /// Returns `false` when there are no new key words.
+    pub fn find_key_words(&mut self) -> Result<bool> {
+        let changed = find_key_words(&first_video(self.editor.project())?.captions);
+        if changed.is_empty() {
+            return Ok(false);
+        }
+
+        self.update_captions(changed, false)?;
+        Ok(true)
+    }
+
+    fn update_captions(&mut self, captions: Vec<Caption>, is_same_drag: bool) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        let operations = captions
+            .into_iter()
+            .map(|caption| Operation::UpdateCaption { video_id, caption })
+            .collect();
+        self.apply(Operation::Batch { operations }, is_same_drag)
+    }
+
+    fn caption(&self, caption_id: CaptionId) -> Result<&Caption> {
+        let mut captions = first_video(self.editor.project())?.captions.iter();
+        captions
+            .find(|caption| caption.caption_id == caption_id)
+            .context("the caption is not in the video")
     }
 
     pub fn undo(&mut self) -> Result<()> {
@@ -411,6 +571,45 @@ pub fn save() -> Result<()> {
     match SAVES.write().into_iter().next() {
         Some((_, error)) => Err(error.into()),
         None => Ok(()),
+    }
+}
+
+fn caption_styles(video: &Video) -> Vec<ShownStyle> {
+    CAPTION_STYLES
+        .into_iter()
+        .filter(|&style| style != CaptionStyle::Outline || style == video.caption_style)
+        .map(|style| {
+            let key = if style == video.caption_style {
+                video.shown_key_look()
+            } else {
+                style.key_look()
+            };
+            let background = key.background.map(|background| background.color);
+
+            ShownStyle {
+                style,
+                key_color: background.or(key.color).unwrap_or(WHITE),
+                is_key_marked: background.is_some(),
+            }
+        })
+        .collect()
+}
+
+fn shown_caption(caption: &Caption) -> ShownCaption {
+    let keys = caption.key_words();
+    let words = caption.text.split_whitespace().enumerate();
+
+    ShownCaption {
+        caption_id: caption.caption_id,
+        start: caption.start,
+        duration: caption.duration,
+        text: caption.text.clone(),
+        words: words
+            .map(|(index, text)| ShownWord {
+                text: text.to_owned(),
+                is_key: keys.contains(&index),
+            })
+            .collect(),
     }
 }
 

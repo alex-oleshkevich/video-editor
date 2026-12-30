@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -59,6 +62,9 @@ private const val TABLET_RATIO = 1.2f
 /** How much of a phone on its side the video may take. */
 private const val WIDEST_VIDEO = 0.45f
 
+/** The rest is for the video. */
+private const val HIGHEST_PANEL = 0.65f
+
 enum class ClipPanel(@param:StringRes val title: Int) { Speed(R.string.speed), Volume(R.string.volume) }
 
 enum class EditorLayout { Phone, PhoneOnSide, Tablet, StandingTablet }
@@ -74,6 +80,7 @@ fun editorLayout(width: Dp, height: Dp) = when {
 /** What every layout of the editor shows. */
 class EditorParts(
     val player: Player,
+    val captions: Captions,
     val order: ClipOrder,
     val thumbnails: Thumbnails,
     val waves: Waves,
@@ -89,6 +96,7 @@ class EditorParts(
 @Composable
 fun EditorScreen(
     player: Player,
+    captions: Captions,
     addedPercent: Int?,
     export: Export?,
     onBack: () -> Unit,
@@ -104,9 +112,10 @@ fun EditorScreen(
     BackHandler(player.selected != null) { player.select(null) }
     BackHandler(order.isOpen) { order.isOpen = false }
     BackHandler(panel != null) { panel = null }
+    BackHandler(captions.isOpen, captions::back)
 
     val parts = EditorParts(
-        player, order, thumbnails, waves, panel, addedPercent, { panel = it }, onBack, onAddMedia, export, onExport,
+        player, captions, order, thumbnails, waves, panel, addedPercent, { panel = it }, onBack, onAddMedia, export, onExport,
     )
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // `maxWidth` stays old when only the density changes.
@@ -130,6 +139,16 @@ private fun PhoneEditor(parts: EditorParts) {
     val player = parts.player
     // A panel is drawn down to the edge of the screen, so each bottom part keeps off that edge itself.
     val edges = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+    if (parts.captions.isOpen) {
+        BoxWithConstraints(Modifier.fillMaxSize().insetsPadding(edges.union(WindowInsets.ime))) {
+            val highest = maxHeight * HIGHEST_PANEL
+            Column {
+                Preview(player, Modifier.weight(1f).fillMaxWidth().padding(horizontal = GUTTER, vertical = 8.dp))
+                CaptionsSheet(player, parts.captions, Modifier.heightIn(max = highest))
+            }
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().insetsPadding(edges)) {
         if (parts.panel == null) TopBar(parts) else Spacer(Modifier.height(8.dp))
         Preview(player, Modifier.weight(1f).fillMaxWidth().padding(horizontal = GUTTER))
@@ -150,6 +169,10 @@ private fun PhoneOnSideEditor(parts: EditorParts) {
         Row(Modifier.fillMaxSize().padding(start = 8.dp, end = GUTTER)) {
             IconButton(Icons.back, stringResource(R.string.back_to_projects), parts.onBack, Modifier.padding(top = 8.dp))
             Preview(player, Modifier.width(videoWidth).fillMaxHeight().insetsPadding(WindowInsets.navigationBars).padding(vertical = GUTTER))
+            if (parts.captions.isOpen) {
+                CaptionsSheet(player, parts.captions, Modifier.weight(1f).padding(start = GUTTER, top = 8.dp).fillMaxHeight().insetsPadding(WindowInsets.ime))
+                return@Row
+            }
             Column(Modifier.weight(1f).padding(start = GUTTER)) {
                 if (parts.panel == null) {
                     Transport(player, parts.order) {
@@ -173,7 +196,9 @@ private fun PhoneTools(parts: EditorParts) {
     val panel = parts.panel
     when {
         clip != null && panel != null ->
-            Panel(stringResource(panel.title), { parts.onPanel(null) }) { ClipSettings(panel, parts.player, clip) }
+            Panel(stringResource(panel.title), { parts.onPanel(null) }) {
+                Scrolling { ClipSettings(panel, parts.player, clip) }
+            }
         parts.order.isOpen -> OrderDone { parts.order.isOpen = false }
         else -> Tools(parts)
     }
@@ -224,7 +249,8 @@ private fun Tools(parts: EditorParts) {
         val slot = Modifier.weight(1f)
         if (clip == null) {
             MediaButton(parts, slot)
-            Spacer(Modifier.weight(TOOLS - 1f))
+            CaptionsButton(parts, slot)
+            Spacer(Modifier.weight(TOOLS - 2f))
         } else {
             ToolButton(Icons.split, stringResource(R.string.split), { player.split(clip) }, slot, player.canSplit(clip))
             ToolButton(Icons.speed, stringResource(R.string.speed), { parts.onPanel(ClipPanel.Speed) }, slot, !clip.isImage)
@@ -240,6 +266,14 @@ fun MediaButton(parts: EditorParts, modifier: Modifier) {
     val percent = parts.addedPercent
     val text = if (percent == null) stringResource(R.string.media) else stringResource(R.string.copying_short, percent)
     ToolButton(Icons.media, text, parts.onAddMedia, modifier, isEnabled = percent == null && parts.player.info != null)
+}
+
+@Composable
+fun CaptionsButton(parts: EditorParts, modifier: Modifier) {
+    val captions = parts.captions
+    val onClick = if (captions.isOpen) captions::hide else captions::open
+    val canOpen = parts.player.info.let { it != null && it.frameCount > 0 }
+    ToolButton(Icons.captions, stringResource(R.string.captions), onClick, modifier, canOpen, captions.isOpen)
 }
 
 @Composable
@@ -314,9 +348,8 @@ fun Time(player: Player, modifier: Modifier = Modifier) {
     Text(time, modifier, style = Type.small)
 }
 
-fun ProjectInfo.clock(frame: Long): String {
-    val seconds = seconds(frame).toLong()
-    return "%d:%02d".format(seconds / SECONDS_PER_MINUTE, seconds % SECONDS_PER_MINUTE)
-}
+fun ProjectInfo.clock(frame: Long) = clockOf(seconds(frame).toLong())
+
+fun clockOf(seconds: Long) = "%d:%02d".format(seconds / SECONDS_PER_MINUTE, seconds % SECONDS_PER_MINUTE)
 
 fun ProjectInfo.seconds(frames: Long): Double = frames.toDouble() * frameRate.denominator / frameRate.numerator

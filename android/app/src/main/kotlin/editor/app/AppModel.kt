@@ -21,7 +21,7 @@ import kotlinx.coroutines.withContext
 sealed interface Screen {
     data object Projects : Screen
 
-    class Editor(val projectId: String, val player: Player) : Screen
+    class Editor(val projectId: String, val player: Player, val captions: Captions) : Screen
 }
 
 /** `Progress` turns into the finished videos by itself. */
@@ -104,11 +104,13 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun open(projectId: String) {
         // Two quick taps would open two players.
         if (screen != Screen.Projects) return
-        screen = Screen.Editor(projectId, Player(getApplication(), store.folder(projectId), store.cover(projectId)))
+        val player = Player(getApplication(), store.folder(projectId), store.cover(projectId))
+        screen = Screen.Editor(projectId, player, Captions(getApplication(), player))
     }
 
     fun back() {
         addJob?.cancel()
+        (screen as? Screen.Editor)?.captions?.close()
         (screen as? Screen.Editor)?.player?.close(onClosed = { isSaved ->
             if (!isSaved) problem = R.string.not_saved
             // The cover and the place in the list can be new after an edit.

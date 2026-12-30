@@ -226,9 +226,49 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     fun canSplit(clip: Clip) = frame > clip.start && frame < clip.end
 
-    fun undo() = edit { undo() }
+    fun undo() = goThroughHistory { undo() }
 
-    fun redo() = edit { redo() }
+    fun redo() = goThroughHistory { redo() }
+
+    /** Changes with each undo and redo: what is being typed is no longer what the video has. */
+    var historySteps by mutableStateOf(0)
+        private set
+
+    private fun goThroughHistory(step: ProjectSession.() -> Unit) = edit {
+        step()
+        this@Player.info = info
+        historySteps++
+    }
+
+    /** What to listen to for the captions, as Rust wrote it. `null` when nothing in the video sounds. */
+    suspend fun heardParts(): String? = edits.async { session?.heardParts()?.takeIf { it != "[]" } }.await()
+
+    /** `false` when nothing was heard: then the old captions stay. */
+    suspend fun putCaptions(listening: Listening): Boolean {
+        var isPut = false
+        edit { isPut = putCaptions(listening) }.await()
+        return isPut
+    }
+
+    /** The phrase at the playhead: the one that is there, else a new one. */
+    suspend fun writeCaption(text: String): String? {
+        info?.captionAt(frame)?.let { return it.captionId }
+        var captionId: String? = null
+        val at = frame
+        edit { captionId = addCaption(at, text) }.await()
+        return captionId
+    }
+
+    /** All that is typed until the next `startDrag` is one step of the history. */
+    fun typeCaption(captionId: String, text: String) = drag { isSameDrag -> typeCaption(captionId, text, isSameDrag) }
+
+    fun deleteCaption(captionId: String) = edit { deleteCaption(captionId) }
+
+    fun markWord(captionId: String, index: Int) = edit { markWord(captionId, index) }
+
+    fun findKeyWords() = edit { if (!findKeyWords()) problem = R.string.no_new_key_words }
+
+    fun setCaptionStyle(style: CaptionStyle) = edit { setCaptionStyle(style) }
 
     fun setMuted(clip: Clip, isMuted: Boolean) = edit { setMuted(clip, isMuted) }
 

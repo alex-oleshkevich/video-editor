@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
@@ -66,6 +67,42 @@ data class Platform(
 @Serializable
 data class Part(val start: Long, val end: Long)
 
+/** A phrase of the captions. Its place is in frames. */
+@Serializable
+data class Caption(
+    @SerialName("caption_id") val captionId: String,
+    val start: Long,
+    val duration: Long,
+    val text: String,
+    val words: List<CaptionWord>,
+)
+
+@Serializable
+data class CaptionWord(val text: String, @SerialName("is_key") val isKey: Boolean)
+
+/** The names are those of the project file. */
+@Serializable
+enum class CaptionStyle {
+    @SerialName("marker") Marker,
+    @SerialName("accent") Accent,
+    @SerialName("current_word") CurrentWord,
+    @SerialName("one_word") OneWord,
+    @SerialName("plate") Plate,
+    @SerialName("typewriter") Typewriter,
+    @SerialName("handwriting") Handwriting,
+    @SerialName("plain") Plain,
+    @SerialName("outline") Outline,
+}
+
+/** A style that the captions can have. */
+@Serializable
+data class OfferedStyle(
+    val style: CaptionStyle,
+    @SerialName("key_color") val keyColor: Int,
+    /** The color is behind the key words, not in their letters. */
+    @SerialName("is_key_marked") val isKeyMarked: Boolean,
+)
+
 /** The first video of a project. */
 @Serializable
 data class ProjectInfo(
@@ -79,7 +116,14 @@ data class ProjectInfo(
     @SerialName("can_undo") val canUndo: Boolean,
     @SerialName("can_redo") val canRedo: Boolean,
     val platforms: List<Platform>,
+    val captions: List<Caption>,
+    @SerialName("caption_style") val captionStyle: CaptionStyle,
+    @SerialName("caption_styles") val captionStyles: List<OfferedStyle>,
 ) {
+    fun caption(captionId: String) = captions.find { it.captionId == captionId }
+
+    fun captionAt(frame: Long) = captions.find { frame in it.start..<it.start + it.duration }
+
     fun clip(clipId: String?) = clips.find { it.clipId == clipId }
 
     fun clipAt(frame: Long) = clips.find { frame in it.start..<it.end }
@@ -145,6 +189,41 @@ class ProjectSession private constructor(private var handle: Long) : Closeable {
 
     fun insert(index: Int, sources: List<Source>) =
         edit { NativeSession.insert(handle, index, Json.encodeToString(sources)) }
+
+    fun heardParts() = NativeSession.heardParts(handle)
+
+    /** `false` when nothing was heard: then the old captions stay. */
+    fun putCaptions(listening: Listening): Boolean {
+        var isPut = false
+        edit { isPut = listening.putInto(handle) }
+        return isPut
+    }
+
+    /** The id of the new phrase. `null` when there is no room for it. */
+    fun addCaption(frame: Long, text: String): String? {
+        var captionId = ""
+        edit { captionId = NativeSession.addCaption(handle, frame, text) }
+        return captionId.ifEmpty { null }
+    }
+
+    fun typeCaption(captionId: String, text: String, isSameDrag: Boolean) =
+        edit { NativeSession.typeCaption(handle, captionId, text, isSameDrag) }
+
+    fun deleteCaption(captionId: String) = apply("delete_caption") { put("caption_id", captionId) }
+
+    fun markWord(captionId: String, index: Int) = edit { NativeSession.markWord(handle, captionId, index) }
+
+    /** `false` when there are no new ones. */
+    fun findKeyWords(): Boolean {
+        var isFound = false
+        edit { isFound = NativeSession.findKeyWords(handle) }
+        return isFound
+    }
+
+    fun setCaptionStyle(style: CaptionStyle) = apply("set_caption_style") {
+        put("style", Json.encodeToJsonElement(style))
+        putJsonObject("look") {}
+    }
 
     fun undo() = edit { NativeSession.undo(handle) }
 

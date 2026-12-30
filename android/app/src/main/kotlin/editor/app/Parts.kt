@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -99,9 +100,16 @@ fun MenuRow(icon: ImageVector, text: String, onClick: () -> Unit, hint: String? 
 
 /** An icon over its name, in the row at the bottom of the editor. */
 @Composable
-fun ToolButton(icon: ImageVector, text: String, onClick: () -> Unit, modifier: Modifier, isEnabled: Boolean = true) {
+fun ToolButton(
+    icon: ImageVector,
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier,
+    isEnabled: Boolean = true,
+    isOpen: Boolean = false,
+) {
     Column(
-        modifier.heightIn(min = 56.dp).clip(CONTROL_SHAPE).clickable(isEnabled, role = Role.Button, onClick = onClick)
+        modifier.heightIn(min = 56.dp).clip(CONTROL_SHAPE).background(if (isOpen) Palette.raised else Color.Transparent).clickable(isEnabled, role = Role.Button, onClick = onClick)
             .alpha(if (isEnabled) 1f else DISABLED_ALPHA),
         Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
         Alignment.CenterHorizontally,
@@ -149,13 +157,13 @@ fun Sheet(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
 
 /** Settings under the timeline: the video above them stays in sight and shows each change. */
 @Composable
-fun Panel(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+fun Panel(title: String, onClose: () -> Unit, modifier: Modifier = Modifier, onBack: (() -> Unit)? = null, content: @Composable () -> Unit) {
     var pulled by remember { mutableFloatStateOf(0f) }
     val enough = with(LocalDensity.current) { 48.dp.toPx() }
     val pull = rememberDraggableState { pulled += it }
 
     Column(
-        Modifier.fillMaxWidth().background(Palette.sheet, SHEET_SHAPE).draggable(
+        modifier.fillMaxWidth().background(Palette.sheet, SHEET_SHAPE).draggable(
             pull,
             Orientation.Vertical,
             onDragStopped = {
@@ -165,26 +173,49 @@ fun Panel(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
         ),
     ) {
         Grip(Modifier.padding(top = 8.dp).align(Alignment.CenterHorizontally))
-        // On a low screen the settings are longer than the place under the timeline.
-        val scroll = rememberScrollState()
-        SheetContent(title, onClose, Modifier.insetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))) {
-            Column(Modifier.verticalScroll(scroll, enabled = scroll.maxValue > 0)) { content() }
-        }
+        SheetContent(title, onClose, Modifier.insetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime)), content, onBack)
     }
+}
+
+/** On a low screen the settings are longer than the place under the timeline. */
+@Composable
+fun Scrolling(content: @Composable ColumnScope.() -> Unit) {
+    val scroll = rememberScrollState()
+    Column(Modifier.verticalScroll(scroll, enabled = scroll.maxValue > 0), content = content)
 }
 
 @Composable
 private fun Grip(modifier: Modifier) = Box(modifier.size(32.dp, 4.dp).background(Palette.handle, CircleShape))
 
 @Composable
-private fun SheetContent(title: String, onClose: () -> Unit, modifier: Modifier, content: @Composable () -> Unit) {
+private fun SheetContent(title: String, onClose: () -> Unit, modifier: Modifier, content: @Composable () -> Unit, onBack: (() -> Unit)? = null) {
     Column(modifier.padding(horizontal = GUTTER).padding(bottom = 24.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(title, Modifier.weight(1f).semantics { heading() }, style = Type.heading)
-            // The cross itself, not its touch area, ends at the edge of the text.
-            IconButton(Icons.close, stringResource(R.string.close), onClose, Modifier.offset(x = 12.dp))
-        }
+        PanelHeading(title, onClose, onBack)
         content()
+    }
+}
+
+/** The arrow and the cross themselves, not their touch areas, stand at the edges of the text. */
+@Composable
+fun PanelHeading(title: String, onClose: () -> Unit, onBack: (() -> Unit)?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (onBack != null) IconButton(Icons.back, stringResource(R.string.back), onBack, Modifier.offset(x = (-12).dp))
+        val shift = if (onBack == null) 0.dp else (-12).dp
+        Text(title, Modifier.weight(1f).offset(x = shift).semantics { heading() }, style = Type.heading)
+        IconButton(Icons.close, stringResource(R.string.close), onClose, Modifier.offset(x = 12.dp))
+    }
+}
+
+/** A setting that opens its own page. */
+@Composable
+fun ValueRow(name: String, value: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(name, Modifier.weight(1f), style = Type.body)
+        Text(value, Modifier.padding(horizontal = 12.dp), style = Type.note)
+        Icon(Icons.chevron, null, tint = Palette.muted)
     }
 }
 

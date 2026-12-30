@@ -2,28 +2,23 @@ mod beats;
 mod matching;
 mod measure;
 mod models;
-mod pauses;
 mod scenes;
 mod speech;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use editor_core::{MediaId, MediaKind, TimeBase, media_path};
+use editor_speech::{Span, SpeechOptions, Transcript};
 use serde::{Deserialize, Serialize};
 
 pub use beats::Beats;
 pub use matching::{auto_color, matched_color};
 pub use measure::{PictureMeasures, SoundMeasures, measure_picture};
-pub use models::{LOCAL_MODELS, Model, download};
-pub(crate) use pauses::level_db;
-pub use pauses::{fillers, pauses, quiet_level, repeats};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub use speech::speech_worker;
-pub use speech::{Transcript, Word, speech_runs_here};
+pub use models::download;
 
 use crate::probe::probe;
 
@@ -36,13 +31,6 @@ const MAX_WORD_MICROS: i64 = 24 * 60 * 60 * 1_000_000;
 // Shares of the progress bar that the picture takes; the sound takes the rest.
 const PICTURE_SHARE: f32 = 0.5;
 const PICTURE_SHARE_WITH_SPEECH: f32 = 0.1;
-
-/// Ticks of the analysis time base, counted from the first picture (or first sound).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Span {
-    pub start: i64,
-    pub end: i64,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
@@ -136,18 +124,6 @@ fn analysis_path(project: &Path, media_id: MediaId) -> Option<PathBuf> {
     (!is_link).then(|| media_path(project, &file)).flatten()
 }
 
-pub struct SpeechOptions<'a> {
-    pub model: PathBuf,
-    /// A two-letter code; `None` detects it.
-    pub language: Option<String>,
-    /// The person's own language: when detecting, it wins a close call between near languages.
-    pub own_language: Option<String>,
-    pub cache_folder: Option<PathBuf>,
-    /// The source position and the piece's word times are in microseconds.
-    pub on_piece: Option<&'a dyn Fn(i64, Vec<Word>)>,
-    pub is_background: bool,
-}
-
 /// Slow: call it on a background thread. `progress` goes from 0 to 1.
 pub fn analyze(
     path: &Path,
@@ -203,12 +179,4 @@ pub fn analyze(
         beats,
         transcript,
     })
-}
-
-fn check_cancel(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        bail!("cancelled");
-    }
-
-    Ok(())
 }

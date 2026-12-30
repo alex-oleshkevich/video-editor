@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use editor_core::{ColorInfo, FrameRate, Matrix, PixelLayout, Rotation, Transfer, VideoFrame};
+use editor_core::{
+    ColorInfo, FrameRate, Matrix, PartFile, PixelLayout, Rotation, Transfer, VideoFrame,
+};
 use ffmpeg::format::context::Output;
 use ffmpeg::format::{Pixel, Sample, sample};
 use ffmpeg::{ChannelLayout, Dictionary, Rational, codec, color, encoder, format, frame};
@@ -14,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::audio::SAMPLE_RATE;
-use crate::part_file::PartFile;
 use crate::picture::to_ffmpeg;
 use crate::probe;
 use crate::raw::{self, HwFrames, Scaler, Shape};

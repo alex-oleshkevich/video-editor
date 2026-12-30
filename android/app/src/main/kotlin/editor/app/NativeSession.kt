@@ -42,6 +42,45 @@ internal object NativeSession {
 
     external fun closeSound(sound: Long)
 
+    /** The speech model that this phone needs, as `SpeechModel`. */
+    external fun speechModel(): String
+
+    external fun openListening(): Long
+
+    /** Hears the speech of the parts. Slow. An empty language detects it, and then the own one of the phone wins a close call. */
+    external fun listen(
+        listening: Long,
+        parts: String,
+        model: String,
+        language: String,
+        ownLanguage: String,
+        cacheFolder: String,
+    )
+
+    external fun listeningProgress(listening: Long): String
+
+    /** `listen` ends soon after it, with a failure. */
+    external fun cancelListening(listening: Long)
+
+    external fun closeListening(listening: Long)
+
+    /** What to listen to for the captions of the video. */
+    external fun heardParts(handle: Long): String
+
+    /** `false` when nothing was heard: then the old captions stay. */
+    external fun putCaptions(handle: Long, listening: Long): Boolean
+
+    /** The id of the new caption, or nothing when there is no room for it. */
+    external fun addCaption(handle: Long, frame: Long, text: String): String
+
+    external fun typeCaption(handle: Long, captionId: String, text: String, isSameDrag: Boolean)
+
+    /** Makes a word a key word, or a plain one again. */
+    external fun markWord(handle: Long, captionId: String, index: Int)
+
+    /** `false` when there are no new ones. */
+    external fun findKeyWords(handle: Long): Boolean
+
     /** Writes the edits of all projects that still wait for it. */
     external fun save()
 

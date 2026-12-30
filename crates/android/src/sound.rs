@@ -9,7 +9,7 @@ use editor_sound::{SAMPLE_RATE, SoundBuffer, SoundFile};
 use crate::denoise::Denoiser;
 
 const MAX_RATE: u32 = 384_000;
-/// Source samples to each side of an output sample, at a rate up to `SAMPLE_RATE`.
+/// Source samples to each side of an output sample, at a rate up to that of the output.
 const REACH: u32 = 16;
 // Decoding starts this far before a seek target, so the first samples are whole.
 const PREROLL_MICROS: i64 = 100_000;
@@ -106,7 +106,7 @@ impl<D: BlockDecoder> BlockSound<D> {
             .extend(self.block.chunks_exact(block.channels).map(as_stereo));
         let resampler = match &mut self.resampler {
             Some(resampler) if resampler.rate == block.rate => resampler,
-            slot => slot.insert(Resampler::new(block.rate)),
+            slot => slot.insert(Resampler::new(block.rate, SAMPLE_RATE)),
         };
 
         self.buffer.add(Some(block.micros), |buffer| {
@@ -146,8 +146,8 @@ fn as_stereo(channels: &[f32]) -> [f32; 2] {
     }
 }
 
-/// Changes the sample rate to `SAMPLE_RATE` with a windowed sinc.
-struct Resampler {
+/// Changes the sample rate with a windowed sinc.
+pub(crate) struct Resampler {
     rate: u32,
     /// One output sample is `step` source samples of `phases` parts each.
     step: usize,
@@ -162,15 +162,15 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(rate: u32) -> Self {
-        let shared = greatest_common_divisor(rate, SAMPLE_RATE);
-        let phases = SAMPLE_RATE / shared;
+    pub(crate) fn new(rate: u32, output_rate: u32) -> Self {
+        let shared = greatest_common_divisor(rate, output_rate);
+        let phases = output_rate / shared;
         // A lower rate cannot hold the highest tones, so they go before they turn into others.
-        let cutoff = (f64::from(SAMPLE_RATE) / f64::from(rate)).min(1.0);
-        let reach = if rate == SAMPLE_RATE {
+        let cutoff = (f64::from(output_rate) / f64::from(rate)).min(1.0);
+        let reach = if rate == output_rate {
             0
         } else {
-            REACH * rate.div_ceil(SAMPLE_RATE)
+            REACH * rate.div_ceil(output_rate)
         };
         let taps = 2 * reach as usize + 1;
 
@@ -194,7 +194,7 @@ impl Resampler {
         }
     }
 
-    fn convert(&mut self, pairs: &[[f32; 2]], output: &mut Vec<f32>) {
+    pub(crate) fn convert(&mut self, pairs: &[[f32; 2]], output: &mut Vec<f32>) {
         self.input.extend_from_slice(pairs);
 
         let mut first = 0;
@@ -215,7 +215,7 @@ impl Resampler {
     }
 
     /// The last samples, which waited for those after them.
-    fn finish(&mut self, output: &mut Vec<f32>) {
+    pub(crate) fn finish(&mut self, output: &mut Vec<f32>) {
         self.convert(&vec![[0.0; 2]; self.taps / 2], output);
     }
 }

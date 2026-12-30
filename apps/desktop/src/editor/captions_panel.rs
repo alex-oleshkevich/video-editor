@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Operation, SubtitleError, SubtitleFormat, TextLook, VideoId,
-    captions_from_speech, read_subtitles, write_subtitles,
+    add_caption, captions_from_speech, read_subtitles, replace_captions, write_subtitles,
 };
 use editor_media::{LOCAL_MODELS, Model, speech_runs_here};
 use gpui::{
@@ -21,9 +21,7 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{Sizable, Size, WindowExt};
 
 use super::panel::panel_header;
-use super::speech_job::{
-    Heard, Job, audible, fetch_model, installed_model, recognise, replace_captions,
-};
+use super::speech_job::{Heard, Job, audible, fetch_model, installed_model, recognise};
 use super::speech_tab::SpeechTab;
 use crate::language::{Label, Language, tr};
 use crate::parts::{
@@ -33,7 +31,6 @@ use crate::parts::{
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
-const CAPTION_SECONDS: i64 = 3;
 const POLL_MILLIS: u64 = 100;
 const OVERDRAW: f32 = 200.0;
 const STYLE_TAB: usize = 0;
@@ -278,49 +275,13 @@ impl CaptionsPanel {
             return;
         }
 
-        let longest = video
-            .frame_rate
-            .micros_to_frames(CAPTION_SECONDS * 1_000_000);
-        let next = video
-            .captions
-            .iter()
-            .map(|caption| caption.start)
-            .find(|next| *next > start)
-            .unwrap_or(video.duration());
-        let caption = Caption {
-            caption_id: CaptionId::new(),
-            start,
-            duration: longest.min(next - start),
-            text: tr("New phrase", "Новая фраза").into(),
-            look: None,
-            style: None,
-            words: Vec::new(),
-        };
-        if caption.duration < 1 {
+        let text = tr("New phrase", "Новая фраза");
+        let Some((caption_id, operation)) = add_caption(video, start, text) else {
             return;
-        }
-
-        let video_id = session.video_id();
-        let mut operation = Operation::AddCaption {
-            video_id,
-            caption: caption.clone(),
         };
-        if video.captions.is_empty()
-            && let Some(center_y) = video.default_caption_center_y()
-        {
-            let place = Operation::SetCaptionSettings {
-                video_id,
-                words_per_line: video.words_per_line,
-                center_y: Some(center_y),
-                key_look: video.caption_key_look.clone(),
-            };
-            operation = Operation::Batch {
-                operations: vec![operation, place],
-            };
-        }
         self.session
             .update(cx, |session, cx| session.apply(operation, window, cx));
-        self.edit(caption.caption_id, window, cx);
+        self.edit(caption_id, window, cx);
     }
 
     fn delete(&mut self, caption_id: CaptionId, window: &mut Window, cx: &mut Context<Self>) {
