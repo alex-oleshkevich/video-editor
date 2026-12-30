@@ -351,12 +351,15 @@ impl ChatView {
         let Some((task_id, change)) = newest else {
             return;
         };
+        let before = orders::project_before(session, &change);
         self.chosen_result.take_if(|(task, _)| *task == task_id);
+        if before.is_none() {
+            return;
+        }
 
         show_clip(&self.session, change.clip.clip_id, window, cx);
-        self.session.update(cx, |session, cx| {
-            session.set_compare(change.before, cx);
-        });
+        self.session
+            .update(cx, |session, cx| session.set_compare(before, cx));
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {

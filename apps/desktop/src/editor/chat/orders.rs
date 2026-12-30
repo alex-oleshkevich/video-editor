@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use editor_core::{ClipId, MediaId, MediaKind, Operation, media_path, swap_clip};
+use editor_core::{ClipId, MediaId, MediaKind, Operation, Project, media_path, swap_clip};
 use gpui::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, IntoElement, ParentElement,
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
@@ -59,6 +59,18 @@ fn clip_changes(session: &Session, jobs: &Jobs, clip_id: ClipId) -> Vec<(MediaId
     changes
 }
 
+/// The project as it was before a change. A change of an earlier run has no copy of it, so the clip
+/// is put back in a copy of the present one.
+pub(super) fn project_before(session: &Session, change: &Change) -> Option<Arc<Project>> {
+    change.before.clone().or_else(|| {
+        let mut project = (**session.project()).clone();
+        let clip = change.clip.clone();
+        let operations = swap_clip(&project, change.video_id, clip.clip_id, clip).ok()?;
+        Operation::Batch { operations }.apply(&mut project).ok()?;
+        Some(Arc::new(project))
+    })
+}
+
 /// The before and after of the newest change of a clip, and the way back. `key` tells apart the
 /// places that show the same clip.
 pub(super) fn compare_row(
@@ -73,9 +85,7 @@ pub(super) fn compare_row(
         .iter()
         .rev()
         .find(|(_, change)| !change.is_extension)?;
-    let before = change.before.clone();
-    let original_clip = change.clip.clone();
-    let video_id = change.video_id;
+    let changed = change.clone();
     let original = change.clone();
     let is_comparing = session.read(cx).compare.is_some();
     let label = if is_comparing {
@@ -92,15 +102,7 @@ pub(super) fn compare_row(
     )
     .on_click(move |_, window, cx| {
         let before = (!is_comparing)
-            .then(|| {
-                before.clone().or_else(|| {
-                    let mut project = (**compared.read(cx).project()).clone();
-                    let operations =
-                        swap_clip(&project, video_id, clip_id, original_clip.clone()).ok()?;
-                    Operation::Batch { operations }.apply(&mut project).ok()?;
-                    Some(Arc::new(project))
-                })
-            })
+            .then(|| project_before(compared.read(cx), &changed))
             .flatten();
         if before.is_some() {
             show_clip(&compared, clip_id, window, cx);

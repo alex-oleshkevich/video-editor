@@ -85,7 +85,8 @@ impl Compare {
                 })
                 .await;
             let _ = preview.update(cx, |preview, cx| {
-                if !preview.compare.is_of(&snapshot, video_id) {
+                let compare = &preview.compare;
+                if !compare.is_of(&snapshot, video_id) || compare.wanted != Some(wanted) {
                     return;
                 }
                 preview.compare.picture = picture;
