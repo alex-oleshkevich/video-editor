@@ -237,8 +237,7 @@ impl ChatView {
 
                 Some(tile.on_click(cx.listener(|chat, _, _, cx| {
                     chat.session.update(cx, |session, cx| {
-                        session.panel = Some(Panel::Media);
-                        cx.notify();
+                        session.show_panel(Some(Panel::Media), cx);
                     });
                 })))
             })

@@ -192,7 +192,7 @@ impl AgentChoice {
                 Some(AgentCommand::Outside {
                     program: setup.program_file(),
                     arguments: split_command(setup.arguments),
-                    naming: match self.kind {
+                    naming: match kind {
                         AgentKind::Gemini => Some(Naming::GeminiCli),
                         AgentKind::Goose => Some(Naming::Goose),
                         _ => None,

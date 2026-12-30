@@ -251,6 +251,7 @@ fn a_scrap_of_speech_is_named() {
         has_audio: true,
         is_hdr: false,
         is_generated: false,
+        is_removed: false,
     });
     project.videos[0].clips = vec![
         Clip::new(media_id, 0, 60),
