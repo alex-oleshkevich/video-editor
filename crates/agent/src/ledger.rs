@@ -723,7 +723,16 @@ impl Ledger {
             return;
         };
         let mut store = self.store();
-        store.pending.insert((call_id.clone(), sql), values);
+        let key = (call_id.clone(), sql);
+        // A late report of an outside agent must not replace a larger one that still waits.
+        let is_older = sql == AGENT_COST
+            && matches!(
+                (store.pending.get(&key).and_then(|held| held.last()), values.last()),
+                (Some(Value::Integer(held)), Some(Value::Integer(cost))) if held > cost
+            );
+        if !is_older {
+            store.pending.insert(key, values);
+        }
         let Err(error) = store.flush(Duration::ZERO) else {
             return;
         };

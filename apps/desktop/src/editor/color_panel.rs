@@ -427,7 +427,8 @@ impl ColorPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let session = self.session.read(cx);
-        let is_shared = session.clips_share(targets, |clip| clip.filter.map(|filter| filter.kind));
+        let is_shared = session.selected_effect().is_some()
+            || session.clips_share(targets, |clip| clip.filter.map(|filter| filter.kind));
         let tiles = (0..).zip(FILTERS).map(|(index, (kind, name))| {
             let is_current = is_shared && current.is_some_and(|filter| filter.kind == kind);
             let filter = (!is_current).then_some(Filter {

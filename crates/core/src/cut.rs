@@ -8,11 +8,11 @@ use crate::style::StyleOverride;
 use crate::time::{FrameRate, TimeBase};
 
 /// Ranges in frames of the video, sorted and apart from each other.
-struct Cuts(Vec<(i64, i64)>);
+pub(crate) struct Cuts(Vec<(i64, i64)>);
 
 impl Cuts {
     /// Where the frame lands once the ranges are gone.
-    fn map(&self, frame: i64) -> i64 {
+    pub(crate) fn map(&self, frame: i64) -> i64 {
         let removed: i64 = self
             .0
             .iter()
@@ -28,7 +28,7 @@ impl Cuts {
 }
 
 /// `None` when a range is empty or outside the video.
-fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
+pub(crate) fn cuts(ranges: &[(i64, i64)], end: i64) -> Option<Cuts> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::new();
@@ -215,7 +215,7 @@ pub(crate) fn cut_ranges(
 }
 
 /// Its start stays for the caller to move.
-fn cut_silent_overlay(
+pub(crate) fn cut_silent_overlay(
     overlay: &mut Overlay,
     source: Option<&Media>,
     cuts: &Cuts,
@@ -321,7 +321,7 @@ fn kept_clips(
 }
 
 /// `false` when nothing of the caption is left.
-fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
+pub(crate) fn cut_caption(caption: &mut Caption, cuts: &Cuts) -> bool {
     let start = cuts.map(caption.start);
     let duration = cuts.map(caption.start + caption.duration) - start;
     let had_words = caption.words.len();
