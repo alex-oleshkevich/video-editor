@@ -1989,14 +1989,13 @@ impl Session {
                                 cx,
                             );
                         }
-                        Some(Err(refused)) => {
-                            session.message = Some(session.refused_drop(refused));
-                            cx.notify();
-                        }
-                        _ => {
+                        found => {
                             // A meme of the library is not among the sources yet.
                             session.add_source(&media, window, cx);
-                            session.message = Some(place_changed());
+                            session.message = Some(match found {
+                                Some(Err(refused)) => session.refused_drop(refused),
+                                _ => place_changed(),
+                            });
                             cx.notify();
                         }
                     }
