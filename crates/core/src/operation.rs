@@ -25,7 +25,7 @@ pub(crate) const MAX_VOLUME_PERCENT: u32 = 200;
 const MAX_STRENGTH_PERCENT: u32 = 100;
 const MAX_TRANSITION_MICROS: i64 = 3_000_000;
 const COLOR_LIMIT: i32 = 100;
-const MAX_MARKERS: usize = 1000;
+pub(crate) const MAX_MARKERS: usize = 1000;
 const MAX_TRACK_NAME_CHARS: usize = 40;
 pub(crate) const MAX_TEXT_CHARS: usize = 500;
 pub const MAX_POST_CHARS: usize = 2200;
@@ -1349,6 +1349,7 @@ fn split_clip(
         source_start: clip.source_ticks_at(at, video.frame_rate, time_base),
         duration: clip.duration - at,
         fade_in: 0,
+        fade_out: clip.fade_out.min(clip.duration - at),
         camera: camera.clone(),
         ..clip.clone()
     };
@@ -1359,6 +1360,8 @@ fn split_clip(
 
     video.clips[index].camera = camera;
     video.clips[index].duration = at;
+    // A fade ends at the cut at the latest, so the volume does not jump there.
+    video.clips[index].fade_in = clip.fade_in.min(at);
     video.clips[index].fade_out = 0;
     video.clips[index].transition = None;
     if let Some(custom) = video.style_overrides.get(&clip_id).copied() {
@@ -1374,6 +1377,9 @@ fn split_clip(
         // The detached sound is split with its clip, or deleting one half would silence the other.
         let head = cut - music.start;
         if is_own_sound(&clip, music) && (1..music.duration).contains(&head) {
+            if video.tracks.get(TrackKind::Music, music.track).is_locked {
+                return Err(OperationError::LockedTrack(TrackKind::Music, music.track));
+            }
             let mut second =
                 sound_piece(music, (head, music.duration), time_base, video.frame_rate);
             second.music_id = MusicId::new();

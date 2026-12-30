@@ -129,6 +129,7 @@ impl ChatView {
     /// message that asked for the newest.
     fn changes(&self, cx: &Context<Self>) -> (Option<usize>, Vec<(MediaId, ClipChange)>) {
         let folder = self.session.read(cx).folder();
+        let video_id = self.session.read(cx).video_id();
         let tasks: Vec<String> = self
             .assistant
             .read(cx)
@@ -143,7 +144,11 @@ impl ChatView {
             else {
                 continue;
             };
-            if job.folder != folder || change.is_extension || !change.is_placed {
+            if job.folder != folder
+                || change.video_id != video_id
+                || change.is_extension
+                || !change.is_placed
+            {
                 continue;
             }
             let exchange = tasks.iter().position(|task| *task == job.task_id);

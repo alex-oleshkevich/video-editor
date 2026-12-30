@@ -511,6 +511,11 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
     {
         return Err("cover time");
     }
+    if video.markers.len() > crate::operation::MAX_MARKERS
+        || video.markers.iter().any(|frame| *frame < 0)
+    {
+        return Err("markers");
+    }
     if crate::operation::check_post(
         video.post_text.as_deref().unwrap_or_default(),
         video.post_hashtags.as_deref().unwrap_or_default(),

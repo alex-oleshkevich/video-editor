@@ -643,6 +643,21 @@ impl Session {
         one_step(chosen.filter_map(change).collect())
     }
 
+    /// Whether the clips have the same value, so it can show as the current choice.
+    pub fn clips_share<T: PartialEq>(
+        &self,
+        clip_ids: &[ClipId],
+        value: impl Fn(&Clip) -> T,
+    ) -> bool {
+        let clips = self.video().clips.iter();
+        let mut values = clips
+            .filter(|clip| clip_ids.contains(&clip.clip_id))
+            .map(value);
+        let first = values.next();
+
+        values.all(|value| Some(value) == first)
+    }
+
     /// The two clips at the cut that is closest to the playhead.
     pub fn nearest_cut(&self, cx: &App) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
         let frame = self.playback.read(cx).frame();
@@ -967,6 +982,7 @@ impl Session {
         self.selected_music = None;
         self.selected_overlay = None;
         self.selected_effect = None;
+        self.also.clear();
         self.range = None;
         self.tab = RightTab::Agent;
 
@@ -2014,7 +2030,10 @@ impl Session {
     fn make_filmstrip(&mut self, media: &Media, path: PathBuf, cx: &mut Context<Self>) {
         let media_id = media.media_id;
         let time_base = media.time_base;
-        let length = time_base.ticks_to_micros(media.duration).max(1);
+        let length = match media.kind {
+            MediaKind::Image => 1,
+            _ => time_base.ticks_to_micros(media.duration).max(1),
+        };
         let step_micros = MIN_THUMBNAIL_MICROS.max(length / MAX_THUMBNAILS);
         let count = (length + step_micros - 1) / step_micros;
         self.filmstrips.insert(

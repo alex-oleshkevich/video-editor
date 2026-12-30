@@ -626,7 +626,7 @@ async fn only_documented_refusals_release_the_estimate() {
 // GIVEN a model at $2 / $10 a million tokens, and $4 / $20 from the first input token on
 // WHEN a watching request is sent
 // THEN it asks for minimal reasoning
-// AND it caps the price at $4 / $20
+// AND it caps the price at $8 / $40, twice what is listed
 #[tokio::test]
 async fn a_watching_request_caps_reasoning_and_price() {
     let folder = Folder::new();
@@ -659,8 +659,85 @@ async fn a_watching_request_caps_reasoning_and_price() {
     assert_eq!(body["reasoning"], json!({ "effort": "minimal" }));
     assert_eq!(
         body["provider"],
-        json!({ "max_price": { "prompt": 4.0, "completion": 20.0 } })
+        json!({ "max_price": { "prompt": 8.0, "completion": 40.0 } })
     );
+}
+
+// The money held covers the most that the sent price cap allows.
+// GIVEN a model listed far under $0.30 / $1.20 a million tokens
+// WHEN a chat of at most 1000 output tokens is sent
+// THEN the price is capped at $0.30 / $1.20
+// AND the estimate is the whole request at that price
+#[tokio::test]
+async fn the_reservation_covers_the_price_cap() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Events(Vec::new()));
+    let model = media_model(Price::Tokens {
+        input: 1_000,
+        output: 1_000,
+        request: 0,
+        long: Vec::new(),
+    });
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let estimate = reserved.estimate_micro_dollars();
+
+    server
+        .client()
+        .chat(checked(reserved), |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(
+        server.requests()[0].body["provider"],
+        json!({ "max_price": { "prompt": 0.3, "completion": 1.2 } })
+    );
+    // A token is at most one byte; dollars a million tokens are micro-dollars a token.
+    let input_tokens = messages[0].to_string().len() as i64;
+    assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
+}
+
+// A chat is asked about by its listed price and limited by the most it can cost.
+// GIVEN a chat listed at about $0.01 that can cost about $0.02, and a question above $0.015
+// WHEN it is reserved
+// THEN no question is asked
+// AND with a task limit of $0.015 it is refused
+#[test]
+fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let messages = [json!({ "role": "user", "content": "what is here" })];
+    let request = || ChatRequest {
+        messages: &messages,
+        tools: &[],
+        max_output_tokens: 1000,
+        is_watching: false,
+    };
+    let model = chat_model();
+    let mut asking = limits(DOLLAR);
+    asking.confirm_above = Some(15_000);
+    set_limits(&ledger, asking).unwrap();
+
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request(), None)
+        .unwrap();
+    assert!(reserved.estimate_micro_dollars() > 15_000);
+    reserved.release();
+
+    set_limits(&ledger, limits(15_000)).unwrap();
+    assert!(matches!(
+        ledger.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::OverLimit { .. })
+    ));
 }
 
 #[tokio::test]
@@ -1008,7 +1085,7 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 #[test]
 fn a_stopped_task_goes_on_with_the_cheaper_model() {
     let folder = Folder::new();
-    set_limits(&folder.ledger(), limits(DOLLAR / 100)).unwrap();
+    set_limits(&folder.ledger(), limits(DOLLAR / 20)).unwrap();
     let server = Server::start(|_, _| {
         Answer::Events(vec![json!({
             "choices": [{ "delta": { "content": "Done." } }],

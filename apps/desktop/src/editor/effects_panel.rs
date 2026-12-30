@@ -9,13 +9,13 @@ use editor_core::{
 };
 use editor_engine::{ClipPicture, FrameMaker, PreviewFrame, look_samples};
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, RenderImage,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Render, RenderImage,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
 use super::panel::{
-    labelled_slider, look_target_line, panel_shell, range_target_line, sample_tile, slide,
-    target_line,
+    labelled_slider, look_target_line, panel_footer, panel_shell, range_target_line, sample_tile,
+    slide, target_line,
 };
 use crate::files::render_image;
 use crate::language::{Label, tr};
@@ -250,12 +250,9 @@ impl EffectsPanel {
         .detach();
     }
 
-    fn styles(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn styles(&self, tabs: Segmented, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
         let video = session.video();
-        if video.clips.is_empty() {
-            return hint(tr("Add a video first", "Сначала добавьте видео"));
-        }
         let video_id = video.video_id;
         let applied = video.style;
         let (target, apply_name) = match session.range() {
@@ -299,32 +296,30 @@ impl EffectsPanel {
                     .child(revealed(("reveal-style", index), &self.scroll, tile))
             });
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(target)
-            .child(div().flex().flex_wrap().gap_2().children(tiles))
-            .child(revealed(
-                "reveal-apply-style",
-                &self.scroll,
-                wide_button("apply-video-style", apply_name)
-                    .child(apply_name)
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.session.update(cx, |session, cx| {
-                            session.apply(
-                                Operation::SetLook {
-                                    video_id: session.video_id(),
-                                    style: choice,
-                                    range: session.range(),
-                                },
-                                window,
-                                cx,
-                            );
-                        });
-                    })),
-            ))
-            .into_any_element()
+        let apply = wide_button("apply-video-style", apply_name)
+            .child(apply_name)
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.session.update(cx, |session, cx| {
+                    session.apply(
+                        Operation::SetLook {
+                            video_id: session.video_id(),
+                            style: choice,
+                            range: session.range(),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }));
+
+        panel_shell(
+            tr("Effects", "Эффекты"),
+            &self.session,
+            &self.scroll,
+            Some(pinned(tabs, Some(target))),
+            div().flex().flex_wrap().gap_2().children(tiles),
+        )
+        .child(panel_footer(apply))
     }
 
     fn effects(
@@ -346,8 +341,11 @@ impl EffectsPanel {
         let has_grade = layer.is_some_and(|layer| {
             layer.filter.is_some() || layer.color != ColorAdjustment::default()
         });
+        let session = self.session.read(cx);
+        let is_shared = layer.is_some()
+            || session.clips_share(&targets, |clip| clip.effect.map(|effect| effect.kind));
         let tiles = (0..).zip(EFFECTS).map(|(index, (kind, name))| {
-            let is_current = current.is_some_and(|effect| effect.kind == kind);
+            let is_current = is_shared && current.is_some_and(|effect| effect.kind == kind);
             let effect = (!is_current).then_some(Effect {
                 kind,
                 strength_percent: current
@@ -544,19 +542,10 @@ impl Render for EffectsPanel {
             },
         );
 
-        if self.is_style && !has_layer {
+        let has_clips = !self.session.read(cx).video().clips.is_empty();
+        if self.is_style && !has_layer && has_clips {
             self.make_style_samples(cx);
-            return panel_shell(
-                tr("Effects", "Эффекты"),
-                &self.session,
-                &self.scroll,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(tabs)
-                    .child(self.styles(cx)),
-            );
+            return self.styles(tabs, cx);
         }
         self.make_samples(cx);
         let session = self.session.read(cx);
@@ -564,7 +553,7 @@ impl Render for EffectsPanel {
         let layer = session.selected_effect().cloned();
         let targets: Rc<[ClipId]> = session.look_targets(cx).into();
         let range = session.range();
-        let target = look_target_line(session);
+        let target = clip.is_some().then(|| look_target_line(session));
         // Under the tiles, not inside them: it stays in sight while they scroll. A mirror is
         // either there or not.
         let strength = match &layer {
@@ -588,7 +577,6 @@ impl Render for EffectsPanel {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(target)
                     .when(layer.is_none() && range.is_none(), |panel| {
                         panel.child(self.add_layer(kind, cx))
                     })
@@ -602,10 +590,15 @@ impl Render for EffectsPanel {
             tr("Effects", "Эффекты"),
             &self.session,
             &self.scroll,
-            div().flex().flex_col().gap_3().child(tabs).child(content),
+            Some(pinned(tabs, target)),
+            content,
         )
-        .children(strength.map(|strength| div().px(px(20.0)).py(px(12.0)).child(strength)))
+        .children(strength.map(panel_footer))
     }
+}
+
+fn pinned(tabs: Segmented, target: Option<Div>) -> Div {
+    div().flex().flex_col().gap_3().child(tabs).children(target)
 }
 
 fn new_layer((start, end): (i64, i64), kind: Option<EffectKind>) -> EffectLayer {
