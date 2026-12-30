@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation,
-    Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
+    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
+    Operation, Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
@@ -511,9 +511,11 @@ impl TimelineView {
             scroll: 0.0,
             ..self.scale(video)
         };
-        // What is held past the end can be scrolled to.
+        // A held clip makes the video longer. An edit since may have moved the end it was at.
         let held = self.dropping.as_ref().and_then(Dropping::landed);
-        let held_end = held.map_or(0, |landing| landing.start + landing.duration);
+        let held_end = held
+            .filter(|landing| matches!(landing.on, LandsOn::Track(TrackKind::Main, _)))
+            .map_or(0, |clip| clip.start.min(video.duration()) + clip.duration);
         (scale.x(shown_end(video).max(held_end)) + GUTTER - self.width).max(0.0)
     }
 
