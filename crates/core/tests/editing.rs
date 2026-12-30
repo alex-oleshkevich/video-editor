@@ -1006,6 +1006,33 @@ fn undos_of_two_replies_come_back_one_by_one() {
     assert_eq!(names, ["X", "Y", "Z"]);
 }
 
+// GIVEN the person names the video X, and a reply names it Y
+// WHEN another reply undoes Y, the person undoes X, redoes it and undoes it again, and a third
+// reply names the video W
+// THEN Ctrl+Z goes back through the first name, X and Y
+#[test]
+fn undos_of_a_reply_and_of_the_person_come_back_one_by_one() {
+    let (mut editor, video_id) = project_with_clips(&[30]);
+    let [first, second, third] = std::array::from_fn(|_| Author::Agent(MessageId::new()));
+    let name = |editor: &Editor| editor.project().video(video_id).unwrap().name.clone();
+    let original = name(&editor);
+    editor.apply(rename(video_id, "X")).unwrap();
+    editor.apply_as(first, rename(video_id, "Y")).unwrap();
+
+    editor.undo_as(second, video_id).unwrap();
+    editor.undo(video_id);
+    editor.redo(video_id);
+    editor.undo(video_id);
+    editor.apply_as(third, rename(video_id, "W")).unwrap();
+
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        editor.undo(video_id);
+        names.push(name(&editor));
+    }
+    assert_eq!(names, [original.as_str(), "X", "Y"]);
+}
+
 // A reply that undoes and edits in a loop cannot push out the history.
 // GIVEN another reply's edit
 // WHEN a reply takes everything back and edits again, over and over

@@ -94,7 +94,7 @@ struct History {
     /// The last `apply` made a step, so a drag that started with it can replace that step.
     #[serde(skip)]
     has_open_step: bool,
-    /// The undos of the agent since the last step: who, and how many steps were applied then.
+    /// Who undid since the last step, and from how many applied steps. The person comes first.
     #[serde(skip)]
     undone_by: Vec<(Author, usize)>,
 }
@@ -724,14 +724,7 @@ impl Editor {
                 video: Box::new(history.entries[index].before.clone()),
             };
             operation.apply_checked(&mut Project::clone(&self.project))?;
-            let mut undone_by = history.undone_by.clone();
-            if undone_by.last().is_none_or(|(last, _)| *last != author) {
-                undone_by.push((author, applied));
-            }
-            self.go_to(video_id, index);
-            if let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) {
-                history.undone_by = undone_by;
-            }
+            self.move_to(author, video_id, index);
         }
         Ok(())
     }
@@ -756,12 +749,21 @@ impl Editor {
     }
 
     pub fn go_to(&mut self, video_id: VideoId, applied: usize) {
+        self.move_to(Author::Person, video_id, applied);
+    }
+
+    fn move_to(&mut self, author: Author, video_id: VideoId, applied: usize) {
         let Some(history) = Arc::make_mut(&mut self.histories).get_mut(&video_id) else {
             return;
         };
-        history.applied = applied.min(history.entries.len());
+        let applied = applied.min(history.entries.len());
+        let last = history.undone_by.last();
+        if applied < history.applied && last.map_or(Author::Person, |(last, _)| *last) != author {
+            history.undone_by.push((author, history.applied));
+        }
+        history.undone_by.retain(|(_, start)| *start > applied);
+        history.applied = applied;
         history.has_open_step = false;
-        history.undone_by.clear();
 
         let video = match history.entries.get(history.applied) {
             Some(next) => Some(&next.before),
