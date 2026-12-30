@@ -14,7 +14,7 @@ use editor_agent::{
     Shortfall, Submission, ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage, VideoRequest,
     Work, audio_channel, cancel_channel, in_background, search,
 };
-use editor_core::MediaId;
+use editor_core::{MediaId, VideoId};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use support::{Answer, DOLLAR, Folder, KEY, Server, charge, limits, set_limits};
@@ -1661,6 +1661,129 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
     assert_eq!(stops, 1);
     let tasks = folder.ledger().totals(Grouping::Task, None).unwrap();
     assert_eq!((tasks.len(), tasks[0].calls), (1, 41));
+}
+
+// An agent that goes in circles is stopped, and its last try stays in the video.
+// GIVEN a model that never stops: it makes one edit and undoes it, or makes one edit again and
+// again with its arguments and files in another order, so that the repeat comes at step 40
+// WHEN the person sends a message
+// THEN the editor gets three edits and at most two undos, and not the next one
+// AND the model gets one more step in which it may call no tool
+// AND the turn is done only when that step has words
+#[test]
+fn an_agent_that_repeats_itself_is_stopped() {
+    let (one, two) = (Ulid::generate(), Ulid::generate());
+    let look = ("get_project", "{}".to_owned());
+    let undo = ("undo", "{}".to_owned());
+    let edit = |arguments: String| ("make_captions", arguments);
+    let first = edit(format!(
+        r#"{{"media_ids":["{one}","{two}"],"language":"en"}}"#
+    ));
+    let same = edit(format!(
+        r#"{{"language":"en","media_ids":["{two}","{one}"]}}"#
+    ));
+    for (look_count, steps, made, last_words, expected) in [
+        (
+            0,
+            [first.clone(), undo],
+            5,
+            "Two clips are left.",
+            TurnEnd::Done,
+        ),
+        (36, [first, same], 3, "", TurnEnd::Failed),
+    ] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let look = look.clone();
+        let server = Server::start(move |request, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (name, arguments) = if call < look_count {
+                &look
+            } else {
+                &steps[call % 2]
+            };
+            let is_last = request.body["tool_choice"] == "none";
+            let words = if is_last { last_words } else { "Working." };
+            let delta = json!({ "content": words, "tool_calls": [{
+                "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments },
+            }] });
+            Answer::Events(vec![
+                json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+            ])
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut it"));
+
+        let (changes, end) = edits_until_the_end(&events);
+        assert_eq!((changes, end), (made, expected));
+        let requests = server.requests();
+        assert_eq!(requests.len(), look_count + made + 2);
+        let last = &requests.last().unwrap().body;
+        assert_eq!(last["tool_choice"], "none");
+        let messages = last["messages"].as_array().unwrap();
+        let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
+        assert!(result["content"].as_str().unwrap().starts_with("Refused: "));
+    }
+}
+
+/// Answers each call as the app does and counts the edits.
+fn edits_until_the_end(events: &Receiver<AgentEvent>) -> (usize, TurnEnd) {
+    let (mut video_id, mut changes) = (VideoId::new(), 0);
+    loop {
+        // No deadline: each call waits for the disk, and a dead agent closes the channel.
+        match events.recv().unwrap() {
+            AgentEvent::Tool(call) => {
+                let text = "Done".to_owned();
+                if let ToolAction::SelectVideo { video_id: chosen } = call.action {
+                    video_id = chosen;
+                }
+                let done = if call.action.changes_something() {
+                    changes += 1;
+                    ToolReply::Changed { text, video_id }
+                } else {
+                    let frames_png = Vec::new();
+                    ToolReply::Done { text, frames_png }
+                };
+                call.reply.send(done).unwrap();
+            }
+            AgentEvent::TurnEnded(end) => return (changes, end),
+            _ => {}
+        }
+    }
+}
+
+// The same setting in several videos is no loop.
+// GIVEN a model that opens four videos in turn and turns the progress bar on in each
+// WHEN the person asks for it
+// THEN all four edits reach the editor and the turn is done
+#[test]
+fn one_edit_in_four_videos_is_no_loop() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let (name, arguments) = if call.is_multiple_of(2) {
+            ("select_video", json!({ "video_id": VideoId::new() }))
+        } else {
+            ("set_progress_bar", json!({ "is_enabled": true }))
+        };
+        let delta = if call < 8 {
+            json!({ "tool_calls": [{ "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments.to_string() } }] })
+        } else {
+            json!({ "content": "Done." })
+        };
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    agent.send(message("a progress bar in every video"));
+
+    assert_eq!(edits_until_the_end(&events), (4, TurnEnd::Done));
 }
 
 // One request of the person has one budget, whatever it pays for.
