@@ -79,6 +79,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         settings::flush();
+        creation::flush_waiting();
         session::write_waiting();
         account::flush_ledger();
         _exit(0);
@@ -108,8 +109,13 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     media_library::init(cx);
     projects::init(cx);
     // Its own handler: the time GPUI gives to quit must not run out on a large project first.
-    cx.on_app_quit(|cx| cx.background_spawn(async { settings::flush() }))
-        .detach();
+    cx.on_app_quit(|cx| {
+        cx.background_spawn(async {
+            settings::flush();
+            creation::flush_waiting();
+        })
+    })
+    .detach();
     // Never behind the ledger: a busy budget file holds its flush for longer than that time.
     cx.on_app_quit(|cx| {
         cx.background_spawn(async {
