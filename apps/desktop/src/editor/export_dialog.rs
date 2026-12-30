@@ -1087,7 +1087,8 @@ impl ExportDialog {
     fn blocker(&self, cx: &App) -> Option<SharedString> {
         if let Some((_, name)) = &self.lost {
             let lost = tr("A file is missing:", "Пропал файл:");
-            return Some(format!("{lost} {name}").into());
+            let next = tr("Restore or remove it", "Верните или уберите его");
+            return Some(format!("{lost} {name}. {next}").into());
         }
         let settings = self.settings(cx);
         let choice = self.shown_choice();
@@ -1098,13 +1099,16 @@ impl ExportDialog {
             return Some(cannot_write(&settings));
         }
         if settings.content.has_sound() && !editor_media::can_encode_audio(settings.audio_codec) {
-            return Some(
-                tr(
-                    "This computer cannot write this sound codec",
-                    "Этот компьютер не умеет записывать этот кодек звука",
-                )
-                .into(),
+            let next = if self.is_custom {
+                tr("Choose another", "Выберите другой")
+            } else {
+                tr("Open Custom settings", "Откройте «Свои настройки»")
+            };
+            let refused = tr(
+                "Cannot write this sound codec",
+                "Этот кодек звука недоступен",
             );
+            return Some(format!("{refused}. {next}").into());
         }
 
         None
@@ -2015,13 +2019,11 @@ fn cannot_write(settings: &ExportSettings) -> SharedString {
         .map_or("", |(_, name)| name);
     let range = if settings.is_hdr { " HDR" } else { "" };
     format!(
-        "{} {name}{range} {} × {}",
-        tr(
-            "This computer cannot write",
-            "Этот компьютер не умеет записывать"
-        ),
+        "{} {name}{range} {} × {}. {}",
+        tr("Cannot write", "Не получится записать"),
         settings.width,
-        settings.height
+        settings.height,
+        tr("Choose another format", "Выберите другой формат")
     )
     .into()
 }
@@ -2401,7 +2403,10 @@ fn copy_failed_text(reason: Option<io::ErrorKind>) -> SharedString {
             "the folder is gone. Put it back, then copy again",
             "папки больше нет. Верните её и скопируйте ещё раз",
         ),
-        _ => tr("the copy failed", "не удалось скопировать"),
+        _ => tr(
+            "the copy failed. Check the folder, then copy again",
+            "не удалось скопировать. Проверьте папку и скопируйте ещё раз",
+        ),
     };
     match Language::current() {
         Language::English => format!("Saved in the project, not in your folder: {why}").into(),
@@ -2411,12 +2416,7 @@ fn copy_failed_text(reason: Option<io::ErrorKind>) -> SharedString {
 
 fn cause_text(cause: Option<&ExportFailure>, settings: &ExportSettings) -> SharedString {
     match cause {
-        Some(ExportFailure::NoEncoder) => format!(
-            "{}. {}",
-            cannot_write(settings),
-            tr("Choose another format.", "Выберите другой формат.")
-        )
-        .into(),
+        Some(ExportFailure::NoEncoder) => cannot_write(settings),
         Some(ExportFailure::Io(
             std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded,
         )) => tr(
