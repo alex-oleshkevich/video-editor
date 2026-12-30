@@ -8,12 +8,12 @@ use std::sync::Arc;
 use editor_agent::{
     AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
 };
-use editor_core::{MediaId, VideoId};
+use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
-    Anchor, AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    Anchor, AnimationElement, AnyElement, App, AppContext, Context, Div, ElementId, Entity,
+    FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -37,9 +37,9 @@ use crate::assistant::{
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, fade_in, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
-use crate::session::{Panel, Session};
+use crate::session::{Panel, RequestFiles, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
 use crate::theme;
 
@@ -49,6 +49,8 @@ const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
 const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
+const REQUEST_PICTURE_SIZE: (f32, f32) = (30.0, 40.0);
+const MAX_REQUEST_PICTURES: usize = 8;
 
 #[derive(Clone, Copy)]
 enum Answer {
@@ -69,7 +71,14 @@ struct Waiting {
     text: String,
 }
 
-fn chosen_agent(cx: &App) -> (AgentKind, Option<AgentCommand>) {
+/// The request of the first screen, held until its files are in Media.
+struct FirstRequest {
+    text: String,
+    agent: (AgentKind, Option<AgentCommand>),
+    video_id: VideoId,
+}
+
+pub fn chosen_agent(cx: &App) -> (AgentKind, Option<AgentCommand>) {
     let agent = &cx.global::<Settings>().agent;
     (agent.kind(), agent.command())
 }
@@ -84,13 +93,16 @@ pub struct ChatView {
     /// Only for the name of the chosen model.
     catalog: Option<Catalog>,
     waiting: Option<Waiting>,
+    first: Option<FirstRequest>,
+    /// The files the first request was sent with.
+    first_files: Vec<MediaId>,
     /// The variant the person marked in the row under a reply.
     chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
     unfolded: HashSet<(usize, usize)>,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 /// A message of the person, at the right edge.
@@ -120,7 +132,21 @@ impl ChatView {
     ) -> Self {
         let saved = session.update(cx, |session, _| std::mem::take(&mut session.restored_chat));
         let assistant = cx.new(|cx| Assistant::new(session.clone(), saved, cx));
-        let idea = session.update(cx, |session, _| std::mem::take(&mut session.starting_idea));
+        let request = session.update(cx, |session, _| session.starting_request.take());
+        let mut idea = String::new();
+        let mut first = None;
+        if let Some(request) = request {
+            match request.agent {
+                Some(agent) => {
+                    first = Some(FirstRequest {
+                        text: request.text,
+                        agent,
+                        video_id: session.read(cx).video_id(),
+                    });
+                }
+                None => idea = request.text,
+            }
+        }
         let message = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .auto_grow(1, INPUT_LINES)
@@ -138,10 +164,15 @@ impl ChatView {
                 cx.notify();
             }),
             cx.observe_in(&assistant, window, |chat, _, window, cx| {
+                chat.take_unsent(window, cx);
                 chat.settle(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&session, window, |chat, _, window, cx| {
+                chat.settle(window, cx);
+                cx.notify();
+            }),
+            cx.observe_global_in::<Settings>(window, |chat, window, cx| {
                 chat.settle(window, cx);
                 cx.notify();
             }),
@@ -163,6 +194,8 @@ impl ChatView {
             scroll: ScrollHandle::new(),
             jobs,
             waiting: None,
+            first,
+            first_files: Vec::new(),
             chosen: None,
             unfolded: HashSet::new(),
             compared: None,
@@ -310,27 +343,40 @@ impl ChatView {
         })
     }
 
+    /// A request sent again shows its jobs once, under the newest reply.
+    fn has_newer_reply(&self, index: usize, cx: &App) -> bool {
+        let exchanges = &self.assistant.read(cx).exchanges;
+        let task_id = exchanges[index].task_id();
+
+        exchanges[index + 1..]
+            .iter()
+            .any(|later| later.task_id() == task_id)
+    }
+
     /// The questions about a price that the jobs of this message wait on.
-    fn questions(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
+    fn questions(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &Context<Self>,
+    ) -> Vec<AnimationElement<Div>> {
+        if self.has_newer_reply(index, cx) {
+            return Vec::new();
+        }
         let folder = self.session.read(cx).folder();
 
         task_questions(folder, &exchange.task_id(), cx)
             .into_iter()
-            .map(|card| card.mt(px(20.0)))
+            .map(|(job_id, card)| fade_in(("question-in", job_id), card.mt(px(20.0))))
             .collect()
     }
 
     /// What the agent's creations are doing, when no card asks about them.
     fn job_rows(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
-        let exchanges = &self.assistant.read(cx).exchanges;
-        let task_id = exchanges[index].task_id();
-        // A request sent again shows them once, under the newest reply.
-        if exchanges[index + 1..]
-            .iter()
-            .any(|later| later.task_id() == task_id)
-        {
+        if self.has_newer_reply(index, cx) {
             return Vec::new();
         }
+        let task_id = self.assistant.read(cx).exchanges[index].task_id();
         let folder = self.session.read(cx).folder();
 
         self.jobs
@@ -447,7 +493,7 @@ impl ChatView {
         if text.is_empty() || is_stopping {
             return;
         }
-        let is_busy = assistant.is_busy();
+        let is_busy = assistant.is_busy() || self.first.is_some();
 
         self.message
             .update(cx, |message, cx| message.set_value("", window, cx));
@@ -471,8 +517,55 @@ impl ChatView {
         }
     }
 
+    /// Sends the first request once its files are here, or gives it back.
+    fn send_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = self.first.as_ref() else {
+            return;
+        };
+        let session = self.session.read(cx);
+        let is_same = first.video_id == session.video_id() && first.agent == chosen_agent(cx);
+        let files = match &session.request_files {
+            RequestFiles::Copying if is_same => return,
+            RequestFiles::Here(files) if is_same => Some(files.clone()),
+            _ => None,
+        };
+        let Some(files) = files else {
+            self.give_back(window, cx);
+            return;
+        };
+        if let Some(FirstRequest { text, .. }) = self.first.take() {
+            self.first_files = files;
+            self.scroll.scroll_to_bottom();
+            self.assistant
+                .update(cx, |assistant, cx| assistant.send(text, window, cx));
+        }
+    }
+
+    /// `false` when no first request waits for its files.
+    pub fn take_back_first(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let is_waiting = self.first.is_some();
+        if is_waiting {
+            self.give_back(window, cx);
+        }
+
+        is_waiting
+    }
+
+    fn take_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unsent = self
+            .assistant
+            .update(cx, |assistant, _| assistant.unsent.take());
+        if let Some(text) = unsent {
+            self.put_back(text, window, cx);
+        }
+    }
+
     /// Sends the waiting message after a turn that ended well, or gives it back.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.first.is_some() {
+            self.send_first(window, cx);
+            return;
+        }
         let Some(waiting) = self.waiting.as_ref() else {
             return;
         };
@@ -509,11 +602,27 @@ impl ChatView {
         }
     }
 
-    /// Puts the waiting message back into the input, before what is typed there.
+    fn take_held(&mut self) -> Option<String> {
+        let first = self.first.take().map(|first| first.text);
+        let waiting = self.waiting.take().map(|waiting| waiting.text);
+        let texts: Vec<String> = first.into_iter().chain(waiting).collect();
+
+        (!texts.is_empty()).then(|| texts.join("\n"))
+    }
+
+    /// The first request, when the person leaves before its files are copied.
+    pub fn take_first(&mut self) -> Option<String> {
+        self.first.is_some().then(|| self.take_held()).flatten()
+    }
+
     fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Waiting { mut text, .. }) = self.waiting.take() else {
-            return;
-        };
+        if let Some(text) = self.take_held() {
+            self.put_back(text, window, cx);
+        }
+    }
+
+    /// Before what is typed there.
+    fn put_back(&mut self, mut text: String, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.message.read(cx).value();
         if !typed.is_empty() {
             text.push('\n');
@@ -531,13 +640,72 @@ impl ChatView {
             .update(cx, |assistant, cx| assistant.cancel(cx));
     }
 
+    /// Small pictures of the files the first request came with. They are not buttons.
+    fn request_pictures(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.first_files.is_empty() {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let (width, height) = REQUEST_PICTURE_SIZE;
+        let tile = || {
+            div()
+                .w(px(width))
+                .h(px(height))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .bg(theme::raised())
+        };
+        let pictures = self
+            .first_files
+            .iter()
+            .take(MAX_REQUEST_PICTURES)
+            .map(|&media_id| {
+                let is_sound = session
+                    .project()
+                    .media(media_id)
+                    .is_some_and(|media| media.kind == MediaKind::Audio);
+                if is_sound {
+                    return tile().child(icon("sound", px(16.0), theme::muted()));
+                }
+                let picture = session
+                    .filmstrip(media_id)
+                    .and_then(|strip| strip.at(0).cloned());
+
+                tile().children(picture.map(|picture| {
+                    img(picture)
+                        .size_full()
+                        .rounded(px(6.0))
+                        .object_fit(ObjectFit::Cover)
+                }))
+            });
+        let more = self.first_files.len().saturating_sub(MAX_REQUEST_PICTURES);
+
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .items_center()
+                .gap(px(4.0))
+                .mb(px(8.0))
+                .children(pictures)
+                .children(
+                    (more > 0).then(|| div().text_color(theme::muted()).child(format!("+{more}"))),
+                ),
+        )
+    }
+
     fn exchange(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Div {
         let question = bubble(
             ("question", index),
             exchange.question.clone(),
             theme::text(),
         );
-        let questions = self.questions(exchange, cx);
+        let questions = self.questions(index, exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
         let steps = (exchange.is_busy() && questions.is_empty()).then(|| steps(exchange));
@@ -606,6 +774,7 @@ impl ChatView {
             .flex()
             .flex_col()
             .flex_none()
+            .children((index == 0).then(|| self.request_pictures(cx)).flatten())
             .child(question)
             .children(reply)
             .children(self.variants(index, cx))
@@ -1180,47 +1349,6 @@ impl ChatView {
         });
     }
 
-    /// The model of the built-in agent, or the outside agent that answers instead.
-    fn model_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let settings = cx.global::<Settings>();
-        let (name, page) = match settings.agent.kind() {
-            AgentKind::BuiltIn => (
-                chat_model_name(self.catalog.as_ref(), &settings.models),
-                Page::Models,
-            ),
-            outside => {
-                let chosen = settings.agent.models.get(&outside).and_then(|models| {
-                    let chosen = models.chosen.as_ref()?;
-                    models
-                        .offered
-                        .iter()
-                        .find(|model| &model.model_id == chosen)
-                });
-                let name = match chosen {
-                    Some(model) => model.name.clone(),
-                    None => outside.name().to_owned(),
-                };
-                (name, Page::Agent)
-            }
-        };
-        let workspace = self.workspace.clone();
-
-        plain_button("chat-model", name.clone())
-            .h(px(28.0))
-            .flex_shrink_1()
-            .min_w_0()
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .text_color(theme::muted())
-            .hover(|style| style.text_color(theme::text()))
-            .on_click(move |_, window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.show_settings_page(page, window, cx);
-                });
-            })
-            .child(div().min_w_0().truncate().child(name))
-    }
-
     fn input(&self, is_busy: bool, cx: &Context<Self>) -> Div {
         let (label, mark) = if is_busy {
             let square = div().size(px(10.0)).rounded(px(2.0)).bg(theme::black());
@@ -1272,7 +1400,11 @@ impl ChatView {
                     .gap(px(4.0))
                     .mb(px(6.0))
                     .child(div().flex_none().child(mode_menu(cx)))
-                    .child(div().flex_1().min_w_0().flex().child(self.model_button(cx)))
+                    .child(div().flex_1().min_w_0().flex().child(model_button(
+                        &self.workspace,
+                        self.catalog.as_ref(),
+                        cx,
+                    )))
                     .child(action),
             )
             .relative()
@@ -1317,7 +1449,7 @@ impl Mode {
     }
 }
 
-fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
+pub fn mode_menu(cx: &App) -> impl IntoElement + use<> {
     let current = Mode::of(cx.global::<Settings>());
 
     Button::new("agent-mode")
@@ -1340,6 +1472,48 @@ fn mode_menu(cx: &Context<ChatView>) -> impl IntoElement {
                 }))
             })
         })
+}
+
+/// The model of the built-in agent, or the outside agent that answers instead.
+pub fn model_button(
+    workspace: &WeakEntity<Workspace>,
+    catalog: Option<&Catalog>,
+    cx: &App,
+) -> Stateful<Div> {
+    let settings = cx.global::<Settings>();
+    let (name, page) = match settings.agent.kind() {
+        AgentKind::BuiltIn => (chat_model_name(catalog, &settings.models), Page::Models),
+        outside => {
+            let chosen = settings.agent.models.get(&outside).and_then(|models| {
+                let chosen = models.chosen.as_ref()?;
+                models
+                    .offered
+                    .iter()
+                    .find(|model| &model.model_id == chosen)
+            });
+            let name = match chosen {
+                Some(model) => model.name.clone(),
+                None => outside.name().to_owned(),
+            };
+            (name, Page::Agent)
+        }
+    };
+    let workspace = workspace.clone();
+
+    plain_button("chat-model", name.clone())
+        .h(px(28.0))
+        .flex_shrink_1()
+        .min_w_0()
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .text_color(theme::muted())
+        .hover(|style| style.text_color(theme::text()))
+        .on_click(move |_, window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.show_settings_page(page, window, cx);
+            });
+        })
+        .child(div().min_w_0().truncate().child(name))
 }
 
 fn unread_settings_warning(cx: &App) -> Option<Div> {
@@ -1749,7 +1923,7 @@ impl Render for ChatView {
         }
 
         let assistant = self.assistant.read(cx);
-        let is_busy = assistant.is_busy();
+        let is_busy = assistant.is_busy() || self.first.is_some();
         let exchanges: Vec<Div> = assistant
             .exchanges
             .iter()
@@ -1767,7 +1941,7 @@ impl Render for ChatView {
             .text_size(px(12.0))
             .line_height(px(18.0))
             .on_action(cx.listener(|chat, _: &Escape, window, cx| {
-                if chat.assistant.read(cx).is_busy() {
+                if chat.first.is_some() || chat.assistant.read(cx).is_busy() {
                     chat.stop(window, cx);
                 } else {
                     cx.propagate();
@@ -1784,6 +1958,9 @@ impl Render for ChatView {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(exchanges)
+                    .children(self.first.as_ref().map(|first| {
+                        bubble("first-message", first.text.clone().into(), theme::muted())
+                    }))
                     .children(self.waiting.as_ref().map(|waiting| {
                         let text = waiting.text.clone().into();
                         bubble("waiting-message", text, theme::muted())

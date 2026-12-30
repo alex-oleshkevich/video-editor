@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
-use editor_agent::{CopyClipSettings, EditRequest, same_media};
+use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, same_media};
 use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
@@ -33,7 +33,7 @@ use crate::editor::track_name;
 use crate::files;
 use crate::language::{Language, tr};
 use crate::playback::Playback;
-use crate::settings::Settings;
+use crate::settings::{AgentKind, Settings};
 
 mod left_area;
 mod range;
@@ -229,6 +229,23 @@ pub enum AddTo {
     Media,
     /// The video: after this clip or at its end; a sound starts at the playhead.
     Video(Option<ClipId>),
+    /// Media, and the end is told in `request_files`.
+    Request,
+}
+
+/// What was typed on the first screen.
+pub struct StartingRequest {
+    pub text: String,
+    /// The agent the person saw when they pressed send. `None`: the text only fills the input.
+    pub agent: Option<(AgentKind, Option<AgentCommand>)>,
+}
+
+/// What became of the files the first request came with.
+pub enum RequestFiles {
+    Copying,
+    Here(Vec<MediaId>),
+    /// Stopped, or none of them arrived.
+    Lost,
 }
 
 /// One open project: the document, the selection and the background work around it.
@@ -282,7 +299,9 @@ pub struct Session {
     /// The files of the project that went to the library since it was opened.
     pub library_saves: HashMap<MediaId, LibrarySave>,
     /// What the person asked for when making the project, for the chat to take.
-    pub starting_idea: String,
+    pub starting_request: Option<StartingRequest>,
+    /// Written only when an `AddTo::Request` import ends.
+    pub request_files: RequestFiles,
     /// The chat saved with the project, for the chat to take.
     pub restored_chat: Vec<ChatMessage>,
     /// Whose screen color the next click on the source picture gives.
@@ -371,7 +390,8 @@ impl Session {
                 source_moment: None,
                 chosen_media_id: None,
                 library_saves: HashMap::new(),
-                starting_idea: String::new(),
+                starting_request: None,
+                request_files: RequestFiles::Copying,
                 restored_chat: Vec::new(),
                 screen_pick: None,
                 source_picture_job: None,
@@ -1509,6 +1529,7 @@ impl Session {
         let stop = self.start_import(cx);
         // The person may open another video while the files are copied.
         let video_id = self.video_id;
+        let has_paths = !paths.is_empty();
 
         cx.spawn_in(window, async move |session, cx| {
             let mut refused = Vec::new();
@@ -1516,9 +1537,9 @@ impl Session {
             let mut step = None;
             let mut after = match to {
                 AddTo::Video(after) => after,
-                AddTo::Media => None,
+                AddTo::Media | AddTo::Request => None,
             };
-            let mut has_added_media = false;
+            let mut added = Vec::new();
             // Music is cut to the length of the video, so sounds wait for the pictures.
             let mut sounds = Vec::new();
             for path in paths {
@@ -1541,9 +1562,9 @@ impl Session {
                     }
                     Ok(media) => {
                         let _ = session.update_in(cx, |session, window, cx| match to {
-                            AddTo::Media => {
+                            AddTo::Media | AddTo::Request => {
                                 session.add_source(&media, window, cx);
-                                has_added_media = true;
+                                added.push(media.media_id);
                             }
                             AddTo::Video(_) => {
                                 session.join_step(&mut step, video_id, cx, |session, cx| {
@@ -1572,9 +1593,17 @@ impl Session {
             });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
-                if has_added_media {
+                if !added.is_empty() {
                     session.show_panel(Some(Panel::Media), cx);
                     session.is_media_revealed = true;
+                }
+                if matches!(to, AddTo::Request) {
+                    let is_lost = stop.load(Ordering::Relaxed) || (has_paths && added.is_empty());
+                    session.request_files = if is_lost {
+                        RequestFiles::Lost
+                    } else {
+                        RequestFiles::Here(added)
+                    };
                 }
                 if has_source_folder_error {
                     session.message = Some(
