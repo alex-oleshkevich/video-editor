@@ -29,6 +29,7 @@ cp /opt/appimage-licenses/* "$stage/$name/licenses/"
 cp -R /opt/appimage-sources "$stage/$sources/appimage-runtime"
 printf 'Corresponding sources are in %s.tar.gz beside this AppImage.\n' "$sources" \
     > "$stage/$name/licenses/sources.txt"
+for skill in crates/agent/skills/*; do cp "$skill/LICENSE" "$stage/$name/licenses/skill-${skill##*/}.txt"; done
 
 glibc_baseline=2.36
 for binary in "$stage/$name/video-editor" "$stage/$name/lib/"*.so.*; do

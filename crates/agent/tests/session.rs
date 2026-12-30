@@ -7,14 +7,14 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, FilePlace, Message, PermissionKind, Refused,
-    TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Message,
+    PermissionKind, Refused, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
 use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 83] = [
+const TOOL_NAMES: [&str; 84] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -97,6 +97,7 @@ const TOOL_NAMES: [&str; 83] = [
     "set_cover",
     "write_post",
     "propose_plan",
+    "open_skill",
     "undo",
 ];
 
@@ -160,6 +161,7 @@ fn main() {
             a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes();
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
+            the_line_about_the_frame_goes_only_with_the_picture();
             a_question_about_an_edit_names_its_files_and_their_change();
             a_question_names_every_file_and_one_with_too_many_is_refused();
             a_question_shows_all_that_the_call_would_do();
@@ -243,7 +245,10 @@ fn message(text: &str) -> Message {
         task_id: "request".into(),
         text: text.to_owned(),
         view: "Video: \"Coffee\"".to_owned(),
-        frame_png: Some(vec![1, 2, 3, 4]),
+        frame: Some(AttachedFrame {
+            png: vec![1, 2, 3, 4],
+            line: "The attached picture is the app's frame.".to_owned(),
+        }),
     }
 }
 
@@ -366,6 +371,26 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
         }
     };
     assert_eq!(stopped, AgentFailure::Crashed);
+}
+
+// An agent is not told of a picture it did not get.
+// GIVEN an agent that takes images and one that does not
+// WHEN a message with the app's frame is sent to each
+// THEN the first gets the line about the frame and then the picture
+// AND the second gets neither
+fn the_line_about_the_frame_goes_only_with_the_picture() {
+    let sent_to = |mode: &str| {
+        let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT, mode]);
+        agent.send(message("cut the pauses"));
+        serde_json::from_str::<Value>(&next_text(&events)).unwrap()
+    };
+
+    let seen = sent_to("echo");
+    assert_eq!(seen[2]["text"], "The attached picture is the app's frame.");
+    assert_eq!(seen[3]["data"], "AQIDBA==");
+
+    let blind = sent_to("echo-blind");
+    assert_eq!(blind.as_array().unwrap().len(), 2);
 }
 
 // No agent gets to answer in place of the person.
@@ -849,7 +874,9 @@ fn fake_agent(mode: Option<&str>) {
                 client = params["clientCapabilities"].clone();
                 let mut result = json!({
                     "protocolVersion": 1,
-                    "agentCapabilities": { "promptCapabilities": { "image": true } },
+                    "agentCapabilities": {
+                        "promptCapabilities": { "image": mode != Some("echo-blind") },
+                    },
                 });
                 if mode == Some("saved-sign-in") {
                     result["authMethods"] = json!([
@@ -937,6 +964,14 @@ fn fake_agent(mode: Option<&str>) {
                 if mode == Some("raw") {
                     let [announced, asked] = [3, 4].map(|at| std::env::args().nth(at).unwrap());
                     ask_raw(&announced, &asked, &mut input);
+                    continue;
+                }
+                if matches!(mode, Some("echo" | "echo-blind")) {
+                    say(&params["prompt"].to_string());
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
                     continue;
                 }
                 if mode == Some("saved-sign-in") {
