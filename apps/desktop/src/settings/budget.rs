@@ -331,11 +331,11 @@ impl BudgetPage {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(15.0)).child(label))
+                    .child(div().text_size(px(12.0)).child(label))
                     .child(
                         div()
                             .w(px(AMOUNT_WIDTH))
-                            .h(px(32.0))
+                            .h(px(28.0))
                             .px(px(12.0))
                             .flex()
                             .items_center()
@@ -393,7 +393,7 @@ impl BudgetPage {
                         .flex()
                         .justify_between()
                         .gap(px(16.0))
-                        .text_size(px(15.0))
+                        .text_size(px(12.0))
                         .child(div().min_w_0().truncate().child(name))
                         .child(div().flex_none().child(amount)),
                 )
@@ -423,7 +423,7 @@ impl BudgetPage {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr("Where the money went", "Куда ушли деньги")),
                     )
@@ -482,7 +482,7 @@ fn note(text: impl Into<SharedString>) -> Div {
         .flex()
         .items_center()
         .gap(px(8.0))
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .text_color(theme::muted())
         .child(icon("warning", px(16.0), theme::text()))
         .child(text.into())

@@ -69,7 +69,7 @@ impl HistoryTab {
                 .px(px(8.0))
                 .flex()
                 .items_center()
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted())
                 .child(day.clone())
@@ -141,14 +141,14 @@ impl HistoryTab {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(12.0))
                             .when(is_undone, |text| text.text_color(theme::muted()))
                             .child(text),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .text_color(theme::muted())
                             .child(meta),
                     ),
@@ -184,7 +184,7 @@ impl Render for HistoryTab {
             return div()
                 .px(px(8.0))
                 .py(px(8.0))
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .text_color(theme::muted())
                 .child(tr(
                     "No changes yet. Every edit shows up here",

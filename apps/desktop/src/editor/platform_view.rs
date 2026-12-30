@@ -60,7 +60,7 @@ pub fn sticker_box(bounds: Bounds<Pixels>, origin: Point<Pixels>) -> Div {
     let name = div()
         .rounded(px(4.0))
         .px_1()
-        .text_size(px(12.0))
+        .text_size(px(11.0))
         .text_color(theme::white())
         .bg(theme::background().opacity(0.8))
         .child(tr("Poll or link", "Опрос или ссылка"));
@@ -468,7 +468,7 @@ impl Render for FormatBar {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .occlude()
             .child(self.list(cx))
             .children(own_size)
@@ -480,7 +480,7 @@ impl Render for FormatBar {
                     } else {
                         Toggled::False
                     })
-                    .h(px(32.0))
+                    .h(px(28.0))
                     .px(px(8.0))
                     .gap(px(8.0))
                     .child(icon(

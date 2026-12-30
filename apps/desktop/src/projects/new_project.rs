@@ -385,7 +385,7 @@ impl ProjectsView {
         let new_project = self.new_project.as_ref()?;
         let heading = |text| {
             div()
-                .text_size(px(15.0))
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text)
         };
@@ -497,7 +497,7 @@ impl ProjectsView {
                     .child(
                         Input::new(&new_project.idea)
                             .appearance(false)
-                            .text_size(px(15.0)),
+                            .text_size(px(12.0)),
                     )
                     .relative()
                     .child(field_ring(&new_project.idea, 12.0)),

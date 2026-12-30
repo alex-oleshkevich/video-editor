@@ -449,7 +449,7 @@ impl ProjectsView {
             .child(name)
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(theme::muted())
                     .child(detail),
@@ -493,7 +493,7 @@ impl ProjectsView {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Recent projects", "Недавние проекты")),
             )
@@ -662,7 +662,7 @@ fn action_card(
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(15.0))
+                        .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
@@ -698,7 +698,7 @@ fn drop_zone() -> Div {
         .child(
             div()
                 .mt(px(8.0))
-                .text_size(px(15.0))
+                .text_size(px(12.0))
                 .text_color(theme::muted())
                 .child(tr(
                     "and the project is made for you",
@@ -764,7 +764,7 @@ pub fn centered_text(text: &'static str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(15.0))
+        .text_size(px(12.0))
         .text_color(theme::muted())
         .child(text)
 }
