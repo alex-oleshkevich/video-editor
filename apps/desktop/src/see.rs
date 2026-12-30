@@ -845,7 +845,8 @@ pub async fn watch(
                     .iter()
                     .filter(|to_watch| load_notes(&folder, to_watch.media_id).is_none())
                     .map(|to_watch| {
-                        let usage = request(to_watch).usage();
+                        let call = request(to_watch);
+                        let usage = call.usage();
                         let most = offer.model.estimate(usage).unwrap_or_default();
                         (most, offer.model.price_of(usage).unwrap_or_default())
                     })
