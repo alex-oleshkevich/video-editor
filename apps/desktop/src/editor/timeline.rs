@@ -833,7 +833,7 @@ impl TimelineView {
                 let is_first = base.is_none();
                 let session = self.session.read(cx);
                 // A trim is measured from the press: over somebody's edit it would count twice.
-                if (base.as_ref()).is_some_and(|base| !Arc::ptr_eq(base, session.project())) {
+                if (base.as_ref()).is_some_and(|base| !session.is_drag_open(base)) {
                     self.drag = None;
                     cx.notify();
                     return;
@@ -858,16 +858,20 @@ impl TimelineView {
                     return;
                 }
 
-                self.session.update(cx, |session, cx| {
+                let left = self.session.update(cx, |session, cx| {
+                    let before = session.project().clone();
                     if is_first {
                         session.apply(operation, window, cx);
                     } else {
                         session.apply_drag(operation, window, cx);
                     }
+                    let project = session.project();
+                    // A refused first step leaves nothing to go on with.
+                    let has_step = !is_first || !Arc::ptr_eq(&before, project);
+                    has_step.then(|| project.clone())
                 });
-                let project = self.session.read(cx).project().clone();
                 if let Some(Drag::Trim { base, .. }) = &mut self.drag {
-                    *base = Some(project);
+                    *base = left;
                 }
             }
         }
