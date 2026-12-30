@@ -7,8 +7,8 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use editor_agent::{
-    CUT_MARGIN_MICROS, CutRequest, Heard, Spoken, beat_cut, describe_transcript, silence_cut,
-    sounded, word_cut,
+    AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, Heard, Spoken, beat_cut, describe_transcript,
+    silence_cut, sounded, word_cut,
 };
 use editor_core::{MediaId, MusicId, Operation, Project, VideoId, media_path};
 use editor_media::{Analysis, Span, Word, fillers, pauses, quiet_level, repeats};
@@ -101,7 +101,7 @@ pub fn timeline_beat_cut(
             heard(folder, project, clip.media_id, 0).map(|heard| (clip.media_id, heard))
         })
         .collect();
-    let clip_ids = video
+    let clip_ids: Vec<_> = video
         .clips
         .iter()
         .filter(|clip| {
@@ -114,11 +114,13 @@ pub fn timeline_beat_cut(
         })
         .map(|clip| clip.clip_id)
         .collect();
+    // A clip whose speech is not known was not looked at.
+    let is_every_clip = clip_ids.len() == video.clips.len();
     let request = editor_agent::CutToBeat { music_id, clip_ids };
-    let Ok((Operation::CutRanges { video_id, ranges }, _)) =
-        beat_cut(project, video_id, times, &request, &heard)
-    else {
-        return Ok(None);
+    let (video_id, ranges) = match beat_cut(project, video_id, times, &request, &heard) {
+        Ok((Operation::CutRanges { video_id, ranges }, _)) => (video_id, ranges),
+        Err(error) if is_every_clip && error.is::<AlreadyOnBeat>() => return Err(error),
+        _ => return Ok(None),
     };
     if ranges
         .iter()

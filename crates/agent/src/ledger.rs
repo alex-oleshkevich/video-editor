@@ -47,7 +47,7 @@ const CLEAR_UNSENT: &str = "DELETE FROM unsent WHERE call_id = ?1";
 const AGENT_COST: &str = "
 INSERT INTO calls (call_id, task_id, project_id, work, model, at, estimate, cost)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-ON CONFLICT (call_id) DO UPDATE SET cost = excluded.cost";
+ON CONFLICT (call_id) DO UPDATE SET cost = MAX(COALESCE(cost, 0), excluded.cost)";
 
 // The first values of the settings screen: $2 a task, $5 a project, $30 a month, ask over $0.50.
 const SCHEMA: &str = "
@@ -723,7 +723,16 @@ impl Ledger {
             return;
         };
         let mut store = self.store();
-        store.pending.insert((call_id.clone(), sql), values);
+        let key = (call_id.clone(), sql);
+        // A late report of an outside agent must not replace a larger one that still waits.
+        let is_older = sql == AGENT_COST
+            && matches!(
+                (store.pending.get(&key).and_then(|held| held.last()), values.last()),
+                (Some(Value::Integer(held)), Some(Value::Integer(cost))) if held > cost
+            );
+        if !is_older {
+            store.pending.insert(key, values);
+        }
         let Err(error) = store.flush(Duration::ZERO) else {
             return;
         };
@@ -777,8 +786,9 @@ impl Ledger {
         Ok(store.flush(BUSY_TIMEOUT)?)
     }
 
-    /// What an outside agent says one task cost so far. Each call replaces the last one. No
-    /// limit stops it, because the app cannot, but it counts towards all of them.
+    /// What an outside agent says one task cost so far. The largest report counts, as reports can
+    /// land out of order. No limit stops it, because the app cannot, but it counts towards all of
+    /// them.
     pub fn record_agent_cost(
         &self,
         task_id: &str,
@@ -1003,8 +1013,10 @@ impl Ledger {
     ) -> Result<Reserved<R>, LedgerError> {
         let usage = request.usage();
         let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
+        // The question is about the listed price; the limits and the hold take the ceiling.
+        let asked = model.price_of(usage).ok_or(LedgerError::NoPrice)?;
         let token_prices = match usage {
-            Usage::Tokens { input, .. } => model.token_prices(input),
+            Usage::Tokens { input, .. } => model.token_ceiling(input),
             _ => None,
         };
         let charge = Charge {
@@ -1014,7 +1026,7 @@ impl Ledger {
             model: model.model_id.clone(),
             estimate_micro_dollars: estimate,
         };
-        let mut reservation = self.reserve(charge, confirmation)?;
+        let mut reservation = self.reserve_asking(charge, asked, confirmation)?;
         reservation.token_prices = token_prices;
 
         Ok(Reserved {
@@ -1120,7 +1132,7 @@ impl Ledger {
                 })?;
             }
         }
-        let reservations = self.reserve_calls(charge, &call_ids, confirmation)?;
+        let reservations = self.reserve_calls(charge, &call_ids, estimate, confirmation)?;
 
         Ok(reservations
             .into_iter()
@@ -1137,8 +1149,18 @@ impl Ledger {
         charge: Charge,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reservation, LedgerError> {
+        let asked = charge.estimate_micro_dollars;
+        self.reserve_asking(charge, asked, confirmation)
+    }
+
+    fn reserve_asking(
+        &self,
+        charge: Charge,
+        asked: i64,
+        confirmation: Option<&mut Confirmation>,
+    ) -> Result<Reservation, LedgerError> {
         let call_id = Ulid::generate().to_string();
-        let mut reservations = self.reserve_calls(charge, &[call_id], confirmation)?;
+        let mut reservations = self.reserve_calls(charge, &[call_id], asked, confirmation)?;
 
         reservations.pop().ok_or(LedgerError::NoPrice)
     }
@@ -1147,12 +1169,16 @@ impl Ledger {
         &self,
         charge: Charge,
         call_ids: &[String],
+        asked_each: i64,
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Vec<Reservation>, LedgerError> {
         let each = charge
             .estimate_micro_dollars
             .clamp(0, MAX_CALL_MICRO_DOLLARS);
         let total = each.saturating_mul(call_ids.len() as i64);
+        let asked = asked_each
+            .clamp(0, MAX_CALL_MICRO_DOLLARS)
+            .saturating_mul(call_ids.len() as i64);
         let first = call_ids.first().ok_or(LedgerError::NoPrice)?;
 
         let used = self.write_limits(
@@ -1198,7 +1224,7 @@ impl Ledger {
                 }
                 let mut used = None;
                 if let Some(threshold) = limits.confirm_above
-                    && total > threshold
+                    && asked > threshold
                 {
                     let covering = confirmation.filter(|yes| {
                         yes.task_id == charge.task_id && total <= yes.left_micro_dollars

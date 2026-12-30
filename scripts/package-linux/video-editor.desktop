@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Video Editor
+Name[ru]=Видеоредактор
+Comment=Edit videos for social media
+Comment[ru]=Монтаж видео для соцсетей
+Icon=video-editor
+Categories=AudioVideo;Video;AudioVideoEditing;
+Terminal=false

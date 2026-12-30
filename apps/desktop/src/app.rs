@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use editor_core::{OpenedProject, Platform, StorageError};
+use editor_core::{MediaKind, OpenedProject, Platform, StorageError, read_chat};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
@@ -15,8 +15,8 @@ use crate::language::tr;
 use crate::media_library::MediaLibrary;
 use crate::parts::{dialog_shade, popover_surface, primary_button, quiet_button, window_bar};
 use crate::playback::Playback;
-use crate::projects::{ProjectsView, centered_text};
-use crate::session::{Session, refused_text};
+use crate::projects::{ProjectsView, centered_text, duplication};
+use crate::session::{AddTo, Session, refused_text};
 use crate::settings::{Page, Settings, SettingsView};
 use crate::{files, session, theme};
 
@@ -37,16 +37,140 @@ struct CloseQuestion {
     keep: FocusHandle,
     dialog: FocusHandle,
     previous: Option<FocusHandle>,
-    _export_end: Option<Subscription>,
+    _work_end: Vec<Subscription>,
 }
 
 #[derive(Clone)]
 enum CloseReason {
-    Exporting(Entity<Session>, bool),
+    /// An export, a copy of files or a voice recording is under way. The flag: going back, not closing the window.
+    Busy(Option<Entity<Session>>, bool),
     NotSaved(Option<Entity<Session>>),
 }
 
 struct OpenWorkspace(WeakEntity<Workspace>);
+
+/// Whether leaving now would lose work.
+fn is_busy(session: Option<&Entity<Session>>, is_returning: bool, cx: &App) -> bool {
+    // Going back to projects leaves the duplicate of a project running.
+    let is_duplicating = !is_returning && duplication(cx).read(cx).is_running();
+
+    is_duplicating
+        || session.is_some_and(|session| {
+            let session = session.read(cx);
+            session.is_exporting() || session.is_importing() || session.is_recording()
+        })
+}
+
+/// The title, the message and the two buttons of the question about work under way.
+fn busy_question(
+    session: Option<&Session>,
+    is_duplicating: bool,
+    is_returning: bool,
+) -> (&'static str, String, &'static str, &'static str) {
+    let is_exporting = session.is_some_and(Session::is_exporting);
+    let is_importing = session.is_some_and(Session::is_importing);
+    let is_recording = session.is_some_and(Session::is_recording);
+    if is_recording && !is_exporting && !is_importing && !is_duplicating {
+        return (
+            tr("A voice is being recorded", "Идёт запись голоса"),
+            tr(
+                "If you leave, the recording is lost",
+                "Если выйти, запись не сохранится",
+            )
+            .to_owned(),
+            tr("Leave without it", "Выйти без записи"),
+            tr("Keep recording", "Продолжить запись"),
+        );
+    }
+
+    let (title, message, lose, keep) = match (
+        is_exporting,
+        is_importing || is_duplicating,
+        is_returning,
+    ) {
+        (true, false, false) => (
+            tr("A video is being exported", "Видео ещё экспортируется"),
+            tr(
+                "Closing the window cancels the export",
+                "Если закрыть окно, экспорт отменится",
+            ),
+            tr("Cancel export and close", "Отменить экспорт и закрыть"),
+            tr("Keep exporting", "Продолжить экспорт"),
+        ),
+        (true, false, true) => (
+            tr("A video is being exported", "Видео ещё экспортируется"),
+            tr(
+                "Going back to projects cancels the export",
+                "Если вернуться к проектам, экспорт отменится",
+            ),
+            tr("Cancel export and go back", "Отменить экспорт и вернуться"),
+            tr("Keep exporting", "Продолжить экспорт"),
+        ),
+        (false, _, false) if !is_importing => (
+            tr("A project is still being copied", "Проект ещё копируется"),
+            tr(
+                "Closing the window stops the copy, and the new project is not made",
+                "Если закрыть окно, копирование прервётся, и копия проекта не появится",
+            ),
+            tr("Stop copying and close", "Прервать и закрыть"),
+            tr("Keep copying", "Дождаться копирования"),
+        ),
+        (false, _, false) => (
+            tr("Files are still being copied", "Файлы ещё копируются"),
+            tr(
+                "Closing the window stops the copy, and what has not arrived is not added",
+                "Если закрыть окно, копирование прервётся, и что не успело, не добавится",
+            ),
+            tr("Stop copying and close", "Прервать и закрыть"),
+            tr("Keep copying", "Дождаться копирования"),
+        ),
+        (false, _, true) => (
+            tr("Files are still being copied", "Файлы ещё копируются"),
+            tr(
+                "Going back to projects stops the copy, and what has not arrived is not added",
+                "Если вернуться к проектам, копирование прервётся, и что не успело, не добавится",
+            ),
+            tr("Stop copying and go back", "Прервать и вернуться"),
+            tr("Keep copying", "Дождаться копирования"),
+        ),
+        (true, true, false) => (
+            tr(
+                "An export and a copy of files are running",
+                "Идут экспорт и копирование файлов",
+            ),
+            tr(
+                "Closing the window cancels the export and stops the copy",
+                "Если закрыть окно, экспорт отменится, а копирование прервётся",
+            ),
+            tr("Stop both and close", "Прервать всё и закрыть"),
+            tr("Keep them running", "Дождаться"),
+        ),
+        (true, true, true) => (
+            tr(
+                "An export and a copy of files are running",
+                "Идут экспорт и копирование файлов",
+            ),
+            tr(
+                "Going back to projects cancels the export and stops the copy",
+                "Если вернуться к проектам, экспорт отменится, а копирование прервётся",
+            ),
+            tr("Stop both and go back", "Прервать всё и вернуться"),
+            tr("Keep them running", "Дождаться"),
+        ),
+    };
+    // The recording is named too, whatever else runs.
+    let message = if is_recording {
+        let lost = tr(
+            "The voice recording is lost too",
+            "Запись голоса тоже не сохранится",
+        );
+        format!("{message}. {lost}")
+    } else {
+        message.to_owned()
+    };
+
+    (title, message, lose, keep)
+}
 
 impl Global for OpenWorkspace {}
 
@@ -105,11 +229,10 @@ impl Workspace {
             }
             _ => None,
         };
-        match session {
-            Some(session) if session.read(cx).is_exporting() => {
-                self.ask_before_close(CloseReason::Exporting(session, false), window, cx);
-            }
-            session => self.save_and_close(session, window, cx),
+        if is_busy(session.as_ref(), false, cx) {
+            self.ask_before_close(CloseReason::Busy(session, false), window, cx);
+        } else {
+            self.save_and_close(session, window, cx);
         }
     }
 
@@ -125,27 +248,49 @@ impl Workspace {
         let keep = cx.focus_handle().tab_stop(true);
         let previous = window.focused(cx);
         window.focus(&keep, cx);
-        // Once the export is over there is nothing left to lose, so the question goes away.
-        let export_end = match &reason {
-            CloseReason::Exporting(session, _) => {
-                Some(
-                    cx.observe_in(session, window, |workspace, session, window, cx| {
-                        if !session.read(cx).is_exporting() {
-                            workspace.stay_open(window, cx);
-                        }
-                    }),
-                )
+        // Once the work is over there is nothing left to lose, so the question goes away.
+        let work_end = match &reason {
+            CloseReason::Busy(session, _) => {
+                let duplication = duplication(cx);
+                let copy_end = cx.observe_in(&duplication, window, |workspace, _, window, cx| {
+                    workspace.follow_work(window, cx);
+                });
+                let session_end = session.as_ref().map(|session| {
+                    cx.observe_in(session, window, |workspace, _, window, cx| {
+                        workspace.follow_work(window, cx);
+                    })
+                });
+                [Some(copy_end), session_end]
+                    .into_iter()
+                    .flatten()
+                    .collect()
             }
-            CloseReason::NotSaved(_) => None,
+            CloseReason::NotSaved(_) => Vec::new(),
         };
         self.close_question = Some(CloseQuestion {
-            _export_end: export_end,
+            _work_end: work_end,
             reason,
             keep,
             dialog: cx.focus_handle(),
             previous,
         });
         cx.notify();
+    }
+
+    fn follow_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(CloseReason::Busy(session, is_returning)) = self
+            .close_question
+            .as_ref()
+            .map(|question| &question.reason)
+        else {
+            return;
+        };
+        if is_busy(session.as_ref(), *is_returning, cx) {
+            // One of two works may have ended: the question names what is left.
+            cx.notify();
+        } else {
+            self.stay_open(window, cx);
+        }
     }
 
     fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -160,12 +305,12 @@ impl Workspace {
     /// The person's choice to close although something is lost by it.
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.close_question.take().map(|question| question.reason) {
-            Some(CloseReason::Exporting(session, true)) => {
+            Some(CloseReason::Busy(Some(session), true)) => {
                 self.closing = Some(session.update(cx, |session, cx| session.close(cx)));
                 self.open_projects(window, cx);
             }
-            Some(CloseReason::Exporting(session, false)) => {
-                self.save_and_close(Some(session), window, cx);
+            Some(CloseReason::Busy(session, _)) => {
+                self.save_and_close(session, window, cx);
             }
             Some(CloseReason::NotSaved(_)) => window.remove_window(),
             None => {}
@@ -188,39 +333,23 @@ impl Workspace {
 
     fn close_question(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let question = self.close_question.as_ref()?;
-        let is_exporting = matches!(question.reason, CloseReason::Exporting(..));
-        let is_returning = matches!(question.reason, CloseReason::Exporting(_, true));
-        let (title, message, lose, keep) = if is_exporting {
-            (
-                tr("A video is being exported", "Видео ещё экспортируется"),
-                if is_returning {
-                    tr(
-                        "Going back to projects cancels the export",
-                        "Если вернуться к проектам, экспорт отменится",
-                    )
-                } else {
-                    tr(
-                        "Closing the window cancels the export",
-                        "Если закрыть окно, экспорт отменится",
-                    )
-                },
-                if is_returning {
-                    tr("Cancel export and go back", "Отменить экспорт и вернуться")
-                } else {
-                    tr("Cancel export and close", "Отменить экспорт и закрыть")
-                },
-                tr("Keep exporting", "Продолжить экспорт"),
-            )
-        } else {
-            (
+        let is_working = matches!(question.reason, CloseReason::Busy(..));
+        let (title, message, lose, keep) = match &question.reason {
+            CloseReason::Busy(session, is_returning) => busy_question(
+                session.as_ref().map(|session| session.read(cx)),
+                !is_returning && duplication(cx).read(cx).is_running(),
+                *is_returning,
+            ),
+            CloseReason::NotSaved(_) => (
                 tr("Changes could not be saved", "Не удалось сохранить правки"),
                 tr(
                     "Closing now loses unsaved changes. Check the disk before retrying",
                     "Если закрыть окно сейчас, несохранённые правки пропадут. Проверьте диск перед повтором",
-                ),
+                )
+                .to_owned(),
                 tr("Close without saving", "Закрыть без сохранения"),
                 tr("Retry", "Повторить"),
-            )
+            ),
         };
         let cancel = quiet_button("close-anyway", lose)
             .mx_0()
@@ -229,7 +358,7 @@ impl Workspace {
         let keep = primary_button("keep-work", keep)
             .track_focus(&question.keep)
             .on_click(cx.listener(move |workspace, _, window, cx| {
-                if is_exporting {
+                if is_working {
                     workspace.stay_open(window, cx);
                 } else {
                     workspace.retry_save(window, cx);
@@ -384,7 +513,12 @@ impl Workspace {
                     .collect();
                 return Err(refused_text(&names));
             }
-            let name = first
+            // A song names the project only when there is no video or photo.
+            let seen = offered.iter().find(|path| {
+                files::probe_media(path).is_ok_and(|probed| probed.kind != MediaKind::Audio)
+            });
+            let name = seen
+                .or(first)
                 .and_then(|path| path.file_stem())
                 .map_or(tr("New video", "Новое видео").into(), |name| {
                     name.to_string_lossy().into_owned()
@@ -437,19 +571,21 @@ impl Workspace {
                             )
                             .to_owned()
                         })?;
-                    Ok::<_, String>((folder, opened, is_outside, video_id, playback))
+                    let chat = read_chat(&folder);
+                    Ok::<_, String>((folder, opened, is_outside, video_id, playback, chat))
                 })
                 .await;
 
             let _ = workspace.update_in(cx, |workspace, window, cx| match loaded {
-                Ok((folder, opened, is_outside, video_id, playback)) => {
+                Ok((folder, opened, is_outside, video_id, playback, chat)) => {
                     if is_outside {
                         Settings::remember_project(folder.clone(), cx);
                     }
                     let session = Session::open(folder, opened, video_id, playback, cx);
                     session.update(cx, |session, cx| {
                         session.starting_idea = idea;
-                        session.import(paths, None, window, cx);
+                        session.restored_chat = chat;
+                        session.import(paths, AddTo::Video(None), window, cx);
                     });
                     workspace.show_editor(session, window, cx);
                 }
@@ -479,8 +615,8 @@ impl Workspace {
                 return;
             }
             let session = editor.read(cx).session().clone();
-            if session.read(cx).is_exporting() {
-                self.ask_before_close(CloseReason::Exporting(session, true), window, cx);
+            if is_busy(Some(&session), true, cx) {
+                self.ask_before_close(CloseReason::Busy(Some(session), true), window, cx);
                 return;
             }
         }
@@ -525,7 +661,7 @@ impl Render for Workspace {
     }
 }
 
-fn open_error(error: &StorageError) -> &'static str {
+pub(crate) fn open_error(error: &StorageError) -> &'static str {
     match error {
         StorageError::NotAProject => tr(
             "This folder is not a project. Choose the folder that holds project.json",

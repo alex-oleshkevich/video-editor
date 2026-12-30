@@ -692,47 +692,58 @@ impl Render for CropPanel {
             .size_full()
             .flex()
             .flex_col()
-            .px(px(24.0))
-            .gap(px(12.0))
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("Crop the picture", "Обрезать кадр")),
-            )
-            .children(RATIOS.map(|row| {
-                div()
+                    .id("crop-rows")
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
-                    .gap(px(12.0))
-                    .children(row.map(|ratio| self.tile(ratio, chosen)))
-            }))
-            .child(
-                div()
-                    .mt(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .text_size(px(13.0))
-                    .child(tr("Straighten", "Выровнять"))
-                    .child(div().text_color(theme::muted()).child(format!("{tilt}°")))
-                    .child(div().flex_1().child(straighten)),
-            )
-            .child(
-                div()
-                    .flex()
+                    .flex_col()
+                    .px(px(24.0))
                     .gap(px(12.0))
                     .child(
-                        self.wide("crop-rotate", Some("rotate"), tr("Rotate", "Повернуть"))
-                            .on_click(act(rotate)),
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("Crop the picture", "Обрезать кадр")),
+                    )
+                    .children(RATIOS.map(|row| {
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .children(row.map(|ratio| self.tile(ratio, chosen)))
+                    }))
+                    .child(
+                        div()
+                            .mt(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .text_size(px(13.0))
+                            .child(tr("Straighten", "Выровнять"))
+                            .child(div().text_color(theme::muted()).child(format!("{tilt}°")))
+                            .child(div().flex_1().child(straighten)),
                     )
                     .child(
-                        self.wide("crop-mirror", Some("mirror"), tr("Mirror", "Отразить"))
-                            .on_click(act(mirror)),
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                self.wide("crop-rotate", Some("rotate"), tr("Rotate", "Повернуть"))
+                                    .on_click(act(rotate)),
+                            )
+                            .child(
+                                self.wide("crop-mirror", Some("mirror"), tr("Mirror", "Отразить"))
+                                    .on_click(act(mirror)),
+                            ),
                     ),
             )
             .child(
                 div()
-                    .mt(px(20.0))
+                    .flex_none()
+                    .px(px(24.0))
+                    .pt(px(32.0))
+                    .pb(px(12.0))
                     .flex()
                     .gap(px(12.0))
                     .child(

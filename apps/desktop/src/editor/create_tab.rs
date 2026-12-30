@@ -28,7 +28,7 @@ use crate::account::KEY_CHANGES;
 use crate::assistant::frames_png;
 use crate::creation::{
     self, Access, Change, Job, Jobs, Kind, Order, Problem, SOURCE_EDGE, State, aspect_ratio,
-    model_for,
+    model_for, total_price,
 };
 use crate::language::{Language, tr};
 use crate::parts::{
@@ -735,7 +735,7 @@ impl CreateTab {
             return muted(text).into_any_element();
         };
         let variants = self.variants_of(&order);
-        let label = create_label(variants, price.estimate * i64::from(variants));
+        let label = create_label(variants, total_price(price.estimate, variants));
         let is_waiting = self.is_waiting_for_frame();
 
         primary_button("create", label)
@@ -798,6 +798,7 @@ impl CreateTab {
         let folder: PathBuf = self.session.read(cx).folder().to_owned();
         let jobs = self.jobs.clone();
         let jobs = jobs.read(cx);
+        let video_id = self.session.read(cx).video_id();
         let mine = |job: &&Job| job.folder == folder && self.shows(job.order.kind);
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -844,7 +845,7 @@ impl CreateTab {
                     let change = job.order.change.clone();
                     changes.extend(
                         change
-                            .filter(|change| change.is_placed)
+                            .filter(|change| change.is_placed && change.video_id == video_id)
                             .map(|change| (*media_id, change)),
                     );
                 }
@@ -995,11 +996,11 @@ impl CreateTab {
                         format!(
                             "{} · {}",
                             tr("Retry", "Повторить"),
-                            price_up(quote.estimate * i64::from(job.variants))
+                            price_up(total_price(quote.estimate, job.variants))
                         )
                     },
                 );
-                let kept = if is_kept {
+                let kept = if is_kept && !matches!(problem, Problem::Lost) {
                     tr(
                         ". Retry will only try to recover this result",
                         ". Повтор попробует восстановить этот результат",
@@ -1139,8 +1140,7 @@ impl CreateTab {
         )
     }
 
-    /// Puts a variant on the timeline: a change takes its clip's place, the rest goes after
-    /// the selected clip.
+    /// Puts a variant on the timeline: a change takes its clip's place, the rest is inserted.
     fn insert(
         &mut self,
         media_id: MediaId,
@@ -1157,10 +1157,7 @@ impl CreateTab {
             let Some(media) = session.project().media(media_id).cloned() else {
                 return;
             };
-            let index = session
-                .selected_clip()
-                .map_or(session.video().clips.len(), |placed| placed.index + 1);
-            session.add_to_timeline(&media, index, window, cx);
+            session.insert_media(&media, None, window, cx);
         });
     }
 
@@ -1479,7 +1476,10 @@ fn problem_text(problem: Problem) -> &'static str {
             "OpenRouter refused the key. Check it in Settings",
             "OpenRouter не принял ключ. Проверьте его в настройках",
         ),
-        Problem::Offline => tr("No network", "Нет сети"),
+        Problem::Offline => tr(
+            "No network. Check the connection and retry",
+            "Нет сети. Проверьте подключение и повторите",
+        ),
         Problem::Timeout => tr("The model took too long", "Модель отвечала слишком долго"),
         Problem::RateLimit => tr(
             "Too many requests, try in a minute",

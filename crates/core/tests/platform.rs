@@ -1,6 +1,6 @@
 use editor_core::{
-    CaptionId, Clip, Editor, FrameRate, Measured, MediaId, Operation, Platform, PlatformTable,
-    Problem, Project, ReviewText, ShownText, parts, review,
+    CaptionId, Clip, Editor, FrameRate, Measured, Media, MediaId, MediaKind, Operation, Platform,
+    PlatformTable, Problem, Project, ReviewText, ShownText, TimeBase, parts, review, speech_scraps,
 };
 
 // Parts end with a sentence where one fits, else are cut at pauses, and never inside a word.
@@ -229,4 +229,41 @@ fn quiet_sound_is_named_only_while_a_clip_can_be_louder() {
     assert!(is_named(video));
     video.clips[0].volume_percent = 200;
     assert!(!is_named(video));
+}
+
+// A short piece of speech cut off on both sides is named.
+// GIVEN clips of 2 s, 0.5 s and 2 s of one source with speech all along
+// WHEN the short one is taken from elsewhere, then from where the first stops
+// THEN it is named the first time and not the second
+#[test]
+fn a_scrap_of_speech_is_named() {
+    let mut project = Project::new("film");
+    let media_id = MediaId::new();
+    project.media.push(Media {
+        media_id,
+        kind: MediaKind::Video,
+        name: "talk.mp4".into(),
+        file: "sources/talk.mp4".into(),
+        time_base: TimeBase::MICROS,
+        duration: 60_000_000,
+        width: 1080,
+        height: 1920,
+        has_audio: true,
+        is_hdr: false,
+        is_generated: false,
+        is_removed: false,
+    });
+    project.videos[0].clips = vec![
+        Clip::new(media_id, 0, 60),
+        Clip::new(media_id, 10_000_000, 15),
+        Clip::new(media_id, 20_000_000, 60),
+    ];
+    let words = std::slice::from_ref(&(0..135));
+    let scraps = |project: &Project| speech_scraps(project, &project.videos[0], words);
+
+    let cut_off = scraps(&project);
+    project.videos[0].clips[1].source_start = 2_000_000;
+
+    assert_eq!(cut_off, [(60, project.videos[0].clips[1].clip_id)]);
+    assert!(scraps(&project).is_empty());
 }

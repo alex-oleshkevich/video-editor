@@ -1086,10 +1086,9 @@ async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
             .filter(|id| id.starts_with("gen-"))
             .map(str::to_owned)
     });
-    // No provider under max_price: nothing ran.
-    let is_unrouted = code == 404
-        && generation_id.is_none()
-        && body["error"]["metadata"]["routing_funnel"].is_array();
+    // No provider under max_price: nothing ran, although the reply names a generation.
+    let is_unrouted =
+        code == 404 && body["error"]["metadata"]["failed_routing_step"] == "Filter by Max Price";
     (status_error(code, is_key_limit), generation_id, is_unrouted)
 }
 

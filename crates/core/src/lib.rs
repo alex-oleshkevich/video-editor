@@ -1,5 +1,6 @@
 mod animation;
 mod caption;
+mod chat;
 mod crop;
 mod cut;
 mod frame;
@@ -30,6 +31,7 @@ pub const DEFAULT_PICTURE_MICROS: i64 = 3_000_000;
 
 pub use animation::{Camera, CameraKind, CameraTiming, Keyframe, Pose, Property, value_at};
 pub use caption::{SpokenWord, captions_from_speech, find_key_words};
+pub use chat::{ChatMessage, ChatPlan, ChatPlanState, ChatTurn, read_chat, write_chat};
 pub use crop::{Handle, drag_crop, moved_crop, shaped_crop};
 pub use frame::{
     ColorInfo, Mask, Matrix, PixelLayout, Rotation, Transfer, VideoFrame, apple_log_to_srgb,
@@ -41,11 +43,13 @@ pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,
     TextLook, Units,
 };
-pub use operation::{Edge, Operation, OperationError, can_replace_source, check_post};
+pub use operation::{
+    Edge, MAX_HASHTAGS, MAX_POST_CHARS, Operation, OperationError, can_replace_source, check_post,
+};
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
 pub use platform::{
-    FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules, PlatformTable,
-    SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
+    FRAME_RATES, FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules,
+    PlatformTable, SHORT_SIDES, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
 };
 pub use project::{
     Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ColorAdjustment, Effect, EffectId,
@@ -55,7 +59,9 @@ pub use project::{
     TitleStyle, Track, TrackKind, Tracks, Transition, TransitionKind, TransitionSound, Video,
     VideoId,
 };
-pub use review::{Finding, Measured, Problem, ReviewText, ShownText, review};
+pub use review::{
+    Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions, speech_scraps,
+};
 pub use sent::{SentRange, sent_range};
 pub use split::{Split, split_screen};
 pub use sticker::{
@@ -63,8 +69,9 @@ pub use sticker::{
     StickerKind,
 };
 pub use storage::{
-    MAX_MEDIA_MICROS, OpenedProject, ProjectHold, SaveQueue, StorageError, folder_inside,
-    load_project, media_path, project_json, read_project, save_project,
+    MAX_FRAME_SIDE, MAX_MEDIA_MICROS, MIN_FRAME_SIDE, OpenedProject, ProjectHold, SaveQueue,
+    StorageError, folder_inside, load_project, media_path, project_json, read_project,
+    save_project,
 };
 pub use style::{StyleOverride, VideoStyle};
 pub use subtitle::{SubtitleError, SubtitleFormat, read_subtitles, write_subtitles};

@@ -210,16 +210,30 @@ impl Video {
             .placed_clips()
             .take_while(|placed| placed.start + placed.clip.duration / 2 < at)
             .count();
-        // What was copied with clips stays where it was against them.
+        let overlays = copied.overlays.iter().map(|one| one.start + one.duration);
+        let titles = copied.titles.iter().map(|one| one.start + one.duration);
+        let captions = copied.captions.iter().map(|one| one.start + one.duration);
+        let effects = copied.effects.iter().map(|one| one.start + one.duration);
+        // Sounds are left out: a long one may be cut at the end, and must not pull the rest back.
+        let group_end = overlays.chain(titles).chain(captions).chain(effects).max();
+        // What was copied with clips stays where it was against them. Without clips, a group that
+        // fits into the video starts early enough to keep its lengths and spacing.
         let at = match self.placed_clips().nth(index) {
-            _ if copied.clips.is_empty() => at,
+            _ if copied.clips.is_empty() => group_end
+                .filter(|end| *end <= self.duration())
+                .map_or(at, |end| at.min(self.duration() - end)),
             Some(placed) => placed.start,
             None => self.duration(),
         };
         let inserted = copied.clips.iter().map(|clip| clip.duration).sum::<i64>();
         let end = self.duration() + inserted;
-        // The video as it will be once the clips are in: the sounds after them move along.
+        // The video as it will be once the clips are in: the titles and sounds after them move along.
         let mut shifted = self.clone();
+        for title in &mut shifted.titles {
+            if title.start >= at {
+                title.start += inserted;
+            }
+        }
         for music in &mut shifted.music {
             let clip = music.anchor_clip_id.and_then(|id| self.placed_clip(id));
             if clip.is_some_and(|placed| placed.index >= index) {
@@ -283,12 +297,15 @@ impl Video {
         }
         for title in &copied.titles {
             let (start, duration) = place(title.start, title.duration);
+            let track = shifted.free_track(TrackKind::Text, title.track, (start, duration), &[]);
             let title = Title {
                 title_id: TitleId::new(),
                 start,
                 duration,
+                track,
                 ..title.clone()
             };
+            shifted.titles.push(title.clone());
             added.push(Item::Title(title.title_id));
             operations.push(Operation::AddTitle { video_id, title });
         }
@@ -305,13 +322,16 @@ impl Video {
         }
         for music in &copied.music {
             let (start, duration) = place(music.start, music.duration);
+            let track = shifted.free_track(TrackKind::Music, music.track, (start, duration), &[]);
             let music = MusicClip {
                 music_id: MusicId::new(),
                 start,
                 duration,
+                track,
                 anchor_clip_id: None,
                 ..music.clone()
             };
+            shifted.music.push(music.clone());
             added.push(Item::Music(music.music_id));
             operations.push(Operation::AddMusic { video_id, music });
         }
@@ -403,6 +423,24 @@ impl Video {
             edge,
             by,
         })
+    }
+
+    /// The step that cuts the clips at both ends of a range. `None` when both are on cuts.
+    pub fn split_at_edges(&self, from: i64, to: i64) -> Option<Operation> {
+        // The later edge first: the first piece of a split keeps the id and the start of the clip.
+        let operations: Vec<Operation> = [to, from]
+            .into_iter()
+            .filter_map(|frame| {
+                let placed = self.clip_at(frame)?;
+                (frame > placed.start).then(|| Operation::SplitClip {
+                    video_id: self.video_id,
+                    clip_id: placed.clip.clip_id,
+                    at: frame - placed.start,
+                })
+            })
+            .collect();
+
+        (!operations.is_empty()).then_some(Operation::Batch { operations })
     }
 
     /// The cut before or after `frame`, the ends of the video included.

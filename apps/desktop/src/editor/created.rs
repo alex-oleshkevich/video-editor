@@ -1,4 +1,4 @@
-use editor_agent::{Scope, Thoroughness, dollars};
+use editor_agent::{Scope, dollars};
 use editor_core::{Clip, ClipId, MediaId, Operation, swap_clip};
 use gpui::{
     App, Context, Div, ElementId, Entity, ObjectFit, ParentElement, SharedString, Stateful,
@@ -9,7 +9,7 @@ use super::chat::price_up;
 use crate::assistant::RAISE_MICRO_DOLLARS;
 use crate::creation::{Aside, Change, Job, Jobs, State, version_clip};
 use crate::language::{Language, tr};
-use crate::parts::{button, icon, quiet_button};
+use crate::parts::{button, icon, primary_button, quiet_button};
 use crate::session::Session;
 use crate::theme;
 
@@ -47,10 +47,16 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                     tr("Another model now:", "Теперь другая модель:")
                 );
             }
+            let allowed = jobs.clone();
+            let allow = primary_button(("job-allow", job_id as usize), create)
+                .whitespace_nowrap()
+                .on_click(move |_, _, cx| {
+                    allowed.update(cx, |jobs, cx| jobs.allow(job_id, cx));
+                });
             (
                 text,
                 vec![
-                    act("job-allow", create, Jobs::allow),
+                    allow,
                     act("job-remove", tr("Remove", "Убрать").into(), Jobs::discard),
                 ],
             )
@@ -86,8 +92,9 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>) -> Option<Div> {
                     Jobs::discard,
                 ),
             ];
-            if job.thoroughness != Thoroughness::Fast {
-                let label = tr("Cheaper model", "Модель дешевле").into();
+            if let Some(price) = job.cheaper_micro_dollars() {
+                let label = tr("Cheaper model", "Модель дешевле");
+                let label = format!("{label}, {}", price_up(price));
                 actions.insert(1, act("job-cheaper", label, Jobs::use_cheaper_model));
             }
             (text, actions)
@@ -292,6 +299,10 @@ pub fn show_version(
     cx: &mut App,
 ) {
     session.update(cx, |session, cx| {
+        // A copy of a video has the same clip ids, and the change is of the video it was made in.
+        if session.video_id() != change.video_id {
+            return;
+        }
         let clips = &session.video().clips;
         let Some(old) = clips.iter().find(|c| c.clip_id == change.clip.clip_id) else {
             return;

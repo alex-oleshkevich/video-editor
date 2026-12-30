@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use editor_core::{FrameRate, MediaId, Project, VideoId};
@@ -8,6 +8,13 @@ use editor_engine::{FileSound, Player, PlayerFailure};
 use gpui::{Context, RenderImage, Task, Window};
 
 use crate::files::render_image;
+
+/// A voice being recorded over the picture, which then plays without sound.
+pub struct Dubbing {
+    pub since: Instant,
+    /// The playback row asked to end it; the recorder does.
+    pub is_stop_asked: bool,
+}
 
 /// What changes on every frame of playback. It is apart from the session, so playing redraws only
 /// the picture, the clock and the playhead.
@@ -23,6 +30,7 @@ pub struct Playback {
     pub skipped_frames: usize,
     pub failure: Option<PlayerFailure>,
     pub missing_overlay: Option<MediaId>,
+    pub dubbing: Option<Dubbing>,
 }
 
 impl Playback {
@@ -43,6 +51,7 @@ impl Playback {
             skipped_frames: 0,
             failure: None,
             missing_overlay: None,
+            dubbing: None,
         })
     }
 
@@ -123,6 +132,34 @@ impl Playback {
         } else {
             self.frame()
         };
+        self.play_from(from_frame, window, cx);
+    }
+
+    /// Plays on from the playhead without sound, so the speaker is not heard by the microphone.
+    pub fn start_dubbing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dubbing = Some(Dubbing {
+            since: Instant::now(),
+            is_stop_asked: false,
+        });
+        self.player.set_muted(true);
+        if self.frame() < self.duration - 1 {
+            self.play_from(self.frame(), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn stop_dubbing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dubbing = None;
+        self.player.set_muted(false);
+        if self.is_playing {
+            self.pause(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn play_from(&mut self, from_frame: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.micros = self.frame_rate.frames_to_micros(from_frame);
         self.is_playing = true;
         self.player.play(from_frame);
