@@ -13,8 +13,8 @@ use editor_agent::{
     load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
 };
 use editor_core::{
-    Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
-    ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
+    Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
+    ClipId, ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
     MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
     Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
 };
@@ -1463,6 +1463,31 @@ fn the_project_names_mute_tracks_markers_cover_and_post() {
         reply["post"],
         json!({"text": "Morning", "hashtags": ["#coffee"]})
     );
+}
+
+// The agent can check captions against a voiceover.
+// GIVEN a sound that plays its file from 2 s, and a caption at 1 s with a word heard 0.5 s into it
+// WHEN get_project is read
+// THEN the sound has source_from_ms 2000
+// AND the caption has the word from 500 to 900 ms of its own start
+#[test]
+fn a_project_reads_back_word_times_and_the_start_of_a_sound() {
+    let mut sample = sample();
+    let video = &mut sample.project.videos[0];
+    video.music[0].source_start = 2_000_000;
+    video.captions[0].words = vec![CaptionWord {
+        start: 15,
+        duration: 12,
+        text: "Grind".into(),
+        is_key: false,
+    }];
+    let video_id = video.video_id;
+
+    let reply: serde_json::Value =
+        serde_json::from_str(&describe_project(&sample.project, video_id)).unwrap();
+
+    assert_eq!(reply["music"][0]["source_from_ms"], json!(2000));
+    assert_eq!(reply["captions"][0]["word_times_ms"], json!([[500, 900]]));
 }
 
 // "Move the music" and "cut it" keep what the person set on it, and a trim keeps it in step.

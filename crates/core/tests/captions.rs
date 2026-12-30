@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use editor_core::{
     Caption, CaptionId, CaptionWord, Clip, Edge, Editor, FrameRate, Media, MediaId, MediaKind,
-    Operation, Project, SpokenWord, TimeBase, captions_from_speech, find_key_words,
-    slow_fast_captions,
+    MusicClip, MusicId, Operation, Project, SpokenWord, TimeBase, captions_from_speech,
+    find_key_words, slow_fast_captions,
 };
 
 fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
@@ -127,6 +127,54 @@ fn words_are_heard_where_the_clips_play_them() {
     );
     let texts: Vec<&str> = made.iter().map(|caption| caption.text.as_str()).collect();
     assert_eq!(texts, ["два три", "раз два три"]);
+}
+
+// A voiceover on an audio track is captioned from its own sound.
+// GIVEN a 5 s clip and a voice sound that starts at 1 s and plays its file from 2 s
+// AND speech in that file at 2.0 s and 2.6 s, and clip speech at 0.2 s and 1.1 s
+// WHEN captions are made from the speech of both
+// THEN the words of the voice are heard at 1 s and 1.6 s of the video
+// AND the clip word the voice speaks over is left out
+#[test]
+fn a_voiceover_is_heard_where_its_sound_plays_it() {
+    let (mut project, media_id) = project_with_clips(&[(0, 150, 100)]);
+    let voice_id = MediaId::new();
+    project.media.push(Media {
+        media_id: voice_id,
+        kind: MediaKind::Audio,
+        name: "voice.wav".into(),
+        file: "sources/voice.wav".into(),
+        ..project.media[0].clone()
+    });
+    project.videos[0].music.push(MusicClip {
+        music_id: MusicId::new(),
+        media_id: voice_id,
+        start: 30,
+        duration: 60,
+        source_start: 2_000_000,
+        volume_percent: 100,
+        fade_in: 0,
+        fade_out: 0,
+        track: 0,
+        is_ducked: false,
+        keyframes: Vec::new(),
+        anchor_clip_id: None,
+        is_voice: true,
+        is_denoised: false,
+    });
+    let spoken = |start_ms: i64, text: &str| SpokenWord {
+        start: start_ms * 1000,
+        end: (start_ms + 400) * 1000,
+        text: text.into(),
+    };
+    let speech = HashMap::from([
+        (media_id, vec![spoken(200, "клип"), spoken(1100, "мимо")]),
+        (voice_id, vec![spoken(2000, "Это"), spoken(2600, "кофе")]),
+    ]);
+
+    let made = captions_from_speech(&project, &project.videos[0], &speech);
+
+    assert_eq!(timed_words(&made), [(6, "клип"), (30, "Это"), (48, "кофе")]);
 }
 
 // A sentence too long for one caption is cut in the middle.

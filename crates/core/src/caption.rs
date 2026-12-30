@@ -244,49 +244,112 @@ pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
         .collect()
 }
 
-/// Captions for what the clips of the video play, in the order of the timeline.
+/// A stretch of a source as the video plays it.
+struct Played {
+    media_id: MediaId,
+    /// In ticks of the source.
+    source_start: i64,
+    /// In frames on the timeline.
+    start: i64,
+    duration: i64,
+    speed_percent: u32,
+    is_voice: bool,
+}
+
+/// Captions for what the clips and the voice sounds of the video play, in the order of the
+/// timeline.
 pub fn captions_from_speech(
     project: &Project,
     video: &Video,
     speech: &HashMap<MediaId, Vec<SpokenWord>>,
 ) -> Vec<Caption> {
-    let rate = video.frame_rate;
-    let mut words = Vec::new();
-    for placed in video.placed_clips() {
-        let clip = placed.clip;
-        let media = project.media(clip.media_id);
-        let (Some(spoken), Some(media)) = (speech.get(&clip.media_id), media) else {
-            continue;
-        };
-        if !media.has_audio || !video.is_clip_audible(clip) {
-            continue;
-        }
+    let voices = video.heard_voices().map(|music| Played {
+        media_id: music.media_id,
+        source_start: music.source_start,
+        start: music.start,
+        duration: music.duration.min(video.duration() - music.start),
+        speed_percent: 100,
+        is_voice: true,
+    });
+    let clips = video
+        .placed_clips()
+        .filter(|placed| video.is_clip_audible(placed.clip))
+        .map(|placed| Played {
+            media_id: placed.clip.media_id,
+            source_start: placed.clip.source_start,
+            start: placed.start,
+            duration: placed.clip.duration,
+            speed_percent: placed.clip.speed_percent,
+            is_voice: false,
+        });
 
-        let speed = i64::from(clip.speed_percent);
-        let from = media.time_base.ticks_to_micros(clip.source_start);
-        let to = from + rate.frames_to_micros(clip.duration) * speed / 100;
-        let frame = |micros: i64| {
-            let played = (micros.clamp(from, to) - from) * 100 / speed;
-            placed.start + rate.nearest_frame(played).min(clip.duration)
+    let mut words: Vec<Heard> = Vec::new();
+    let mut voice_words = 0;
+    // Voices go first: where two speak at once, the captions follow the first one.
+    for played in voices.chain(clips) {
+        // Clips play one after another, so only a voice can speak over one.
+        let earlier = if played.is_voice {
+            words.len()
+        } else {
+            voice_words
         };
-        for word in spoken {
-            // A word the clip cuts in half stays with the side that has most of it.
-            if !(from..to).contains(&((word.start + word.end) / 2)) {
-                continue;
+        for word in heard_words(project, video, speech, &played) {
+            let is_spoken_over = words[..earlier]
+                .iter()
+                .any(|said| word.start < said.end && said.start < word.end);
+            if !is_spoken_over {
+                words.push(word);
             }
-            let start = frame(word.start).min(placed.end() - 1);
-            words.extend(word.text.split_whitespace().map(|text| Heard {
-                media_id: clip.media_id,
-                source_start: word.start,
-                start,
-                end: frame(word.end).max(start + 1),
-                text,
-            }));
+        }
+        if played.is_voice {
+            voice_words = words.len();
         }
     }
     words.sort_by_key(|word| word.start);
 
     grouped(video, &words)
+}
+
+fn heard_words<'a>(
+    project: &Project,
+    video: &Video,
+    speech: &'a HashMap<MediaId, Vec<SpokenWord>>,
+    played: &Played,
+) -> Vec<Heard<'a>> {
+    let media = project.media(played.media_id);
+    let (Some(spoken), Some(media)) = (speech.get(&played.media_id), media) else {
+        return Vec::new();
+    };
+    if !media.has_audio {
+        return Vec::new();
+    }
+
+    let rate = video.frame_rate;
+    let speed = i64::from(played.speed_percent);
+    let from = media.time_base.ticks_to_micros(played.source_start);
+    let to = from + rate.frames_to_micros(played.duration) * speed / 100;
+    let frame = |micros: i64| {
+        let shown = (micros.clamp(from, to) - from) * 100 / speed;
+        played.start + rate.nearest_frame(shown).min(played.duration)
+    };
+    let last_frame = played.start + played.duration - 1;
+    let mut words = Vec::new();
+    for word in spoken {
+        // A word a cut goes through stays with the side that has most of it.
+        if !(from..to).contains(&((word.start + word.end) / 2)) {
+            continue;
+        }
+        let start = frame(word.start).min(last_frame);
+        words.extend(word.text.split_whitespace().map(|text| Heard {
+            media_id: played.media_id,
+            source_start: word.start,
+            start,
+            end: frame(word.end).max(start + 1),
+            text,
+        }));
+    }
+
+    words
 }
 
 fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
