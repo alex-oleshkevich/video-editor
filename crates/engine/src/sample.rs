@@ -12,7 +12,7 @@ use crate::frames::FrameMaker;
 
 // A hardware encoder spends a third of its bit rate for the first seconds of a file.
 const HEAD_SECONDS: i64 = 4;
-const WINDOWS: i64 = 6;
+const WINDOWS: i64 = 8;
 const WINDOW_SECONDS: i64 = 2;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -36,7 +36,7 @@ impl PictureSize {
 }
 
 /// Encodes the start of the video and a few pieces of the rest, into the project's cache.
-/// Blocks until done, about as long as exporting sixteen seconds; `None` if no longer wanted.
+/// Blocks until done, about as long as exporting twenty seconds; `None` if no longer wanted.
 pub fn sample_picture_size(
     folder: &Path,
     project: Arc<Project>,
