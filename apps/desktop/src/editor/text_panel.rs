@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 
-use super::dragged::{DragGhost, DraggedTitle};
+use super::dragged::{DragGhost, Dragged};
 use super::panel::{labelled_slider, panel_header, slide};
 use super::track_heads::track_name;
 use super::{PANEL_RIGHT, RAIL_WIDTH};
@@ -369,7 +369,7 @@ impl TextPanel {
             .justify_center()
             .bg(theme::raised())
             .hover(|tile| tile.bg(theme::track()))
-            .on_drag(DraggedTitle(style), move |_, _, _, cx| {
+            .on_drag(Dragged::Title(style), move |_, _, _, cx| {
                 cx.new(|_| DragGhost(name.text().into()))
             })
             .on_click(cx.listener(move |panel, _, window, cx| {

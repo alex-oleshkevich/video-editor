@@ -11,9 +11,9 @@ use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
     MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
-    Overlay, OverlayId, PlacedClip, Pointed, Project, ProjectHold, Refused, SaveQueue,
-    StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project,
-    media_path,
+    Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, Project, ProjectHold, Refused,
+    SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
+    load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -210,9 +210,10 @@ pub enum ExportSummary {
     Failed,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum HeldOverVideo {
-    Title(Landing),
+    /// The block on the timeline, and the words on it.
+    Block(Landing, SharedString),
     Phrase(VideoId, CaptionId),
 }
 
@@ -2030,10 +2031,7 @@ impl Session {
         } else {
             let size = (media.width, media.height);
             let platforms = &cx.global::<Settings>().platforms;
-            let place = platforms.free_place(video, size, overlay.scale_percent);
-            let free = (place.center_x, place.center_y);
-            (overlay.center_x, overlay.center_y) = landing.center.unwrap_or(free);
-            overlay.scale_percent = place.scale_percent;
+            place_overlay(&mut overlay, video, size, landing.center, platforms);
         }
         let overlay_id = overlay.overlay_id;
 
@@ -2884,6 +2882,19 @@ pub fn refused_text(refused: &[String]) -> String {
             }
         }
     }
+}
+
+/// Clear of the platform's interface, or with its middle at `center`, where a person put it.
+pub fn place_overlay(
+    overlay: &mut Overlay,
+    video: &Video,
+    size: (u32, u32),
+    center: Option<(i32, i32)>,
+    platforms: &PlatformTable,
+) {
+    let place = platforms.free_place(video, size, overlay.scale_percent);
+    (overlay.center_x, overlay.center_y) = center.unwrap_or((place.center_x, place.center_y));
+    overlay.scale_percent = place.scale_percent;
 }
 
 /// A quiet recording fills the height of the timeline as well as a loud one.

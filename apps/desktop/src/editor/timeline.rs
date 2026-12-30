@@ -31,7 +31,7 @@ use gpui_component::menu::ContextMenuExt;
 
 use super::captions_panel::subtitle_file;
 use super::crop;
-use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle};
+use super::dragged::Dragged;
 use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
@@ -2332,31 +2332,14 @@ impl Render for TimelineView {
             .relative()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::point_menu))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedMedia>, window, cx| {
-                    let held = Held::media(event.drag(cx), timeline.session.read(cx));
-                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedFile>, window, cx| {
+            .on_drag_move(
+                cx.listener(|timeline, event: &DragMoveEvent<Dragged>, window, cx| {
+                    let (position, bounds) = (event.event.position, event.bounds);
                     let rate = timeline.session.read(cx).video().frame_rate;
-                    let held = Held::file(event.drag(cx), rate);
-                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedTitle>, window, cx| {
-                    let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::title(), window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
-                    let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::CaptionStyle, window, cx);
-                },
-            ))
+                    let held = Held::of(event.drag(cx), rate);
+                    timeline.point_drop(position, bounds, held, window, cx);
+                }),
+            )
             .on_drag_move(cx.listener(
                 |timeline, event: &DragMoveEvent<ExternalPaths>, window, cx| {
                     let (position, bounds) = (event.event.position, event.bounds);
@@ -2367,10 +2350,7 @@ impl Render for TimelineView {
                     timeline.point_drop(position, bounds, held, window, cx);
                 },
             ))
-            .on_drop(cx.listener(Self::drop_media))
-            .on_drop(cx.listener(Self::drop_title))
-            .on_drop(cx.listener(Self::drop_caption_style))
-            .on_drop(cx.listener(Self::drop_library_file))
+            .on_drop(cx.listener(Self::drop_dragged))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
                 timeline.drop_paths(paths.paths().to_vec(), window, cx);
             }))

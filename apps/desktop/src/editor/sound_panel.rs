@@ -1,14 +1,14 @@
 use editor_core::{Media, MediaId, MediaKind, MusicClip, Operation, VideoId};
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, canvas, div,
-    prelude::*, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    canvas, div, prelude::*, px,
 };
 
 use super::EditorView;
 use super::clip_properties::MAX_MUSIC_VOLUME;
 use super::create_tab::{CreateTab, Section};
-use super::dragged::{DragGhost, DraggedMedia};
+use super::dragged::{DragGhost, Dragged};
 use super::panel::panel_header;
 use super::property_parts::{points_set_volume, row, switch_row};
 use super::voice_tab::VoiceTab;
@@ -117,7 +117,12 @@ impl SoundPanel {
         let length = media.time_base.ticks_to_micros(media.duration);
         let wave = is_current.then(|| wave(self.session.read(cx), media.media_id, length));
         let added = media.clone();
-        let dragged = DraggedMedia(media.clone(), None);
+        let dragged = Dragged::Media {
+            media: media.clone(),
+            range: None,
+            thumbnail: None,
+        };
+        let name = SharedString::from(media.name.clone());
         let color = if is_current {
             theme::text()
         } else {
@@ -135,8 +140,8 @@ impl SoundPanel {
         .pr(px(12.0))
         .gap(px(12.0))
         .when(is_current, |row| row.bg(theme::raised()))
-        .on_drag(dragged, |dragged, _, _, cx| {
-            cx.new(|_| DragGhost(dragged.0.name.clone().into()))
+        .on_drag(dragged, move |_, _, _, cx| {
+            cx.new(|_| DragGhost(name.clone()))
         })
         .on_click(cx.listener(move |panel, _, window, cx| {
             panel.session.update(cx, |session, cx| {

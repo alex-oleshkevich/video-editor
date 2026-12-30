@@ -12,15 +12,12 @@ use gpui::{
 
 use super::super::captions_panel::{import_subtitle_file, subtitle_file};
 use super::super::dragged::TAG_HEIGHT;
-use super::super::dragged::{
-    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, REASON_ROOM, refusal_tag,
-    show_refused, tag,
-};
+use super::super::dragged::{Dragged, REASON_ROOM, refusal_tag, show_refused, tag};
 use super::rows::{Row, Rows};
 use super::{GUTTER, HEADS_WIDTH, ROWS_TOP, START, Scale, TimelineView};
 use crate::language::tr;
 use crate::parts::clock_text;
-use crate::session::{FileDropped, HeldOverVideo, Session, Shown, source_frames};
+use crate::session::{FileDropped, HeldOverVideo, Session, Shown};
 use crate::theme;
 
 /// How close to a side of the timeline something held makes it scroll.
@@ -51,39 +48,30 @@ pub(super) enum Held {
 }
 
 impl Held {
-    pub(super) fn media(held: &DraggedMedia, session: &Session) -> Self {
-        let DraggedMedia(media, range) = held;
-        let rate = session.video().frame_rate;
-        let (source_start, dropped) = Session::dropped(media, rate, range.as_ref());
+    pub(super) fn of(dragged: &Dragged, rate: FrameRate) -> Self {
+        if let Some(tile) = dragged.tile(rate) {
+            let media_id = match dragged {
+                Dragged::Media { media, .. } => Some(media.media_id),
+                _ => None,
+            };
 
-        Self::Source {
-            dropped,
-            name: media.name.clone().into(),
-            media_id: Some(media.media_id),
-            source_start,
-            file: Some(media.file.clone()),
+            return Self::Source {
+                dropped: tile.dropped,
+                name: tile.name.to_owned().into(),
+                media_id,
+                source_start: tile.source_start,
+                file: Some(tile.file.to_owned()),
+            };
         }
-    }
-
-    pub(super) fn title() -> Self {
-        Self::Source {
-            dropped: Dropped::Title,
-            name: tr("Text", "Текст").into(),
-            media_id: None,
-            source_start: 0,
-            file: None,
-        }
-    }
-
-    pub(super) fn file(file: &DraggedFile, rate: FrameRate) -> Self {
-        let length = source_frames(file.kind, file.micros, rate);
-
-        Self::Source {
-            dropped: Dropped::file(file.kind, &file.path, length),
-            name: file.name.clone().into(),
-            media_id: None,
-            source_start: 0,
-            file: Some(file.path.clone()),
+        match dragged {
+            Dragged::CaptionStyle(_) => Self::CaptionStyle,
+            _ => Self::Source {
+                dropped: Dropped::Title,
+                name: tr("Text", "Текст").into(),
+                media_id: None,
+                source_start: 0,
+                file: None,
+            },
         }
     }
 
@@ -132,9 +120,9 @@ impl Dropping {
 impl TimelineView {
     /// Where what is held would go: over the timeline, or over the video.
     pub(super) fn coming(&self, session: &Session) -> Option<Landing> {
-        match (&self.dropping, session.held_over_video) {
+        match (&self.dropping, &session.held_over_video) {
             (Some(dropping), _) => dropping.landed(),
-            (None, Some(HeldOverVideo::Title(landing))) => Some(landing),
+            (None, Some(HeldOverVideo::Block(landing, _))) => Some(*landing),
             (None, _) => None,
         }
     }
@@ -286,19 +274,49 @@ impl TimelineView {
         window.request_animation_frame();
     }
 
-    pub(super) fn drop_caption_style(
+    pub(super) fn drop_dragged(
         &mut self,
-        style: &DraggedCaptionStyle,
+        dragged: &Dragged,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(dropping) = self.take_drop(cx) else {
             return;
         };
-        let style = style.0;
-        self.session.update(cx, |session, cx| {
-            session.set_caption_style(style, dropping.phrase, window, cx);
-        });
+        let (pointed, phrase) = (dropping.pointed, dropping.phrase);
+        let landing = dropping.landed();
+        match (dragged, dropping.held, landing) {
+            (Dragged::Media { media, range, .. }, _, Some(landing)) => {
+                let (media, range) = (media.clone(), range.clone());
+                self.session.update(cx, |session, cx| {
+                    session.drop_media(media, range, landing, pointed, window, cx)
+                });
+            }
+            (Dragged::File(file), Held::Source { dropped, .. }, Some(landing)) => {
+                let has_screen = self.session.read(cx).green_screen(&file.path);
+                let shown = Shown {
+                    dropped: dropped.with_green_screen(has_screen),
+                    sort: (landing.kind, landing.is_cover),
+                };
+                let files = vec![FileDropped::from_library(file, shown)];
+                self.session.update(cx, |session, cx| {
+                    session.drop_files(files, pointed, window, cx)
+                });
+            }
+            (Dragged::Title(style), _, Some(landing)) => {
+                let style = *style;
+                self.session.update(cx, |session, cx| {
+                    session.add_title(style, landing, window, cx);
+                });
+            }
+            (Dragged::CaptionStyle(style), ..) => {
+                let style = *style;
+                self.session.update(cx, |session, cx| {
+                    session.set_caption_style(style, phrase, window, cx);
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Once no drag is left. The rows are back to the real ones, so the scroll is too.
@@ -343,75 +361,6 @@ impl TimelineView {
         self.rows_scroll.offset.get() - self.rows_of(self.session.read(cx)).main_top()
     }
 
-    pub(super) fn drop_media(
-        &mut self,
-        media: &DraggedMedia,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(Dropping {
-            landing: Some(Ok(landing)),
-            pointed,
-            ..
-        }) = self.take_drop(cx)
-        else {
-            return;
-        };
-        let DraggedMedia(media, moment) = media.clone();
-        self.session.update(cx, |session, cx| {
-            session.drop_media(media, moment, landing, pointed, window, cx)
-        });
-    }
-
-    pub(super) fn drop_title(
-        &mut self,
-        title: &DraggedTitle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(Dropping {
-            landing: Some(Ok(landing)),
-            ..
-        }) = self.take_drop(cx)
-        else {
-            return;
-        };
-        let style = title.0;
-        self.session.update(cx, |session, cx| {
-            session.add_title(style, landing, window, cx);
-        });
-    }
-
-    pub(super) fn drop_library_file(
-        &mut self,
-        file: &DraggedFile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(Dropping {
-            held: Held::Source { dropped, .. },
-            pointed,
-            landing: Some(Ok(landing)),
-            ..
-        }) = self.take_drop(cx)
-        else {
-            return;
-        };
-        let has_screen = self.session.read(cx).green_screen(&file.path);
-        let shown = Shown {
-            dropped: dropped.with_green_screen(has_screen),
-            sort: (landing.kind, landing.is_cover),
-        };
-        let files = vec![FileDropped {
-            path: file.path.clone(),
-            library: Some((file.name.clone(), file.is_generated)),
-            shown: Some(shown),
-        }];
-        self.session.update(cx, |session, cx| {
-            session.drop_files(files, pointed, window, cx)
-        });
-    }
-
     pub(super) fn drop_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -425,14 +374,7 @@ impl TimelineView {
             import_subtitle_file(self.session.clone(), path.clone(), window, cx);
             return;
         }
-        let files = paths
-            .into_iter()
-            .map(|path| FileDropped {
-                path,
-                library: None,
-                shown: None,
-            })
-            .collect();
+        let files = paths.into_iter().map(FileDropped::outside).collect();
         self.session.update(cx, |session, cx| {
             session.drop_files(files, dropping.pointed, window, cx)
         });
@@ -487,7 +429,7 @@ impl TimelineView {
             drawn.push(new_track.into_any_element());
         }
 
-        let name = match (&self.dropping, session.held_over_video) {
+        let name = match (&self.dropping, &session.held_over_video) {
             (Some(dropping), _) => match &dropping.held {
                 Held::Source { name, .. } => Some(name.clone()),
                 Held::CaptionStyle => {
@@ -500,7 +442,8 @@ impl TimelineView {
                 drawn.extend(self.restyled(session, scale, rows));
                 None
             }
-            (None, _) => Some(tr("Text", "Текст").into()),
+            (None, Some(HeldOverVideo::Block(_, name))) => Some(name.clone()),
+            (None, None) => None,
         };
         let Some((name, landing)) = name.zip(self.coming(session)) else {
             return drawn;
@@ -545,10 +488,10 @@ impl TimelineView {
 
     /// A frame around each phrase that a held caption style would change.
     fn restyled(&self, session: &Session, scale: &Scale, rows: &Rows) -> Vec<AnyElement> {
-        let phrase = match (&self.dropping, session.held_over_video) {
+        let phrase = match (&self.dropping, &session.held_over_video) {
             (Some(dropping), _) if dropping.is_refused() => return Vec::new(),
             (Some(dropping), _) => dropping.phrase,
-            (None, Some(HeldOverVideo::Phrase(_, phrase))) => Some(phrase),
+            (None, Some(HeldOverVideo::Phrase(_, phrase))) => Some(*phrase),
             (None, _) => None,
         };
         let Some(row) = rows.get(TrackKind::Captions, 0) else {

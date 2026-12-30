@@ -64,7 +64,7 @@ use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
 use crate::parts::{BUTTON_SIZE, icon, icon_button, quiet_button};
-use crate::session::{AddTo, ExportSummary, LeftArea, Panel, Session};
+use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session};
 use crate::settings::{Page, Settings};
 use crate::theme;
 use gpui_component::window_paddings;
@@ -74,7 +74,7 @@ use chat::ChatView;
 use color_panel::ColorPanel;
 use commands::Run;
 pub use crop::is_cropping;
-pub use dragged::{DragGhost, DraggedFile};
+pub use dragged::{DragGhost, Dragged, LibraryFile};
 use effects_panel::EffectsPanel;
 pub use export_choice::ExportChoice;
 pub(crate) use export_choice::{YOUTUBE, platform_files};
@@ -1320,16 +1320,22 @@ impl Render for EditorView {
                 let paths = paths.paths().to_vec();
                 let position = window.mouse_position();
                 let preview = editor.preview.read(cx);
-                let is_on_video = preview.is_over_picture(position);
-                if let Some(path) = subtitle_file(&paths).filter(|_| is_on_video) {
-                    if preview.can_take_drop(position, cx) {
+                let pointed = preview.pointed_at(position, cx);
+                if let Some(path) =
+                    subtitle_file(&paths).filter(|_| preview.is_over_picture(position))
+                {
+                    if pointed.is_some() {
                         let session = editor.session.clone();
                         import_subtitle_file(session, path.clone(), window, cx);
                     }
                     return;
                 }
-                editor.session.update(cx, |session, cx| {
-                    session.import(paths, AddTo::Media, window, cx)
+                editor.session.update(cx, |session, cx| match pointed {
+                    Some(place) => {
+                        let files = paths.into_iter().map(FileDropped::outside).collect();
+                        session.drop_files(files, place, window, cx);
+                    }
+                    None => session.import(paths, AddTo::Media, window, cx),
                 });
             }))
             .map(|root| {

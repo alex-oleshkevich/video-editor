@@ -5,11 +5,14 @@ use std::sync::atomic::Ordering;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipId, ColorAdjustment, DEFAULT_MUSIC_VOLUME, Dropped,
     Edge, Item, Landing, Media, MediaId, MediaKind, MusicClip, MusicId, Operation, Over, Pointed,
-    Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, split_screen,
+    Refused, Split, TextLook, Title, TitleId, TitleStyle, TrackKind, Video, VideoId, media_path,
+    split_screen,
 };
+use editor_media::meme_volume;
 use gpui::{App, AppContext, Context, Window};
 
 use super::{CaptionSelection, Session, copy_into_project, read_screen, refused_text};
+use crate::editor::LibraryFile;
 use crate::language::tr;
 
 /// The middle of the frame, where a new title goes unless it is put elsewhere.
@@ -78,11 +81,33 @@ pub fn new_title(style: TitleStyle, landing: Landing) -> Title {
 
 /// A file on its way into the video.
 pub struct FileDropped {
-    pub path: PathBuf,
+    path: PathBuf,
     /// The name of a file of the library, and whether it was made.
-    pub library: Option<(String, bool)>,
+    library: Option<(String, bool)>,
+    /// A meme of the library comes in with its sound under the voice, as with a click.
+    is_meme: bool,
     /// `None` for a file from outside, which is known once read.
-    pub shown: Option<Shown>,
+    shown: Option<Shown>,
+}
+
+impl FileDropped {
+    pub fn outside(path: PathBuf) -> Self {
+        Self {
+            path,
+            library: None,
+            is_meme: false,
+            shown: None,
+        }
+    }
+
+    pub fn from_library(file: &LibraryFile, shown: Shown) -> Self {
+        Self {
+            path: file.path.clone(),
+            library: Some((file.name.clone(), file.is_generated)),
+            is_meme: file.is_meme,
+            shown: Some(shown),
+        }
+    }
 }
 
 /// What the release showed of a file. Only to compare with: the place is asked again.
@@ -246,15 +271,20 @@ impl Session {
         self.select_captions(selection, cx);
     }
 
-    /// Where a title over the picture goes: at the playhead.
-    pub fn title_over_picture(&self, center: (i32, i32), cx: &App) -> Result<Landing, Refused> {
-        let pointed = Pointed {
+    /// What a drop over the picture points at: the playhead, and the place in the frame.
+    pub fn pointed_over_picture(&self, center: (i32, i32), cx: &App) -> Pointed {
+        Pointed {
             frame: self.playback.read(cx).frame(),
             over: Over::Picture {
                 center: Some(center),
             },
             is_following: false,
-        };
+        }
+    }
+
+    /// Where a title over the picture goes.
+    pub fn title_over_picture(&self, center: (i32, i32), cx: &App) -> Result<Landing, Refused> {
+        let pointed = self.pointed_over_picture(center, cx);
 
         self.project()
             .landing(self.video(), Dropped::Title, pointed)
@@ -599,6 +629,7 @@ impl Session {
             for FileDropped {
                 path,
                 library,
+                is_meme,
                 shown,
             } in files_dropped
             {
@@ -632,6 +663,21 @@ impl Session {
                                 .green_screen(&original)
                                 .or_else(|| session.green_screen(&media.file))
                         });
+                        let meme_sound =
+                            (is_meme && media.has_audio && media.kind != MediaKind::Audio)
+                                .then(|| media.time_base.ticks_to_micros(media.duration));
+                        let volume_percent = match meme_sound.zip(media_path(&folder, &media.file))
+                        {
+                            Some((micros, path)) => cx
+                                .background_spawn(async move { meme_volume(&path, micros) })
+                                .await
+                                .inspect_err(|error| {
+                                    let error = format!("{error:#}");
+                                    tracing::info!(error, "no volume for a meme");
+                                })
+                                .ok(),
+                            None => None,
+                        };
                         let has_screen = match known.ok().flatten() {
                             _ if !is_keyed => None,
                             Some(known) => Some(known),
@@ -647,7 +693,7 @@ impl Session {
                                 .ok()
                             }
                         };
-                        files.push((media, has_screen, shown));
+                        files.push((media, (has_screen, volume_percent), shown));
                     }
                     Err(error) => {
                         tracing::info!(error = format!("{error:#}"), "import refused");
@@ -667,7 +713,7 @@ impl Session {
     /// The files join the media and go where they were dropped, all in one step of the history.
     fn place_files(
         &mut self,
-        mut files: Vec<(Media, Option<bool>, Option<Shown>)>,
+        mut files: Vec<(Media, (Option<bool>, Option<u32>), Option<Shown>)>,
         unread: Vec<String>,
         (cut, moment): (Aim, Aim),
         place: Pointed,
@@ -690,7 +736,7 @@ impl Session {
         let mut left_out = Vec::new();
         // Said once after the loop: a later edit clears the message of an earlier one.
         let mut reasons = Vec::new();
-        for (media, has_screen, shown) in files {
+        for (media, (has_screen, volume_percent), shown) in files {
             let rate = self.video().frame_rate;
             let is_sound = media.kind == MediaKind::Audio;
             let (over, end) = if is_sound {
@@ -744,7 +790,8 @@ impl Session {
                 })
             } else if let Some(has_screen) = has_screen {
                 self.join_step(&mut step, video_id, cx, |session, cx| {
-                    session.insert_overlay(&media, landing, 0, (has_screen, None), window, cx)
+                    let measured = (has_screen, volume_percent);
+                    session.insert_overlay(&media, landing, 0, measured, window, cx)
                 })
             } else {
                 left_out.push(media.name);

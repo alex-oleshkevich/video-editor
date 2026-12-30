@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use editor_core::{
-    CameraKind, CaptionId, CaptionStyle, Clip, Editor, FrameRate, GreenScreen, Keyframe, Landing,
-    MediaKind, Operation, Overlay, Placement, ProgressBar, Project, Property, Refused, Target,
-    Title, TitleStyle, TrackKind, VideoId, media_path, value_at,
+    CameraKind, CaptionId, CaptionStyle, Clip, Dropped, Editor, FrameRate, GreenScreen, Keyframe,
+    Landing, MediaId, MediaKind, Operation, Overlay, Placement, Pointed, ProgressBar, Project,
+    Property, Refused, Target, Title, TitleStyle, TrackKind, Video, VideoId, media_path, value_at,
 };
-use editor_engine::{PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_corners};
+use editor_engine::{
+    PlayerFailure, TitleRuler, caption_layer, clip_corners, overlay_bounds, overlay_corners,
+};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -23,10 +25,7 @@ mod in_place;
 
 use super::compare::Compare;
 use super::crop;
-use super::dragged::{
-    DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle, REASON_ROOM, TAG_HEIGHT,
-    refusal_tag, show_refused,
-};
+use super::dragged::{Dragged, REASON_ROOM, TAG_HEIGHT, refusal_tag, show_refused};
 use super::menus;
 use super::platform_view;
 use super::{TogglePlayback, toggle_playback};
@@ -34,7 +33,10 @@ use crate::files;
 use crate::language::{Language, tr};
 use crate::parts::{icon, raised_button};
 use crate::playback::Playback;
-use crate::session::{CaptionSelection, HeldOverVideo, Session, new_title};
+use crate::session::{
+    CaptionSelection, FileDropped, HeldOverVideo, Session, Shown, new_title, place_overlay,
+};
+use crate::settings::Settings;
 use crate::theme;
 
 pub const COLOR_PICK_CONTEXT: &str = "ColorPick";
@@ -247,10 +249,16 @@ struct Aim {
     back: Option<FocusHandle>,
 }
 
-#[derive(Clone, Copy)]
-enum HeldStyle {
-    Title(TitleStyle),
-    Captions,
+/// A picture held over the video, drawn as its thumbnail. Nothing of it is applied by the drop.
+#[derive(Clone, PartialEq)]
+struct HeldPicture {
+    video_id: VideoId,
+    dropped: Dropped,
+    pointed: Pointed,
+    landing: Landing,
+    bounds: Bounds<Pixels>,
+    name: SharedString,
+    thumbnail: Option<Arc<RenderImage>>,
 }
 
 /// The title drawn under the pointer, and the project it was drawn into.
@@ -280,10 +288,11 @@ pub struct PreviewView {
     show_loading: bool,
     /// What is held over the video cannot be let go there.
     is_refusing: bool,
+    /// What is dragged over this view, kept to work out again when the video moves on under it.
+    held: Option<(Dragged, Point<Pixels>)>,
     /// The title drawn under the pointer while a style of text is held. It is in no project.
-    /// A style over this view, kept to work out again when the video moves on under it.
-    held: Option<(HeldStyle, Point<Pixels>)>,
     held_title: Option<HeldTitle>,
+    held_picture: Option<HeldPicture>,
     held_refusal: Option<(Point<Pixels>, Refused)>,
     _changed: [Subscription; 2],
 }
@@ -313,6 +322,7 @@ impl PreviewView {
             is_refusing: false,
             held: None,
             held_title: None,
+            held_picture: None,
             held_refusal: None,
         }
     }
@@ -332,28 +342,17 @@ impl PreviewView {
         }
     }
 
-    fn refuse_sound(
-        &mut self,
-        (position, bounds): (Point<Pixels>, Bounds<Pixels>),
-        kind: MediaKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_refused = kind == MediaKind::Audio && bounds.contains(&position);
-        let reason = is_refused.then_some((position, Refused::SoundOnVideo));
-        self.refuse(is_refused, reason, window, cx);
-    }
-
     fn hold(
         &mut self,
-        style: HeldStyle,
+        dragged: Dragged,
         (position, bounds): (Point<Pixels>, Bounds<Pixels>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.held = bounds.contains(&position).then_some((style, position));
+        self.held = bounds.contains(&position).then_some((dragged, position));
         if self.held.is_none() {
             self.put_back(window, cx);
+            self.show_picture(None, cx);
             self.set_held_over(None, cx);
             self.refuse(false, None, window, cx);
         }
@@ -375,31 +374,118 @@ impl PreviewView {
 
     /// Shows what the drop would do at this moment.
     fn refresh_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((style, position)) = self.held else {
+        let Some((dragged, position)) = self.held.clone() else {
             return;
         };
-        let is_over = self.is_over_picture(position);
-        let can_take = self.can_take_drop(position, cx);
-        match style {
-            HeldStyle::Title(style) if can_take => {
-                self.draw_title(style, position, window, cx);
-            }
-            HeldStyle::Title(_) => {
-                self.put_back(window, cx);
-                self.refuse(is_over, None, window, cx);
-            }
-            HeldStyle::Captions => {
-                let target = can_take.then(|| self.visible_phrase(cx));
-                let refused = target.and_then(Result::err);
-                let is_refused = is_over && (!can_take || refused.is_some());
-                let reason = refused.map(|refused| (position, refused));
-                self.refuse(is_refused, reason, window, cx);
+        if !self.can_take_drop(position, cx) {
+            let is_over = self.is_over_picture(position);
+            self.put_back(window, cx);
+            self.show_picture(None, cx);
+            self.set_held_over(None, cx);
+            self.refuse(is_over, None, window, cx);
+            return;
+        }
+        match dragged {
+            Dragged::Title(style) => self.draw_title(style, position, window, cx),
+            Dragged::CaptionStyle(_) => {
+                let target = self.visible_phrase(cx);
+                let reason = target.err().map(|refused| (position, refused));
+                self.refuse(reason.is_some(), reason, window, cx);
                 let video_id = self.session.read(cx).video_id();
-                let phrase = target.and_then(Result::ok);
+                let phrase = target.ok();
                 let held = phrase.map(|phrase| HeldOverVideo::Phrase(video_id, phrase));
                 self.set_held_over(held, cx);
             }
+            Dragged::Media { .. } | Dragged::File(_) => {
+                let Some(found) = self.picture_at(&dragged, position, cx) else {
+                    return;
+                };
+                let refused = found.as_ref().err();
+                let reason = refused.map(|&refused| (position, refused));
+                self.refuse(reason.is_some(), reason, window, cx);
+                self.show_picture(found.ok(), cx);
+            }
         }
+    }
+
+    /// Where a dragged picture would be. A sound is refused here, as `landing` says.
+    fn picture_at(
+        &self,
+        dragged: &Dragged,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> Option<Result<HeldPicture, Refused>> {
+        let session = self.session.read(cx);
+        let video = session.video();
+        let tile = dragged.tile(video.frame_rate)?;
+        let dropped = tile
+            .dropped
+            .with_green_screen(session.green_screen(tile.file));
+        let pointed = session.pointed_over_picture(self.picture_point(position), cx);
+        let landing = session.project().landing(video, dropped, pointed);
+
+        Some(landing.map(|landing| HeldPicture {
+            video_id: video.video_id,
+            dropped,
+            pointed,
+            landing,
+            bounds: self.held_bounds(video, landing, tile.size, cx),
+            name: tile.name.to_owned().into(),
+            thumbnail: tile.thumbnail.cloned(),
+        }))
+    }
+
+    /// The box in the window: of a new overlay, or of a first clip, which fills the frame.
+    fn held_bounds(
+        &self,
+        video: &Video,
+        landing: Landing,
+        (width, height): (u32, u32),
+        cx: &App,
+    ) -> Bounds<Pixels> {
+        let (frame_width, frame_height) = (video.width as f32, video.height as f32);
+        let (left, top, across, down) = if landing.kind == TrackKind::Overlays {
+            let mut overlay = Overlay::new(MediaId::new(), 0, 1, false);
+            let platforms = &cx.global::<Settings>().platforms;
+            place_overlay(
+                &mut overlay,
+                video,
+                (width, height),
+                landing.center,
+                platforms,
+            );
+            let at = overlay_bounds(&overlay, (width, height), video.width, video.height);
+            (at.x as f32, at.y as f32, at.width as f32, at.height as f32)
+        } else {
+            let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+            let cover = (frame_width / width).max(frame_height / height);
+            let (across, down) = (width * cover, height * cover);
+            (
+                (frame_width - across) / 2.0,
+                (frame_height - down) / 2.0,
+                across,
+                down,
+            )
+        };
+        let scale = f32::from(self.place.size.width) / frame_width;
+
+        Bounds::new(
+            self.place.origin + point(px(left * scale), px(top * scale)),
+            size(px(across * scale), px(down * scale)),
+        )
+    }
+
+    /// Draws the held picture, and its block on the timeline.
+    fn show_picture(&mut self, picture: Option<HeldPicture>, cx: &mut Context<Self>) {
+        if self.held_picture == picture {
+            return;
+        }
+        let held = picture
+            .as_ref()
+            .map(|held| HeldOverVideo::Block(held.landing, held.name.clone()));
+        self.held_picture = picture;
+        self.set_held_over(held, cx);
+        cx.notify();
     }
 
     /// Draws the title under the pointer. Only the player gets a project with it: the project of
@@ -448,7 +534,8 @@ impl PreviewView {
             base,
             video_id,
         });
-        self.set_held_over(Some(HeldOverVideo::Title(landing)), cx);
+        let words = tr("Text", "Текст").into();
+        self.set_held_over(Some(HeldOverVideo::Block(landing, words)), cx);
         let project = editor.project().clone();
         self.playback.update(cx, |playback, cx| {
             playback.draw_project(project, video_id, window, cx);
@@ -472,6 +559,7 @@ impl PreviewView {
     /// Once no drag is left: it was dropped elsewhere, or Esc let it go.
     pub(super) fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.held = None;
+        self.held_picture = None;
         self.is_refusing = false;
         self.held_refusal = None;
         if self.held_title.is_some() {
@@ -504,6 +592,52 @@ impl PreviewView {
         });
     }
 
+    fn drop_dragged(&mut self, dragged: &Dragged, window: &mut Window, cx: &mut Context<Self>) {
+        match dragged {
+            Dragged::Title(style) => self.drop_title(*style, window, cx),
+            Dragged::CaptionStyle(style) => self.drop_caption_style(*style, window, cx),
+            Dragged::Media { .. } | Dragged::File(_) => self.drop_picture(dragged, window, cx),
+        }
+    }
+
+    /// Asked again: an edit, a resize or another video may have come since the picture was drawn.
+    fn drop_picture(&mut self, dragged: &Dragged, window: &mut Window, cx: &mut Context<Self>) {
+        let position = self.held.take().map(|(_, position)| position);
+        let shown = self.held_picture.clone();
+        self.show_picture(None, cx);
+        self.refuse(false, None, window, cx);
+        let Some((shown, position)) = shown.zip(position) else {
+            return;
+        };
+        if !self.can_take_drop(position, cx) {
+            return;
+        }
+        let Some(Ok(now)) = self.picture_at(dragged, position, cx) else {
+            return;
+        };
+        let is_as_shown = now.video_id == shown.video_id
+            && now.landing.is_same_place(&shown.landing)
+            && now.bounds == shown.bounds;
+        if !is_as_shown {
+            return;
+        }
+        self.session.update(cx, |session, cx| match dragged {
+            Dragged::Media { media, range, .. } => {
+                let (media, range) = (media.clone(), range.clone());
+                session.drop_media(media, range, now.landing, now.pointed, window, cx);
+            }
+            Dragged::File(file) => {
+                let shown = Shown {
+                    dropped: now.dropped,
+                    sort: (now.landing.kind, now.landing.is_cover),
+                };
+                let files = vec![FileDropped::from_library(file, shown)];
+                session.drop_files(files, now.pointed, window, cx);
+            }
+            Dragged::Title(_) | Dragged::CaptionStyle(_) => {}
+        });
+    }
+
     fn drop_title(&mut self, style: TitleStyle, window: &mut Window, cx: &mut Context<Self>) {
         let position = self.held.take().map(|(_, position)| position);
         let Some((held, position)) = self.held_title.clone().zip(position) else {
@@ -532,6 +666,14 @@ impl PreviewView {
         self.place.contains(&position)
     }
 
+    /// What a drop at `position` points at. `None` where the video cannot take it.
+    pub(super) fn pointed_at(&self, position: Point<Pixels>, cx: &App) -> Option<Pointed> {
+        self.can_take_drop(position, cx).then(|| {
+            let center = self.picture_point(position);
+            self.session.read(cx).pointed_over_picture(center, cx)
+        })
+    }
+
     /// The phrase in the frame, which is what a caption style held over the video changes.
     fn visible_phrase(&self, cx: &App) -> Result<CaptionId, Refused> {
         let video = self.session.read(cx).video();
@@ -553,7 +695,7 @@ impl PreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.session.read(cx).held_over_video;
+        let shown = self.session.read(cx).held_over_video.clone();
         let position = self.held.take().map(|(_, position)| position);
         self.refuse(false, None, window, cx);
         self.set_held_over(None, cx);
@@ -1144,6 +1286,27 @@ impl Render for PreviewView {
                 (self.item_corners(&item), guides, is_clip)
             });
         let whole = self.drag.as_ref().and_then(|drag| drag.whole.clone());
+        let held_picture = self.held_picture.clone();
+        // Without its thumbnail a held picture is a frame with its name.
+        let unready = held_picture
+            .as_ref()
+            .filter(|held| held.thumbnail.is_none())
+            .map(|held| {
+                let at = held.bounds.origin - self.origin + point(FRAME_PADDING, FRAME_PADDING);
+                div()
+                    .absolute()
+                    .left(at.x)
+                    .top(at.y)
+                    .w(held.bounds.size.width)
+                    .h(held.bounds.size.height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .text_size(px(11.0))
+                    .text_color(theme::white())
+                    .child(div().min_w_0().truncate().child(held.name.clone()))
+            });
         let caption_frame = self.selected_caption_box(cx).filter(|_| marks.is_none());
         let preview = cx.weak_entity();
         let measured = cx.weak_entity();
@@ -1272,41 +1435,16 @@ impl Render for PreviewView {
         div()
             .size_full()
             .relative()
-            .on_drag_move(cx.listener(
-                |preview, event: &DragMoveEvent<DraggedTitle>, window, cx| {
-                    let over = (event.event.position, event.bounds);
-                    let style = event.drag(cx).0;
-                    preview.hold(HeldStyle::Title(style), over, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |preview, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
-                    let over = (event.event.position, event.bounds);
-                    preview.hold(HeldStyle::Captions, over, window, cx);
-                },
-            ))
-            .on_drop(
-                cx.listener(|preview, style: &DraggedCaptionStyle, window, cx| {
-                    preview.drop_caption_style(style.0, window, cx);
-                }),
-            )
-            .on_drop(cx.listener(|preview, title: &DraggedTitle, window, cx| {
-                preview.drop_title(title.0, window, cx);
-            }))
-            .on_drag_move(cx.listener(
-                |preview, event: &DragMoveEvent<DraggedMedia>, window, cx| {
-                    let over = (event.event.position, event.bounds);
-                    let kind = event.drag(cx).0.kind;
-                    preview.refuse_sound(over, kind, window, cx);
-                },
-            ))
             .on_drag_move(
-                cx.listener(|preview, event: &DragMoveEvent<DraggedFile>, window, cx| {
+                cx.listener(|preview, event: &DragMoveEvent<Dragged>, window, cx| {
                     let over = (event.event.position, event.bounds);
-                    let kind = event.drag(cx).kind;
-                    preview.refuse_sound(over, kind, window, cx);
+                    let dragged = event.drag(cx).clone();
+                    preview.hold(dragged, over, window, cx);
                 }),
             )
+            .on_drop(cx.listener(|preview, dragged: &Dragged, window, cx| {
+                preview.drop_dragged(dragged, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1386,6 +1524,21 @@ impl Render for PreviewView {
                         if let Some(paint_before) = paint_before {
                             paint_before(place, window);
                         }
+                        // Cut at the frame, as the export cuts it.
+                        let in_frame = Some(gpui::ContentMask { bounds: place });
+                        if let Some(held) = &held_picture
+                            && let Some(thumbnail) = held.thumbnail.clone()
+                        {
+                            window.with_content_mask(in_frame.clone(), |window| {
+                                let at = held.bounds;
+                                let square = Corners::default();
+                                if let Err(error) =
+                                    window.paint_image(at, at, square, thumbnail, 0, false)
+                                {
+                                    tracing::warn!(%error, "cannot draw the held picture");
+                                }
+                            });
+                        }
                         if let Some(rules) = interface {
                             platform_view::paint_interface(place, rules, window);
                         }
@@ -1406,6 +1559,16 @@ impl Render for PreviewView {
                         if let Some(frame) = caption_frame {
                             let border = gpui::BorderStyle::Solid;
                             window.paint_quad(gpui::outline(frame, theme::white(), border));
+                        }
+                        if let Some(held) = &held_picture {
+                            window.with_content_mask(in_frame, |window| {
+                                let border = gpui::BorderStyle::Solid;
+                                window.paint_quad(gpui::outline(
+                                    held.bounds,
+                                    theme::accent(),
+                                    border,
+                                ));
+                            });
                         }
                         if let Some((scale, x, y, _)) = zoom_end {
                             let frame = zoom_frame(place, scale, x, y);
@@ -1433,10 +1596,11 @@ impl Render for PreviewView {
             .children(sticker_place)
             .children(zoom_label)
             .children(compare_parts)
+            .children(unready)
             .children(crop_frame)
             .children(self.refusal_over_video(cx))
             .children(hidden_input)
-            .children(hint.map(|hint| {
+            .children(hint.filter(|_| self.held_picture.is_none()).map(|hint| {
                 div()
                     .absolute()
                     .inset_0()
