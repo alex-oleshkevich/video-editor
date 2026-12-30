@@ -249,6 +249,17 @@ struct Aim {
     back: Option<FocusHandle>,
 }
 
+/// The block on the timeline of something held over the video.
+fn block(landing: Landing, words: SharedString) -> HeldOverVideo {
+    // Without the place in the frame, a move of the pointer alone does not draw the timeline again.
+    let landing = Landing {
+        center: None,
+        ..landing
+    };
+
+    HeldOverVideo::Block(landing, words)
+}
+
 /// A picture held over the video, drawn as its thumbnail. Nothing of it is applied by the drop.
 #[derive(Clone, PartialEq)]
 struct HeldPicture {
@@ -482,7 +493,7 @@ impl PreviewView {
         }
         let held = picture
             .as_ref()
-            .map(|held| HeldOverVideo::Block(held.landing, held.name.clone()));
+            .map(|held| block(held.landing, held.name.clone()));
         self.held_picture = picture;
         self.set_held_over(held, cx);
         cx.notify();
@@ -535,7 +546,7 @@ impl PreviewView {
             video_id,
         });
         let words = tr("Text", "Текст").into();
-        self.set_held_over(Some(HeldOverVideo::Block(landing, words)), cx);
+        self.set_held_over(Some(block(landing, words)), cx);
         let project = editor.project().clone();
         self.playback.update(cx, |playback, cx| {
             playback.draw_project(project, video_id, window, cx);
