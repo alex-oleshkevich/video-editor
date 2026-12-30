@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use editor_core::{
-    Clip, ClipId, ColorAdjustment, Effect, EffectKind, EffectLayer, Keyframe, Operation, Project,
-    Property, VideoId, VideoStyle, media_path,
+    Clip, ClipId, ColorAdjustment, Effect, EffectKind, EffectLayer, Keyframe, LAYER_MICROS,
+    Operation, Project, Property, VideoId, VideoStyle, media_path,
 };
 use editor_engine::{ClipPicture, FrameMaker, PreviewFrame, look_samples};
 use gpui::{
@@ -28,7 +28,6 @@ const TILE_WIDTH: f32 = 126.0;
 const TILE_HEIGHT: f32 = 80.0;
 const SAMPLE_WIDTH: u32 = 252;
 const SAMPLE_HEIGHT: u32 = 160;
-const LAYER_MICROS: i64 = 3_000_000;
 const STYLE_TILE_HEIGHT: f32 = 184.0;
 const STYLE_SAMPLE_SIDE: u32 = 320;
 const STYLES: [(Option<VideoStyle>, Label); 5] = [

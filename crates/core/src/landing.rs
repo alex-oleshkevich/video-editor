@@ -7,7 +7,7 @@ use crate::{ClipId, DEFAULT_PICTURE_MICROS, MediaKind, Project, TrackKind, Video
 const COVER_MICROS: i64 = 2_000_000;
 const TITLE_MICROS: i64 = 3_000_000;
 const STICKER_MICROS: i64 = 3_000_000;
-const LAYER_MICROS: i64 = 3_000_000;
+pub const LAYER_MICROS: i64 = 3_000_000;
 const SHORTEST_BLOCK_MICROS: i64 = 1_000_000;
 const MIDDLE_OF_FRAME: (i32, i32) = (500, 500);
 
