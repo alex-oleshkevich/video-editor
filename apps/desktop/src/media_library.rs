@@ -19,7 +19,7 @@ use gpui_component::input::{InputEvent, InputState};
 
 use crate::app::Workspace;
 use crate::files::{self, Catalog, LibraryItem};
-use crate::grid::{self, CARD_WIDTH, SIDE_PADDING};
+use crate::grid::{self, CARD_WIDTH, LIBRARY, SIDE_PADDING};
 use crate::language::{Language, tr};
 use crate::parts::{
     Segmented, WindowBar, dialog_shade, icon, icon_button, length_badge, popover_surface,
@@ -421,7 +421,7 @@ impl MediaLibrary {
 
     fn grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let columns = grid::columns(window);
+        let columns = LIBRARY.columns(window);
 
         if let Some(position) = grid::step(keystroke, self.cursor, columns, self.shown.len()) {
             if keystroke.modifiers.shift {
@@ -832,7 +832,7 @@ impl MediaLibrary {
             return centered_text(tr("Nothing found", "Ничего не нашлось")).into_any_element();
         }
 
-        let columns = grid::columns(window);
+        let columns = LIBRARY.columns(window);
         let (top, row_height) = match self.tab {
             Tab::Finished => (
                 FINISHED_GRID_TOP,
@@ -850,13 +850,13 @@ impl MediaLibrary {
             cx.processor(move |view, rows: Range<usize>, window, cx| {
                 // uniform_list asks for row 0 alone, twice a frame, only to measure its height.
                 if rows == (0..1) && row_count > 1 {
-                    return vec![grid_row(row_height, window)];
+                    return vec![grid_row(row_height, &LIBRARY, window)];
                 }
                 let is_focused = view.focus.is_focused(window);
                 rows.map(|row| {
                     let tiles = (row * columns..(row + 1) * columns)
                         .filter_map(|position| view.tile(position, is_focused, cx));
-                    grid_row(row_height, window).children(tiles)
+                    grid_row(row_height, &LIBRARY, window).children(tiles)
                 })
                 .collect()
             }),

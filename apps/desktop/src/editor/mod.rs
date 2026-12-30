@@ -1,5 +1,5 @@
 mod captions_panel;
-mod chat;
+pub(crate) mod chat;
 mod clip_properties;
 mod color_panel;
 mod commands;

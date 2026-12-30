@@ -1,16 +1,16 @@
 mod manage;
-mod new_project;
+mod request_form;
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement,
-    PathBuilder, Pixels, Point, Render, Role, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, Role,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, div, img, prelude::FluentBuilder, px,
+    uniform_list,
 };
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem, ShowContextMenu};
@@ -18,30 +18,32 @@ use gpui_component::tooltip::Tooltip;
 
 use manage::{Renaming, copy_bar};
 pub use manage::{duplication, init};
-use new_project::NewProject;
+pub use request_form::RequestForm;
 
 use crate::app::Workspace;
 use crate::files::{self, Problem, ProjectCard};
-use crate::grid::{self, CARD_WIDTH, GAP, SIDE_PADDING};
+use crate::grid::{self, Grid, SIDE_PADDING};
 use crate::language::{Language, tr};
 use crate::media_library::{copies, notice_bar, progress_bar};
 use crate::parts::{
-    icon, icon_button, plain_button, quiet_button, search_field, window_bar, window_bar_group,
+    button, icon, icon_button, quiet_button, search_field, window_bar, window_bar_group,
 };
 use crate::previews::Previews;
 use crate::settings::Settings;
 use crate::theme;
 
-const COVER_HEIGHT: f32 = 317.0;
+// The cards of this screen are smaller than those of the library: the request is over them.
+const CARDS: Grid = Grid {
+    card_width: 148.0,
+    gap: 19.0,
+    side_padding: 60.0,
+};
+const COVER_HEIGHT: f32 = 222.0;
 const NAME_LINES: usize = 2;
 const NAME_LINE_HEIGHT: f32 = 18.0;
-const ROW_HEIGHT: f32 = 401.0;
-const ACTION_HEIGHT: f32 = 96.0;
-const ACTION_ICON_SIZE: f32 = 48.0;
-const SEARCH_WIDTH: f32 = 320.0;
+const ROW_HEIGHT: f32 = 306.0;
+const SEARCH_WIDTH: f32 = 220.0;
 const SECONDS_PER_DAY: u64 = 86_400;
-const DROP_RADIUS: f32 = 16.0;
-const DASH: f32 = 6.0;
 const DROP_TINT: f32 = 0.12;
 
 pub struct ProjectsView {
@@ -53,7 +55,7 @@ pub struct ProjectsView {
     cursor: Option<usize>,
     message: Option<String>,
     renaming: Option<Renaming>,
-    new_project: Option<NewProject>,
+    request_form: Entity<RequestForm>,
     search: Entity<InputState>,
     previews: Entity<Previews>,
     focus: FocusHandle,
@@ -68,6 +70,7 @@ pub struct ProjectsView {
 impl ProjectsView {
     pub fn new(
         workspace: WeakEntity<Workspace>,
+        request_form: Entity<RequestForm>,
         message: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -90,7 +93,10 @@ impl ProjectsView {
         let focus = cx.focus_handle().tab_stop(true);
         let current_card = cx.focus_handle();
         let page = cx.focus_handle();
-        window.focus(&page, cx);
+        request_form.update(cx, |form, cx| {
+            form.focus(window, cx);
+            form.refresh(cx);
+        });
 
         let mut view = Self {
             workspace,
@@ -99,7 +105,7 @@ impl ProjectsView {
             cursor: None,
             message,
             renaming: None,
-            new_project: None,
+            request_form,
             search,
             previews,
             focus,
@@ -121,17 +127,13 @@ impl ProjectsView {
                     files::list_projects(&files::projects_folder(), &remembered)
                 })
                 .await;
-            let _ = view.update_in(cx, |view, window, cx| {
+            let _ = view.update_in(cx, |view, _, cx| {
                 let pointed = view.cursor.and_then(|at| view.card_at(at));
                 let pointed = pointed.map(|card| card.folder.clone());
                 view.cards = Some(cards);
                 view.filter(cx);
                 if let Some(folder) = pointed {
                     view.point_at(&folder);
-                }
-                // Unless the keyboard has moved on meanwhile.
-                if view.page.is_focused(window) {
-                    view.focus_home(window, cx);
                 }
             });
         })
@@ -175,12 +177,6 @@ impl ProjectsView {
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
             let _ = workspace.update(cx, |workspace, cx| act(workspace, window, cx));
-        });
-    }
-
-    fn create(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.in_workspace(window, cx, |workspace, window, cx| {
-            workspace.create(paths, window, cx);
         });
     }
 
@@ -239,7 +235,7 @@ impl ProjectsView {
         if self.renaming.is_some() {
             return;
         }
-        let columns = grid::columns(window);
+        let columns = CARDS.columns(window);
         // Before an arrow is pressed the ring is on the first.
         let current = self.shown.get(self.cursor.unwrap_or(0)).copied();
 
@@ -277,47 +273,6 @@ impl ProjectsView {
             return;
         }
         cx.stop_propagation();
-    }
-
-    fn actions(&self, cx: &mut Context<Self>) -> Div {
-        let new = action_card(
-            "new-project",
-            "plus",
-            tr("New project", "Новый проект"),
-            tr("From videos, photos or an idea", "Из видео, фото или идеи"),
-            true,
-        )
-        .on_click(cx.listener(|view, _, window, cx| view.new_project(window, cx)));
-        let open = action_card(
-            "open-project",
-            "folder",
-            tr("Open a project", "Открыть проект"),
-            tr("From a folder on this computer", "Из папки на компьютере"),
-            false,
-        )
-        .on_click(cx.listener(|view, _, window, cx| view.choose_folder(window, cx)));
-        let library = action_card(
-            "media-library",
-            "library",
-            tr("Media library", "Медиатека"),
-            tr("Finished videos and originals", "Готовые видео и оригиналы"),
-            false,
-        )
-        .on_click(cx.listener(|view, _, window, cx| {
-            view.in_workspace(window, cx, |workspace, window, cx| {
-                workspace.show_library(window, cx);
-            });
-        }));
-
-        div()
-            .mt(px(8.0))
-            .px(px(SIDE_PADDING))
-            .flex()
-            .flex_none()
-            .gap(px(GAP))
-            .child(new)
-            .child(open)
-            .child(library)
     }
 
     fn card(
@@ -369,7 +324,7 @@ impl ProjectsView {
                 .children(forget)
         });
         let cover = div()
-            .w(px(CARD_WIDTH))
+            .w(px(CARDS.card_width))
             .h(px(COVER_HEIGHT))
             .rounded(px(8.0))
             .overflow_hidden()
@@ -431,7 +386,7 @@ impl ProjectsView {
             .role(Role::ListBoxOption)
             .aria_label(SharedString::from(format!("{}, {detail}", card.name)))
             .aria_selected(has_cursor)
-            .w(px(CARD_WIDTH))
+            .w(px(CARDS.card_width))
             .flex_none()
             .cursor_pointer()
             .hover(|style| style.opacity(0.85))
@@ -483,43 +438,58 @@ impl ProjectsView {
     }
 
     fn recent(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let columns = grid::columns(window);
+        let columns = CARDS.columns(window);
+        let has_projects = self.cards.as_ref().is_some_and(|cards| !cards.is_empty());
+        let open = button("open-folder", tr("Open folder", "Открыть папку"))
+            .h(px(28.0))
+            .px(px(8.0))
+            .gap(px(8.0))
+            .child(icon("folder", px(16.0), theme::text()))
+            .child(tr("Open folder", "Открыть папку"))
+            .on_click(cx.listener(|view, _, window, cx| view.choose_folder(window, cx)));
+        let title = has_projects.then(|| {
+            div()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tr("Recent projects", "Недавние проекты"))
+        });
         let heading = div()
-            .mt(px(36.0))
-            .px(px(SIDE_PADDING))
+            .px(px(CARDS.side_padding))
             .flex()
             .flex_none()
             .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("Recent projects", "Недавние проекты")),
-            )
-            .child(search_field(&self.search, SEARCH_WIDTH));
-        let content = if self.shown.is_empty() {
-            centered_text(tr("Nothing found", "Ничего не нашлось")).into_any_element()
-        } else {
-            uniform_list(
-                "project-grid",
-                self.shown.len().div_ceil(columns),
-                cx.processor(move |view, rows: Range<usize>, window, cx| {
-                    // Reached by Tab, the list shows where Enter would go.
-                    let first = window.last_input_was_keyboard().then_some(0);
-                    let is_focused = view.focus.is_focused(window);
-                    let is_focused = is_focused.then(|| view.cursor.or(first)).flatten();
-                    rows.map(|row| {
-                        let cards = (row * columns..(row + 1) * columns)
-                            .filter_map(|position| view.card(position, is_focused, cx));
-                        grid_row(ROW_HEIGHT, window).children(cards)
-                    })
-                    .collect()
-                }),
-            )
-            .track_scroll(&self.scroll)
-            .size_full()
-            .into_any_element()
+            .gap(px(16.0))
+            .children(title)
+            .child(div().flex_1())
+            .child(open)
+            .children(has_projects.then(|| search_field(&self.search, SEARCH_WIDTH)));
+        let content = match &self.cards {
+            None => Some(centered_text(tr("Loading…", "Загрузка…")).into_any_element()),
+            Some(cards) if cards.is_empty() => None,
+            Some(_) if self.shown.is_empty() => {
+                Some(centered_text(tr("Nothing found", "Ничего не нашлось")).into_any_element())
+            }
+            Some(_) => Some(
+                uniform_list(
+                    "project-grid",
+                    self.shown.len().div_ceil(columns),
+                    cx.processor(move |view, rows: Range<usize>, window, cx| {
+                        // Reached by Tab, the list shows where Enter would go.
+                        let first = window.last_input_was_keyboard().then_some(0);
+                        let is_focused = view.focus.is_focused(window);
+                        let is_focused = is_focused.then(|| view.cursor.or(first)).flatten();
+                        rows.map(|row| {
+                            let cards = (row * columns..(row + 1) * columns)
+                                .filter_map(|position| view.card(position, is_focused, cx));
+                            grid_row(ROW_HEIGHT, &CARDS, window).children(cards)
+                        })
+                        .collect()
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element(),
+            ),
         };
 
         div()
@@ -528,28 +498,34 @@ impl ProjectsView {
             .flex()
             .flex_col()
             .child(heading)
-            .child(
+            .children(content.map(|content| {
                 div()
                     .id("projects-focus")
                     .role(Role::ListBox)
                     .aria_label(tr("Recent projects", "Недавние проекты"))
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key))
-                    .mt(px(16.0))
+                    .mt(px(8.0))
                     .flex_1()
                     .min_h_0()
-                    .child(content),
-            )
+                    .child(content)
+            }))
     }
 }
 
 impl Render for ProjectsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.cards {
-            None => centered_text(tr("Loading…", "Загрузка…")),
-            Some(cards) if cards.is_empty() => drop_zone(),
-            Some(_) => self.recent(window, cx),
-        };
+        let library = button("media-library", tr("Media library", "Медиатека"))
+            .h(px(28.0))
+            .px(px(8.0))
+            .gap(px(8.0))
+            .child(icon("library", px(16.0), theme::text()))
+            .child(tr("Media library", "Медиатека"))
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.in_workspace(window, cx, |workspace, window, cx| {
+                    workspace.show_library(window, cx);
+                });
+            }));
         let settings = icon_button(
             "settings",
             "settings",
@@ -583,9 +559,8 @@ impl Render for ProjectsView {
             .flex()
             .flex_col()
             .track_focus(&self.page)
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                // The dialog keeps the keyboard to itself.
-                if event.keystroke.key != "tab" || view.new_project.is_some() {
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "tab" {
                     return;
                 }
                 if event.keystroke.modifiers.shift {
@@ -598,17 +573,27 @@ impl Render for ProjectsView {
             .drag_over::<ExternalPaths>(|style, _, _, _| {
                 style.bg(theme::accent().opacity(DROP_TINT))
             })
-            .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
-                view.create(paths.paths().to_vec(), window, cx);
+            .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                let paths = paths.paths().to_vec();
+                view.request_form
+                    .update(cx, |form, cx| form.add_files(paths, cx));
             }))
-            .child(window_bar().child(window_bar_group().ml_auto().mr(px(6.0)).child(settings)))
-            .child(self.actions(cx))
-            .child(content)
+            .child(
+                window_bar().child(
+                    window_bar_group()
+                        .ml_auto()
+                        .mr(px(6.0))
+                        .gap(px(8.0))
+                        .child(library)
+                        .child(settings),
+                ),
+            )
+            .child(self.request_form.clone())
+            .child(self.recent(window, cx))
             .children(message)
             .children(copy_bar(cx))
             .children(notice_bar(&copies(cx), None, cx))
             .children(progress_bar(&copies(cx), cx))
-            .children(self.new_project_dialog(cx))
     }
 }
 
@@ -623,125 +608,15 @@ fn can_forget(card: &ProjectCard) -> bool {
     }
 }
 
-fn action_card(
-    id: &'static str,
-    picture: &str,
-    title: &'static str,
-    detail: &'static str,
-    is_main: bool,
-) -> Stateful<Div> {
-    let (circle, color) = if is_main {
-        (theme::white(), theme::black())
-    } else {
-        (theme::track(), theme::text())
-    };
-
-    plain_button(id, title)
-        .flex_1()
-        .min_w_0()
-        .h(px(ACTION_HEIGHT))
-        .px(px(24.0))
-        .gap(px(16.0))
-        .rounded(px(12.0))
-        .bg(theme::raised())
-        .hover(|style| style.bg(theme::track().opacity(0.7)))
-        .child(
-            div()
-                .size(px(ACTION_ICON_SIZE))
-                .flex_none()
-                .rounded(px(ACTION_ICON_SIZE / 2.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(circle)
-                .child(icon(picture, px(20.0), color)),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .mt(px(4.0))
-                        .truncate()
-                        .text_color(theme::muted())
-                        .child(detail),
-                ),
-        )
-}
-
-fn drop_zone() -> Div {
-    div()
-        .flex_1()
-        .mt(px(24.0))
-        .mx(px(SIDE_PADDING))
-        .mb(px(25.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .relative()
-        .child(dashed_frame())
-        .child(
-            div()
-                .text_size(px(24.0))
-                .line_height(px(32.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(tr("Drop videos here", "Перетащите сюда видео")),
-        )
-        .child(
-            div()
-                .mt(px(8.0))
-                .text_size(px(12.0))
-                .text_color(theme::muted())
-                .child(tr(
-                    "and the project is made for you",
-                    "и проект создастся сам",
-                )),
-        )
-}
-
-/// GPUI's own dashed border has no dash length to set.
-fn dashed_frame() -> impl IntoElement {
-    let frame = |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
-        let radius = px(DROP_RADIUS);
-        let (left, top) = (bounds.left(), bounds.top());
-        let (right, bottom) = (bounds.right(), bounds.bottom());
-        let mut path = PathBuilder::stroke(px(1.0)).dash_array(&[px(DASH), px(DASH)]);
-        path.move_to(point(left + radius, top));
-        let mut side = |from: Point<Pixels>, to: Point<Pixels>| {
-            path.line_to(from);
-            path.arc_to(point(radius, radius), px(0.0), false, true, to);
-        };
-
-        side(point(right - radius, top), point(right, top + radius));
-        side(point(right, bottom - radius), point(right - radius, bottom));
-        side(point(left + radius, bottom), point(left, bottom - radius));
-        side(point(left, top + radius), point(left + radius, top));
-
-        if let Ok(path) = path.build() {
-            window.paint_path(path, theme::wave().opacity(0.7));
-        }
-    };
-
-    canvas(|_, _, _| (), frame).absolute().size_full()
-}
-
-pub fn grid_row(height: f32, window: &Window) -> Div {
+pub fn grid_row(height: f32, grid: &Grid, window: &Window) -> Div {
     div()
         .h(px(height))
         .w_full()
-        .px(px(SIDE_PADDING))
+        .px(px(grid.side_padding))
         .pt(px(4.0))
         .flex()
         .items_start()
-        .gap(px(grid::spacing(window)))
+        .gap(px(grid.spacing(window)))
 }
 
 /// The frame around a cover that is selected or has the keyboard.
