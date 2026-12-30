@@ -1036,7 +1036,8 @@ fn undos_of_a_reply_and_of_the_person_come_back_one_by_one() {
 // A reply that undoes and edits in a loop cannot push out the history.
 // GIVEN another reply's edit
 // WHEN a reply takes everything back and edits again, over and over
-// THEN it is refused before it holds more than ten steps, and it can still undo
+// THEN it is refused before it holds more than ten steps, also when the person undoes in between
+// AND it can still undo
 #[test]
 fn a_reply_that_undoes_and_edits_in_a_loop_is_refused() {
     let (mut editor, video_id) = project_with_clips(&[30]);
@@ -1044,9 +1045,21 @@ fn a_reply_that_undoes_and_edits_in_a_loop_is_refused() {
     editor
         .apply_as(Author::Agent(MessageId::new()), rename(video_id, "Before"))
         .unwrap();
+    let steps_of = |editor: &Editor| {
+        let steps = editor.entries(video_id).iter();
+        steps.filter(|entry| entry.author == author).count()
+    };
     let mut refused = None;
 
     for number in 0..50 {
+        if steps_of(&editor) == 9 {
+            let mut editor = editor.clone();
+            editor.undo_as(author, video_id).unwrap();
+            editor.undo(video_id);
+            let edit = rename(video_id, "After the person");
+            let result = editor.apply_as(author, edit);
+            assert_eq!(result, Err(OperationError::TooManyReturns));
+        }
         while editor.can_undo(video_id) {
             editor.undo_as(author, video_id).unwrap();
         }
@@ -1058,8 +1071,7 @@ fn a_reply_that_undoes_and_edits_in_a_loop_is_refused() {
     }
 
     assert_eq!(refused, Some(OperationError::TooManyReturns));
-    let own_steps = editor.entries(video_id).iter();
-    assert_eq!(own_steps.filter(|entry| entry.author == author).count(), 10);
+    assert_eq!(steps_of(&editor), 10);
     editor.redo(video_id);
     editor.undo_as(author, video_id).unwrap();
 }

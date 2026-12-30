@@ -590,14 +590,17 @@ impl Editor {
                     EditKind::Render | EditKind::Return(_) => true,
                 };
                 let keep_undone = !undone.is_empty() && keeps_undone;
-                let own_steps = history
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.author == author);
+                let is_own = |by: &Author| *by == author;
+                let own_steps = history.entries.iter().map(|entry| &entry.author);
+                let own_undos = history.undone_by.iter().map(|(by, _)| by);
+                // The edit joins the return of its own undo and is a step of its own otherwise.
+                let joins = own_undos.clone().next_back().is_some_and(is_own);
+                let new_count = own_steps.chain(own_undos).filter(|by| is_own(by)).count()
+                    + usize::from(!joins);
                 if keep_undone
                     && author != Author::Person
                     && !matches!(kind, EditKind::Arrival)
-                    && own_steps.count() >= MAX_REPLY_STEPS
+                    && new_count > MAX_REPLY_STEPS
                 {
                     return Err(OperationError::TooManyReturns);
                 }
