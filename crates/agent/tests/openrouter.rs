@@ -1657,6 +1657,73 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
     assert_eq!((tasks.len(), tasks[0].calls), (1, 41));
 }
 
+// An agent that goes in circles is stopped, and its last try stays in the video.
+// GIVEN a model that never stops: it makes one edit and undoes it, or makes one edit again and again
+// WHEN the person sends a message
+// THEN the editor gets three edits and at most two undos, and refuses the next one
+// AND the model gets one more step for its words, which end the turn as done
+#[test]
+fn an_agent_that_repeats_itself_is_stopped() {
+    let edit = (
+        "delete_clips",
+        json!({ "clip_ids": [Ulid::generate().to_string()] }),
+    );
+    let undo = ("undo", json!({}));
+    for (steps, expected) in [
+        (
+            [edit.clone(), undo],
+            ["edit", "undo", "edit", "undo", "edit"].as_slice(),
+        ),
+        ([edit.clone(), edit], ["edit"; 3].as_slice()),
+    ] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let server = Server::start(move |_, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (name, arguments) = &steps[call % 2];
+            let delta = json!({ "content": "Two clips are left.", "tool_calls": [{
+                "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments.to_string() },
+            }] });
+            Answer::Events(vec![
+                json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+            ])
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut it"));
+
+        let mut made = Vec::new();
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Tool(call) => {
+                    let is_undo = matches!(call.action, ToolAction::Undo);
+                    made.push(if is_undo { "undo" } else { "edit" });
+                    let done = ToolReply::Done {
+                        text: "Done".into(),
+                        frames_png: Vec::new(),
+                    };
+                    call.reply.send(done).unwrap();
+                }
+                AgentEvent::TurnEnded(end) => {
+                    assert_eq!(end, TurnEnd::Done);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(made, expected);
+        let requests = server.requests();
+        assert_eq!(requests.len(), expected.len() + 2);
+        let last = requests.last().unwrap().body["messages"]
+            .as_array()
+            .unwrap();
+        let result = last.iter().rfind(|one| one["role"] == "tool").unwrap();
+        assert!(result["content"].as_str().unwrap().starts_with("Refused: "));
+    }
+}
+
 // One request of the person has one budget, whatever it pays for.
 // GIVEN a task limit of $1, and $0.999999 of it already spent under the id of a message
 // WHEN the built-in agent gets that message

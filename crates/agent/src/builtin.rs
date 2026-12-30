@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,12 +14,20 @@ use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
 use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
-use crate::{AgentEvent, AgentFailure, Message, Shortfall, ToolCall, ToolReply, TurnEnd};
+use crate::{
+    AgentEvent, AgentFailure, Message, Shortfall, ToolAction, ToolCall, ToolReply, TurnEnd,
+};
 
 const MAX_STEPS: u32 = 40;
+// Three tries at the same thing; the third one stays in the video.
+const MAX_RETURNS: u32 = 2;
+const MAX_SAME_EDITS: u32 = 3;
 const MAX_OUTPUT_TOKENS: u64 = 16_000;
 const MAX_HISTORY_BYTES: usize = 400_000;
 const REFUSED: &str = "Refused: ";
+const LOOPING: &str = "you repeat the same edits or returns, so the editor makes no more of them \
+     in this reply. The video stays as it is now. Call no more tools: tell the person what is done, \
+     what is not and what you propose.";
 const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
      the answer needs them.";
 
@@ -69,6 +77,10 @@ struct Task {
     model: Model,
     turn: Vec<Value>,
     has_words: bool,
+    return_count: u32,
+    /// How many times each edit was made, by the name of the tool and its arguments.
+    edit_counts: HashMap<String, u32>,
+    is_looping: bool,
 }
 
 /// The same commands and events as `Agent`; the model is called from the app itself.
@@ -302,6 +314,9 @@ impl Session {
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
             has_words: false,
+            return_count: 0,
+            edit_counts: HashMap::new(),
+            is_looping: false,
         }
     }
 
@@ -321,7 +336,7 @@ impl Session {
             if task.submission.is_stopped() {
                 return Ok(TurnEnd::Cancelled);
             }
-            let reply = match reply {
+            let mut reply = match reply {
                 Ok(reply) => reply,
                 Err(halt @ Halt::Budget(..)) => return Err(halt),
                 Err(Halt::Api(ApiError::Stopped)) => return Ok(TurnEnd::Cancelled),
@@ -335,6 +350,10 @@ impl Session {
                     return Ok(TurnEnd::Failed);
                 }
             };
+            // It was told to finish with words.
+            if task.is_looping {
+                reply.tool_uses.clear();
+            }
             task.has_words |= !reply.text.trim().is_empty();
             let is_silent = reply.tool_uses.is_empty() && !task.has_words;
             if let Some(shortfall) = reply.shortfall.or(is_silent.then_some(Shortfall::Silent)) {
@@ -352,8 +371,7 @@ impl Session {
                 task.turn.push(text);
                 return Ok(TurnEnd::Done);
             }
-            self.use_tools(reply, takes_images(&task.model), &mut task.turn)
-                .await;
+            self.use_tools(reply, task).await;
         }
 
         Err(Halt::TooManySteps)
@@ -468,15 +486,16 @@ impl Session {
         Ok(reply)
     }
 
-    async fn use_tools(&self, reply: Reply, takes_images: bool, turn: &mut Vec<Value>) {
+    async fn use_tools(&self, reply: Reply, task: &mut Task) {
         let mut calls = Vec::new();
         let mut results = Vec::new();
         let mut frames = Vec::new();
         for tool_use in reply.tool_uses {
-            let (mut text, frames_png) = self.use_tool(&tool_use).await;
+            let (mut text, frames_png) = self.use_tool(&tool_use, task).await;
             let is_open_already = tool_use.name == OPEN_SKILL
                 && !text.starts_with(REFUSED)
-                && turn
+                && task
+                    .turn
                     .iter()
                     .chain(&results)
                     .any(|message| message["content"] == text.as_str());
@@ -496,30 +515,36 @@ impl Session {
             frames.extend(frames_png);
         }
 
-        turn.push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
-        turn.append(&mut results);
+        task.turn
+            .push(json!({ "role": "assistant", "content": reply.text, "tool_calls": calls }));
+        task.turn.append(&mut results);
         // A tool result takes text only, so the frames follow as a message.
         if !frames.is_empty() {
             let mut content = Vec::new();
-            if takes_images {
+            if takes_images(&task.model) {
                 content.push(json!({ "type": "text", "text": "Frames from the tools." }));
                 content.extend(frames.iter().map(|png| image_part(png)));
             } else {
                 content.push(json!({ "type": "text", "text": NO_PICTURES }));
             }
-            turn.push(json!({ "role": "user", "content": content }));
+            task.turn
+                .push(json!({ "role": "user", "content": content }));
         }
     }
 
     // A failed call says so in words, or the model may report it as done.
-    async fn use_tool(&self, tool_use: &ToolUse) -> (String, Vec<Vec<u8>>) {
-        match self.run_tool(tool_use).await {
+    async fn use_tool(&self, tool_use: &ToolUse, task: &mut Task) -> (String, Vec<Vec<u8>>) {
+        match self.run_tool(tool_use, task).await {
             Ok(done) => done,
             Err(reason) => (format!("{REFUSED}{reason}"), Vec::new()),
         }
     }
 
-    async fn run_tool(&self, tool_use: &ToolUse) -> Result<(String, Vec<Vec<u8>>), String> {
+    async fn run_tool(
+        &self,
+        tool_use: &ToolUse,
+        task: &mut Task,
+    ) -> Result<(String, Vec<Vec<u8>>), String> {
         let arguments = match tool_use.arguments.as_str() {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
@@ -530,9 +555,28 @@ impl Session {
                 .map(|text| (text.to_owned(), Vec::new()))
                 .map_err(|error| error.to_string());
         }
+        let edit = format!("{} {}", tool_use.name, Value::Object(arguments.clone()));
         let action = action(&tool_use.name, arguments)
             .map_err(|error| error.to_string())?
             .ok_or("unknown tool")?;
+
+        let is_return = matches!(action, ToolAction::Undo | ToolAction::ReturnToStep(_));
+        let is_edit = matches!(
+            action,
+            ToolAction::Edit(_)
+                | ToolAction::Cut(_)
+                | ToolAction::Insert(_)
+                | ToolAction::AddSticker(_)
+                | ToolAction::AutoColor { .. }
+                | ToolAction::MatchColor(_)
+                | ToolAction::EvenLoudness { .. }
+        );
+        let same_edits = task.edit_counts.get(&edit).copied().unwrap_or(0);
+        task.is_looping |= (is_return && task.return_count >= MAX_RETURNS)
+            || (is_edit && same_edits >= MAX_SAME_EDITS);
+        if task.is_looping {
+            return Err(LOOPING.to_owned());
+        }
 
         let (reply, answer) = mpsc::channel();
         let timeout = reply_timeout(&action);
@@ -541,7 +585,14 @@ impl Session {
             .send(AgentEvent::Tool(Box::new(call)))
             .map_err(|_| "the editor is closed")?;
         match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
-            Ok(Ok(ToolReply::Done { text, frames_png })) => Ok((text, frames_png)),
+            Ok(Ok(ToolReply::Done { text, frames_png })) => {
+                if is_return {
+                    task.return_count += 1;
+                } else if is_edit {
+                    task.edit_counts.insert(edit, same_edits + 1);
+                }
+                Ok((text, frames_png))
+            }
             Ok(Ok(ToolReply::Refused(reason))) => Err(reason),
             _ => Err("the editor did not answer".to_owned()),
         }
