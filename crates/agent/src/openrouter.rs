@@ -416,7 +416,16 @@ impl Client {
         // Claude caches only when asked; the other chat models cache by themselves.
         let model_id = reservation.model().trim_start_matches('~');
         if !request.is_watching && model_id.starts_with("anthropic/") {
-            body["cache_control"] = json!({ "type": "ephemeral" });
+            let mark = json!({ "type": "ephemeral" });
+            body["cache_control"] = mark.clone();
+            // An entry is written only at a mark: this one outlives a turn that changes messages.
+            if let Some(system) = body["messages"].get_mut(0)
+                && system["role"] == "system"
+                && let Some(text) = system["content"].as_str()
+            {
+                system["content"] =
+                    json!([{ "type": "text", "text": text, "cache_control": mark }]);
+            }
         }
         // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
         if request.is_watching {

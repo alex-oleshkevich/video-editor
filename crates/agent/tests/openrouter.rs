@@ -703,7 +703,10 @@ async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
         input: 1_000_000,
         output: 0,
     };
-    let messages = [json!({ "role": "user", "content": "cut the start" })];
+    let messages = [
+        json!({ "role": "system", "content": "you edit videos" }),
+        json!({ "role": "user", "content": "cut the start" }),
+    ];
     let mut held = Vec::new();
 
     for (model_id, price) in [("anthropic/chat", 2_500_000), ("b/chat", 2_000_000)] {
@@ -735,8 +738,57 @@ async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
         chats[0].body["cache_control"],
         json!({ "type": "ephemeral" })
     );
-    assert!(chats[1].body.get("cache_control").is_none());
+    assert!(!chats[1].body.to_string().contains("cache_control"));
     assert!(held[0] > held[1]);
+}
+
+// The next turn drops old pictures, so only a mark before the messages is read again.
+// GIVEN an anthropic model that takes pictures
+// WHEN the person sends a message with a frame, and then another one
+// THEN both turns send the same tools and the same marked system message
+// AND the second turn no longer sends the frame
+#[test]
+fn the_tools_and_instructions_stay_cached_across_turns() {
+    let folder = Folder::new();
+    let server = Server::start(|_, _| {
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": { "content": "Done." } }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: Model {
+            model_id: "anthropic/chat".into(),
+            inputs: vec!["text".into(), "image".into()],
+            ..chat_model()
+        },
+        cheaper: None,
+        project_id: "project".into(),
+    })
+    .unwrap();
+
+    let mut with_frame = message("what is here");
+    with_frame.frame_png = Some(vec![1, 2, 3]);
+    for turn in [with_frame, message("cut the start")] {
+        agent.send(turn);
+        while !matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            AgentEvent::TurnEnded(TurnEnd::Done)
+        ) {}
+    }
+
+    let requests = server.requests();
+    let (first, second) = (&requests[0].body, &requests[1].body);
+    assert_eq!(first["tools"], second["tools"]);
+    assert_eq!(first["messages"][0], second["messages"][0]);
+    assert_eq!(
+        second["messages"][0]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(first["messages"].to_string().contains("image_url"));
+    assert!(!second["messages"].to_string().contains("image_url"));
 }
 
 #[tokio::test]
