@@ -1238,14 +1238,14 @@ impl EditorTools {
                     .collect();
                 CallToolResult::success(content)
             }
-            failed => {
-                let _ = self.events.send(AgentEvent::ToolFailed);
-                match failed {
-                    Ok(Ok(ToolReply::Refused(reason))) => refused(reason),
-                    _ => refused("the editor did not answer"),
-                }
-            }
+            Ok(Ok(ToolReply::Refused(reason))) => self.failed(reason),
+            _ => self.failed("the editor did not answer"),
         }
+    }
+
+    fn failed(&self, reason: impl Into<String>) -> CallToolResult {
+        let _ = self.events.send(AgentEvent::ToolFailed);
+        refused(reason)
     }
 }
 
@@ -1282,7 +1282,7 @@ impl ServerHandler for EditorTools {
         if let Some(answer) = built_in(&request.name, &arguments) {
             let result = match answer {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(error) => refused(error.to_string()),
+                Err(error) => self.failed(error.to_string()),
             };
             return Ok(result.into());
         }
@@ -1290,7 +1290,7 @@ impl ServerHandler for EditorTools {
         let result = match action(&request.name, arguments) {
             Ok(Some(action)) => self.ask_app(action).await,
             Ok(None) => return Err(ErrorData::invalid_params("unknown tool", None)),
-            Err(error) => refused(error.to_string()),
+            Err(error) => self.failed(error.to_string()),
         };
 
         Ok(result.into())

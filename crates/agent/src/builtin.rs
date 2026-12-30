@@ -524,15 +524,15 @@ impl Session {
             "" => Ok(Map::new()),
             text => serde_json::from_str(text),
         };
-        let arguments = arguments.map_err(|error| error.to_string())?;
+        let arguments = arguments.map_err(|error| self.failed(error.to_string()))?;
         if let Some(answer) = built_in(&tool_use.name, &arguments) {
             return answer
                 .map(|text| (text.to_owned(), Vec::new()))
-                .map_err(|error| error.to_string());
+                .map_err(|error| self.failed(error.to_string()));
         }
         let action = action(&tool_use.name, arguments)
-            .map_err(|error| error.to_string())?
-            .ok_or("unknown tool")?;
+            .map_err(|error| self.failed(error.to_string()))?
+            .ok_or_else(|| self.failed("unknown tool".to_owned()))?;
 
         let (reply, answer) = mpsc::channel();
         let timeout = reply_timeout(&action);

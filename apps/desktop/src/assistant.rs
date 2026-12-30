@@ -1120,7 +1120,11 @@ impl Assistant {
 
         let needs_start = self.running.is_none();
         let advises_only = self.is_advice_only();
-        let plans_first = cx.global::<Settings>().plans_first;
+        let needs_approval = cx.global::<Settings>().plans_first
+            && !self
+                .exchanges
+                .last()
+                .is_some_and(|exchange| exchange.is_agreed);
         let spends_unasked = self
             .exchanges
             .last()
@@ -1157,7 +1161,7 @@ impl Assistant {
                 });
                 if advises_only {
                     view.push_str(ADVICE_NOTE);
-                } else if !plans_first {
+                } else if !needs_approval {
                     view.push_str(ACTS_AT_ONCE_NOTE);
                 }
                 if spends_unasked {
