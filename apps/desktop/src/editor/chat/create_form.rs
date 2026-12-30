@@ -121,7 +121,9 @@ struct Frame {
 enum Shot {
     Empty,
     /// Dropped with the slot, so a frame of another video never lands.
-    Taking(Task<()>),
+    Taking {
+        _task: Task<()>,
+    },
     Failed,
     Taken(Frame),
 }
@@ -356,7 +358,7 @@ impl CreateForm {
     // A frame on its way, or one that failed, belongs to the order: without it another video would
     // be bought.
     fn is_waiting_for_frame(&self, making: Making) -> bool {
-        let is_missing = |shot: &Shot| matches!(shot, Shot::Taking(_) | Shot::Failed);
+        let is_missing = |shot: &Shot| matches!(shot, Shot::Taking { .. } | Shot::Failed);
         making == Making::Video && self.frames.iter().any(is_missing)
     }
 
@@ -515,7 +517,7 @@ impl CreateForm {
                 cx.notify();
             });
         });
-        self.frames[slot as usize] = Shot::Taking(task);
+        self.frames[slot as usize] = Shot::Taking { _task: task };
         cx.notify();
     }
 
@@ -561,7 +563,7 @@ impl CreateForm {
                 )
                 .child(format!("{name} {}", clock_text(frame.seconds)))
                 .into_any_element(),
-            Shot::Taking(_) => div()
+            Shot::Taking { .. } => div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))

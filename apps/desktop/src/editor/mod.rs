@@ -64,7 +64,7 @@ use crate::language::tr;
 use crate::parts::window_room;
 use crate::parts::{BUTTON_SIZE, icon, icon_button, quiet_button};
 use crate::session::{AddTo, ExportSummary, LeftArea, Panel, Session};
-use crate::settings::{Page, Settings};
+use crate::settings::Settings;
 use crate::theme;
 use gpui_component::window_paddings;
 
@@ -554,15 +554,6 @@ impl EditorView {
         self.files = None;
         window.focus(&self.focus, cx);
         cx.notify();
-    }
-
-    pub fn show_settings_page(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.show_settings_page(page, window, cx);
-            });
-        });
     }
 
     /// Shows the agent and turns its input into the form.

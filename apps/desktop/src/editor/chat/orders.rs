@@ -230,7 +230,7 @@ impl ChatView {
             changes
                 .last()
                 .filter(|change| !change.is_extension)
-                .and_then(|change| self.compare_row(change.clip.clip_id, cx)),
+                .and_then(|change| self.compare_row(task_id, change.clip.clip_id, cx)),
         );
 
         rows
@@ -423,7 +423,12 @@ impl ChatView {
     }
 
     /// The before and after of the newest change of a clip, and the way back.
-    fn compare_row(&self, clip_id: ClipId, cx: &Context<Self>) -> Option<AnyElement> {
+    fn compare_row(
+        &self,
+        task_id: &str,
+        clip_id: ClipId,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let changes = self.clip_changes(clip_id, cx);
         let (_, change) = changes
             .iter()
@@ -440,7 +445,8 @@ impl ChatView {
             tr("Compare", "Сравнить")
         };
         let back = tr("Back to the original", "Вернуть как было");
-        let key = clip_id.to_string();
+        // One clip can have replacements under several orders.
+        let key = format!("{task_id}-{clip_id}");
 
         let compare = wide_button(SharedString::from(format!("compare-{key}")), label)
             .on_click(cx.listener(move |chat, _, window, cx| {
