@@ -1,6 +1,9 @@
 mod permission_card;
 mod review_panel;
 mod shot_card;
+mod work;
+
+pub(super) use work::stop_button;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,7 +35,7 @@ use super::status_bar::{Activity, activity};
 use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
 };
 use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
 use crate::language::{Language, tr};
@@ -100,6 +103,10 @@ pub struct ChatView {
     chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
     unfolded: HashSet<(usize, usize)>,
+    /// The reply whose return the person was asked about.
+    returning: Option<usize>,
+    /// What the input says while it is empty.
+    placeholder: &'static str,
     /// The newest change this chat has put side by side with what was there.
     compared: Option<MediaId>,
     _subscriptions: [Subscription; 5],
@@ -150,8 +157,7 @@ impl ChatView {
         let message = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .auto_grow(1, INPUT_LINES)
-                .submit_on_enter(true)
-                .placeholder(tr("What should change?", "Что изменить?"));
+                .submit_on_enter(true);
             if !idea.is_empty() {
                 input.set_value(idea, window, cx);
             }
@@ -166,26 +172,30 @@ impl ChatView {
             cx.observe_in(&assistant, window, |chat, _, window, cx| {
                 chat.take_unsent(window, cx);
                 chat.settle(window, cx);
+                chat.update_placeholder(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&session, window, |chat, _, window, cx| {
                 chat.settle(window, cx);
+                chat.forget_return(cx);
                 cx.notify();
             }),
             cx.observe_global_in::<Settings>(window, |chat, window, cx| {
                 chat.settle(window, cx);
+                chat.update_placeholder(window, cx);
                 cx.notify();
             }),
-            cx.subscribe_in(&message, window, |chat, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    chat.send(window, cx);
-                }
+            cx.subscribe_in(&message, window, |chat, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => chat.send(window, cx),
+                // The Send button is grey while there is nothing to send.
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }),
         ];
 
         Self::read_catalog(cx);
 
-        Self {
+        let mut chat = Self {
             session,
             workspace,
             assistant,
@@ -198,8 +208,29 @@ impl ChatView {
             first_files: Vec::new(),
             chosen: None,
             unfolded: HashSet::new(),
+            returning: None,
+            placeholder: "",
             compared: None,
             _subscriptions: subscriptions,
+        };
+        chat.update_placeholder(window, cx);
+
+        chat
+    }
+
+    fn update_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let assistant = self.assistant.read(cx);
+        let text = if assistant.is_busy() || self.first.is_some() {
+            tr("You can add something", "Можно дописать")
+        } else if assistant.paused().is_some() {
+            tr("Or write what to change", "Или напишите, что поменять")
+        } else {
+            tr("What should change?", "Что изменить?")
+        };
+        if self.placeholder != text {
+            self.placeholder = text;
+            self.message
+                .update(cx, |message, cx| message.set_placeholder(text, window, cx));
         }
     }
 
@@ -606,6 +637,7 @@ impl ChatView {
         if let Some(text) = self.take_held() {
             self.put_back(text, window, cx);
         }
+        self.update_placeholder(window, cx);
     }
 
     /// Before what is typed there.
@@ -620,7 +652,7 @@ impl ChatView {
         cx.notify();
     }
 
-    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Before the cancel: a stopped turn can still end as done.
         self.give_back(window, cx);
         self.assistant
@@ -695,7 +727,12 @@ impl ChatView {
         let questions = self.questions(exchange, cx);
         let job_rows = self.job_rows(index, cx);
         // While it waits for the person there is nothing to wait for on their side.
-        let steps = (exchange.is_busy() && questions.is_empty()).then(|| steps(exchange));
+        let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
+            && exchange.state == TurnState::Cancelled
+            && !exchange.is_restored;
+        let steps = (exchange.is_busy() && questions.is_empty() || is_stopped_last)
+            .then(|| steps(exchange))
+            .flatten();
         let reply = (!exchange.reply.is_empty()).then(|| {
             div()
                 .id(("reply", index))
@@ -774,6 +811,8 @@ impl ChatView {
             .children(questions)
             .children(self.aside_notes(exchange, cx))
             .children(self.change_row(index, exchange, cx))
+            .children(self.stopped_row(index, exchange, cx))
+            .children(self.return_card(index, exchange, cx))
             .children(exchange.export_notices.iter().map(|text| {
                 div()
                     .mt(px(12.0))
@@ -1021,6 +1060,14 @@ impl ChatView {
             .assistant
             .read(cx)
             .change(exchange, self.session.read(cx))?;
+        // A stopped last reply offers its return in the row that says it was stopped.
+        if change.is_applied
+            && exchange.state == TurnState::Cancelled
+            && !exchange.is_restored
+            && index + 1 == self.assistant.read(cx).exchanges.len()
+        {
+            return None;
+        }
         let more = change.by_person + change.by_agent;
         let is_only_mine = change.by_agent == 0;
         let (mark, text): (_, SharedString) = match (change.is_applied, change.is_undone) {
@@ -1081,35 +1128,15 @@ impl ChatView {
             ),
         };
         let undo = change.is_applied.then(|| {
-            let label: SharedString = if more == 0 {
-                tr("Undo", "Отменить").into()
-            } else if is_only_mine {
-                format!(
-                    "{} ({more})",
-                    tr("Undo, my edits too", "Отменить вместе с моими правками")
-                )
-                .into()
-            } else {
-                let (all, unit) = (
-                    tr("Undo all since then", "Отменить всё с этого места"),
-                    tr("more", "ещё"),
-                );
-                match Language::current() {
-                    Language::English => format!("{all} ({more} {unit})"),
-                    Language::Russian => format!("{all} ({unit} {more})"),
-                }
-                .into()
-            };
-            plain_button(("undo-change", index), label.clone())
+            let label = tr("Put it back", "Вернуть как было");
+            plain_button(("undo-change", index), label)
                 .ml_auto()
                 .h(px(28.0))
                 .text_color(theme::text())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.assistant.update(cx, |assistant, cx| {
-                        assistant.undo(index, change, window, cx);
-                    });
+                    chat.ask_to_return(index, change, window, cx);
                 }))
                 .child(label)
         });
@@ -1145,16 +1172,6 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
         let has_failed = matches!(exchange.state, TurnState::Failed | TurnState::Stopped(_));
-        let is_question = matches!(
-            exchange.problem,
-            Some(
-                Problem::OverLimit { .. }
-                    | Problem::CostIncreased { .. }
-                    | Problem::Ask { .. }
-                    | Problem::TooManySteps
-                    | Problem::CostAccepted
-            )
-        );
         // While spending is paused only the pause card has a way forward.
         let is_paused = crate::creation::jobs(cx).read(cx).unanswered.is_some();
         // Sending the same again cannot help when no provider takes the model.
@@ -1164,7 +1181,7 @@ impl ChatView {
         );
         if !is_last
             || !has_failed
-            || is_question
+            || exchange.has_question()
             || exchange.is_restored
             || is_paused
             || needs_another_model
@@ -1336,30 +1353,20 @@ impl ChatView {
         });
     }
 
-    fn input(&self, is_busy: bool, cx: &Context<Self>) -> Div {
-        let (label, mark) = if is_busy {
-            let square = div().size(px(10.0)).rounded(px(2.0)).bg(theme::black());
-            (tr("Stop", "Остановить"), square.into_any_element())
+    fn input(&self, can_send: bool, cx: &Context<Self>) -> Div {
+        let (ground, mark) = if can_send {
+            (theme::white(), theme::black())
         } else {
-            (
-                tr("Send", "Отправить"),
-                icon("send", px(16.0), theme::black()).into_any_element(),
-            )
+            (theme::track(), theme::muted())
         };
-        let action = plain_button("send-or-stop", label)
+        let action = plain_button("send", tr("Send", "Отправить"))
             .size(px(28.0))
             .justify_center()
             .rounded(px(14.0))
-            .bg(theme::white())
-            .hover(|style| style.bg(theme::white().opacity(0.9)))
-            .on_click(cx.listener(move |chat, _, window, cx| {
-                if is_busy {
-                    chat.stop(window, cx);
-                } else {
-                    chat.send(window, cx);
-                }
-            }))
-            .child(mark);
+            .bg(ground)
+            .hover(|style| style.opacity(0.9))
+            .on_click(cx.listener(|chat, _, window, cx| chat.send(window, cx)))
+            .child(icon("send", px(16.0), mark));
 
         div()
             .mt(px(16.0))
@@ -1671,10 +1678,12 @@ fn formatted(index: usize, text: SharedString) -> TextView {
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-fn steps(exchange: &Exchange) -> Div {
+fn steps(exchange: &Exchange) -> Option<Div> {
     let mut rows: Vec<AnyElement> = exchange
         .steps
         .iter()
+        // A step that a stop cut off was not done.
+        .filter(|step| !step.is_cut)
         .enumerate()
         .map(|(index, step)| {
             let is_running = step.running > 0;
@@ -1696,27 +1705,19 @@ fn steps(exchange: &Exchange) -> Div {
         let text = watching_text(is_running).into();
         rows.push(step_row(rows.len(), text, is_running));
     }
-
-    let has_running = watching == Some(true) || exchange.steps.iter().any(|step| step.running > 0);
-    let is_quiet = !exchange.is_writing || exchange.is_slow;
-    // Nothing spins while the app waits for the person.
-    let waits = !exchange.permissions.is_empty()
-        || matches!(
-            exchange.watching,
-            Some(Watching::Offered(_) | Watching::Short { .. })
+    if exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled {
+        let text = tr(
+            "Paused: you are changing the video",
+            "Пауза: вы меняете ролик",
         );
-    if !has_running && is_quiet && !waits {
-        let text = if exchange.state == TurnState::Cancelling {
-            tr("Stopping", "Останавливаю")
-        } else if exchange.is_slow {
-            tr("Still waiting for an answer", "Всё ещё жду ответа")
-        } else {
-            tr("Thinking", "Думаю")
-        };
-        rows.push(step_row(rows.len(), text.into(), true));
+        rows.push(marked_row(
+            icon("pause", px(16.0), theme::text()).into_any_element(),
+            text.into(),
+            theme::text(),
+        ));
     }
 
-    div().mt(px(16.0)).flex().flex_col().children(rows)
+    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
 }
 
 fn creating_text(kind: Kind) -> &'static str {
@@ -1743,16 +1744,22 @@ fn step_row(index: usize, text: SharedString, is_running: bool) -> AnyElement {
         icon("check", px(16.0), theme::muted()).into_any_element()
     };
 
+    let color = if is_running {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+
+    marked_row(mark, text, color)
+}
+
+fn marked_row(mark: AnyElement, text: SharedString, color: Hsla) -> AnyElement {
     div()
         .h(px(STEP_HEIGHT))
         .flex()
         .items_center()
         .gap(px(12.0))
-        .text_color(if is_running {
-            theme::text()
-        } else {
-            theme::muted()
-        })
+        .text_color(color)
         .child(mark)
         .child(text)
         .into_any_element()
@@ -1849,8 +1856,10 @@ fn problem(exchange: &Exchange) -> Option<Div> {
 
     let is_claude = exchange.agent == AgentKind::ClaudeCode;
     let text = match exchange.state {
-        TurnState::Running | TurnState::Cancelling | TurnState::Done => return None,
-        TurnState::Cancelled => tr("Stopped", "Остановлено"),
+        // A stopped reply has a row of its own.
+        TurnState::Running | TurnState::Cancelling | TurnState::Done | TurnState::Cancelled => {
+            return None;
+        }
         TurnState::Failed => tr(
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
@@ -1888,8 +1897,6 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "Войдите в агента в терминале",
         ),
     };
-    let mark = (exchange.state != TurnState::Cancelled)
-        .then(|| icon("warning", px(16.0), theme::text()).mt(px(3.0)));
 
     Some(
         div()
@@ -1897,7 +1904,7 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             .flex()
             .gap(px(12.0))
             .text_color(theme::muted())
-            .children(mark)
+            .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
             .child(div().flex_1().min_w_0().child(text)),
     )
 }
@@ -1910,7 +1917,11 @@ impl Render for ChatView {
         }
 
         let assistant = self.assistant.read(cx);
-        let is_busy = assistant.is_busy() || self.first.is_some();
+        let is_stopping = assistant
+            .exchanges
+            .last()
+            .is_some_and(|exchange| exchange.state == TurnState::Cancelling);
+        let can_send = !is_stopping && !self.message.read(cx).value().trim().is_empty();
         let exchanges: Vec<Div> = assistant
             .exchanges
             .iter()
@@ -1928,7 +1939,10 @@ impl Render for ChatView {
             .text_size(px(12.0))
             .line_height(px(18.0))
             .on_action(cx.listener(|chat, _: &Escape, window, cx| {
-                if chat.first.is_some() || chat.assistant.read(cx).is_busy() {
+                // A card that asks is answered first.
+                if chat.returning.take().is_some() {
+                    cx.notify();
+                } else if chat.first.is_some() || chat.assistant.read(cx).is_busy() {
                     chat.stop(window, cx);
                 } else {
                     cx.propagate();
@@ -1955,7 +1969,8 @@ impl Render for ChatView {
                     .children(super::created::unanswered_payment(cx))
                     .children(unread_settings_warning(cx)),
             )
-            .child(self.input(is_busy, cx))
+            .children(self.docked(cx))
+            .child(self.input(can_send, cx))
     }
 }
 

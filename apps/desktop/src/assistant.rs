@@ -32,7 +32,7 @@ use image::{ImageFormat, RgbaImage};
 use crate::account;
 use crate::color_match;
 use crate::creation::{
-    self, Asked, AskedBy, Jobs, Kind, Place, Quote, order_of, started, total_price,
+    self, Asked, AskedBy, Job, Jobs, Kind, Place, Quote, order_of, started, total_price,
 };
 use crate::cut;
 use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
@@ -40,7 +40,9 @@ use crate::editor::is_cropping;
 use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer, WatchConsent};
-use crate::session::{CaptionSelection, ExportState, LibrarySave, Panel, Session, write_canvas};
+use crate::session::{
+    CaptionSelection, ExportState, LibrarySave, Panel, PersonEdited, Session, write_canvas,
+};
 use crate::settings::{self, AgentKind, AgentStarts, LastStart, Settings, settings_folder};
 
 pub use shots::ShotCard;
@@ -68,6 +70,12 @@ const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. C
                                   propose_plan with every step, the undone ones too.";
 const PERSONS_STEP: &str = "The last change is the person's own and was left as it is. They can \
                             undo it themselves.";
+const GO_ON: &str = "Go on with the request below: you were stopped before it was done. What you \
+    did is still there unless the person changed it: read get_project again, keep the person's \
+    edits and do only what is left. It also lists the paid creations already ordered: do not \
+    order them again.\n\nThe request: ";
+const EDITED_MEANWHILE: &str = "The person changed the video while you waited: nothing was \
+    changed. Read get_project again, keep the person's edits, then go on.";
 const POLL_MILLIS: u64 = 16;
 const SLOW_AFTER: Duration = Duration::from_secs(5);
 const ANSWER_PAUSE: Duration = Duration::from_millis(500);
@@ -173,6 +181,17 @@ pub struct Step {
     pub kind: StepKind,
     pub running: u32,
     pub percent: Option<u32>,
+    /// A stop came before it ended.
+    pub is_cut: bool,
+}
+
+/// A manual edit stopped the turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    /// The card asks the person whether to go on.
+    Asked,
+    /// The person goes on alone.
+    Left,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,6 +256,16 @@ pub struct Exchange {
     pub question: SharedString,
     /// What the agent got, when it names more than the person reads.
     unseen: Option<String>,
+    /// What the agent was asked, in full: the steps of an agreed plan too.
+    request: String,
+    thoroughness: Option<Thoroughness>,
+    started_at: Instant,
+    pub worked_seconds: u64,
+    pub pause: Option<Pause>,
+    /// The person edited while a question about money was open.
+    is_stale: bool,
+    /// How many times it went on after a stop: what was asked for before buys nothing.
+    resumes: u32,
     pub reply: String,
     pub steps: Vec<Step>,
     pub permissions: Vec<PermissionRequest>,
@@ -288,6 +317,36 @@ impl Exchange {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.state, TurnState::Running | TurnState::Cancelling)
+    }
+
+    pub fn has_edits(&self) -> bool {
+        !self.edited.is_empty()
+    }
+
+    /// A stopped turn ends as stopped, whatever the agent answers.
+    fn end(&mut self, state: TurnState) {
+        let is_stopped = self.state == TurnState::Cancelling || state == TurnState::Cancelled;
+        self.state = if !is_stopped {
+            state
+        } else if matches!(self.problem, Some(Problem::StopNotSaved)) {
+            TurnState::Failed
+        } else {
+            TurnState::Cancelled
+        };
+    }
+
+    /// A question of the built-in agent that a press answers, and the turn goes on.
+    pub fn has_question(&self) -> bool {
+        matches!(
+            self.problem,
+            Some(
+                Problem::OverLimit { .. }
+                    | Problem::CostIncreased { .. }
+                    | Problem::Ask { .. }
+                    | Problem::TooManySteps
+                    | Problem::CostAccepted
+            )
+        )
     }
 }
 
@@ -423,6 +482,7 @@ pub struct Assistant {
     saved_turns: Vec<(TurnState, Option<PlanState>)>,
     chat_revision: Arc<AtomicU64>,
     _exports: Subscription,
+    _edits: Subscription,
     _spending: Subscription,
     _accepted: Subscription,
     _turns: Subscription,
@@ -444,6 +504,9 @@ impl Assistant {
                 }
             },
         );
+        let edits = cx.subscribe(&session, |assistant, _, edited: &PersonEdited, cx| {
+            assistant.person_edited(edited.0, cx);
+        });
         // The built-in agent hears of the switch at once, also in the middle of a reply.
         let settings = cx.observe_global::<Settings>(|assistant, _| assistant.tell_about_prices());
         // A job can be charged, and a limit can rise, after the turn is over.
@@ -483,6 +546,7 @@ impl Assistant {
             saved_turns: Vec::new(),
             chat_revision: Arc::default(),
             _exports: exports,
+            _edits: edits,
             _settings: settings,
             _spending: spending,
             _accepted: accepted,
@@ -586,6 +650,13 @@ impl Assistant {
             .map(|_| OTHER_VIDEO)
     }
 
+    /// The last reply, while its card asks whether to go on after a manual edit.
+    pub fn paused(&self) -> Option<&Exchange> {
+        self.exchanges.last().filter(|exchange| {
+            exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled
+        })
+    }
+
     pub fn shown_plan(&self, cx: &App) -> Option<usize> {
         if self.is_busy() {
             return None;
@@ -668,6 +739,71 @@ impl Assistant {
         self.send_as(question, text, consent, Some(index), window, cx);
     }
 
+    /// `true`: the person has to allow the chosen agent first, and `then` runs when they do.
+    /// `words` go back to the input when they do not.
+    fn asks_to_start(
+        &self,
+        words: Option<String>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(warning_command) = cx.global::<Settings>().agent.command().filter(|command| {
+            command.needs_start_warning()
+                && !cx
+                    .try_global::<StartedOutsideAgents>()
+                    .is_some_and(|started| started.0.contains(command))
+        }) else {
+            return false;
+        };
+        let video_id = self.session.read(cx).video_id();
+        let assistant = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let assistant = assistant.clone();
+            let warning_command = warning_command.clone();
+            let (then, words) = (then.clone(), words.clone());
+            let (cancelled, declined) = (assistant.clone(), words.clone());
+            dialog
+                .confirm()
+                .centered()
+                .title(tr("Start this agent?", "Запустить агента?"))
+                .description(tr(
+                    "This agent may read files, run commands, and use services from its own settings. The editor shows approval requests only when the agent sends them.",
+                    "Этот агент может читать файлы, запускать команды и пользоваться сервисами из своих настроек. Редактор показывает запросы на разрешение, только если агент их отправляет.",
+                ))
+                .ok_text(tr("Start", "Запустить"))
+                .cancel_text(tr("Cancel", "Отмена"))
+                .on_ok(move |_, window, cx| {
+                    let _ = assistant.update(cx, |assistant, cx| {
+                        if cx.global::<Settings>().agent.command().as_ref()
+                            == Some(&warning_command)
+                            && assistant.session.read(cx).video_id() == video_id
+                        {
+                            cx.default_global::<StartedOutsideAgents>()
+                                .0
+                                .insert(warning_command.clone());
+                            then(assistant, window, cx);
+                        } else if words.is_some() {
+                            assistant.unsent = words.clone();
+                            cx.notify();
+                        }
+                    });
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    if declined.is_some() {
+                        let _ = cancelled.update(cx, |assistant, cx| {
+                            assistant.unsent = declined.clone();
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+        });
+
+        true
+    }
+
     /// `consent` is what the person pressed, and `same_request` the exchange this one goes on with.
     fn send_as(
         &mut self,
@@ -687,71 +823,216 @@ impl Assistant {
             Consent::Unasked | Consent::Suggestion | Consent::AsksQuestions => None,
         };
 
-        let settings = cx.global::<Settings>();
-        let (kind, command) = (settings.agent.kind(), settings.agent.command());
-        if let Some(warning_command) = command.as_ref()
-            && warning_command.needs_start_warning()
-            && !cx
-                .try_global::<StartedOutsideAgents>()
-                .is_some_and(|started| started.0.contains(warning_command))
-        {
-            let warning_command = warning_command.clone();
-            let video_id = self.session.read(cx).video_id();
-            let assistant = cx.entity().downgrade();
-            // Only words of the person go back: not a suggestion, a plan or a repeat.
-            let is_typed = matches!(consent, Consent::Unasked) && same_request.is_none();
-            window.open_alert_dialog(cx, move |dialog, _, _| {
-                let assistant = assistant.clone();
-                let warning_command = warning_command.clone();
-                let (question, text) = (question.clone(), text.clone());
-                let (cancelled, declined) = (assistant.clone(), question.clone());
-                dialog
-                    .confirm()
-                    .centered()
-                    .title(tr("Start this agent?", "Запустить агента?"))
-                    .description(tr(
-                        "This agent may read files, run commands, and use services from its own settings. The editor shows approval requests only when the agent sends them.",
-                        "Этот агент может читать файлы, запускать команды и пользоваться сервисами из своих настроек. Редактор показывает запросы на разрешение, только если агент их отправляет.",
-                    ))
-                    .ok_text(tr("Start", "Запустить"))
-                    .cancel_text(tr("Cancel", "Отмена"))
-                    .on_ok(move |_, window, cx| {
-                        let _ = assistant.update(cx, |assistant, cx| {
-                            if cx.global::<Settings>().agent.command().as_ref()
-                                == Some(&warning_command)
-                                && assistant.session.read(cx).video_id() == video_id
-                            {
-                                cx.default_global::<StartedOutsideAgents>()
-                                    .0
-                                    .insert(warning_command.clone());
-                                assistant.send_as(
-                                    question.clone(), text.clone(), consent, same_request, window, cx,
-                                );
-                            } else if is_typed {
-                                assistant.unsent = Some(question.clone());
-                                cx.notify();
-                            }
-                        });
-                        true
-                    })
-                    .on_cancel(move |_, _, cx| {
-                        if is_typed {
-                            let _ = cancelled.update(cx, |assistant, cx| {
-                                assistant.unsent = Some(declined.clone());
-                                cx.notify();
-                            });
-                        }
-                        true
-                    })
-            });
+        // Only words of the person go back: not a suggestion, a plan or a repeat.
+        let is_typed = matches!(consent, Consent::Unasked) && same_request.is_none();
+        let again = (question.clone(), text.clone());
+        let asks = self.asks_to_start(
+            is_typed.then(|| question.clone()),
+            move |assistant, window, cx| {
+                let (question, text) = again.clone();
+                assistant.send_as(question, text, consent, same_request, window, cx);
+            },
+            window,
+            cx,
+        );
+        if asks {
             return;
         }
+        let kind = cx.global::<Settings>().agent.kind();
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
+        // "Send again" means what the person meant the first time, while it is still there.
+        let screen = same_request
+            .filter(|_| agreed.is_none())
+            .and_then(|index| self.exchanges.get(index))
+            .filter(|first| {
+                first.video_id == video_id && first.screen.is_selection_in(session.video())
+            })
+            .map_or_else(|| screen_of(session, cx), |first| first.screen.clone());
+
+        // A new offer covers what an older one did; clicking both would pay twice.
+        for exchange in &mut self.exchanges {
+            exchange.review = None;
+            if matches!(
+                exchange.watching,
+                Some(Watching::Preparing | Watching::Offered(_) | Watching::Short { .. })
+            ) {
+                exchange.watching = Some(Watching::Declined);
+            }
+        }
+
+        let message_id = MessageId::new();
+        let (task_id, outside_cost) = same_request
+            .and_then(|index| self.exchanges.get(index))
+            .map_or_else(
+                || (message_id.to_string(), 0),
+                |exchange| (exchange.task_id.clone(), exchange.outside_cost),
+            );
+        self.exchanges.push(Exchange {
+            message_id,
+            task_id: task_id.clone(),
+            creations: Vec::new(),
+            creation_quotes: Vec::new(),
+            outside_cost,
+            video_id,
+            agent: kind,
+            unseen: (agreed.is_none() && text != question).then(|| text.clone()),
+            request: text.clone(),
+            thoroughness: agreed,
+            started_at: Instant::now(),
+            worked_seconds: 0,
+            pause: None,
+            is_stale: false,
+            resumes: 0,
+            question: question.into(),
+            reply: String::new(),
+            steps: Vec::new(),
+            permissions: Vec::new(),
+            refused: None,
+            skips_questions: settings::questions_off_now()
+                .filter(|_| !matches!(consent, Consent::AsksQuestions)),
+            turned_down: Vec::new(),
+            turned_down_count: 0,
+            state: TurnState::Running,
+            problem: None,
+            spent_micro_dollars: 0,
+            spent_read: None,
+            cost_before: 0,
+            edited: Vec::new(),
+            is_writing: false,
+            is_slow: false,
+            watching: None,
+            plan: None,
+            suggestions: Vec::new(),
+            shots: Vec::new(),
+            export_notices: Vec::new(),
+            review: None,
+            changes: ChangesByVideo::default(),
+            plan_waits: false,
+            is_agreed: agreed.is_some(),
+            is_restored: false,
+            yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
+                .then(|| settings::advice().yes()),
+            screen,
+        });
+        self.deliver(text, agreed, window, cx);
+    }
+
+    /// Runs the last reply again after a stop or a pause, with the same budget and consents.
+    pub fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.handle_events(window, cx);
+        let Some(exchange) = self.exchanges.last() else {
+            return;
+        };
+        let (message_id, video_id) = (exchange.message_id, exchange.video_id);
+        if exchange.state != TurnState::Cancelled
+            || exchange.is_restored
+            || self.session.read(cx).project().video(video_id).is_none()
+        {
+            return;
+        }
+        if self.session.read(cx).video_id() != video_id {
+            self.session
+                .update(cx, |session, cx| session.open_video(video_id, window, cx));
+        }
+        let asks = self.asks_to_start(
+            None,
+            move |assistant, window, cx| {
+                // The reply the press was for may be an older one by now.
+                if assistant
+                    .exchanges
+                    .last()
+                    .is_some_and(|last| last.message_id == message_id)
+                {
+                    assistant.go_on(window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+        if asks {
+            return;
+        }
+        let screen = screen_of(self.session.read(cx), cx);
+        let kind = cx.global::<Settings>().agent.kind();
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        exchange.agent = kind;
+        exchange.state = TurnState::Running;
+        exchange.pause = None;
+        exchange.problem = None;
+        exchange.refused = None;
+        exchange.is_stale = false;
+        exchange.resumes += 1;
+        exchange.is_writing = false;
+        exchange.is_slow = false;
+        exchange.screen = screen;
+        exchange.started_at = started_before(exchange.worked_seconds);
+        let text = format!("{GO_ON}{}", exchange.request);
+        let thoroughness = exchange.thoroughness;
+        self.deliver(text, thoroughness, window, cx);
+    }
+
+    /// "I'll go on myself": the reply stays stopped.
+    pub fn leave_paused(&mut self, cx: &mut Context<Self>) {
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange.pause = exchange.pause.map(|_| Pause::Left);
+            cx.notify();
+        }
+    }
+
+    fn person_edited(&mut self, video_id: VideoId, cx: &mut Context<Self>) {
+        // Then the agent cannot edit anyway.
+        if self.is_advice_only() {
+            return;
+        }
+        let folder = self.session.read(cx).folder();
+        let has_job_question = self.exchanges.last().is_some_and(|exchange| {
+            creation::jobs(cx)
+                .read(cx)
+                .of_task(folder, &exchange.task_id())
+                .any(Job::asks)
+        });
+        let Some(exchange) = self
+            .exchanges
+            .last_mut()
+            .filter(|exchange| exchange.video_id == video_id && !exchange.plan_waits)
+        else {
+            return;
+        };
+        let is_running = exchange.state == TurnState::Running;
+        let asks_about_watching = matches!(
+            exchange.watching,
+            Some(Watching::Offered(_) | Watching::Short { .. })
+        );
+        if exchange.has_question() || is_running && (has_job_question || asks_about_watching) {
+            exchange.is_stale = true;
+        } else if is_running {
+            exchange.pause = Some(Pause::Asked);
+            self.cancel(cx);
+        }
+    }
+
+    /// The part of sending that prepares the view and sends, for a new and for a resumed reply.
+    fn deliver(
+        &mut self,
+        text: String,
+        thoroughness: Option<Thoroughness>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = cx.global::<Settings>();
+        let (kind, command) = (settings.agent.kind(), settings.agent.command());
         let config = match kind {
             AgentKind::BuiltIn => Config::BuiltIn {
                 project_id: self.session.read(cx).project().project_id.to_string(),
                 key_changes: account::KEY_CHANGES.load(Ordering::Relaxed),
                 models: settings.models.clone(),
-                thoroughness: agreed.unwrap_or(Thoroughness::Normal),
+                thoroughness: thoroughness.unwrap_or(Thoroughness::Normal),
             },
             AgentKind::ClaudeCode
             | AgentKind::Codex
@@ -773,90 +1054,27 @@ impl Assistant {
         {
             self.drop_agent();
         }
+        let cost_now = self
+            .running
+            .as_ref()
+            .map_or(0, |running| running.cost_micro_dollars);
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        // The row of the task holds its whole cost, so what it had counts on.
+        exchange.cost_before = cost_now - exchange.outside_cost;
+        let (task_id, screen) = (exchange.task_id(), exchange.screen.clone());
 
         let session = self.session.read(cx);
         let (folder, project) = (session.folder().to_owned(), session.project().clone());
         let video_id = session.video_id();
         let history = recent_edits(session, video_id);
-        // "Send again" means what the person meant the first time, while it is still there.
-        let screen = same_request
-            .filter(|_| agreed.is_none())
-            .and_then(|index| self.exchanges.get(index))
-            .filter(|first| {
-                first.video_id == video_id && first.screen.is_selection_in(session.video())
-            })
-            .map_or_else(|| screen_of(session, cx), |first| first.screen.clone());
         let shown_frame = screen.shown_frame(session.video());
         let shown_at = if shown_frame == screen.playhead {
             "at the playhead"
         } else {
             "in the middle of what is selected"
         };
-
-        // A new offer covers what an older one did; clicking both would pay twice.
-        for exchange in &mut self.exchanges {
-            exchange.review = None;
-            if matches!(
-                exchange.watching,
-                Some(Watching::Preparing | Watching::Offered(_) | Watching::Short { .. })
-            ) {
-                exchange.watching = Some(Watching::Declined);
-            }
-        }
-
-        let message_id = MessageId::new();
-        let (task_id, outside_cost) = same_request
-            .and_then(|index| self.exchanges.get(index))
-            .map_or_else(
-                || (message_id.to_string(), 0),
-                |exchange| (exchange.task_id.clone(), exchange.outside_cost),
-            );
-        let cost_now = self
-            .running
-            .as_ref()
-            .map_or(0, |running| running.cost_micro_dollars);
-
-        self.exchanges.push(Exchange {
-            message_id,
-            task_id: task_id.clone(),
-            creations: Vec::new(),
-            creation_quotes: Vec::new(),
-            outside_cost,
-            video_id,
-            agent: kind,
-            unseen: (agreed.is_none() && text != question).then(|| text.clone()),
-            question: question.into(),
-            reply: String::new(),
-            steps: Vec::new(),
-            permissions: Vec::new(),
-            refused: None,
-            skips_questions: settings::questions_off_now()
-                .filter(|_| !matches!(consent, Consent::AsksQuestions)),
-            turned_down: Vec::new(),
-            turned_down_count: 0,
-            state: TurnState::Running,
-            problem: None,
-            spent_micro_dollars: 0,
-            spent_read: None,
-            // The row of the task holds its whole cost, so what it had counts on.
-            cost_before: cost_now - outside_cost,
-            edited: Vec::new(),
-            is_writing: false,
-            is_slow: false,
-            watching: None,
-            plan: None,
-            suggestions: Vec::new(),
-            shots: Vec::new(),
-            export_notices: Vec::new(),
-            review: None,
-            changes: ChangesByVideo::default(),
-            plan_waits: false,
-            is_agreed: agreed.is_some(),
-            is_restored: false,
-            yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
-                .then(|| settings::advice().yes()),
-            screen: screen.clone(),
-        });
         self.heard_at = Instant::now();
         cx.notify();
 
@@ -970,6 +1188,9 @@ impl Assistant {
         for request in exchange.permissions.drain(..) {
             let _ = request.reply.send(false);
         }
+        for step in &mut exchange.steps {
+            step.is_cut |= step.running > 0;
+        }
         let task_id = exchange.task_id();
         // A shot that is still being prepared has no job yet for the line below to stop.
         for ordering in self
@@ -1047,7 +1268,7 @@ impl Assistant {
             && exchange.is_busy()
         {
             exchange.problem = Some(problem);
-            exchange.state = TurnState::Failed;
+            exchange.end(TurnState::Failed);
         }
         cx.notify();
     }
@@ -1203,6 +1424,9 @@ impl Assistant {
         resume: impl FnOnce(&BuiltinAgent),
     ) {
         self.tell_about_prices();
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange.started_at = started_before(exchange.worked_seconds);
+        }
         if let Some(Running {
             backend: Backend::BuiltIn { agent, .. },
             ..
@@ -1308,7 +1532,12 @@ impl Assistant {
             && exchange.is_busy()
         {
             exchange.permissions.clear();
-            exchange.state = TurnState::Stopped(failure);
+            // The save of the stop ends the turn.
+            if self.saving_stop && exchange.state == TurnState::Cancelling {
+                self.stop_reported = true;
+            } else {
+                exchange.end(TurnState::Stopped(failure));
+            }
         }
         cx.notify();
     }
@@ -1361,11 +1590,17 @@ impl Assistant {
 
     fn watch_silence(&mut self, cx: &mut Context<Self>) {
         let is_slow = self.heard_at.elapsed() >= SLOW_AFTER;
-        if let Some(exchange) = self.exchanges.last_mut()
-            && exchange.is_slow != is_slow
-        {
-            exchange.is_slow = is_slow;
-            cx.notify();
+        if let Some(exchange) = self.exchanges.last_mut() {
+            let seconds = if exchange.is_busy() {
+                exchange.started_at.elapsed().as_secs()
+            } else {
+                exchange.worked_seconds
+            };
+            if exchange.is_slow != is_slow || exchange.worked_seconds != seconds {
+                exchange.is_slow = is_slow;
+                exchange.worked_seconds = seconds;
+                cx.notify();
+            }
         }
     }
 
@@ -1496,16 +1731,11 @@ impl Assistant {
                     && exchange.is_busy()
                 {
                     exchange.permissions.clear();
-                    exchange.state = match end {
+                    exchange.end(match end {
                         TurnEnd::Done => TurnState::Done,
-                        TurnEnd::Cancelled
-                            if matches!(exchange.problem, Some(Problem::StopNotSaved)) =>
-                        {
-                            TurnState::Failed
-                        }
                         TurnEnd::Cancelled => TurnState::Cancelled,
                         TurnEnd::Failed => TurnState::Failed,
-                    };
+                    });
                     cx.notify();
                 }
             }
@@ -1588,6 +1818,10 @@ impl Assistant {
         })
     }
 
+    fn resumes(&self) -> u32 {
+        self.exchanges.last().map_or(0, |exchange| exchange.resumes)
+    }
+
     /// The message goes on in another video, with no consent carried over.
     fn follow_video(&mut self, video_id: VideoId, cx: &mut Context<Self>) {
         let screen = screen_of(self.session.read(cx), cx);
@@ -1610,10 +1844,15 @@ impl Assistant {
         let is_outside = exchange.agent != AgentKind::BuiltIn;
         let (is_agreed, changes) = (exchange.is_agreed, exchange.changes.of(video_id));
         exchange.is_writing = false;
+        let is_stale = action.changes_something() && std::mem::take(&mut exchange.is_stale);
         if action.changes_something()
             && let Some(refusal) = self.barred(message_id, Some(video_id), cx)
         {
             let _ = reply.send(ToolReply::Refused(refusal.into()));
+            return;
+        }
+        if is_stale {
+            let _ = reply.send(ToolReply::Refused(EDITED_MEANWHILE.into()));
             return;
         }
         let session = self.session.clone();
@@ -1852,11 +2091,14 @@ impl Assistant {
                     chosen: cx.global::<Settings>().models.clone(),
                 };
                 let project_id = project.project_id.to_string();
+                let resumes = self.resumes();
                 cx.spawn(async move |assistant, cx| {
                     let planned = cx.background_spawn(async move { order_of(asked) }).await;
                     let _ = assistant.update(cx, |assistant, cx| match planned {
                         // A stopped turn buys nothing.
-                        _ if !assistant.is_running(message_id) => {
+                        _ if !assistant.is_running(message_id)
+                            || assistant.resumes() != resumes =>
+                        {
                             let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                         }
                         Ok((_, quote)) if is_estimate => {
@@ -2006,6 +2248,7 @@ impl Assistant {
                 }
                 let chosen = cx.global::<Settings>().models.clone();
                 let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
+                let resumes = self.resumes();
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -2018,7 +2261,7 @@ impl Assistant {
                         })
                         .await;
                     let _ = assistant.update(cx, |assistant, cx| {
-                        if !assistant.is_running(message_id) {
+                        if !assistant.is_running(message_id) || assistant.resumes() != resumes {
                             let _ = reply.send(ToolReply::Refused(STOPPED.into()));
                             return;
                         }
@@ -2573,11 +2816,15 @@ impl Assistant {
     fn step(&mut self, kind: StepKind, cx: &mut Context<Self>) -> Option<(usize, usize)> {
         let exchange_index = self.exchanges.len().checked_sub(1)?;
         let steps = &mut self.exchanges[exchange_index].steps;
-        if steps.last().is_none_or(|step| step.kind != kind) {
+        if steps
+            .last()
+            .is_none_or(|step| step.kind != kind || step.is_cut)
+        {
             steps.push(Step {
                 kind,
                 running: 0,
                 percent: None,
+                is_cut: false,
             });
         }
         cx.notify();
@@ -2605,6 +2852,7 @@ impl Assistant {
         let deadline = Instant::now() + CREATION_TIMEOUT - REPORT_MARGIN;
         let run = Arc::new(run);
 
+        let resumes = self.resumes();
         cx.spawn(async move |assistant, cx| {
             let first_run = Arc::clone(&run);
             let mut found = cx.background_spawn(async move { first_run() }).await;
@@ -2621,6 +2869,9 @@ impl Assistant {
                     _ => break None,
                 };
                 let next = assistant.update(cx, |assistant, cx| {
+                    if assistant.resumes() != resumes {
+                        return NextWatch::Stopped;
+                    }
                     assistant.next_watch(exchange_index, message_id, has_watched, has_waited, cx)
                 });
                 match next.unwrap_or(NextWatch::Stopped) {
@@ -2650,7 +2901,9 @@ impl Assistant {
                             })
                             .await;
                         let _ = assistant.update(cx, |assistant, cx| {
-                            assistant.watch_prepared(exchange_index, message_id, offer, cx);
+                            if assistant.resumes() == resumes {
+                                assistant.watch_prepared(exchange_index, message_id, offer, cx);
+                            }
                         });
                     }
                     NextWatch::Watched => break None,
@@ -3085,6 +3338,13 @@ impl Assistant {
         })
         .detach();
     }
+}
+
+/// The start of a turn that has already worked this long.
+fn started_before(worked_seconds: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_secs(worked_seconds))
+        .unwrap_or(now)
 }
 
 fn screen_of(session: &Session, cx: &App) -> Screen {
