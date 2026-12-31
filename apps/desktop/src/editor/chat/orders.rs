@@ -188,7 +188,7 @@ impl ChatView {
                         .text_size(px(11.0))
                         .text_color(theme::muted())
                         .child(icon(making.mark(), px(14.0), theme::muted()))
-                        .child(making.label()),
+                        .child(Making::name_of(&job.order)),
                 )
                 .child(typed),
         );
@@ -498,8 +498,8 @@ impl ChatView {
         card(mark, job.order.prompt.clone(), text, actions).into_any_element()
     }
 
-    /// "Use" for a replacement of a clip, "Insert" for everything else, and nothing for a
-    /// replacement in another video.
+    /// "Use" for a replacement of a clip, "Insert" for what is not on the timeline yet, and
+    /// nothing for a replacement in another video.
     fn put_button(
         &self,
         id: impl Into<ElementId>,
@@ -507,13 +507,24 @@ impl ChatView {
         change: Option<&Change>,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let video_id = self.session.read(cx).video_id();
+        let session = self.session.read(cx);
+        let video_id = session.video_id();
         if change.is_some_and(|change| change.is_placed && change.video_id != video_id) {
             return None;
         }
         let change = change
             .filter(|change| change.is_placed && !change.is_extension)
             .cloned();
+        let video = session.video();
+        let is_on_timeline = video.clips.iter().any(|clip| clip.media_id == media_id)
+            || video.music.iter().any(|music| music.media_id == media_id)
+            || video
+                .overlays
+                .iter()
+                .any(|overlay| overlay.media_id == media_id);
+        if change.is_none() && is_on_timeline {
+            return None;
+        }
         let label = if change.is_some() {
             tr("Use", "Поставить")
         } else {
@@ -601,15 +612,16 @@ impl ChatView {
         let session = self.session.read(cx);
         let media = session.project().media(media_id)?;
         let micros = media.time_base.ticks_to_micros(media.duration);
+        let kind_name = Making::name_of(&job.order);
         let number = self
             .project_jobs(cx)
             .filter(|other| {
-                other.order.kind == job.order.kind
+                Making::name_of(&other.order) == kind_name
                     && other.job_id <= job.job_id
                     && matches!(other.state, State::Done { .. })
             })
             .count();
-        let name = format!("{} {number}", Making::of(&job.order).label());
+        let name = format!("{kind_name} {number}");
         let is_playing = self
             .listening_to
             .as_ref()

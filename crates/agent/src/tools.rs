@@ -693,8 +693,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         single_result(
             "generate_sound",
-            "Starts making a voiceover or a sound with a paid model; duration_ms is its length. It \
-             lands at the playhead: to start it elsewhere, call show with at_ms first.",
+            "Starts making a voiceover or a sound with a paid model; duration_ms is its length. Put \
+             the words of a voiceover in quotes after a colon: the money held then follows their \
+             length. It lands at the playhead: to start it elsewhere, call show with at_ms first.",
         ),
         tool::<SetFormat>(
             "set_format",

@@ -125,7 +125,10 @@ fn reserved_sound(ledger: &Ledger) -> Reserved<SoundRequest<'static>> {
     asking.confirm_above = None;
     set_limits(ledger, asking).unwrap();
     let model = media_model(Price::AudioSecond(2_500_000_000));
-    let request = SoundRequest { prompt: "a line" };
+    let request = SoundRequest {
+        prompt: "a line",
+        seconds: None,
+    };
     ledger
         .reserve_for("task", "project", &model, request, None)
         .unwrap()
@@ -354,7 +357,10 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
     });
 
     let model = media_model(Price::AudioSecond(2_500_000_000));
-    let request = SoundRequest { prompt: "a line" };
+    let request = SoundRequest {
+        prompt: "a line",
+        seconds: None,
+    };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
         .unwrap();

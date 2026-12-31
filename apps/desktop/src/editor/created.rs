@@ -121,11 +121,11 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
                 actions.insert(0, buy);
             }
             let text = if *needs_files {
-                let lost = tr(
+                tr(
                     "Its frames or clip were not kept. Choose them again and create it anew",
                     "Кадры или клип не сохранены. Выберите их снова и создайте заново",
-                );
-                format!("{lost}\n{}", job.order.prompt)
+                )
+                .to_owned()
             } else {
                 String::new()
             };
@@ -189,7 +189,7 @@ pub fn question(job: &Job, jobs: &Entity<Jobs>, cx: &App) -> Option<Div> {
     let waits = tr("Waiting for your answer", "Жду вашего ответа");
 
     let body = match (&job.state, text.trim_end_matches('.')) {
-        // No answer is waited for, and the request's own words end the text.
+        // No answer is waited for.
         (State::Restored { needs_files: true }, _) => text.clone(),
         (_, "") => waits.to_owned(),
         (_, text) => format!("{text}. {waits}"),
@@ -250,7 +250,8 @@ pub fn card(mark: &'static str, title: String, text: String, actions: Vec<Statef
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(title))
+                        // All of it: a person reads the words to be spoken before paying.
+                        .child(title)
                         .child(muted(text)),
                 ),
         )
