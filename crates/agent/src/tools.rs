@@ -109,9 +109,11 @@ Take the audience, goal and tone from the request, the brief in the view and the
 request is vague (make a video of this, livelier, expensive) and none of them tells the audience \
 or the goal, look at the footage, ask ONE short question with two or three likely answers in \
 suggest, and stop before any edit. Never ask it twice: if the person leaves it to you, choose and \
-say what you chose. Else ask only if the answer changes the result. Save with set_brief what the \
-person says about the audience, goal or tone of their videos, also in a request, and what you \
-chose when they left it to you, never another guess: nobody is asked for it again.\n\
+say what you chose. Else ask only if the answer changes the result. The brief holds only what \
+stays true between videos: save with set_brief what the person says about the audience, goal or \
+tone of their videos, also in a request, and what you chose of these when they left it to you, \
+never another guess, so nobody is asked again. A wish for this one video (make it funny) is not \
+saved.\n\
 Before work that takes more than one edit, say the plan in the chat in two or three lines: what \
 the video will be, what goes and why. If the view says that no approval is needed, go on at once. \
 Else, when the pass moves a clip, adds more than one or removes over a fifth of the length, \
@@ -766,8 +768,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<SetBrief>(
             "set_brief",
             "Remembers for whom, why and in what tone the person makes videos, for every video of \
-             the project. get_project shows it and the person can edit it. A field left out \
-             stays; an empty one is cleared.",
+             the project: only what stays true between videos, not a wish for one of them. \
+             get_project shows it and the person can edit it. A field left out stays; an empty \
+             one is cleared.",
         ),
         tool::<ProposePlan>(
             "propose_plan",

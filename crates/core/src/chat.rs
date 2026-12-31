@@ -130,7 +130,7 @@ pub fn write_chat(project: &Path, messages: &[ChatMessage]) -> io::Result<()> {
     fs::rename(&pending, folder.join(CHAT_FILE))
 }
 
-fn hidden(text: &str) -> String {
+pub(crate) fn hidden(text: &str) -> String {
     without_keys(&without_paths(&without_home(text)))
 }
 

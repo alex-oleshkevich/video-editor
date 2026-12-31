@@ -1,7 +1,7 @@
 use editor_core::{Brief, MAX_BRIEF_CHARS, Operation};
 use gpui::{
     AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px,
+    Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -10,7 +10,8 @@ use crate::language::tr;
 use crate::session::Session;
 use crate::theme;
 
-/// The three fields of the project brief. A field is saved on Enter or when it is left.
+/// The three fields of the project brief. A field is saved on Enter, when it is left, and before
+/// the project or the window closes.
 pub struct BriefFields {
     session: Entity<Session>,
     inputs: [Entity<InputState>; 3],
@@ -48,13 +49,16 @@ impl BriefFields {
 
         let mut changed = vec![cx.observe_in(&session, window, Self::follow)];
         for input in &inputs {
-            changed.push(
-                cx.subscribe_in(input, window, |fields, _, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        fields.save(window, cx);
-                    }
-                }),
-            );
+            changed.push(cx.subscribe_in(
+                input,
+                window,
+                |fields, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => fields.save(window, cx),
+                    // For the warning about the length.
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Focus => {}
+                },
+            ));
         }
 
         Self {
@@ -65,18 +69,24 @@ impl BriefFields {
         }
     }
 
-    fn follow(&mut self, session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) {
-        let now = texts(session.read(cx).project().brief.as_ref());
-        for (index, text) in now.into_iter().enumerate() {
-            if self.shown[index] != text {
-                self.inputs[index]
-                    .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
-                self.shown[index] = text;
+    fn follow(&mut self, _: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_stored(false, window, cx);
+    }
+
+    /// Puts the stored brief into the fields. Unless it was just saved, what the person is typing
+    /// stays, and wins when they leave the field.
+    fn show_stored(&mut self, is_saved: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let stored = texts(self.session.read(cx).project().brief.as_ref());
+        for ((input, shown), text) in self.inputs.iter().zip(&mut self.shown).zip(stored) {
+            let typed = input.read(cx).value();
+            if (is_saved || typed == *shown) && typed != text {
+                input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
             }
+            *shown = text;
         }
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video_id = session.video_id();
         let saved = session.project().brief.clone().unwrap_or_default();
@@ -96,16 +106,23 @@ impl BriefFields {
             self.session
                 .update(cx, |session, cx| session.apply(edit, window, cx));
         }
+        // The fields show what was stored: trimmed, cut, without keys and paths.
+        self.show_stored(true, window, cx);
     }
 }
 
 impl Render for BriefFields {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let names = [
             tr("Audience", "Аудитория"),
             tr("Goal", "Цель"),
             tr("Tone", "Тон"),
         ];
+
+        let too_long = self
+            .inputs
+            .each_ref()
+            .map(|input| input.read(cx).value().trim().chars().count() > MAX_BRIEF_CHARS);
 
         div()
             .px(px(16.0))
@@ -122,13 +139,21 @@ impl Render for BriefFields {
                 "The agent reads it for every video of the project.",
                 "Агент читает его для каждого ролика проекта.",
             )))
-            .children(names.into_iter().zip(&self.inputs).map(|(name, input)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(label(name))
-                    .child(Input::new(input).aria_label(name))
-            }))
+            .children(names.into_iter().zip(&self.inputs).zip(too_long).map(
+                |((name, input), is_too_long)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(label(name))
+                        .child(Input::new(input).aria_label(name))
+                        .when(is_too_long, |field| {
+                            field.child(div().text_color(theme::muted()).child(tr(
+                                "Only the first 300 characters are kept",
+                                "Сохранятся только первые 300 знаков",
+                            )))
+                        })
+                },
+            ))
     }
 }

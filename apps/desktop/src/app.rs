@@ -229,7 +229,7 @@ impl Workspace {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = match &self.screen {
             Screen::Editor(editor) | Screen::Settings(_, Some(editor)) => {
-                if !editor.update(cx, |editor, cx| editor.save_export_post(window, cx)) {
+                if !editor.update(cx, |editor, cx| editor.save_typed(window, cx)) {
                     return;
                 }
                 Some(editor.read(cx).session().clone())
@@ -657,7 +657,7 @@ impl Workspace {
 
     pub fn show_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Screen::Editor(editor) = &self.screen {
-            if !editor.update(cx, |editor, cx| editor.save_export_post(window, cx)) {
+            if !editor.update(cx, |editor, cx| editor.save_typed(window, cx)) {
                 return;
             }
             let session = editor.read(cx).session().clone();

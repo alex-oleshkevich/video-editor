@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
 use crate::caption::{captions_on_sounds, clamp_words, move_words, retimed_words};
+use crate::chat::hidden;
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
@@ -796,6 +797,12 @@ impl Operation {
                 if !brief.is_valid() {
                     return Err(OperationError::OutOfRange("brief"));
                 }
+                // As in the chat: a shared project and a model get no key or path of this computer.
+                let brief = Brief {
+                    audience: hidden(&brief.audience),
+                    goal: hidden(&brief.goal),
+                    tone: hidden(&brief.tone),
+                };
                 project.brief = (brief != Brief::default()).then_some(brief);
             }
             Self::WritePost {

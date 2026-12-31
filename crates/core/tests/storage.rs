@@ -1300,8 +1300,8 @@ fn invalid_audio_lengths_are_refused() {
 
 // The brief is optional in the project file, and undo takes it back after a reopen.
 // GIVEN a project without a brief
-// WHEN it is saved, then the person saves a brief and the project is opened again
-// THEN the first file has no brief and the opened one has it
+// WHEN it is saved, then the person saves a brief with a key and the project is opened again
+// THEN the first file has no brief and the opened one has it without the key
 // AND one undo takes it away and one redo brings it back
 // AND a brief over 300 characters in the file makes loading fail
 #[test]
@@ -1317,11 +1317,19 @@ fn a_brief_is_optional_capped_and_undone_after_a_reopen() {
         goal: "Visits".into(),
         ..Brief::default()
     };
+    let typed = Brief {
+        tone: "sk-or-v1-0123456789abcdef0123".into(),
+        ..brief.clone()
+    };
+    let brief = Brief {
+        tone: "[key]".into(),
+        ..brief
+    };
     let mut editor = Editor::new(project);
     editor
         .apply(Operation::SetBrief {
             video_id,
-            brief: brief.clone(),
+            brief: typed,
         })
         .unwrap();
     let saves = SaveQueue::new();

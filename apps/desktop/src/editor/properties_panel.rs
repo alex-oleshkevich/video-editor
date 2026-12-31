@@ -57,6 +57,10 @@ impl PropertiesPanel {
         }
     }
 
+    pub fn save_brief(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.brief.update(cx, |brief, cx| brief.save(window, cx));
+    }
+
     fn layer_pointer(&self, cx: &mut Context<Self>) -> Div {
         let open = quiet_button("open-layer-settings", tr("Open them", "Открыть")).on_click(
             cx.listener(|panel, _, _, cx| {
