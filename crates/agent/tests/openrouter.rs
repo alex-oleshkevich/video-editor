@@ -552,6 +552,44 @@ async fn the_agent_goes_on_once_a_late_sound_price_comes() {
     assert_eq!(requests.iter().position(is_step), Some(3));
 }
 
+// A provider that stalls does not keep other purchases waiting for long.
+// GIVEN a sound held at $0.90, and an OpenRouter that never answers what it cost
+// WHEN the app has asked for 9 minutes
+// THEN it stops asking, and a purchase is refused as an unconfirmed payment
+// AND the $0.90 stay counted
+#[tokio::test]
+async fn a_stalled_price_question_ends_at_its_deadline() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Never
+        }
+    });
+    let sound = reserved_sound(&ledger);
+    server
+        .client_waiting(Duration::from_secs(300))
+        .sound(checked(sound), &folder.0.join("line.mp3"))
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    ledger.price_asked().await;
+
+    assert!(started.elapsed() <= Duration::from_secs(9 * 60 + 1));
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
+}
+
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
 // GIVEN a list with a token price below a micro-dollar and a video priced in cents
 // WHEN the catalog is fetched, saved and loaded

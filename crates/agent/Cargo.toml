@@ -28,7 +28,7 @@ name = "session"
 harness = false
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
 
 [lints]
 workspace = true

@@ -47,6 +47,9 @@ const MAX_ATTEMPTS: u32 = 3;
 // Each wait is twice the one before: together about eight minutes.
 const FIRST_PRICE_DELAY: Duration = Duration::from_secs(1);
 const PRICE_ATTEMPTS: u32 = 9;
+// Other purchases wait for all the questions together, and "Count estimate" for a single one.
+const PRICE_DEADLINE: Duration = Duration::from_secs(9 * 60);
+const PRICE_QUESTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: u32 = 3;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -666,16 +669,20 @@ impl Client {
         let asking = ledger.claim_price(&call_id);
         drop(reservation);
         tokio::spawn(async move {
-            let mut delay = FIRST_PRICE_DELAY;
-            for _ in 0..PRICE_ATTEMPTS {
-                sleep(delay).await;
-                delay *= 2;
-                // It fails while another one asks; the person can also count the estimate.
-                let _ = ledger.recover_payment(&client, &call_id).await;
-                if matches!(ledger.was_settled(&call_id), Ok(true)) {
-                    break;
+            let questions = async {
+                let mut delay = FIRST_PRICE_DELAY;
+                for _ in 0..PRICE_ATTEMPTS {
+                    sleep(delay).await;
+                    delay *= 2;
+                    // It fails while another one asks; the person can also count the estimate.
+                    let question = ledger.recover_payment(&client, &call_id);
+                    let _ = timeout(PRICE_QUESTION_TIMEOUT, question).await;
+                    if matches!(ledger.was_settled(&call_id), Ok(true)) {
+                        break;
+                    }
                 }
-            }
+            };
+            let _ = timeout(PRICE_DEADLINE, questions).await;
             drop(asking);
             ledger.price_asked.notify_one();
         });
