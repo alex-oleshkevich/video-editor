@@ -67,6 +67,7 @@ const MAX_REQUEST_PICTURES: usize = 8;
 #[derive(Clone, Copy)]
 enum Answer {
     Raise,
+    Cheaper,
     Finish,
     Allow,
     Refuse,
@@ -1236,13 +1237,24 @@ impl ChatView {
     fn stopped(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
         let problem = exchange.problem.as_ref()?;
         let answers = match problem {
-            Problem::OverLimit { .. } => vec![
-                (Answer::Raise, add_label()),
-                (
-                    Answer::Finish,
-                    tr("Finish without this", "Закончить без этого").to_owned(),
-                ),
-            ],
+            Problem::OverLimit {
+                cheaper_micro_dollars,
+                ..
+            } => {
+                let finish = tr("Finish without this", "Закончить без этого").to_owned();
+                let cheaper = cheaper_micro_dollars.map(|hold| {
+                    let label = tr("Cheaper model, hold", "Модель дешевле, резерв");
+                    (Answer::Cheaper, format!("{label} {}", price_up(hold)))
+                });
+                [
+                    Some((Answer::Raise, add_label())),
+                    Some((Answer::Finish, finish)),
+                    cheaper,
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            }
             Problem::CostIncreased { .. } => vec![
                 (Answer::Raise, tr("Continue", "Продолжить").to_owned()),
                 (
@@ -1358,6 +1370,7 @@ impl ChatView {
         let workspace = self.workspace.clone();
         self.assistant.update(cx, |assistant, cx| match answer {
             Answer::Raise => assistant.raise_limit(window, cx),
+            Answer::Cheaper => assistant.use_cheaper_model(window, cx),
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),

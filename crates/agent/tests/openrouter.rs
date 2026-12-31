@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,12 +49,27 @@ fn chat_model() -> Model {
     }
 }
 
+fn cheap_model() -> Model {
+    Model {
+        model_id: "cheap/model".into(),
+        price: Price::Tokens {
+            input: 1_000,
+            output: 1_000,
+            request: 0,
+            long: Vec::new(),
+            cache_writes: Vec::new(),
+        },
+        ..chat_model()
+    }
+}
+
 fn start(server: &Server, folder: &Folder) -> (BuiltinAgent, Receiver<AgentEvent>) {
     BuiltinAgent::start(BuiltinSettings {
         catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
+        cheaper: None,
         project_id: "project".into(),
     })
     .unwrap()
@@ -129,10 +144,13 @@ fn a_call_over_budget_never_reaches_the_server() {
     let halted = events.recv_timeout(WAIT).unwrap();
     assert!(matches!(
         halted,
-        AgentEvent::Halted(Halt::Budget(LedgerError::OverLimit {
-            left_micro_dollars: 1,
-            ..
-        }))
+        AgentEvent::Halted(Halt::Budget(
+            LedgerError::OverLimit {
+                left_micro_dollars: 1,
+                ..
+            },
+            None
+        ))
     ));
     let end = events.recv_timeout(WAIT).unwrap();
     assert!(matches!(end, AgentEvent::TurnEnded(TurnEnd::Failed)));
@@ -422,11 +440,14 @@ fn a_confirmed_task_goes_on_from_the_halted_call() {
     let (mut edits, mut yes_given) = (0, 0);
     loop {
         match events.recv_timeout(WAIT).unwrap() {
-            AgentEvent::Halted(Halt::Budget(LedgerError::NeedsConfirmation {
-                task_id,
-                estimate_micro_dollars,
-                ..
-            })) => {
+            AgentEvent::Halted(Halt::Budget(
+                LedgerError::NeedsConfirmation {
+                    task_id,
+                    estimate_micro_dollars,
+                    ..
+                },
+                _,
+            )) => {
                 let end = events.recv_timeout(WAIT).unwrap();
                 assert!(matches!(end, AgentEvent::TurnEnded(TurnEnd::Failed)));
                 yes_given += 1;
@@ -815,6 +836,7 @@ fn the_tools_and_instructions_stay_cached_across_turns() {
             inputs: vec!["text".into(), "image".into()],
             ..chat_model()
         },
+        cheaper: None,
         project_id: "project".into(),
     })
     .unwrap();
@@ -1255,6 +1277,131 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
     );
 }
 
+// The person's "cheaper model" goes on with the stopped task, not with a new one.
+// GIVEN a task limit that only the cheaper model fits under
+// WHEN the turn stops and the person takes the cheaper model
+// THEN the halt names that model's price
+// AND the one request goes to the cheaper model with the same message
+#[test]
+fn a_stopped_task_goes_on_with_the_cheaper_model() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(DOLLAR / 20)).unwrap();
+    let server = Server::start(|_, _| {
+        Answer::Events(vec![json!({
+            "choices": [{ "delta": { "content": "Done." } }],
+            "usage": { "cost": 0.0001 },
+        })])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: chat_model(),
+        cheaper: Some(cheap_model()),
+        project_id: "project".into(),
+    })
+    .unwrap();
+
+    agent.send(message("cut the start"));
+
+    let halted = events.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        halted,
+        AgentEvent::Halted(Halt::Budget(LedgerError::OverLimit { .. }, Some(_)))
+    ));
+    events.recv_timeout(WAIT).unwrap();
+    agent.resume_cheaper(None);
+    while !matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Done)
+    ) {}
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "cheap/model");
+    assert!(
+        requests[0].body["messages"]
+            .to_string()
+            .contains("cut the start")
+    );
+}
+
+// The price of the cheaper model is the price of what it gets.
+// GIVEN a limit a little over the first step, which costs most of it and brings a long thought
+// WHEN the next step is over the limit, and the thought alone costs the cheaper model more than
+// what is left
+// THEN the cheaper model is offered, and it gets the turn without the thought
+#[test]
+fn the_cheaper_model_is_priced_without_the_thought() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |request, _| {
+        let estimate = estimate.load(Ordering::SeqCst);
+        let (delta, cost) = if request.body["model"] == "cheap/model" {
+            (json!({ "content": "Done." }), 0)
+        } else {
+            let thought = "a".repeat(estimate as usize);
+            let delta = json!({
+                "reasoning_details": [{ "type": "reasoning.text", "text": thought }],
+                "tool_calls": [{ "index": 0, "id": "call_0",
+                    "function": { "name": "no_such_tool", "arguments": "{}" } }],
+            });
+            (delta, estimate / 100 * 95)
+        };
+        let usage = json!({ "cost": cost as f64 / DOLLAR as f64 });
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": usage }),
+        ])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: chat_model(),
+        cheaper: Some(cheap_model()),
+        project_id: "project".into(),
+    })
+    .unwrap();
+    let halted = || {
+        loop {
+            if let AgentEvent::Halted(halt) = events.recv_timeout(WAIT).unwrap() {
+                events.recv_timeout(WAIT).unwrap();
+                break halt;
+            }
+        }
+    };
+
+    agent.send(message("cut the start"));
+    let Halt::Budget(
+        LedgerError::OverLimit {
+            estimate_micro_dollars: estimate,
+            ..
+        },
+        None,
+    ) = halted()
+    else {
+        panic!("the first step fits under the limit");
+    };
+    first_estimate.store(estimate, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(estimate / 100 * 105)).unwrap();
+    agent.resume(None);
+
+    assert!(matches!(
+        halted(),
+        Halt::Budget(LedgerError::OverLimit { .. }, Some(_))
+    ));
+    agent.resume_cheaper(None);
+    while !matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Done)
+    ) {}
+    let sent = &server.requests()[1].body;
+    assert_eq!(sent["model"], "cheap/model");
+    assert!(!sent.to_string().contains("reasoning_details"));
+}
+
 // Cancel forgets a stopped task, so a late yes cannot pay for it.
 // GIVEN a task that stopped because its price needs the person's yes
 // WHEN the person cancels and a yes arrives after that
@@ -1276,7 +1423,7 @@ fn a_late_yes_does_not_run_a_cancelled_task() {
 
     agent.send(message("cut the start"));
 
-    let AgentEvent::Halted(Halt::Budget(LedgerError::NeedsConfirmation { task_id, .. })) =
+    let AgentEvent::Halted(Halt::Budget(LedgerError::NeedsConfirmation { task_id, .. }, _)) =
         events.recv_timeout(WAIT).unwrap()
     else {
         panic!("no question about the price");
@@ -1799,10 +1946,13 @@ fn a_message_shares_its_budget_with_what_the_request_already_cost() {
 
     assert!(matches!(
         events.recv_timeout(WAIT).unwrap(),
-        AgentEvent::Halted(Halt::Budget(LedgerError::OverLimit {
-            scope: Scope::Task,
-            ..
-        }))
+        AgentEvent::Halted(Halt::Budget(
+            LedgerError::OverLimit {
+                scope: Scope::Task,
+                ..
+            },
+            _
+        ))
     ));
     assert!(server.requests().is_empty());
 }

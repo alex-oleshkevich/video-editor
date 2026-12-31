@@ -882,7 +882,7 @@ pub async fn watch(
             };
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
-                .map_err(|error| asked_of_all(problem(Halt::Budget(error))))?;
+                .map_err(|error| asked_of_all(problem(Halt::Budget(error, None))))?;
             // The switch can be turned on while the reservation waits for the budget file.
             if is_held() {
                 reserved.release();

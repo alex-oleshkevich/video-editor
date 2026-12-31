@@ -20,7 +20,7 @@ use crate::edit::{
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
-use crate::requests::{ChatRequest, Submission};
+use crate::requests::{ChatRequest, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{
     AgentEvent, AgentFailure, Message, Shortfall, ToolAction, ToolCall, ToolReply, TurnEnd,
@@ -36,6 +36,9 @@ const REFUSED: &str = "Refused: ";
 const LOOPING: &str = "you repeat the same edits or returns, so the editor makes no more of them \
      in this reply. The video stays as it is now. Call no more tools: tell the person what is done, \
      what is not and what you propose.";
+const HANDED_OVER: &str = "From the editor: you take this task over from another model. What the \
+     calls above did is done. Do only what is left of the request below, and change nothing that \
+     it does not ask for. The request: ";
 const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
      the answer needs them.";
 
@@ -45,14 +48,17 @@ pub struct BuiltinSettings {
     pub ledger: Ledger,
     /// A model for `Work::Chat` from the catalog.
     pub model: Model,
+    /// Offered when a task stops on a limit.
+    pub cheaper: Option<Model>,
     pub project_id: String,
 }
 
 /// Why the built-in agent stopped a turn.
 #[derive(Debug)]
 pub enum Halt {
-    /// A limit of the app, or a price that the person must confirm.
-    Budget(LedgerError),
+    /// A limit of the app, or a price that the person must confirm. The second value is what
+    /// the same call costs with the cheaper model, when that fits under the limit.
+    Budget(LedgerError, Option<i64>),
     Api(ApiError),
     TooManySteps,
     /// The turn ended without a whole answer.
@@ -62,7 +68,7 @@ pub enum Halt {
 impl From<ApiError> for Halt {
     fn from(error: ApiError) -> Self {
         match error {
-            ApiError::Budget(error) => Self::Budget(error),
+            ApiError::Budget(error) => Self::Budget(error, None),
             error => Self::Api(error),
         }
     }
@@ -71,6 +77,7 @@ impl From<ApiError> for Halt {
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
+    ResumeCheaper(Option<Confirmation>),
     Cancel,
 }
 
@@ -78,6 +85,8 @@ enum Command {
 struct Task {
     submission: Submission,
     task_id: String,
+    /// What the person asked, for a model that takes the task over.
+    request: String,
     model: Model,
     turn: Vec<Value>,
     has_words: bool,
@@ -181,6 +190,11 @@ impl BuiltinAgent {
         let _ = self.commands.send(Command::Resume(confirmation));
     }
 
+    /// The same as `resume`, with the cheaper model for the rest of the task.
+    pub fn resume_cheaper(&self, confirmation: Option<Confirmation>) {
+        let _ = self.commands.send(Command::ResumeCheaper(confirmation));
+    }
+
     pub fn cancel(&self) {
         let mut submission = self
             .submission
@@ -232,6 +246,19 @@ impl Session {
                     Some(task) => (task, confirmation),
                     None => continue,
                 },
+                Command::ResumeCheaper(confirmation) => {
+                    match (self.halted.take(), &self.settings.cheaper) {
+                        (Some(mut task), Some(cheaper)) => {
+                            task.model = cheaper.clone();
+                            hand_over(&task.model, &task.request, &mut task.turn);
+                            (task, confirmation)
+                        }
+                        (halted, _) => {
+                            self.halted = halted;
+                            continue;
+                        }
+                    }
+                }
                 // A stopped task that the person cancels can no longer be resumed or paid for.
                 Command::Cancel => {
                     if let Some(halted) = self.halted.take() {
@@ -302,6 +329,7 @@ impl Session {
     }
 
     fn new_task(&self, message: Message, submission: Submission) -> Task {
+        let request = message.text.clone();
         let mut content = vec![
             json!({ "type": "text", "text": message.view }),
             json!({ "type": "text", "text": message.text }),
@@ -315,6 +343,7 @@ impl Session {
         Task {
             submission,
             task_id: message.task_id,
+            request,
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
             has_words: false,
@@ -405,13 +434,17 @@ impl Session {
             let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
             format!("From the editor: budget left for this task: {left}.")
         });
-        let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
-        messages.extend(self.history.iter().flatten().cloned());
-        messages.extend_from_slice(&task.turn);
-        add_line(messages.last_mut(), budget.as_deref());
+        let messages_with = |turn: &[Value]| {
+            let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
+            messages.extend(self.history.iter().flatten().cloned());
+            messages.extend_from_slice(turn);
+            add_line(messages.last_mut(), budget.as_deref());
+            messages
+        };
+        let messages = messages_with(&task.turn);
 
         let model = &task.model;
-        let request = ChatRequest {
+        let request = |model: &Model| ChatRequest {
             messages: &messages,
             tools,
             is_watching: false,
@@ -433,10 +466,36 @@ impl Session {
                 &task.task_id,
                 &self.settings.project_id,
                 model,
-                request,
+                request(model),
                 unasked.as_mut().or(confirmation),
             )
-            .map_err(Halt::Budget)?;
+            .map_err(|refusal| {
+                let cheaper = match &refusal {
+                    LedgerError::OverLimit {
+                        left_micro_dollars,
+                        estimate_micro_dollars,
+                        ..
+                    } => self
+                        .settings
+                        .cheaper
+                        .as_ref()
+                        .and_then(|cheaper| {
+                            let mut turn = task.turn.clone();
+                            hand_over(cheaper, &task.request, &mut turn);
+                            let messages = messages_with(&turn);
+                            let request = ChatRequest {
+                                messages: &messages,
+                                ..request(cheaper)
+                            };
+                            cheaper.estimate(request.usage())
+                        })
+                        .filter(|cheaper| {
+                            cheaper < estimate_micro_dollars && cheaper <= left_micro_dollars
+                        }),
+                    _ => None,
+                };
+                Halt::Budget(refusal, cheaper)
+            })?;
         add_line(task.turn.last_mut(), budget.as_deref());
         task.step_count += 1;
         let estimate = reserved.estimate_micro_dollars();
@@ -686,6 +745,17 @@ fn add_line(message: Option<&mut Value>, line: Option<&str>) {
         Value::String(text) => text.push_str(&format!("\n\n{line}")),
         _ => {}
     }
+}
+
+/// What another model can take of a turn that is not over, with the request again at its end.
+fn hand_over(model: &Model, request: &str, turn: &mut [Value]) {
+    if !takes_images(model) {
+        drop_pictures(turn);
+    }
+    drop_reasoning(turn);
+
+    let line = format!("{HANDED_OVER}{request}");
+    add_line(turn.last_mut(), Some(&line));
 }
 
 // Only the steps of one turn need it, and another model may refuse it.
