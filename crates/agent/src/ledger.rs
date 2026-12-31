@@ -125,6 +125,8 @@ pub enum LedgerError {
     Receipt,
     #[error("a previous payment is unconfirmed")]
     UnconfirmedPayment,
+    #[error("a sound that is being made has no price yet")]
+    UnpricedSound,
     #[error("the provider is being asked for the cost")]
     PaymentLookup,
     #[error("the budget limit changed in another window")]
@@ -278,7 +280,7 @@ impl Reservation {
             return Err(LedgerError::Receipt);
         }
         store.replay(Duration::ZERO)?;
-        self.ledger.check_unanswered(&store)?;
+        self.ledger.check_unanswered(&store, Some(&self.call_id))?;
         let (task_id, project_id, month): (String, String, String) = store.connection.query_row(
             &format!("SELECT task_id, project_id, {THIS_MONTH} FROM calls WHERE call_id = ?1"),
             [&self.call_id],
@@ -568,9 +570,12 @@ impl Drop for Store {
     }
 }
 
-fn is_busy(error: &LedgerError) -> bool {
-    matches!(error, LedgerError::Database(error)
-        if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
+fn is_worth_a_wait(error: &LedgerError) -> bool {
+    match error {
+        LedgerError::Database(error) => error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy),
+        LedgerError::UnpricedSound => true,
+        _ => false,
+    }
 }
 
 fn locked(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
@@ -759,7 +764,7 @@ impl Ledger {
                 }
                 Err(error) => error,
             };
-            if !is_busy(&failed) || started.elapsed() >= self.wait {
+            if !is_worth_a_wait(&failed) || started.elapsed() >= self.wait {
                 return Err(failed);
             }
             drop(store);
@@ -884,11 +889,12 @@ impl Ledger {
         name.into()
     }
 
-    fn check_unanswered(&self, store: &Store) -> Result<(), LedgerError> {
-        off_runtime(|| self.scan_unanswered(store))
+    /// `sending` is the call that asks, when its own money is held already.
+    fn check_unanswered(&self, store: &Store, sending: Option<&str>) -> Result<(), LedgerError> {
+        off_runtime(|| self.scan_unanswered(store, sending))
     }
 
-    fn scan_unanswered(&self, store: &Store) -> Result<(), LedgerError> {
+    fn scan_unanswered(&self, store: &Store, sending: Option<&str>) -> Result<(), LedgerError> {
         let _scan = self.scan_lock().map_err(|error| match error {
             LedgerError::PaymentLookup => LedgerError::UnconfirmedPayment,
             error => error,
@@ -910,6 +916,24 @@ impl Ledger {
                     return Err(LedgerError::UnconfirmedPayment);
                 }
                 store.receipts.execute(CLEAR_PENDING, [&call_id])?;
+            }
+        }
+        self.check_sounds(store, sending)
+    }
+
+    // The API names no longest clip, so the hold of a sound does not cap its price: nothing else is
+    // bought beside it.
+    fn check_sounds(&self, store: &Store, sending: Option<&str>) -> Result<(), LedgerError> {
+        let mut query = store.connection.prepare(
+            "SELECT call_id FROM calls WHERE work = ?1 AND cost IS NULL AND call_id IS NOT ?2",
+        )?;
+        let call_ids = query.query_map(params![Work::Sound.name(), sending], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for call_id in call_ids {
+            let claim = self.try_claim(&call_id?);
+            if claim.map_err(|_| LedgerError::Receipt)?.is_none() {
+                return Err(LedgerError::UnpricedSound);
             }
         }
         Ok(())
@@ -1247,13 +1271,13 @@ impl Ledger {
             .iter()
             .map(|call_id| self.claim(call_id).ok_or(LedgerError::Receipt))
             .collect::<Result<Vec<_>, _>>()?;
-        let (used, spared) = self.write_limits(
+        let held = self.write_limits(
             |store| {
                 if !store.pending_receipts.is_empty() {
                     return Err(LedgerError::Receipt);
                 }
                 store.replay(Duration::ZERO)?;
-                self.check_unanswered(store)?;
+                self.check_unanswered(store, None)?;
                 let _ = store.flush(Duration::ZERO);
                 for call_id in &call_ids {
                     let mark = "INSERT OR IGNORE INTO unsent (call_id) VALUES (?1)";
@@ -1333,7 +1357,11 @@ impl Ledger {
                 change.commit()?;
                 Ok((used, spared))
             },
-        )?;
+        );
+        let (used, spared) = held.map_err(|error| match error {
+            LedgerError::UnpricedSound => LedgerError::UnconfirmedPayment,
+            error => error,
+        })?;
         if let Some(Allows::UpTo(left)) = used.map(|yes| &mut yes.allows) {
             *left = match charge.work {
                 Work::Chat => *left - total,

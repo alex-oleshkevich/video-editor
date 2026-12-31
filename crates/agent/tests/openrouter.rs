@@ -4,7 +4,7 @@ mod support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
@@ -368,6 +368,66 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
         .reserve(charge("a/picture", 100_000), None)
         .unwrap()
         .release();
+}
+
+// Nothing is bought beside a sound that has no price yet, as it may cost more than its hold.
+// GIVEN a task limit of $1.00, a picture held at $0.10 and a sound held at $0.90
+// WHEN the picture is sent, and another one of $0.10 is asked for while the sound is being made
+// THEN both are refused and the first one is not sent
+// AND the sound then costs $1.00, and the task has spent no more than its limit
+#[tokio::test]
+async fn nothing_is_bought_beside_a_sound_without_a_price() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let beside = folder.ledger().with_wait(Duration::from_millis(50));
+    let (sender, bought) = channel();
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            sender
+                .send(beside.reserve(charge("a/picture", 100_000), None))
+                .unwrap();
+            Answer::Speech(vec![1, 2, 3])
+        } else {
+            Answer::Json(json!({ "data": { "total_cost": 1.0 } }).to_string())
+        }
+    });
+    let client = server.client_waiting(WAIT);
+
+    let picture_model = media_model(Price::Image {
+        each: 100_000_000_000,
+        input_each: None,
+        prompt: 0,
+    });
+    let picture = ImageRequest {
+        prompt: "a cup",
+        references_png: &[],
+        aspect_ratio: None,
+    };
+    let picture = ledger
+        .reserve_for("task", "project", &picture_model, picture, None)
+        .unwrap();
+    let sound_model = media_model(Price::AudioSecond(2_500_000_000));
+    let sound = SoundRequest { prompt: "a line" };
+    let sound = ledger
+        .reserve_for("task", "project", &sound_model, sound, None)
+        .unwrap();
+
+    let sent = client
+        .image(checked(picture), &folder.0.join("picture.png"))
+        .await;
+    assert!(matches!(sent, Err(ApiError::Receipt)));
+    assert!(server.requests().is_empty());
+
+    client
+        .sound(checked(sound), &folder.0.join("line.mp3"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        bought.recv().unwrap(),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    assert_eq!(ledger.spent_on_task("task").unwrap(), DOLLAR);
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
