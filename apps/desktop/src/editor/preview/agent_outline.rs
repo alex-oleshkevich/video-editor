@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use super::{FRAME_PADDING, Item, PreviewView, corners};
-use crate::agent_layer::{AgentLayer, Turn, brightness, cursor, is_label_flipped};
+use crate::agent_layer::{AgentLayer, Turn, brightness, cursor, is_label_flipped, keep_inside};
 use crate::editor::is_timeline_shown;
 use crate::settings::Settings;
 use crate::theme;
@@ -115,11 +115,16 @@ impl Render for AgentOutline {
             .filter(|_| is_resting || !frames.is_empty())
             .map(|corner| {
                 let at = corner - preview.origin;
-                let at = (f32::from(at.x), f32::from(at.y));
+                let width = f32::from(preview.area_size.width);
+                let height = f32::from(preview.area_size.height);
+                let at = keep_inside(
+                    (f32::from(at.x), f32::from(at.y)),
+                    (0.0, 0.0),
+                    (width, height),
+                );
                 if is_resting {
                     return cursor(at, None, false, RESTING_OPACITY);
                 }
-                let width = f32::from(preview.area_size.width);
                 let is_flipped = is_label_flipped(&label, at.0, width);
                 cursor(at, Some(label.clone()), is_flipped, 1.0)
             });

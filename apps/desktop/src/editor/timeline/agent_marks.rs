@@ -11,7 +11,7 @@ use gpui_component::tooltip::Tooltip;
 use super::rows::{FILM_HEIGHT, Row, Rows};
 use super::{ClipPicture, HEADS_WIDTH, ROWS_TOP, Scale, TimelineView, slot_pictures};
 use crate::agent_layer::{
-    COME_IN, LABEL_HEIGHT, Look, STAGGER, TRAVEL, Turn, brightness, cursor, is_label_flipped,
+    COME_IN, Look, STAGGER, TRAVEL, Turn, brightness, cursor, is_label_flipped, keep_inside,
 };
 use crate::language::tr;
 use crate::parts::{clock_text, icon, plain_button};
@@ -33,7 +33,6 @@ const SEAM_OVERHANG: f32 = 5.0;
 const TRANSITION_SIZE: f32 = 34.0;
 /// How far into a changed item the cursor points.
 const CURSOR_INTO: f32 = 60.0;
-const CURSOR_MARGIN: f32 = 24.0;
 const RESTING_OPACITY: f32 = 0.6;
 const EYE_SIZE: f32 = 20.0;
 const EYE_LINE_WIDTH: f32 = 2.0;
@@ -64,10 +63,11 @@ struct Place {
 }
 
 impl Ground {
-    /// A removed item is where its kind is, and nowhere when it was the last one.
-    fn row(&self, video: &Video, item: Item) -> Option<Row> {
-        let row = self.rows.of_item(video, item);
-        row.or_else(|| self.rows.get(kind_of(item), 0))
+    fn row(&self, video: &Video, change: &ItemChange) -> Option<Row> {
+        match change.kind {
+            ChangeKind::Removed { track } => Some(self.rows.of_gone(kind_of(change.item), track)),
+            _ => self.rows.of_item(video, change.item),
+        }
     }
 
     /// Where these frames of a row are, when they can be seen.
@@ -160,7 +160,7 @@ impl AgentMarks {
             ChangeKind::New | ChangeKind::Changed => {
                 vec![ring(place, RING_FILL, opacity).into_any_element()]
             }
-            ChangeKind::Removed => vec![old_place(place, opacity).into_any_element()],
+            ChangeKind::Removed { .. } => vec![old_place(place, opacity).into_any_element()],
             ChangeKind::Transition { at: cut, .. } => {
                 let mark = Place {
                     left: at(cut) - TRANSITION_SIZE / 2.0,
@@ -307,20 +307,20 @@ impl Render for AgentMarks {
             let mut seen = Vec::new();
             let mut hidden = Vec::new();
             for change in show.changes.iter().filter(|_| !is_over || show.has_pill) {
-                let Some(row) = ground.row(video, change.item) else {
+                let Some(row) = ground.row(video, change) else {
                     continue;
                 };
                 match ground.place(row, change.span) {
                     Some(place) => seen.push((place, *change)),
-                    None => hidden.push(*change),
+                    None => hidden.push((row, *change)),
                 }
             }
             let middle = ground.scale.frame((HEADS_WIDTH + width) / 2.0);
             pill = hidden
                 .into_iter()
                 .filter(|_| show.has_pill)
-                .min_by_key(|change| (change.span.0 - middle).abs())
-                .map(|change| self.pill(ground, change, video, cx));
+                .min_by_key(|(_, change)| (change.span.0 - middle).abs())
+                .map(|hidden| self.pill(ground, hidden, video, cx));
 
             seen.retain(|_| !is_over);
             seen.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
@@ -370,16 +370,7 @@ impl Render for AgentMarks {
         }
         let pointer = self.pointer(aim, turn, is_still);
         let pointer = pointer.map(|(at, label, opacity)| {
-            let at = (
-                at.0.clamp(
-                    HEADS_WIDTH + 2.0,
-                    (width - CURSOR_MARGIN).max(HEADS_WIDTH + 2.0),
-                ),
-                at.1.clamp(
-                    ROWS_TOP,
-                    (height - CURSOR_MARGIN - LABEL_HEIGHT).max(ROWS_TOP),
-                ),
-            );
+            let at = keep_inside(at, (HEADS_WIDTH + 2.0, ROWS_TOP), (width, height));
             let is_flipped = label
                 .as_ref()
                 .is_some_and(|label| is_label_flipped(label, at.0, width));
@@ -427,12 +418,19 @@ impl AgentMarks {
     fn pill(
         &self,
         ground: &Ground,
-        change: ItemChange,
+        (row, change): (Row, ItemChange),
         video: &Video,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (item, start) = (change.item, change.span.0);
-        let is_before = ground.scale.x(start) < HEADS_WIDTH;
+        let (start, end) = change.span;
+        let is_before = ground.scale.x(end) < HEADS_WIDTH;
+        let after = if ground.scale.x(start) >= ground.width {
+            "chevron-right"
+        } else if row.top < ground.scroll_y {
+            "chevron-up"
+        } else {
+            "chevron-down"
+        };
         let seconds = video.frame_rate.frames_to_micros(start) / MICROS_PER_SECOND;
         let label = format!(
             "{}, {}",
@@ -469,15 +467,15 @@ impl AgentMarks {
             .font_weight(FontWeight::SEMIBOLD)
             .when(is_before, |pill| pill.child(chevron("chevron-left")))
             .child(label)
-            .when(!is_before, |pill| pill.child(chevron("chevron-right")))
+            .when(!is_before, |pill| pill.child(chevron(after)))
             .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-            .on_click(cx.listener(move |marks, _, _, cx| marks.show_change(item, start, cx)))
+            .on_click(cx.listener(move |marks, _, _, cx| marks.show_change(row, start, cx)))
     }
 
-    fn show_change(&mut self, item: Item, start: i64, cx: &mut Context<Self>) {
+    fn show_change(&mut self, row: Row, start: i64, cx: &mut Context<Self>) {
         let _ = self
             .timeline
-            .update(cx, |timeline, cx| timeline.reveal(item, start, cx));
+            .update(cx, |timeline, cx| timeline.reveal(Some(row), start, cx));
         let layer = self.session.read(cx).agent_layer.clone();
         layer.update(cx, |layer, cx| layer.close_pill(cx));
     }
@@ -543,7 +541,7 @@ fn target(ground: &Ground, change: &ItemChange, place: Place, travel: f32) -> (f
         }
         ChangeKind::Cut { at: cut, .. } => at(cut) + 2.0,
         ChangeKind::Transition { at: cut, .. } => at(cut) + 6.0,
-        ChangeKind::New | ChangeKind::Removed | ChangeKind::Changed => into,
+        ChangeKind::New | ChangeKind::Removed { .. } | ChangeKind::Changed => into,
     };
 
     (x, middle)
