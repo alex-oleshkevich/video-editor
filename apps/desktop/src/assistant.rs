@@ -21,7 +21,7 @@ use editor_agent::{
     removes_material,
 };
 use editor_core::{
-    Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
+    Author, ChatMessage, Finding, HistoryEntry, Item, MediaId, MessageId, Operation, PlatformTable,
     Project, ReplySteps, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
@@ -198,6 +198,8 @@ pub struct Step {
     pub is_failed: bool,
     /// How long the reply was when the step began, in bytes: the chat shows it there.
     pub reply_len: usize,
+    /// What the step changed, for its row in the chat to show. Not saved.
+    pub places: Option<(VideoId, Arc<HashSet<Item>>)>,
 }
 
 /// A manual edit stopped the turn.
@@ -2952,11 +2954,18 @@ impl Assistant {
         reply: Sender<ToolReply>,
         cx: &mut Context<Self>,
     ) {
-        self.step(kind, cx);
+        let step = self.step(kind, cx);
         let Some(open_video_id) = self.exchanges.last().map(|exchange| exchange.video_id) else {
             return;
         };
         let after = self.session.read(cx).project().clone();
+        let videos = (before.video(video_id), after.video(video_id));
+        if let (Some((exchange_index, step_index)), (Some(old), Some(new))) = (step, videos) {
+            let changes = new.changes_since(old, &after.media).into_iter();
+            let places = &mut self.exchanges[exchange_index].steps[step_index].places;
+            let (_, items) = places.get_or_insert_with(|| (video_id, Arc::default()));
+            Arc::make_mut(items).extend(changes.map(|change| change.item));
+        }
         let folder = self.session.read(cx).folder().to_owned();
         cx.background_spawn(async move {
             let length = length_text(&after, video_id);
@@ -2994,6 +3003,7 @@ impl Assistant {
                 is_cut: false,
                 is_failed: false,
                 reply_len,
+                places: None,
             });
         }
         cx.notify();
@@ -3024,6 +3034,7 @@ impl Assistant {
             is_cut: false,
             is_failed: true,
             reply_len: exchange.reply.len(),
+            places: None,
         });
         cx.notify();
     }

@@ -42,6 +42,7 @@ use super::{
     NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, chat_width,
     toggle_playback,
 };
+use crate::agent_layer::Reveal;
 use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
 use crate::playback::Playback;
@@ -305,6 +306,7 @@ pub struct TimelineView {
     offers_split: bool,
     _session_changed: Subscription,
     _playhead_moved: Subscription,
+    _asked_to_see: Subscription,
 }
 
 impl TimelineView {
@@ -316,6 +318,11 @@ impl TimelineView {
             if timeline.can_split(cx) != timeline.offers_split {
                 cx.notify();
             }
+        });
+
+        let layer = session.read(cx).agent_layer.clone();
+        let asked_to_see = cx.subscribe(&layer, |timeline, _, &Reveal(item, start), cx| {
+            timeline.reveal(item, start, cx);
         });
 
         let mut view = Self {
@@ -333,6 +340,7 @@ impl TimelineView {
             drag_blocks: None,
             offers_split: false,
             _playhead_moved: playhead_moved,
+            _asked_to_see: asked_to_see,
             session,
             zoom: FIT_ZOOM,
             pinch: None,

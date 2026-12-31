@@ -16,6 +16,9 @@ holds what is ours, and it wins where they differ. Colors live in `theme.rs`, pa
 
 - **Only the footage has color.** The interface is neutral grey. The blue accent marks the playhead,
   the selection and the keyboard focus, and nothing else.
+- **One exception: the lilac of the agent** (`theme::agent()`) marks what the agent changed or looks
+  at, on the timeline, over the video and on the seek line. A label or an icon stands beside it.
+  Nothing else takes this color.
 - **One white button per area**: the action the person came for. All other actions are grey or plain.
 - **Space separates, not boxes.** A panel is a flat ground. A raised ground is for things a person
   can press or type in. A card never holds a card.
@@ -81,6 +84,9 @@ Draw for a window of **1440 × 850**: a 13-inch MacBook with its Dock. Then chec
 - Never make input wait. No motion on close, on hover, on a list item or on a size change.
 - Do not fade or move a `.cached()` panel: put `veil` over it.
 - A new control stands in its place. An open popup does not play again when its content changes.
+- **The agent's layer replays an edit that is already applied.** A moved clip flies and a trimmed
+  edge runs in 450 ms; an outline comes in 150 ms, holds and fades in 300 ms; at the end of a turn
+  all it touched glows once. With reduce motion the end state shows without motion.
 
 ## Agent
 
@@ -96,6 +102,9 @@ within them:
 - The first change by hand pauses the agent. It goes on from the person's version, never over it.
 - What is selected shows in the input, so "make it brighter" has one meaning.
 - If footage is missing, make the video without it and say where the gap is.
+- **Show the work where it happens**: a cursor with a few words on the change. The layer never delays
+  the agent, moves the person's playhead, selection or scroll, or takes the mouse (only the pill
+  for changes out of view does). It is never part of the picture. A hand edit or drag clears it.
 
 ## Words
 
