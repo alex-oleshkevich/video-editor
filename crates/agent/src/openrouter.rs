@@ -22,7 +22,7 @@ use ulid::Ulid;
 
 use crate::Shortfall;
 use crate::key::ApiKey;
-use crate::ledger::{LedgerError, Reservation, SOUND_POLL, UnfinishedVideo};
+use crate::ledger::{LedgerError, PRICE_POLL, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, Submission,
@@ -199,6 +199,8 @@ pub struct Reply {
     pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
     pub cost_micro_dollars: Option<i64>,
+    /// Of the request, as the provider counted them.
+    pub prompt_tokens: Option<u64>,
 }
 
 /// Every connection that carries the key is made with these.
@@ -223,7 +225,7 @@ pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), 
     let checked = loop {
         match reservation.check_before_sending() {
             Err(error) if error.is_price_pending() && !is_stopped(reservation) => {
-                sleep(SOUND_POLL).await;
+                sleep(PRICE_POLL).await;
             }
             checked => break checked,
         }
@@ -563,6 +565,9 @@ impl Client {
             reasoning_details: reply.reasoning_details,
             shortfall: reply.shortfall,
             cost_micro_dollars: reply.cost,
+            prompt_tokens: reply
+                .prompt_tokens
+                .and_then(|tokens| u64::try_from(tokens).ok()),
         })
     }
 

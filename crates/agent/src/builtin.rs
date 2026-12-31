@@ -20,7 +20,7 @@ use crate::edit::{
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
-use crate::requests::{ChatRequest, PaidRequest, Submission};
+use crate::requests::{ChatRequest, Counted, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{
     AgentEvent, AgentFailure, Message, Shortfall, ToolAction, ToolCall, ToolReply, TurnEnd,
@@ -134,6 +134,7 @@ impl BuiltinAgent {
             events,
             history: VecDeque::new(),
             halted: None,
+            counted: None,
             spent_micro_dollars: 0,
         };
         thread::Builder::new()
@@ -221,6 +222,7 @@ struct Session {
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
     halted: Option<Task>,
+    counted: Option<Counted>,
     spent_micro_dollars: i64,
 }
 
@@ -424,6 +426,11 @@ impl Session {
         confirmation: Option<&mut Confirmation>,
         tools: &[Value],
     ) -> Result<Reply, Halt> {
+        self.settings
+            .ledger
+            .step_settled(Instant::now())
+            .await
+            .map_err(|error| Halt::Budget(error, None))?;
         self.settings.ledger.sounds_priced().await;
         // The budget is read before every call, so the model sees what earlier steps left.
         let left = self
@@ -449,6 +456,7 @@ impl Session {
             messages: &messages,
             tools,
             is_watching: false,
+            counted: self.counted.as_ref(),
             max_output_tokens: match model.max_output_tokens {
                 0 => MAX_OUTPUT_TOKENS,
                 of_model => of_model.min(MAX_OUTPUT_TOKENS),
@@ -491,7 +499,7 @@ impl Session {
                                 messages: &messages,
                                 ..request(cheaper)
                             };
-                            cheaper.estimate(request.usage())
+                            request.held_price(cheaper)
                         })
                         .filter(|cheaper| {
                             cheaper < estimate_micro_dollars && cheaper <= left_micro_dollars
@@ -503,6 +511,7 @@ impl Session {
         add_line(task.turn.last_mut(), budget.as_deref());
         task.step_count += 1;
         let estimate = reserved.estimate_micro_dollars();
+        let guessed_tokens = request(model).guessed_input_tokens();
 
         let Ok(runtime) = RUNTIME.as_ref() else {
             reserved.release();
@@ -542,6 +551,13 @@ impl Session {
             .await
             .unwrap_or(Err(ApiError::Network));
         let reply = reply.map_err(Halt::from)?;
+        if let Some(counted_tokens) = reply.prompt_tokens {
+            self.counted = Some(Counted {
+                model_id: task.model.model_id.clone(),
+                guessed_tokens,
+                counted_tokens,
+            });
+        }
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
         self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);
