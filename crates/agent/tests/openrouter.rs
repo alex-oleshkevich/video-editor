@@ -118,13 +118,16 @@ fn reserved_video(ledger: &Ledger) -> Reserved<VideoRequest<'static>> {
         .unwrap()
 }
 
-// Held at $0.90.
+// Held at $0.45.
 fn reserved_sound(ledger: &Ledger) -> Reserved<SoundRequest<'static>> {
     let mut asking = ledger.limits().unwrap();
     asking.confirm_above = None;
     set_limits(ledger, asking).unwrap();
     let model = media_model(Price::AudioSecond(2_500_000_000));
-    let request = SoundRequest { prompt: "a line" };
+    let request = SoundRequest {
+        prompt: "a line",
+        seconds: 0,
+    };
     ledger
         .reserve_for("task", "project", &model, request, None)
         .unwrap()
@@ -332,7 +335,7 @@ async fn a_paid_submit_is_not_repeated_after_a_timeout() {
 }
 
 // A price that OpenRouter does not have yet pauses spending, and is asked again until it comes.
-// GIVEN a task limit of $1.00 and a sound held at $0.90 whose price is not there at first
+// GIVEN a task limit of $1.00 and a sound held at $0.45 whose price is not there at first
 // WHEN the sound is made
 // THEN a purchase of $0.10 is refused, as speech may cost more than its estimate
 // AND once the price of $0.0572 has come, it replaces the estimate and spending goes on
@@ -353,7 +356,10 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
     });
 
     let model = media_model(Price::AudioSecond(2_500_000_000));
-    let request = SoundRequest { prompt: "a line" };
+    let request = SoundRequest {
+        prompt: "a line",
+        seconds: 0,
+    };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
         .unwrap();
@@ -365,7 +371,7 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
         .await
         .unwrap();
 
-    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 450_000);
     assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), None);
     assert!(matches!(
         ledger.reserve(charge("a/picture", 100_000), None),
@@ -383,7 +389,7 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
 }
 
 // Nothing is bought beside a sound that has no price yet, as it may cost more than its hold.
-// GIVEN a task limit of $1.00, a picture held at $0.10 and a sound held at $0.90
+// GIVEN a task limit of $1.00, a picture held at $0.10 and a sound held at $0.45
 // WHEN both are sent, and another picture is asked for while the sound is being made
 // THEN the other picture is refused, and the held one waits
 // AND once the sound has cost $1.00, the held one is refused too and never sent
@@ -553,10 +559,10 @@ async fn the_agent_goes_on_once_a_late_sound_price_comes() {
 }
 
 // A provider that stalls does not keep other purchases waiting for long.
-// GIVEN a sound held at $0.90, and an OpenRouter that never answers what it cost
+// GIVEN a sound held at $0.45, and an OpenRouter that never answers what it cost
 // WHEN the app has asked for 9 minutes
 // THEN it stops asking, and a purchase is refused as an unconfirmed payment
-// AND the $0.90 stay counted
+// AND the $0.45 stay counted
 #[tokio::test]
 async fn a_stalled_price_question_ends_at_its_deadline() {
     let folder = Folder::new();
@@ -587,7 +593,7 @@ async fn a_stalled_price_question_ends_at_its_deadline() {
         ledger.reserve(charge("a/picture", 100_000), None),
         Err(LedgerError::UnconfirmedPayment)
     ));
-    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 450_000);
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.

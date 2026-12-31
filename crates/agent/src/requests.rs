@@ -6,8 +6,9 @@ use serde_json::Value;
 use crate::ledger::Reservation;
 use crate::models::{Model, Usage, Work};
 
-// The longest clip a sound model returns; the API names no length to ask for.
-const MAX_SOUND_SECONDS: u32 = 360;
+// The longest Reels and Shorts video. The API takes no length, and a model may return more: such a
+// sound is kept whole, and its real price is recorded.
+const HELD_SOUND_SECONDS: u32 = 180;
 // A guess on the high side: the model list names no price of one picture.
 const IMAGE_TOKENS: u64 = 3_000;
 // What a step of the agent is held at. Text and JSON take 3 to 4 bytes a token, a frame of 512
@@ -225,6 +226,8 @@ pub struct MusicRequest<'a> {
 #[derive(Clone, Copy)]
 pub struct SoundRequest<'a> {
     pub prompt: &'a str,
+    /// The length that was asked for in `prompt`; 0 when none was.
+    pub seconds: u32,
 }
 
 /// The speech of the person, and nothing else.
@@ -320,7 +323,7 @@ impl PaidRequest for SoundRequest<'_> {
 
     fn usage(&self) -> Usage<'_> {
         Usage::Sound {
-            seconds: MAX_SOUND_SECONDS,
+            seconds: self.seconds.max(HELD_SOUND_SECONDS),
         }
     }
 }
