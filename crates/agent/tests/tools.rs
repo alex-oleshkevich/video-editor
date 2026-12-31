@@ -10,7 +10,8 @@ use editor_agent::{
     SetCaption, SetCaptions, SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed,
     SetText, SetTransition, Show, SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note,
     cut_said, cut_waste, describe_catalog, describe_changes, describe_project, describe_view,
-    load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
+    load_notes, removes_material, said_words, same_media, save_notes, silence_cut, sounded, waste,
+    word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
@@ -234,6 +235,66 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
     request.operation(&project, video_id)?.apply(&mut project)?;
 
     Ok(project.videos.remove(0))
+}
+
+// A cheaper model may not take away what is in the video, but may work on it.
+// GIVEN two clips, a sound, a caption and a title
+// WHEN an edit deletes one of them, or trims a clip by a third of a second
+// THEN it removes material
+// AND a split, a move, a new speed and an added clip do not
+#[test]
+fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
+    let sample = sample();
+    let (video_id, clip_id) = (sample.project.videos[0].video_id, sample.first);
+    let removes = |operation: Operation| {
+        let mut project = sample.project.clone();
+        operation.apply(&mut project).unwrap();
+        removes_material(&sample.project.videos[0], &project.videos[0])
+    };
+    let (music_id, caption_id, title_id) = (sample.music_id, sample.caption_id, sample.title_id);
+
+    for operation in [
+        Operation::DeleteClip { video_id, clip_id },
+        Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::End,
+            by: -10,
+        },
+        Operation::DeleteMusic { video_id, music_id },
+        Operation::DeleteCaption {
+            video_id,
+            caption_id,
+        },
+        Operation::DeleteTitle { video_id, title_id },
+    ] {
+        assert!(removes(operation.clone()), "{operation:?}");
+    }
+
+    for operation in [
+        Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        },
+        Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 1,
+        },
+        Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 70,
+        },
+        Operation::InsertClip {
+            video_id,
+            index: 0,
+            clip: Clip::new(sample.media_id, 0, 30),
+        },
+    ] {
+        assert!(!removes(operation.clone()), "{operation:?}");
+    }
 }
 
 fn durations(video: &Video) -> Vec<i64> {

@@ -1,7 +1,10 @@
 //! A plan the person agrees to before a big edit.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
 use anyhow::{Result, ensure};
-use editor_core::{MediaId, VideoId};
+use editor_core::{MediaId, Video, VideoId};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -143,4 +146,44 @@ impl Changes {
             || (adds_clip && self.clips_added > 0)
             || length_after < length_before - length_before / 5
     }
+}
+
+/// Whether `after` lacks something that `before` shows or plays: a part of its footage, a phrase
+/// of its captions, or a text, a sound, an overlay or an effect.
+pub fn removes_material(before: &Video, after: &Video) -> bool {
+    // A new speed rounds the length of its clip down to whole frames.
+    let speeds = after.clips.iter().map(|clip| clip.speed_percent);
+    let rounding = i64::from(speeds.max().unwrap_or(1)) - 1;
+    let left = footage(after);
+    let is_cut = footage(before)
+        .iter()
+        .any(|(media_id, amount)| left.get(media_id).unwrap_or(&0) + rounding < *amount);
+
+    is_cut
+        || caption_words(after) < caption_words(before)
+        || is_any_gone(&before.titles, &after.titles, |title| title.title_id)
+        || is_any_gone(&before.music, &after.music, |music| music.music_id)
+        || is_any_gone(&before.overlays, &after.overlays, |it| it.overlay_id)
+        || is_any_gone(&before.effects, &after.effects, |layer| layer.effect_id)
+}
+
+/// How much of each source the main track plays. A split, a move and a new speed keep it.
+fn footage(video: &Video) -> HashMap<MediaId, i64> {
+    let mut amounts: HashMap<MediaId, i64> = HashMap::new();
+    for clip in &video.clips {
+        *amounts.entry(clip.media_id).or_default() += clip.duration * i64::from(clip.speed_percent);
+    }
+    amounts
+}
+
+fn caption_words(video: &Video) -> usize {
+    let captions = video.captions.iter();
+    captions
+        .map(|caption| caption.text.split_whitespace().count())
+        .sum()
+}
+
+fn is_any_gone<T, Id: Eq + Hash>(before: &[T], after: &[T], id: impl Fn(&T) -> Id) -> bool {
+    let kept: HashSet<Id> = after.iter().map(&id).collect();
+    before.iter().any(|item| !kept.contains(&id(item)))
 }
