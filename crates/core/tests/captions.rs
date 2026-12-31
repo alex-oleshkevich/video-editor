@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use editor_core::{
     Caption, CaptionId, CaptionWord, Clip, Edge, Editor, FrameRate, Media, MediaId, MediaKind,
     MusicClip, MusicId, Operation, Project, SpokenWord, TimeBase, captions_from_speech,
-    find_key_words, slow_fast_captions,
+    find_key_words, slow_fast_captions, sound_of_caption,
 };
 
 fn project_with_clips(clips: &[(i64, i64, u32)]) -> (Project, MediaId) {
@@ -137,6 +137,8 @@ fn words_are_heard_where_the_clips_play_them() {
 // THEN the words of the voice are heard at 1 s, 1.6 s and 2.2 s of the video
 // AND the clip word the voice speaks over is left out
 // AND the caption of the first piece ends with its sound, at 2 s, without the word of the second
+// AND each voice caption names its piece of sound, and the caption of the clip names none
+// AND a caption written over the first piece names it only when the clip is muted
 #[test]
 fn a_voiceover_is_heard_where_its_sound_plays_it() {
     let (mut project, media_id) = project_with_clips(&[(0, 150, 100)]);
@@ -197,6 +199,20 @@ fn a_voiceover_is_heard_where_its_sound_plays_it() {
     let first_piece = &made[1];
     assert_eq!(first_piece.text, "Это кофе");
     assert_eq!(first_piece.start + first_piece.duration, 60);
+    let sounds = &project.videos[0].music;
+    assert_eq!(made[0].anchor_music_id, None);
+    assert_eq!(first_piece.anchor_music_id, Some(sounds[0].music_id));
+    assert_eq!(made[2].anchor_music_id, Some(sounds[1].music_id));
+    let written = phrase(30, 20, "Это");
+    assert_eq!(
+        sound_of_caption(&project, &project.videos[0], &written),
+        None
+    );
+    project.videos[0].clips[0].is_muted = true;
+    assert_eq!(
+        sound_of_caption(&project, &project.videos[0], &written),
+        first_piece.anchor_music_id
+    );
 }
 
 // A sentence too long for one caption is cut in the middle.
@@ -495,6 +511,7 @@ fn key_words_are_numbers_names_and_long_words() {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     };
     let marked = find_key_words(&[
         phrase("Мы мелем 18 грамм для Анны"),
@@ -515,6 +532,7 @@ fn phrase(start: i64, duration: i64, text: &str) -> Caption {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     }
 }
 

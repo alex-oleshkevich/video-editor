@@ -7,9 +7,9 @@ use std::sync::Arc;
 use editor_core::{
     Author, Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor, Effect,
     EffectId, EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media,
-    MediaId, MediaKind, Operation, Overlay, Placement, Project, SaveQueue, StorageError, TextLook,
-    TimeBase, Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project,
-    media_path, save_project,
+    MediaId, MediaKind, MusicId, Operation, Overlay, Placement, Project, SaveQueue, StorageError,
+    TextLook, TimeBase, Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside,
+    load_project, media_path, save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -353,6 +353,7 @@ fn editor_with_a_large_history() -> Editor {
         look: None,
         style: None,
         words: vec![word; 500],
+        anchor_music_id: None,
     });
     let video_id = video.video_id;
     let mut editor = Editor::new(project);
@@ -1071,6 +1072,7 @@ fn project_with_text() -> Project {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     });
     project
 }
@@ -1095,6 +1097,25 @@ fn a_project_without_text_looks_keeps_its_form() {
     let saved = fs::read_to_string(folder.join("project.json")).unwrap();
     assert!(!saved.contains("look"));
     assert!(!saved.contains("words"));
+    assert!(!saved.contains("anchor_music_id"));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A project file keeps the sound a caption was made for, also one that was deleted since.
+// GIVEN a caption that names a sound that is not there
+// WHEN the project is saved and loaded
+// THEN the caption still names it in the field `anchor_music_id`
+#[test]
+fn the_sound_of_a_caption_is_saved() {
+    let mut project = project_with_text();
+    project.videos[0].captions[0].anchor_music_id = Some(MusicId::new());
+    let folder = temporary_folder("caption-sound");
+
+    save_project(&folder, &project).unwrap();
+
+    let saved = fs::read_to_string(folder.join("project.json")).unwrap();
+    assert!(saved.contains("anchor_music_id"));
+    assert_eq!(load_project(&folder).unwrap(), project);
     fs::remove_dir_all(folder).unwrap();
 }
 

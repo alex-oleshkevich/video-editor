@@ -1444,7 +1444,20 @@ impl Session {
             keyframes: music.keyframes_from(head),
             ..music.clone()
         };
-        let operations = vec![
+        let is_later = |caption: &&Caption| {
+            caption.anchor_music_id == Some(music.music_id)
+                && caption.start + caption.duration / 2 >= frame
+        };
+        let captions = self.video().captions.iter().filter(is_later);
+        let retied = captions.map(|caption| Operation::UpdateCaption {
+            video_id,
+            caption: Caption {
+                anchor_music_id: Some(second.music_id),
+                ..caption.clone()
+            },
+        });
+        let mut operations: Vec<Operation> = retied.collect();
+        operations.extend([
             Operation::UpdateMusic {
                 video_id,
                 music: first,
@@ -1453,7 +1466,7 @@ impl Session {
                 video_id,
                 music: second,
             },
-        ];
+        ]);
         self.apply(Operation::Batch { operations }, window, cx);
     }
 

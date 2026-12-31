@@ -792,6 +792,10 @@ pub struct Caption {
     /// When each word of `text` is heard. Empty for a caption written by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<CaptionWord>,
+    /// The sound it was made for: it stays with that sound. Without one, also when that sound was
+    /// deleted, it stays on the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_music_id: Option<MusicId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

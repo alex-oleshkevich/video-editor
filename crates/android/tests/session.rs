@@ -6,7 +6,7 @@ use std::sync::Arc;
 use editor_android::{Chroma, Luma, Session, pack_nv12, rgba_as_nv12};
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipBackground, GreenScreen, Media, MediaId, MediaKind,
-    Overlay, Placement, Project, Transition, TransitionKind, save_project,
+    MusicId, Overlay, Placement, Project, Transition, TransitionKind, save_project,
 };
 use editor_engine::video_pictures;
 use editor_media::{Decoder, probe};
@@ -139,13 +139,14 @@ fn project(dir: &Path) -> Project {
         look: None,
         style: Some(CaptionStyle::Plate),
         words: Vec::new(),
+        anchor_music_id: Some(MusicId::new()),
     }];
 
     project
 }
 
 // The phone draws what the desktop draws.
-// GIVEN a saved project with a transition, a green screen, overlays and captions
+// GIVEN a saved project with a transition, a green screen, overlays and a caption made for a sound
 // WHEN its frames are drawn from the pictures the session asks for
 // THEN each has the same bytes as the desktop preview
 // AND a picture that was given is not asked for again

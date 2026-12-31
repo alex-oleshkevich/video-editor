@@ -2,7 +2,9 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::operation::checked_text;
-use crate::project::{Caption, CaptionId, CaptionWord, MediaId, MusicClip, Project, Video};
+use crate::project::{
+    Caption, CaptionId, CaptionWord, MediaId, MediaKind, MusicClip, MusicId, Project, Video,
+};
 
 pub(crate) const MAX_PAUSE_MICROS: i64 = 600_000;
 const HOLD_MICROS: i64 = 300_000;
@@ -31,6 +33,7 @@ struct Heard<'a> {
     /// The frame a caption of this word cannot be held past: one for all clips, one for each
     /// piece of a voice sound.
     until: i64,
+    anchor_music_id: Option<MusicId>,
     text: &'a str,
 }
 
@@ -311,6 +314,98 @@ pub fn captions_from_speech(
     grouped(video, &words)
 }
 
+/// What a caption of this sound is tied to. The detached sound of a clip is speech of that clip:
+/// its captions stay on the picture.
+fn anchor(project: &Project, music: &MusicClip) -> Option<MusicId> {
+    let media = project.media(music.media_id)?;
+    let is_detached = music.anchor_clip_id.is_some() && media.kind == MediaKind::Video;
+
+    (!is_detached).then_some(music.music_id)
+}
+
+/// The sound a caption written by hand or read from a file is made for: the one of the caption it
+/// replaces, else the only voice heard there. Over a clip that is heard too nobody can tell.
+pub fn sound_of_caption(project: &Project, video: &Video, caption: &Caption) -> Option<MusicId> {
+    let middle = caption.start + caption.duration / 2;
+    let replaced = video.caption_at(middle).and_then(|old| old.anchor_music_id);
+    if replaced.is_some_and(|id| video.music.iter().any(|music| music.music_id == id)) {
+        return replaced;
+    }
+
+    let is_clip_heard = video.clip_at(middle).is_some_and(|placed| {
+        let media = project.media(placed.clip.media_id);
+        video.is_clip_audible(placed.clip) && media.is_some_and(|media| media.has_audio)
+    });
+    let mut voices = video
+        .heard_voices()
+        .filter(|music| (music.start..music.start + music.duration).contains(&middle));
+    let voice = voices.next()?;
+    if is_clip_heard || voices.next().is_some() {
+        return None;
+    }
+
+    anchor(project, voice)
+}
+
+/// The captions of `after` with those made for a sound put back where the edit left that sound.
+pub(crate) fn captions_on_sounds(project: &Project, before: &Video, after: &Video) -> Vec<Caption> {
+    let rate = after.frame_rate;
+    let video_end = after.duration();
+    let is_picture_edit = before.clips != after.clips;
+    // How far each sound that is left has moved, and where its captions end at the latest.
+    let sounds: HashMap<MusicId, (i64, i64)> = before
+        .music
+        .iter()
+        .filter_map(|old| {
+            let new = after
+                .music
+                .iter()
+                .find(|new| new.music_id == old.music_id)?;
+            let time_base = project.media(new.media_id)?.time_base;
+            // A sound that lost its head starts later but says its words when it did.
+            let head = time_base.ticks_to_micros(new.source_start - old.source_start);
+            let by = new.start - old.start - rate.nearest_frame(head);
+            // What the picture cuts off a sound takes its captions along; a trim by hand does not.
+            let end = if is_picture_edit && new.duration < old.duration {
+                video_end.min(new.start + new.duration)
+            } else {
+                video_end
+            };
+
+            Some((old.music_id, (by, end)))
+        })
+        .collect();
+    let sound = |caption: &Caption| sounds.get(&caption.anchor_music_id?).copied();
+
+    let on_picture = after.captions.iter().filter(|one| sound(one).is_none());
+    let mut captions: Vec<Caption> = on_picture.cloned().collect();
+    for caption in &before.captions {
+        let Some((by, end)) = sound(caption) else {
+            continue;
+        };
+        let moved = caption.start + by;
+        let start = moved.max(0);
+        let duration = (moved + caption.duration).min(end) - start;
+        if duration < 1 {
+            continue;
+        }
+
+        let mut kept = Caption {
+            start,
+            duration,
+            ..caption.clone()
+        };
+        if duration < caption.duration {
+            move_words(&mut kept.words, 1, 1, start - moved);
+            clamp_words(&mut kept.words, duration);
+        }
+        captions.push(kept);
+    }
+    captions.sort_by_key(|caption| caption.start);
+
+    captions
+}
+
 fn played_voices(video: &Video) -> impl Iterator<Item = Played<'_>> {
     video.heard_voices().map(move |music| Played {
         media_id: music.media_id,
@@ -449,6 +544,7 @@ fn heard_words<'a>(
         Some(_) => played.start + played.duration,
         None => video.duration(),
     };
+    let anchor_music_id = played.voice.and_then(|music| anchor(project, music));
     let mut words = Vec::new();
     for word in spoken {
         // A word a cut goes through stays with the side that has most of it.
@@ -462,6 +558,7 @@ fn heard_words<'a>(
             start,
             end: frame(word.end).max(start + 1),
             until,
+            anchor_music_id,
             text,
         }));
     }
@@ -519,6 +616,7 @@ fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {
                     is_key: false,
                 })
                 .collect(),
+            anchor_music_id: group[0].anchor_music_id,
         });
     }
 
