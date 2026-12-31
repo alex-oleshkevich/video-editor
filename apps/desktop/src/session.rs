@@ -517,11 +517,16 @@ impl Session {
     /// The selected phrase with the next one added, and the id of the one that goes away.
     pub fn joined_phrase(&self) -> Option<(Caption, CaptionId)> {
         let phrase = self.selected_phrase()?;
-        let mut captions = self.video().captions.iter();
-        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
-        let next = captions.next()?;
+        let next = self.phrase_after(phrase)?;
 
         Some((phrase.joined(next)?, next.caption_id))
+    }
+
+    pub fn phrase_after(&self, phrase: &Caption) -> Option<&Caption> {
+        let mut captions = self.video().captions.iter();
+        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
+
+        captions.next()
     }
 
     pub fn join_phrases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1439,7 +1444,20 @@ impl Session {
             keyframes: music.keyframes_from(head),
             ..music.clone()
         };
-        let operations = vec![
+        let is_later = |caption: &&Caption| {
+            caption.anchor_music_id == Some(music.music_id)
+                && caption.start + caption.duration / 2 >= frame
+        };
+        let captions = self.video().captions.iter().filter(is_later);
+        let retied = captions.map(|caption| Operation::UpdateCaption {
+            video_id,
+            caption: Caption {
+                anchor_music_id: Some(second.music_id),
+                ..caption.clone()
+            },
+        });
+        let mut operations: Vec<Operation> = retied.collect();
+        operations.extend([
             Operation::UpdateMusic {
                 video_id,
                 music: first,
@@ -1448,7 +1466,7 @@ impl Session {
                 video_id,
                 music: second,
             },
-        ];
+        ]);
         self.apply(Operation::Batch { operations }, window, cx);
     }
 

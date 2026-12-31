@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
-use crate::caption::{clamp_words, move_words, retimed_words};
+use crate::caption::{captions_on_sounds, clamp_words, move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
@@ -577,7 +577,7 @@ impl Operation {
             return Err(OperationError::LockedTrack(kind, index));
         }
         let before = before
-            .filter(|video| {
+            .filter(|_| {
                 matches!(
                     self,
                     Self::CutRanges { .. }
@@ -586,15 +586,8 @@ impl Operation {
                         | Self::DeleteClip { .. }
                         | Self::TrimClip { .. }
                         | Self::SetClipSpeed { .. }
-                ) && [
-                    &video.tracks.captions,
-                    &video.tracks.overlays,
-                    &video.tracks.effects,
-                ]
-                .into_iter()
-                .chain(&video.tracks.text)
-                .chain(&video.tracks.music)
-                .any(|track| track.is_locked)
+                        | Self::UpdateMusic { .. }
+                )
             })
             .cloned();
 
@@ -621,6 +614,8 @@ impl Operation {
             end_with_video(project, video_id, end, &ending_ids)?;
         }
         if let Some(before) = before {
+            let captions = captions_on_sounds(project, &before, video(project, before.video_id)?);
+            video_mut(project, before.video_id)?.captions = captions;
             let after = video(project, before.video_id)?;
             if let Some((kind, index)) = changed_locked_track(&before, after) {
                 return Err(OperationError::LockedTrack(kind, index));
@@ -1798,7 +1793,7 @@ fn edit_clips(video: &mut Video, edit: impl FnOnce(&mut Vec<Clip>)) {
 }
 
 /// Captions, titles, overlays and effects stay on the picture they were put on: they move with their
-/// clip and go away with it.
+/// clip and go away with it. Captions made for a sound are put back on it after.
 fn edit_clips_with_head_trim(
     video: &mut Video,
     head_trim: Option<(ClipId, i64)>,

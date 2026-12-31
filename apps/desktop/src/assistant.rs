@@ -3787,6 +3787,7 @@ pub(crate) fn problem(halt: Halt) -> Problem {
             estimate_micro_dollars,
         },
         Halt::Budget(LedgerError::UnconfirmedPayment, _) => Problem::UnconfirmedPayment,
+        Halt::Budget(LedgerError::UnsettledStep, _) => Problem::Timeout,
         Halt::Budget(..) => Problem::NoBudget,
         Halt::Api(ApiError::KeyRefused) => Problem::KeyRefused,
         Halt::Api(ApiError::PriceExpired) => Problem::NoModels,

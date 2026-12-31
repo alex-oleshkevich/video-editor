@@ -1038,8 +1038,10 @@ impl ChatView {
                         .child(label)
                 });
 
+                let text = problem_text(problem, watching_hold_meaning());
+
                 Some(
-                    card.child(div().mb(px(8.0)).child(problem_text(problem)))
+                    card.child(div().mb(px(8.0)).child(text))
                         .child(
                             choice(("watch-raise", index), add.clone())
                                 .on_click(cx.listener(move |chat, _, _, cx| {
@@ -1073,7 +1075,9 @@ impl ChatView {
                             .child(label)
                     });
 
-                Some(card.child(problem_text(problem)).children(models))
+                let text = problem_text(problem, watching_hold_meaning());
+
+                Some(card.child(text).children(models))
             }
         }
     }
@@ -1662,7 +1666,7 @@ pub(super) fn price_up(micro_dollars: i64) -> String {
 
 // While spending is paused "Send again" is hidden, so the sentence that asks for it goes too.
 fn shown_problem_text(problem: &Problem, cx: &App) -> String {
-    let mut text = problem_text(problem);
+    let mut text = problem_text(problem, step_hold_meaning());
     let asks_to_send = matches!(
         problem,
         Problem::Model
@@ -1684,7 +1688,16 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
     text
 }
 
-fn hold_meaning() -> &'static str {
+fn step_hold_meaning() -> &'static str {
+    tr(
+        "The hold is close to the usual price of a step and is not a ceiling: a long answer can \
+         cost more and go a little over the limit. The real price is recorded after it.",
+        "Резерв близок к обычной цене шага, но это не потолок: длинный ответ может стоить дороже \
+         и немного превысить лимит. Настоящая цена записывается после шага.",
+    )
+}
+
+fn watching_hold_meaning() -> &'static str {
     tr(
         "The hold is a ceiling for the budget check before the step, not its expected price. The \
          real price is recorded after it.",
@@ -1693,7 +1706,7 @@ fn hold_meaning() -> &'static str {
     )
 }
 
-fn problem_text(problem: &Problem) -> String {
+fn problem_text(problem: &Problem, hold_meaning: &str) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
         Problem::CostIncreased {
@@ -1717,19 +1730,17 @@ fn problem_text(problem: &Problem) -> String {
             };
             return if is_russian {
                 format!(
-                    "На следующий шаг нужен резерв {price}, а {budget} осталось {left}. {}\nЧто делаем?",
-                    hold_meaning()
+                    "На следующий шаг нужен резерв {price}, а {budget} осталось {left}. {hold_meaning}\nЧто делаем?"
                 )
             } else {
                 format!(
-                    "The next step needs a hold of {price}, and {budget} has {left} left. {}\nWhat do we do?",
-                    hold_meaning()
+                    "The next step needs a hold of {price}, and {budget} has {left} left. {hold_meaning}\nWhat do we do?"
                 )
             };
         }
         Problem::Ask { .. } => {
             let question = tr("Go on with the next step?", "Сделать следующий шаг?");
-            return format!("{question} {}", hold_meaning());
+            return format!("{question} {hold_meaning}");
         }
         Problem::NoKey => tr(
             "The built-in agent needs your OpenRouter key. Add it in Settings",

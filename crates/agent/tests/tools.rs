@@ -203,6 +203,7 @@ fn sample() -> Sample {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     });
     let title_id = TitleId::new();
     video.titles.push(Title {
@@ -913,7 +914,8 @@ fn copy_first_clip_to_start(
 }
 
 // The reply to an edit names the captions it took off the voiceover.
-// GIVEN a voiceover that says "fresh coffee" at 0.5 s and captions made from it
+// GIVEN a voiceover that says "fresh coffee" at 0.5 s and captions of it from an older project,
+// which do not name their sound
 // WHEN a copy of the first clip is put at the start
 // THEN the reply names that caption as off the voice
 // AND tells the agent to make it from the voice again
@@ -923,6 +925,7 @@ fn an_edit_names_the_captions_it_took_off_the_voiceover() {
     let speech = HashMap::from([(voice_id, spoken(&[(500, "fresh"), (900, "coffee")]))]);
     let made = captions_from_speech(&project, &project.videos[0], &speech);
     project.videos[0].captions = made;
+    project.videos[0].captions[0].anchor_music_id = None;
     let caption_id = project.videos[0].captions[0].caption_id;
 
     let changes = copy_first_clip_to_start(&project, &speech);

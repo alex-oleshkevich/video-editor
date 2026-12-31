@@ -590,6 +590,7 @@ fn add_caption(editor: &mut Editor, video_id: VideoId, start: i64) {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     };
     editor
         .apply(Operation::AddCaption { video_id, caption })
@@ -667,6 +668,213 @@ fn captions_follow_their_clip_and_go_away_with_it() {
     let captions = &editor.project().videos[0].captions;
     let starts: Vec<i64> = captions.iter().map(|caption| caption.start).collect();
     assert_eq!(starts, [5, 40]);
+}
+
+/// A 60 frame voiceover from the start with its caption at frame 5, and speech of the third clip at
+/// frame 100.
+fn narrated_clips() -> (Editor, VideoId, MusicClip) {
+    let (mut editor, video_id) = project_with_clips(&[30, 60, 90]);
+    let (other, _) = project_with_two_pieces_of_music();
+    let music = MusicClip {
+        media_id: editor.project().media[0].media_id,
+        is_voice: true,
+        ..other.project().videos[0].music[0].clone()
+    };
+    add_caption(&mut editor, video_id, 5);
+    add_caption(&mut editor, video_id, 100);
+    let mut project = Project::clone(editor.project());
+    project.videos[0].captions[0].anchor_music_id = Some(music.music_id);
+    project.videos[0].music.push(music.clone());
+
+    (Editor::new(project), video_id, music)
+}
+
+fn caption_starts(editor: &Editor) -> Vec<i64> {
+    let captions = &editor.project().videos[0].captions;
+    captions.iter().map(|caption| caption.start).collect()
+}
+
+// A caption made for a voiceover stays with it, and a caption of clip speech goes with its clip.
+// GIVEN a voiceover caption at frame 5 and a speech caption at frame 100 on the third clip
+// WHEN the third clip is moved to the start, or a copy of the first one, of 30 frames, is put there,
+// or the first one is deleted
+// THEN the voiceover caption is at frame 5 each time
+// AND the speech caption is at frame 10, 130 or 70
+#[test]
+fn an_edit_of_the_clips_leaves_voiceover_captions_with_their_sound() {
+    let (editor, ..) = narrated_clips();
+    let video = &editor.project().videos[0];
+    let (first, third) = (video.clips[0].clip_id, video.clips[2].clip_id);
+    let (paste, _) = video.paste(&video.copy(&[Item::Clip(first)]), 0);
+
+    for (operation, speech) in [
+        (video.move_clips(&[third], 0), 10),
+        (paste, 130),
+        (video.remove(&[Item::Clip(first)]), 70),
+    ] {
+        let mut editor = editor.clone();
+        editor.apply(operation).unwrap();
+
+        assert_eq!(caption_starts(&editor), [5, speech]);
+    }
+}
+
+// Where a clip brings its speech under a voiceover, the phrase of the voiceover is shown.
+// GIVEN a voiceover caption on frames 5 to 15 and a speech caption 10 frames long at the start of
+// the third clip
+// WHEN the third clip is moved to the start
+// THEN the speech caption is shown at frame 2 and the voiceover caption at frame 7
+#[test]
+fn a_voiceover_caption_is_shown_over_the_speech_of_a_clip() {
+    let (mut editor, video_id, music) = narrated_clips();
+    add_caption(&mut editor, video_id, 90);
+    let third = editor.project().videos[0].clips[2].clip_id;
+
+    let moved = editor.project().videos[0].move_clips(&[third], 0);
+    editor.apply(moved).unwrap();
+
+    let sound_at = |frame| {
+        let shown = editor.project().videos[0].caption_at(frame);
+        shown.unwrap().anchor_music_id
+    };
+    assert_eq!(sound_at(2), None);
+    assert_eq!(sound_at(7), Some(music.music_id));
+}
+
+// What is saved with a generated clip has the captions of its picture only.
+// GIVEN a voiceover caption at frame 5 and a speech caption at frame 15, both on the first clip
+// WHEN a result made from that clip is remembered
+// THEN the speech caption alone is saved with it
+#[test]
+fn a_remembered_result_saves_no_voiceover_captions() {
+    let (mut editor, video_id, _) = narrated_clips();
+    add_caption(&mut editor, video_id, 15);
+    let first = editor.project().videos[0].clips[0].clone();
+
+    remember_result(&mut editor, video_id, &first, 20);
+
+    let saved = &editor.project().videos[0].generated_variants[0]
+        .layers
+        .captions;
+    let starts: Vec<i64> = saved.iter().map(|caption| caption.start).collect();
+    assert_eq!(starts, [15]);
+}
+
+// The caption of a deleted voiceover is on the picture, so it comes back with the original.
+// GIVEN a caption on frames 5 to 15 of the first clip, whose voiceover was deleted
+// WHEN the clip takes a result of 12 frames, or of 3, and then the original again
+// THEN the captions are as before, and that one names no sound
+#[test]
+fn going_back_restores_the_caption_of_a_deleted_voiceover() {
+    let (editor, video_id, music) = narrated_clips();
+    let music_id = music.music_id;
+    let original = editor.project().videos[0].clips[0].clone();
+    let mut before = editor.project().videos[0].captions.clone();
+    before[0].anchor_music_id = None;
+
+    // Whole in microseconds: a file even a tick shorter than its clip makes the clip look trimmed.
+    for frames in [12, 3] {
+        let mut editor = editor.clone();
+        editor
+            .apply(Operation::DeleteMusic { video_id, music_id })
+            .unwrap();
+        let shorter = remember_result(&mut editor, video_id, &original, frames);
+
+        for new in [shorter, original.clone()] {
+            let operations = swap_clip(editor.project(), video_id, original.clip_id, new).unwrap();
+            editor.apply(Operation::Batch { operations }).unwrap();
+        }
+
+        assert_eq!(editor.project().videos[0].captions, before, "{frames}");
+    }
+}
+
+// Captions follow their sound when it is moved, and only then.
+// GIVEN a voiceover at frame 0 with a caption at frame 5
+// WHEN it is moved to frame 20, then loses 10 frames of its head, then is deleted
+// THEN the caption is at frame 25 after each step
+// AND the first clip, deleted now, takes the caption with it
+#[test]
+fn a_moved_voiceover_takes_its_captions_along() {
+    let (mut editor, video_id, music) = narrated_clips();
+    let music_id = music.music_id;
+    let update = |start, duration, source_start| Operation::UpdateMusic {
+        video_id,
+        music: MusicClip {
+            start,
+            duration,
+            source_start,
+            ..music.clone()
+        },
+    };
+
+    for operation in [
+        update(20, 60, 0),
+        update(30, 50, 333_333),
+        Operation::DeleteMusic { video_id, music_id },
+    ] {
+        editor.apply(operation).unwrap();
+        assert_eq!(caption_starts(&editor), [25, 100]);
+    }
+
+    let clip_id = editor.project().videos[0].clips[0].clip_id;
+    editor
+        .apply(Operation::DeleteClip { video_id, clip_id })
+        .unwrap();
+    assert_eq!(caption_starts(&editor), [70]);
+}
+
+// A copied caption belongs to the copy of its sound, or to none.
+// GIVEN a voiceover with a caption
+// WHEN the caption is pasted at frame 120 with its sound, and without it
+// THEN the first copy names the new sound and the second names none
+#[test]
+fn a_copied_caption_names_the_copy_of_its_sound() {
+    let (editor, _, music) = narrated_clips();
+    let video = editor.project().videos[0].clone();
+    let caption = Item::Caption(video.captions[0].caption_id);
+
+    for (items, count) in [
+        (vec![caption, Item::Music(music.music_id)], 2),
+        (vec![caption], 1),
+    ] {
+        let mut editor = editor.clone();
+        let (paste, _) = video.paste(&video.copy(&items), 120);
+        editor.apply(paste).unwrap();
+
+        let after = &editor.project().videos[0];
+        let new_sound = after.music.get(1).map(|music| music.music_id);
+        assert_eq!(after.music.len(), count);
+        assert_eq!(after.captions[2].anchor_music_id, new_sound);
+    }
+}
+
+// A shorter version of a clip gives back a voiceover that its cut covered, with the caption.
+// GIVEN a voiceover of 20 frames at frame 60 with a caption at frame 65, over the second clip
+// WHEN that clip, of frames 30 to 90, is swapped for one of 20 frames
+// THEN the caption is still at frame 65
+// AND the speech caption of the third clip moves from frame 100 to 60
+#[test]
+fn a_shorter_swapped_clip_keeps_a_covered_voiceover_caption() {
+    let (mut editor, video_id, music) = narrated_clips();
+    let music = MusicClip {
+        start: 60,
+        duration: 20,
+        ..music
+    };
+    editor
+        .apply(Operation::UpdateMusic { video_id, music })
+        .unwrap();
+    let old = editor.project().videos[0].clips[1].clone();
+    let new = Clip {
+        duration: 20,
+        ..old.clone()
+    };
+
+    let operations = swap_clip(editor.project(), video_id, old.clip_id, new).unwrap();
+    editor.apply(Operation::Batch { operations }).unwrap();
+
+    assert_eq!(caption_starts(&editor), [60, 65]);
 }
 
 // A caption that gets a new time takes its new place in the list.
@@ -2428,6 +2636,7 @@ fn a_shorter_swapped_clip_pulls_back_what_lay_on_its_lost_end() {
         look: None,
         style: None,
         words: vec![word(0, "Fresh"), word(30, "coffee")],
+        anchor_music_id: None,
     };
     let title = Title {
         title_id: TitleId::new(),
@@ -3071,6 +3280,7 @@ fn a_cut_keeps_words_and_items_on_their_picture() {
                 look: None,
                 style: None,
                 words: words.to_vec(),
+                anchor_music_id: None,
             },
         },
         Operation::AddTrack {
@@ -4066,6 +4276,7 @@ fn a_caption_typed_and_erased_again_keeps_its_words() {
         look: None,
         style: None,
         words: spoken.clone(),
+        anchor_music_id: None,
     };
     editor
         .apply(Operation::AddCaption { video_id, caption })
@@ -4264,6 +4475,7 @@ fn going_back_puts_the_words_of_a_moved_caption_where_they_were() {
             text: "coffee".into(),
             is_key: false,
         }],
+        anchor_music_id: None,
     };
     editor
         .apply(Operation::AddCaption { video_id, caption })
@@ -4524,6 +4736,7 @@ fn project_with_a_shorter_variant() -> (Editor, VideoId, Clip, Clip) {
         look: None,
         style: None,
         words: vec![word(0, "Fresh"), word(30, "coffee")],
+        anchor_music_id: None,
     };
     let title = |start, duration| Title {
         title_id: TitleId::new(),

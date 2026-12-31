@@ -334,6 +334,7 @@ mod tests {
             look: None,
             style: None,
             words: Vec::new(),
+            anchor_music_id: None,
         });
         video.tracks.captions.is_hidden = true;
         let mut measured = Measured {
@@ -385,6 +386,7 @@ mod tests {
             look: None,
             style: None,
             words: Vec::new(),
+            anchor_music_id: None,
         });
         let covered = |video: &Video| {
             let measured = Measured {
