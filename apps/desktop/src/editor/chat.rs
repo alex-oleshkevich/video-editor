@@ -1686,7 +1686,7 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
 
 fn drop_advice_while_paused(text: &mut String, cx: &App) {
     if crate::creation::jobs(cx).read(cx).unanswered.is_some()
-        && let Some(end) = text.find(". ")
+        && let Some(end) = text.rfind(". ")
     {
         text.truncate(end);
     }
@@ -2100,8 +2100,8 @@ fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
             "Помощник остановился. Отправьте запрос ещё раз",
         ),
         TurnState::Stopped(AgentFailure::UnsafeConfiguration) => tr(
-            "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP and try again.",
-            "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP и попробуйте ещё раз.",
+            "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP. Then try again.",
+            "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP. Потом попробуйте ещё раз.",
         ),
         TurnState::Stopped(AgentFailure::SlowConfiguration) => tr(
             "Checking the limits of Codex took too long, so it was not started. Try again.",
@@ -2138,6 +2138,7 @@ fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
                     | AgentFailure::Quiet
                     | AgentFailure::Crashed
                     | AgentFailure::SlowConfiguration
+                    | AgentFailure::UnsafeConfiguration
             )
     ) {
         drop_advice_while_paused(&mut text, cx);
