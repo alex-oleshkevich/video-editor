@@ -46,7 +46,7 @@ pub use edit::{
     ToolKeyframe, TrimClip, freeze_frame,
 };
 pub use edit::{
-    AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
+    AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource, SetBrief,
 };
 pub use insert::{
     AddMeme, AddOverlay, AddSound, InsertRequest, LibraryKind, SearchLibrary, SearchMemes,

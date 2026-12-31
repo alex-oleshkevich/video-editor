@@ -9,9 +9,9 @@ use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
-    Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip,
-    MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
+    Brief, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers,
+    ColorAdjustment, Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind,
+    MusicClip, MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
     Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
@@ -126,6 +126,12 @@ pub enum Operation {
         video_id: VideoId,
         text: String,
         hashtags: Vec<String>,
+    },
+    /// The brief belongs to the project. The step stands in the history of this video, where
+    /// undo takes it back.
+    SetBrief {
+        video_id: VideoId,
+        brief: Brief,
     },
     InsertClip {
         video_id: VideoId,
@@ -473,7 +479,8 @@ impl Operation {
             | Self::SetVideoFormat { .. }
             | Self::SetCover { .. }
             | Self::SetCoverImage { .. }
-            | Self::WritePost { .. } => return None,
+            | Self::WritePost { .. }
+            | Self::SetBrief { .. } => return None,
         };
 
         locked(kind, 0)
@@ -498,6 +505,7 @@ impl Operation {
             | Self::SetCover { video_id, .. }
             | Self::SetCoverImage { video_id, .. }
             | Self::WritePost { video_id, .. }
+            | Self::SetBrief { video_id, .. }
             | Self::InsertClip { video_id, .. }
             | Self::SplitClip { video_id, .. }
             | Self::CutRanges { video_id, .. }
@@ -777,6 +785,18 @@ impl Operation {
                 let video = video_mut(project, *video_id)?;
                 video.cover_ms = None;
                 video.cover_media_id = Some(*media_id);
+            }
+            Self::SetBrief { video_id, brief } => {
+                video_mut(project, *video_id)?;
+                let brief = Brief {
+                    audience: brief.audience.trim().to_owned(),
+                    goal: brief.goal.trim().to_owned(),
+                    tone: brief.tone.trim().to_owned(),
+                };
+                if !brief.is_valid() {
+                    return Err(OperationError::OutOfRange("brief"));
+                }
+                project.brief = (brief != Brief::default()).then_some(brief);
             }
             Self::WritePost {
                 video_id,

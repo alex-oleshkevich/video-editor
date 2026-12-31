@@ -3,6 +3,7 @@ use gpui::{
     Styled, Subscription, Window, div, prelude::*, px,
 };
 
+use super::brief_fields::BriefFields;
 use super::clip_properties::ClipProperties;
 use super::crop::{self, CropPanel};
 use super::panel::panel_header;
@@ -30,6 +31,8 @@ pub struct PropertiesPanel {
     text: Entity<TextProperties>,
     clip: Entity<ClipProperties>,
     crop: Entity<CropPanel>,
+    /// The properties of the project itself, shown while nothing is selected.
+    brief: Entity<BriefFields>,
     _changed: Subscription,
 }
 
@@ -49,6 +52,7 @@ impl PropertiesPanel {
             text: cx.new(|cx| TextProperties::new(session.clone(), window, cx)),
             clip: cx.new(|cx| ClipProperties::new(session.clone(), window, cx)),
             crop: cx.new(|cx| CropPanel::new(session.clone(), window, cx)),
+            brief: cx.new(|cx| BriefFields::new(session.clone(), window, cx)),
             session,
         }
     }
@@ -121,12 +125,14 @@ impl Render for PropertiesPanel {
         let fill = StyleRefinement::default().size_full();
         let body = match content {
             Content::Nothing => div()
-                .px(px(16.0))
-                .text_color(theme::muted())
-                .child(tr(
+                .flex()
+                .flex_col()
+                .gap(px(24.0))
+                .child(div().px(px(16.0)).text_color(theme::muted()).child(tr(
                     "Select a clip, a text or a sound on the timeline or the picture to set it up.",
                     "Выделите клип, текст или звук на дорожке или в кадре, чтобы настроить.",
-                ))
+                )))
+                .child(self.brief.clone())
                 .into_any_element(),
             Content::Effect => self.layer_pointer(cx).into_any_element(),
             Content::Crop => self.crop.clone().cached(fill).into_any_element(),

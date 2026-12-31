@@ -1,3 +1,4 @@
+mod brief_fields;
 mod captions_panel;
 pub(crate) mod chat;
 mod clip_properties;
