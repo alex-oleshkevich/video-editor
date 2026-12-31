@@ -1592,6 +1592,22 @@ impl Ledger {
         Ok(limit.map(|limit| limit.saturating_add(more)))
     }
 
+    /// What the project has spent, and its limit with what the person added to it.
+    pub fn project_spending(&self, project_id: &str) -> Result<(i64, Option<i64>), LedgerError> {
+        let spent = self.read_spending(|spending| {
+            spending.query_row(
+                &format!("SELECT {SPENT} FROM spending WHERE project_id = ?1"),
+                [project_id],
+                |row| row.get(0),
+            )
+        })?;
+        let store = self.store();
+        let limit = read_limits(&store.connection)?.project;
+        let more = allowance(&store.connection, Scope::Project, project_id)?;
+
+        Ok((spent, limit.map(|limit| limit.saturating_add(more))))
+    }
+
     /// What the strictest limit still allows. `None` when there is no limit.
     pub fn left(
         &self,

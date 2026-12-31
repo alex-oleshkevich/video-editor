@@ -70,6 +70,12 @@ const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change.
 const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: apply the edits, and call propose_plan \
                                  only if the person asks for a plan. A question you must ask about \
                                  a vague request still comes first.";
+const FIRST_REQUEST_NOTE: &str = "\nThis is the first request and the project has no brief. \
+                                  If it names no edit, no audience and no goal (\"make something \
+                                  cool for Instagram\"), make no edit and no plan in this reply: \
+                                  look at the footage, ask ONE short question with two or three \
+                                  likely answers in suggest, and stop. The subject of the footage, \
+                                  the platform and a word of praise do not answer it.";
 const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
                                    creation only when they asked in this request to create \
                                    something. Put your own idea in suggest, with its price in \
@@ -522,6 +528,8 @@ pub struct Assistant {
     spent_before: i64,
     /// The task limit of the built-in agent, for the line under the input.
     pub task_limit: Option<i64>,
+    /// What the whole project spent and its limit, as the ledger last had them.
+    pub project_spending: Option<(i64, Option<i64>)>,
     heard_at: Instant,
     preparing: Option<Task<()>>,
     polling: Option<Task<()>>,
@@ -597,6 +605,7 @@ impl Assistant {
             running: None,
             spent_before: 0,
             task_limit: None,
+            project_spending: None,
             heard_at: Instant::now(),
             preparing: None,
             polling: None,
@@ -1176,6 +1185,12 @@ impl Assistant {
             Vec::new()
         };
         let advises_only = self.is_advice_only();
+        // Only the app knows that nobody was asked yet: the agent has not said or done a thing.
+        let is_first_request = project.brief.is_none()
+            && self
+                .exchanges
+                .iter()
+                .all(|exchange| exchange.reply.is_empty() && exchange.edited.is_empty());
         let needs_approval = cx.global::<Settings>().plans_first
             && !self
                 .exchanges
@@ -1222,6 +1237,10 @@ impl Assistant {
                 }
                 if spends_unasked {
                     view.push_str(SPENDS_UNASKED_NOTE);
+                }
+                // Its buttons are no question under advice only, and nothing is edited there.
+                if is_first_request && !advises_only {
+                    view.push_str(FIRST_REQUEST_NOTE);
                 }
                 let task_limit = matches!(config, Config::BuiltIn { .. })
                     .then(|| account::ledger().ok()?.task_limit(&task_id).ok()?)
@@ -1861,6 +1880,7 @@ impl Assistant {
                     });
                     cx.notify();
                 }
+                self.refresh_review(cx);
             }
         }
     }
@@ -1889,18 +1909,21 @@ impl Assistant {
             return;
         };
         let task_id = task_id.to_owned();
+        let project_id = self.session.read(cx).project().project_id.to_string();
         self.exchanges[index].spent_read = Some(cx.spawn(async move |assistant, cx| {
             let sums = cx
                 .background_spawn(async move {
                     let ledger = account::ledger().ok()?;
                     let spent = ledger.spent_on_task(&task_id).ok()?;
-                    Some((spent, ledger.task_limit(&task_id).ok()?))
+                    let project = ledger.project_spending(&project_id).ok()?;
+                    Some((spent, ledger.task_limit(&task_id).ok()?, project))
                 })
                 .await;
-            let Some((spent, limit)) = sums else {
+            let Some((spent, limit, project)) = sums else {
                 return;
             };
             let _ = assistant.update(cx, |assistant, cx| {
+                assistant.project_spending = Some(project);
                 if index + 1 == assistant.exchanges.len() {
                     assistant.task_limit = limit;
                 }

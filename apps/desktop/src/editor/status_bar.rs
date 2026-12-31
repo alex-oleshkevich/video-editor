@@ -72,13 +72,24 @@ fn spent_text(assistant: &Assistant, agent_kind: AgentKind) -> Option<String> {
     let spent = tr("Spent", "Потрачено");
 
     if let Some(exchange) = task.filter(|task| task.spent_micro_dollars > 0) {
-        let spent = format!("{spent} {}", spent_dollars(exchange.spent_micro_dollars));
-        let limit = assistant.task_limit.map(|limit| {
-            let limit = dollars(limit);
-            format!(" {} {}", tr("of", "из"), limit.trim_end_matches(".00"))
-        });
+        let of_limit = |sum: i64, limit: Option<i64>| {
+            let limit = limit.map(|limit| {
+                let limit = dollars(limit);
+                format!(" {} {}", tr("of", "из"), limit.trim_end_matches(".00"))
+            });
+            spent_dollars(sum) + &limit.unwrap_or_default()
+        };
+        // Each sum is named: the last request alone reads as all that was spent.
+        let request = tr("request", "запрос");
+        let sum = of_limit(exchange.spent_micro_dollars, assistant.task_limit);
+        let project = assistant
+            .project_spending
+            .map(|(sum, limit)| format!(" · {} {}", tr("project", "проект"), of_limit(sum, limit)));
 
-        Some(spent + &limit.unwrap_or_default())
+        Some(format!(
+            "{spent}: {request} {sum}{}",
+            project.unwrap_or_default()
+        ))
     } else if task.is_none() && assistant.spent_micro_dollars() > 0 {
         Some(format!(
             "{spent} {}",
