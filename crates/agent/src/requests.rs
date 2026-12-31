@@ -4,12 +4,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use serde_json::Value;
 
 use crate::ledger::Reservation;
-use crate::models::{Usage, Work};
+use crate::models::{Model, Usage, Work};
 
 // The longest clip a sound model returns; the API names no length to ask for.
 const MAX_SOUND_SECONDS: u32 = 360;
 // A guess on the high side: the model list names no price of one picture.
 const IMAGE_TOKENS: u64 = 3_000;
+// What a step of the agent is held at. Text and JSON take 3 to 4 bytes a token, a frame of 512
+// pixels a few hundred tokens, and most answers are a short text or a few tool calls.
+const LIKELY_BYTES_PER_TOKEN: u64 = 3;
+const LIKELY_IMAGE_TOKENS: u64 = 1_000;
+const LIKELY_OUTPUT_TOKENS: u64 = 4_000;
 
 #[derive(Clone, Default)]
 pub struct Submission(Arc<AtomicU8>);
@@ -61,7 +66,13 @@ impl Submission {
 /// A request that knows its own price.
 pub trait PaidRequest {
     fn work(&self) -> Work;
+    /// The most it can use.
     fn usage(&self) -> Usage<'_>;
+
+    /// `None`: no price, so no call.
+    fn held_price(&self, model: &Model) -> Option<i64> {
+        model.estimate(self.usage())
+    }
 }
 
 /// A request together with the money held for it, from `Ledger::reserve_for`.
@@ -116,6 +127,66 @@ pub struct ChatRequest<'a> {
     pub max_output_tokens: u64,
     /// Video understanding, which the budget reports apart from the chat.
     pub is_watching: bool,
+    /// An earlier request of the same agent, to guess the tokens of this one.
+    pub counted: Option<&'a Counted>,
+}
+
+/// The input tokens the app guessed for a request, and those the provider counted.
+pub struct Counted {
+    pub(crate) model_id: String,
+    pub(crate) guessed_tokens: u64,
+    pub(crate) counted_tokens: u64,
+}
+
+impl ChatRequest<'_> {
+    fn text_bytes_and_images(&self) -> (u64, u64) {
+        let mut bytes = 0;
+        let mut images = 0;
+        for value in self.messages.iter().chain(self.tools) {
+            match value["content"].as_array() {
+                Some(parts) => {
+                    for part in parts {
+                        if part["type"] == "image_url" {
+                            images += 1;
+                        } else {
+                            bytes += part.to_string().len() as u64;
+                        }
+                    }
+                }
+                None => bytes += value.to_string().len() as u64,
+            }
+        }
+
+        (bytes, images)
+    }
+
+    fn most_input_tokens(&self) -> u64 {
+        let (bytes, images) = self.text_bytes_and_images();
+        // A token covers at least one byte, so the text cannot cost more than this.
+        bytes + images * IMAGE_TOKENS
+    }
+
+    pub(crate) fn guessed_input_tokens(&self) -> u64 {
+        let (bytes, images) = self.text_bytes_and_images();
+        bytes / LIKELY_BYTES_PER_TOKEN + images * LIKELY_IMAGE_TOKENS
+    }
+
+    fn likely_input_tokens(&self, model: &Model) -> u64 {
+        let guessed = self.guessed_input_tokens();
+        let Some(counted) = self
+            .counted
+            .filter(|counted| counted.model_id == model.model_id)
+        else {
+            return guessed;
+        };
+
+        let scaled = u128::from(guessed) * u128::from(counted.counted_tokens)
+            / u128::from(counted.guessed_tokens.max(1));
+        // The count comes from the network: a wrong one must not make the hold vanish or explode.
+        u64::try_from(scaled)
+            .unwrap_or(u64::MAX)
+            .clamp(guessed / 2, self.most_input_tokens())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -174,9 +245,22 @@ impl PaidRequest for ChatRequest<'_> {
 
     fn usage(&self) -> Usage<'_> {
         Usage::Tokens {
-            input: input_tokens(self.messages, self.tools),
+            input: self.most_input_tokens(),
             output: self.max_output_tokens,
         }
+    }
+
+    // A step of the agent is held near its real price and can cost more: at the ceiling the
+    // agent would stop long before the limit.
+    fn held_price(&self, model: &Model) -> Option<i64> {
+        if self.is_watching {
+            return model.estimate(self.usage());
+        }
+
+        model.price_of(Usage::Tokens {
+            input: self.likely_input_tokens(model),
+            output: self.max_output_tokens.min(LIKELY_OUTPUT_TOKENS),
+        })
     }
 }
 
@@ -251,26 +335,4 @@ impl PaidRequest for TranscribeRequest {
             seconds: self.seconds,
         }
     }
-}
-
-fn input_tokens(messages: &[Value], tools: &[Value]) -> u64 {
-    let mut bytes = 0;
-    let mut images = 0;
-    for value in messages.iter().chain(tools) {
-        match value["content"].as_array() {
-            Some(parts) => {
-                for part in parts {
-                    if part["type"] == "image_url" {
-                        images += 1;
-                    } else {
-                        bytes += part.to_string().len() as u64;
-                    }
-                }
-            }
-            None => bytes += value.to_string().len() as u64,
-        }
-    }
-
-    // A token covers at least one byte, so the text cannot cost more than this.
-    bytes + images * IMAGE_TOKENS
 }

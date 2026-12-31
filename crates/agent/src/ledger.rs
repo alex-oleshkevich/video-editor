@@ -1143,9 +1143,12 @@ impl Ledger {
         confirmation: Option<&mut Confirmation>,
     ) -> Result<Reserved<R>, LedgerError> {
         let usage = request.usage();
-        let estimate = model.estimate(usage).ok_or(LedgerError::NoPrice)?;
-        // The question is about the listed price; the limits and the hold take the ceiling.
-        let asked = model.price_of(usage).ok_or(LedgerError::NoPrice)?;
+        let estimate = request.held_price(model).ok_or(LedgerError::NoPrice)?;
+        // The question is about the listed price, also where the limits and the hold take a ceiling.
+        let asked = model
+            .price_of(usage)
+            .ok_or(LedgerError::NoPrice)?
+            .min(estimate);
         let token_prices = match usage {
             Usage::Tokens { input, .. } => model.token_ceiling(input),
             _ => None,

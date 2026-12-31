@@ -763,6 +763,7 @@ async fn a_known_cost_survives_a_broken_stream() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -790,6 +791,7 @@ async fn zero_cost_in_a_broken_stream_is_not_a_refusal() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -823,6 +825,7 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let slow_call = slow_folder
         .ledger()
@@ -865,6 +868,7 @@ async fn an_overrun_before_sending_keeps_the_next_request_home() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let first = ledger
         .reserve_for("first", "project", &chat_model(), request(), None)
@@ -987,6 +991,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: true,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
@@ -1012,7 +1017,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
 // WHEN each gets the same chat request
 // THEN only the request to anthropic/chat asks for caching
 // AND a million input tokens are listed at $2.50 for it and at $2 for b/chat
-// AND twice that is held for each
+// AND twice that is the most each can cost
 #[tokio::test]
 async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
     let server = Server::start(|request, _| {
@@ -1060,6 +1065,7 @@ async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         let reserved = ledger
             .reserve_for("task", "project", model, request, None)
@@ -1139,7 +1145,7 @@ fn the_tools_and_instructions_stay_cached_across_turns() {
 
 // The money held covers the most that the sent price cap allows.
 // GIVEN a model listed far under $0.30 / $1.20 a million tokens
-// WHEN a chat of at most 1000 output tokens is sent
+// WHEN a watching request of at most 1000 output tokens is sent
 // THEN the price is capped at $0.30 / $1.20
 // AND the estimate is the whole request at that price
 #[tokio::test]
@@ -1159,7 +1165,8 @@ async fn the_reservation_covers_the_price_cap() {
         messages: &messages,
         tools: &[],
         max_output_tokens: 1000,
-        is_watching: false,
+        is_watching: true,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
@@ -1181,21 +1188,22 @@ async fn the_reservation_covers_the_price_cap() {
     assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
 }
 
-// A chat is asked about by its listed price and limited by the most it can cost.
-// GIVEN a chat listed at about $0.01 that can cost about $0.02, and a question above $0.015
-// WHEN it is reserved
+// Watching is limited by the most it can cost, and a step of the agent by its listed price.
+// GIVEN calls listed at about $0.01 that can cost about $0.02, and a question above $0.015
+// WHEN watching is reserved
 // THEN no question is asked
-// AND with a task limit of $0.015 it is refused
+// AND with a task limit of $0.015 it is refused, while a step of the agent is held
 #[test]
-fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
+fn watching_is_limited_at_the_ceiling_and_a_step_at_the_listed_price() {
     let folder = Folder::new();
     let ledger = folder.ledger();
     let messages = [json!({ "role": "user", "content": "what is here" })];
-    let request = || ChatRequest {
+    let request = |is_watching| ChatRequest {
         messages: &messages,
         tools: &[],
         max_output_tokens: 1000,
-        is_watching: false,
+        is_watching,
+        counted: None,
     };
     let model = chat_model();
     let mut asking = limits(DOLLAR);
@@ -1203,16 +1211,76 @@ fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
     set_limits(&ledger, asking).unwrap();
 
     let reserved = ledger
-        .reserve_for("task", "project", &model, request(), None)
+        .reserve_for("task", "project", &model, request(true), None)
         .unwrap();
     assert!(reserved.estimate_micro_dollars() > 15_000);
     reserved.release();
 
     set_limits(&ledger, limits(15_000)).unwrap();
     assert!(matches!(
-        ledger.reserve_for("task", "project", &model, request(), None),
+        ledger.reserve_for("task", "project", &model, request(true), None),
         Err(LedgerError::OverLimit { .. })
     ));
+    let step = ledger
+        .reserve_for("task", "project", &model, request(false), None)
+        .unwrap();
+    assert!((10_000..15_000).contains(&step.estimate_micro_dollars()));
+}
+
+// A step is held at the tokens the provider counts, not at those the app guesses.
+// GIVEN a model at $2 / $10 a million tokens, with answers of at most 1000 tokens
+// AND a first step whose input the provider counts as half as much again as the app guessed
+// WHEN that step leaves a tenth of its hold, too little for the next one
+// THEN the next step is held at half as much again for its input, and the same $0.01 for its answer
+#[test]
+fn the_next_step_is_held_at_what_the_provider_counted() {
+    const ANSWER_COST: i64 = 10_000;
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |_, _| {
+        let estimate = estimate.load(Ordering::SeqCst);
+        let guessed_tokens = (estimate - ANSWER_COST) / 2;
+        let cost = estimate / 10 * 9;
+        Answer::Events(vec![json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
+                "function": { "name": "no_such_tool", "arguments": "{}" } }] } }],
+            "usage": { "cost": cost as f64 / DOLLAR as f64,
+                "prompt_tokens": guessed_tokens / 2 * 3 },
+        })])
+    });
+    let (agent, events) = start(&server, &folder);
+    let refused_estimate = || {
+        loop {
+            if let AgentEvent::Halted(Halt::Budget(
+                LedgerError::OverLimit {
+                    estimate_micro_dollars,
+                    ..
+                },
+                _,
+            )) = events.recv_timeout(WAIT).unwrap()
+            {
+                events.recv_timeout(WAIT).unwrap();
+                break estimate_micro_dollars;
+            }
+        }
+    };
+
+    agent.send(message("cut the start"));
+    let first = refused_estimate();
+    first_estimate.store(first, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(first)).unwrap();
+    agent.resume(None);
+    let next = refused_estimate();
+
+    assert_eq!(server.requests().len(), 1);
+    let expected = (first - ANSWER_COST) / 2 * 3 + ANSWER_COST;
+    // The next step also holds the call of the tool and its result.
+    assert!(
+        (expected - 10..expected + expected / 10).contains(&next),
+        "{next} after {first}"
+    );
 }
 
 #[tokio::test]
@@ -1225,6 +1293,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let model = chat_model();
     let reserved = ledger
@@ -1558,7 +1627,7 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 #[test]
 fn a_stopped_task_goes_on_with_the_cheaper_model() {
     let folder = Folder::new();
-    set_limits(&folder.ledger(), limits(DOLLAR / 20)).unwrap();
+    set_limits(&folder.ledger(), limits(DOLLAR / 100)).unwrap();
     let server = Server::start(|_, _| {
         Answer::Events(vec![json!({
             "choices": [{ "delta": { "content": "Done." } }],
@@ -1628,12 +1697,23 @@ fn the_cheaper_model_is_priced_without_the_thought() {
             json!({ "choices": [{ "delta": delta }], "usage": usage }),
         ])
     });
+    // A tenth of the price of the other model: the request without the thought just fits.
+    let cheaper = Model {
+        price: Price::Tokens {
+            input: 200_000,
+            output: 1_000,
+            request: 0,
+            long: Vec::new(),
+            cache_writes: Vec::new(),
+        },
+        ..cheap_model()
+    };
     let (agent, events) = BuiltinAgent::start(BuiltinSettings {
         catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
-        cheaper: Some(cheap_model()),
+        cheaper: Some(cheaper),
         project_id: "project".into(),
     })
     .unwrap();
@@ -2263,6 +2343,7 @@ async fn a_held_call_asks_when_questions_are_back_on() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let held = ledger
         .reserve_for("task", "project", &chat_model(), request, Some(&mut yes))
@@ -2307,10 +2388,10 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
         .unwrap()
         .settle(1_800_000, None)
         .unwrap();
-    // 1000 output tokens at a ceiling of $100 a million are $0.10.
+    // 1000 output tokens at $100 a million are $0.10.
     let model = media_model(Price::Tokens {
         input: 0,
-        output: 50_000_000,
+        output: 100_000_000,
         request: 0,
         long: Vec::new(),
         cache_writes: Vec::new(),
@@ -2321,6 +2402,7 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         ledger
             .reserve_for("task", "project", &model, request, Some(&mut unasked()))
@@ -2450,6 +2532,7 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -2770,6 +2853,7 @@ async fn a_stream_without_an_answer_fails() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         let reserved = folder
             .ledger()

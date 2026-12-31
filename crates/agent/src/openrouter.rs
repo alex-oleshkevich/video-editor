@@ -199,6 +199,8 @@ pub struct Reply {
     pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
     pub cost_micro_dollars: Option<i64>,
+    /// Of the request, as the provider counted them.
+    pub prompt_tokens: Option<u64>,
 }
 
 /// Every connection that carries the key is made with these.
@@ -563,6 +565,9 @@ impl Client {
             reasoning_details: reply.reasoning_details,
             shortfall: reply.shortfall,
             cost_micro_dollars: reply.cost,
+            prompt_tokens: reply
+                .prompt_tokens
+                .and_then(|tokens| u64::try_from(tokens).ok()),
         })
     }
 
