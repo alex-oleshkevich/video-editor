@@ -250,8 +250,8 @@ impl PaidRequest for ChatRequest<'_> {
         }
     }
 
-    // A step of the agent is held near its real price and can cost more: at the ceiling the
-    // agent would stop long before the limit.
+    // A step of the agent is held at its likely price without the cache and can cost more: at the
+    // ceiling the agent would stop long before the limit.
     fn held_price(&self, model: &Model) -> Option<i64> {
         if self.is_watching {
             return model.estimate(self.usage());

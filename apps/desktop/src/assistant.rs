@@ -1148,6 +1148,11 @@ impl Assistant {
         cx.notify();
 
         let needs_start = self.running.is_none();
+        let earlier_chat = if needs_start {
+            self.earlier_chat()
+        } else {
+            Vec::new()
+        };
         let advises_only = self.is_advice_only();
         let needs_approval = cx.global::<Settings>().plans_first
             && !self
@@ -1199,7 +1204,7 @@ impl Assistant {
                 let task_limit = matches!(config, Config::BuiltIn { .. })
                     .then(|| account::ledger().ok()?.task_limit(&task_id).ok()?)
                     .flatten();
-                let started = needs_start.then(|| start_agent(config));
+                let started = needs_start.then(|| start_agent(config, earlier_chat));
                 let message = Message {
                     task_id,
                     text,
@@ -3964,7 +3969,7 @@ pub(crate) fn raise(ledger: &Ledger, offer: &AllowanceOffer) -> Result<Option<i6
     ledger.task_limit(&offer.task_id)
 }
 
-fn start_agent(config: Config) -> Result<Running, NotStarted> {
+fn start_agent(config: Config, earlier_chat: Vec<ChatMessage>) -> Result<Running, NotStarted> {
     let (backend, events) = match &config {
         Config::Program(command) => start_program(command.clone()).map_err(NotStarted::Program)?,
         Config::BuiltIn {
@@ -3972,7 +3977,7 @@ fn start_agent(config: Config) -> Result<Running, NotStarted> {
             models,
             thoroughness,
             ..
-        } => start_built_in(project_id.clone(), models, *thoroughness)
+        } => start_built_in(project_id.clone(), models, *thoroughness, earlier_chat)
             .map_err(NotStarted::BuiltIn)?,
     };
 
@@ -3989,6 +3994,7 @@ fn start_built_in(
     project_id: String,
     models: &BTreeMap<String, String>,
     thoroughness: Thoroughness,
+    earlier_chat: Vec<ChatMessage>,
 ) -> Result<(Backend, Receiver<AgentEvent>), Problem> {
     let key = read_key()
         .map_err(|_| Problem::NoKeychain)?
@@ -4008,6 +4014,7 @@ fn start_built_in(
         cheaper: cheaper.filter(|cheaper| cheaper.model_id != model.model_id),
         model,
         project_id,
+        earlier_chat,
     };
     let (agent, events) = BuiltinAgent::start(settings).map_err(|error| {
         tracing::warn!(

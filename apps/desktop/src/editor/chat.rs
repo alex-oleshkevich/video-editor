@@ -1698,10 +1698,12 @@ fn drop_advice_while_paused(text: &mut String, cx: &App) {
 
 fn step_hold_meaning() -> &'static str {
     tr(
-        "The hold is close to the usual price of a step and is not a ceiling: a long answer can \
-         cost more and go a little over the limit. The real price is recorded after it.",
-        "Резерв близок к обычной цене шага, но это не потолок: длинный ответ может стоить дороже \
-         и немного превысить лимит. Настоящая цена записывается после шага.",
+        "A step usually costs less than its hold, often several times less. The first step or one \
+         after a pause can cost about as much, and a long answer can go a little over the limit. \
+         The real price is recorded after the step.",
+        "Шаг обычно стоит меньше резерва, часто в несколько раз. Первый шаг или шаг после паузы \
+         может стоить почти столько же, а длинный ответ — немного превысить лимит. Настоящая цена \
+         записывается после шага.",
     )
 }
 
