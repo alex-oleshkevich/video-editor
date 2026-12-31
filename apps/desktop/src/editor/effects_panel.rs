@@ -4,31 +4,30 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use editor_core::{
-    Clip, ClipId, ColorAdjustment, Effect, EffectId, EffectKind, EffectLayer, Keyframe, Operation,
-    Project, Property, VideoId, VideoStyle, media_path,
+    Clip, ClipId, ColorAdjustment, Effect, EffectKind, EffectLayer, Keyframe, LAYER_MICROS,
+    Operation, Project, Property, VideoId, VideoStyle, media_path,
 };
 use editor_engine::{ClipPicture, FrameMaker, PreviewFrame, look_samples};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Render, RenderImage,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Div, Entity, IntoElement, ParentElement, Render,
+    RenderImage, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
 use super::panel::{
     labelled_slider, look_target_line, panel_footer, panel_shell, range_target_line, sample_tile,
     slide, target_line,
 };
+use crate::editor::{DragGhost, Dragged};
 use crate::files::render_image;
 use crate::language::{Label, tr};
 use crate::parts::{Segmented, SlidePhase, Slider, revealed, wide_button};
-use crate::session::{Panel, Session};
+use crate::session::{DEFAULT_STRENGTH, Panel, Session, new_layer};
 use crate::theme;
 
 const TILE_WIDTH: f32 = 126.0;
 const TILE_HEIGHT: f32 = 80.0;
 const SAMPLE_WIDTH: u32 = 252;
 const SAMPLE_HEIGHT: u32 = 160;
-const DEFAULT_STRENGTH: u32 = 70;
-const LAYER_MICROS: i64 = 3_000_000;
 const STYLE_TILE_HEIGHT: f32 = 184.0;
 const STYLE_SAMPLE_SIDE: u32 = 320;
 const STYLES: [(Option<VideoStyle>, Label); 5] = [
@@ -359,8 +358,12 @@ impl EffectsPanel {
 
             let targets = targets.clone();
 
-            let tile = self.tile(index, name, is_current).on_click(cx.listener(
-                move |panel, _, window, cx| {
+            let tile = self
+                .tile(index, name, is_current)
+                .on_drag(Dragged::Effect(kind), move |_, grabbed, _, cx| {
+                    cx.new(|_| DragGhost(name.text().into(), grabbed))
+                })
+                .on_click(cx.listener(move |panel, _, window, cx| {
                     panel.session.update(cx, |session, cx| {
                         let video_id = session.video_id();
                         let operation = layer_step(session, |layer| layer.kind = layer_kind)
@@ -377,8 +380,7 @@ impl EffectsPanel {
                             apply_choice(session, operation, SlidePhase::Start, window, cx);
                         }
                     });
-                },
-            ));
+                }));
             revealed(("reveal-effect", index), &self.scroll, tile)
         });
         div()
@@ -604,19 +606,6 @@ fn pinned(tabs: Segmented, target: Option<Div>) -> Div {
     div().flex().flex_col().gap_3().child(tabs).children(target)
 }
 
-fn new_layer((start, end): (i64, i64), kind: Option<EffectKind>) -> EffectLayer {
-    EffectLayer {
-        effect_id: EffectId::new(),
-        start,
-        duration: end - start,
-        kind,
-        strength_percent: DEFAULT_STRENGTH,
-        filter: None,
-        color: ColorAdjustment::default(),
-        keyframes: Vec::new(),
-    }
-}
-
 /// `change` made to the selected effect layer, or to a new one over the range. `None` when there
 /// is neither, and the choice goes to the clips.
 pub(super) fn layer_step(
@@ -645,18 +634,9 @@ pub(super) fn apply_choice(
     window: &mut Window,
     cx: &mut Context<Session>,
 ) {
-    let added = match &operation {
-        Operation::AddEffectLayer { layer, .. } => Some(layer.effect_id),
-        _ => None,
-    };
-    slide(session, operation, phase, window, cx);
-
-    let layers = &session.video().effects;
-    if let Some(effect_id) = added
-        && layers.iter().any(|layer| layer.effect_id == effect_id)
-    {
-        session.select_effect(effect_id, cx);
-    }
+    session.selecting_added_layer(operation, cx, |session, operation, cx| {
+        slide(session, operation, phase, window, cx);
+    });
 }
 
 fn hint(text: &'static str) -> AnyElement {

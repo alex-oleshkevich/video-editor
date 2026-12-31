@@ -10,7 +10,7 @@ use gpui_component::tooltip::Tooltip;
 
 use super::chat::{ChatView, stop_button};
 use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
-use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline};
+use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline, is_timeline_shown};
 use crate::assistant::{Assistant, Problem, Watching};
 use crate::creation::{self, Job};
 use crate::language::{spent_dollars, tr};
@@ -141,7 +141,7 @@ impl Render for StatusBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let left = self.session.read(cx).left();
         let settings = cx.global::<Settings>();
-        let has_timeline = !settings.is_timeline_hidden;
+        let has_timeline = is_timeline_shown(cx);
         let has_agent = !settings.is_agent_hidden;
         let mark = |name: &str, is_on: bool| {
             let color = if is_on { theme::text() } else { theme::muted() };
