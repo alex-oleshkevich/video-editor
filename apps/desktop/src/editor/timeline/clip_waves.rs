@@ -16,6 +16,7 @@ const MAX_BATCH: usize = 128;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Tile {
     peaks: usize,
+    speed_percent: u32,
     micros_per_pixel_bits: u64,
     index: i64,
 }
@@ -23,6 +24,7 @@ struct Tile {
 pub(super) struct Sampling {
     pub source_start: i64,
     pub micros_per_pixel: f64,
+    pub speed_percent: u32,
     pub width: f32,
 }
 
@@ -30,6 +32,7 @@ struct Cached {
     // Keep the address unique for the lifetime of the tile key.
     _peaks: Option<Weak<Vec<u8>>>,
     image: Option<Arc<RenderImage>>,
+    shown_in: u64,
 }
 
 type Job = (Tile, Option<Arc<Vec<u8>>>);
@@ -44,8 +47,10 @@ pub(super) struct Picture {
 #[derive(Default)]
 pub(super) struct ClipWaves {
     tiles: HashMap<Tile, Cached>,
-    /// The scale of each sound's latest finished tiles, shown while a new scale is drawn.
-    drawn_scales: HashMap<usize, u64>,
+    /// The scale of the latest finished tiles of each sound at each speed, shown while a new
+    /// scale is drawn.
+    drawn_scales: HashMap<(usize, u32), u64>,
+    frame: u64,
     jobs: Vec<Job>,
     working: bool,
 }
@@ -53,16 +58,17 @@ pub(super) struct ClipWaves {
 impl ClipWaves {
     pub fn begin_frame(&mut self, window: &mut Window) {
         if self.tiles.len() >= MAX_TILES && !self.working {
-            // What may stand in for the next scale stays.
-            let drawn_scales = &self.drawn_scales;
-            self.tiles.retain(|tile, cached| {
-                let is_kept = drawn_scales.get(&tile.peaks) == Some(&tile.micros_per_pixel_bits);
+            // What the last frame showed stays: it stands in while a new scale is drawn.
+            let last_frame = self.frame;
+            self.tiles.retain(|_, cached| {
+                let is_kept = cached.shown_in == last_frame;
                 if !is_kept && let Some(image) = cached.image.take() {
                     let _ = window.drop_image(image);
                 }
                 is_kept
             });
         }
+        self.frame += 1;
     }
 
     pub fn pictures(
@@ -78,8 +84,15 @@ impl ClipWaves {
         }
 
         let sound = peaks.map_or(0, |peaks| Arc::as_ptr(peaks) as usize);
+        let speed = peaks.map_or(0, |_| sampling.speed_percent);
         let scale = peaks.map_or(0, |_| sampling.micros_per_pixel.to_bits());
-        let (pictures, missing) = self.drawn(sound, scale, &sampling, left, visible);
+        let current = Tile {
+            peaks: sound,
+            speed_percent: speed,
+            micros_per_pixel_bits: scale,
+            index: 0,
+        };
+        let (pictures, missing) = self.drawn(current, &sampling, left, visible);
         if missing.is_empty() {
             return pictures;
         }
@@ -91,34 +104,40 @@ impl ClipWaves {
                     Cached {
                         _peaks: peaks.map(Arc::downgrade),
                         image: None,
+                        shown_in: self.frame,
                     },
                 );
                 self.jobs.push((tile, peaks.cloned()));
             }
         }
-        match self.drawn_scales.get(&sound) {
-            Some(&old) if old != scale => self.drawn(sound, old, &sampling, left, visible).0,
+        match self.drawn_scales.get(&(sound, speed)) {
+            Some(&old) if old != scale => {
+                let stale = Tile {
+                    micros_per_pixel_bits: old,
+                    ..current
+                };
+                self.drawn(stale, &sampling, left, visible).0
+            }
             _ => pictures,
         }
     }
 
     /// The tiles of one scale, stretched to the scale on screen, and those not drawn yet.
     fn drawn(
-        &self,
-        sound: usize,
-        scale: u64,
+        &mut self,
+        of_scale: Tile,
         sampling: &Sampling,
         left: f32,
         visible: (f32, f32),
     ) -> (Vec<Picture>, Vec<Tile>) {
         // Silence has no scale and no place in a source: one tile repeats.
-        let is_silent = sound == 0;
+        let is_silent = of_scale.peaks == 0;
         let (source_pixel, stretch) = if is_silent {
             (0.0, 1.0)
         } else {
             (
                 sampling.source_start as f64 / sampling.micros_per_pixel,
-                f64::from_bits(scale) / sampling.micros_per_pixel,
+                f64::from_bits(of_scale.micros_per_pixel_bits) / sampling.micros_per_pixel,
             )
         };
         let tile_width = f64::from(TILE_WIDTH) * stretch;
@@ -130,15 +149,15 @@ impl ClipWaves {
         let mut missing = Vec::new();
         for index in first..end {
             let tile = Tile {
-                peaks: sound,
-                micros_per_pixel_bits: scale,
                 index: if is_silent { 0 } else { index },
+                ..of_scale
             };
-            match self
-                .tiles
-                .get(&tile)
-                .and_then(|cached| cached.image.as_ref())
-            {
+            let cached = self.tiles.get_mut(&tile);
+            let image = cached.and_then(|cached| {
+                cached.shown_in = self.frame;
+                cached.image.as_ref()
+            });
+            match image {
                 Some(image) => pictures.push(Picture {
                     left: left + (index as f64 * tile_width - source_pixel) as f32,
                     width: tile_width as f32,
@@ -169,9 +188,8 @@ impl ClipWaves {
                 for (tile, image) in images {
                     if let Some(cached) = waves.tiles.get_mut(&tile) {
                         cached.image = image;
-                        waves
-                            .drawn_scales
-                            .insert(tile.peaks, tile.micros_per_pixel_bits);
+                        let kind = (tile.peaks, tile.speed_percent);
+                        waves.drawn_scales.insert(kind, tile.micros_per_pixel_bits);
                     }
                 }
                 waves.working = false;

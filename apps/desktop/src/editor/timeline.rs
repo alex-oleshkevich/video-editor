@@ -161,6 +161,13 @@ struct Fitted {
     frames: i64,
 }
 
+/// A pinch in progress: the zoom it started at and how far the fingers have scaled since.
+#[derive(Clone, Copy)]
+struct Pinch {
+    zoom: f32,
+    scale: f32,
+}
+
 enum Drag {
     Playhead,
     Keyframe {
@@ -250,8 +257,7 @@ pub struct TimelineView {
     playhead: Entity<PlayheadView>,
     play_controls: Entity<PlayControls>,
     zoom: f32,
-    /// The scale of the pinch in progress, counted from its start. Only Linux needs it.
-    pinch_scale: Option<f32>,
+    pinch: Option<Pinch>,
     fitted: Fitted,
     /// The video the zoom and the scroll belong to.
     video_shown: Option<VideoId>,
@@ -319,7 +325,7 @@ impl TimelineView {
             _playhead_moved: playhead_moved,
             session,
             zoom: FIT_ZOOM,
-            pinch_scale: None,
+            pinch: None,
             fitted: Fitted::default(),
             video_shown: None,
             scroll: 0.0,
@@ -542,40 +548,38 @@ impl TimelineView {
         cx.notify();
     }
 
-    /// How much a pinch event multiplies the scale, if it does.
-    fn pinch_factor(&mut self, event: &PinchEvent) -> Option<f32> {
-        // Linux sends the change of a scale counted from the start of the gesture, macOS and
-        // Windows the change since the event before.
-        let factor = if cfg!(target_os = "linux") {
-            match event.phase {
-                TouchPhase::Started => self.pinch_scale = Some(1.0),
-                TouchPhase::Ended | TouchPhase::Cancelled => self.pinch_scale = None,
-                TouchPhase::Moved => {}
-            }
-            let previous = self.pinch_scale?;
-            let scale = previous + event.delta;
-            self.pinch_scale = Some(scale);
-            scale / previous
-        } else {
-            1.0 + event.delta
-        };
-
-        // A NaN would stay in the zoom for good.
-        (factor.is_finite() && factor > 0.0 && factor != 1.0).then_some(factor)
-    }
-
-    /// The moment under the pointer keeps its place on the screen.
+    /// The moment under the pointer keeps its place on the screen. The zoom is counted from the
+    /// start of the gesture, so that fingers moved back return it even from past a limit.
     fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
-        let Some(factor) = self.pinch_factor(event) else {
+        if event.phase == TouchPhase::Started {
+            self.pinch = Some(Pinch {
+                zoom: self.zoom,
+                scale: 1.0,
+            });
+        }
+        let Some(pinch) = &mut self.pinch else {
             return;
         };
-        // A drag holds the scale it started with.
-        if self.drag.is_some() || cx.has_active_drag() {
+        // Linux sends the change of a scale counted from the start of the gesture, macOS and
+        // Windows the change since the event before.
+        if cfg!(target_os = "linux") {
+            pinch.scale += event.delta;
+        } else {
+            pinch.scale *= 1.0 + event.delta;
+        }
+        let Pinch { zoom, scale } = *pinch;
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.pinch = None;
+        }
+
+        // A NaN would stay in the zoom for good. A drag holds the scale it started with.
+        let is_usable = scale.is_finite() && scale > 0.0;
+        if !is_usable || self.drag.is_some() || cx.has_active_drag() {
             return;
         }
         let x = f32::from(event.position.x - self.origin.x).max(START);
         let micros = self.scale(self.session.read(cx).video()).micros(x);
-        self.set_zoom(self.zoom + factor.ln() / ZOOM_RANGE.ln(), micros, cx);
+        self.set_zoom(zoom + scale.ln() / ZOOM_RANGE.ln(), micros, cx);
     }
 
     fn scroll_by(&mut self, distance: f32, cx: &mut Context<Self>) {
@@ -1533,6 +1537,7 @@ impl TimelineView {
                         source_start: media.time_base.ticks_to_micros(clip.source_start)
                             + (f64::from(inset) * micros_per_pixel) as i64,
                         micros_per_pixel,
+                        speed_percent: clip.speed_percent,
                         width: width - first_gap - last_gap - 2.0 * CLIP_BAR_INSET,
                     };
                     wave = clip_waves.pictures(
