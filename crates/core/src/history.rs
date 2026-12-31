@@ -652,12 +652,6 @@ impl Editor {
         Ok(())
     }
 
-    /// Whether `replace_last` would go on with a step, and not begin one.
-    pub fn has_open_step(&self, video_id: VideoId) -> bool {
-        let history = self.histories.get(&video_id);
-        history.is_some_and(|history| history.has_open_step)
-    }
-
     /// One drag is one step in the history: each move replaces the step of the move before it.
     /// `false` when the move repeats the one before it, so nothing changed.
     pub fn replace_last(&mut self, operation: Operation) -> Result<bool, OperationError> {

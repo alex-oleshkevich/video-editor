@@ -1061,11 +1061,6 @@ impl Session {
         }
     }
 
-    /// Whether nothing came between the last step of a drag, which left `base`, and now.
-    pub fn is_drag_open(&self, base: &Arc<Project>) -> bool {
-        Arc::ptr_eq(base, self.project()) && self.editor.has_open_step(self.video_id)
-    }
-
     /// The next steps of a drag that started with `apply`.
     pub fn apply_drag(
         &mut self,

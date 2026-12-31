@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use editor_core::{
     ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
-    Operation, Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
+    Operation, Overlay, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent,
