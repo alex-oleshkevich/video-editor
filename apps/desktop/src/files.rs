@@ -1,7 +1,9 @@
-use std::fs::{DirEntry, File};
-use std::io::Write;
+use std::fs::{self, DirEntry, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, LazyLock};
+use std::thread;
 use std::time::SystemTime;
 
 use crate::language::tr;
@@ -17,12 +19,14 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 
 const SOURCES: &str = "sources";
-const RENDERS: &str = "renders";
+pub(crate) const RENDERS: &str = "renders";
 const RENDER_COVER_HEIGHT: u32 = 256;
 pub const MAX_NAME_CHARS: usize = 60;
 const PART_ID_CHARS: usize = 26;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const PREVIEW_HEIGHT: u32 = 476;
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_WAITING_LOG_LINES: usize = 1000;
 // shortcut: each tab of the media library lists at most this many, page it when one outgrows that.
 const MAX_LIBRARY_ITEMS: usize = 20_000;
 // A file is handed to the system only under one of these, so a project cannot start a program.
@@ -136,6 +140,58 @@ pub fn speech_cache_folder() -> PathBuf {
         std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from)
     };
     cache.join("video-editor").join("speech")
+}
+
+/// Steps of the built-in agent: ids, sizes and times, no content. A thread of its own writes them,
+/// so a paid call never waits for the disk; a line that finds the queue full is dropped.
+#[derive(Clone)]
+pub struct AgentLog(SyncSender<Vec<u8>>);
+
+impl AgentLog {
+    pub fn start() -> Self {
+        let (sender, lines) = mpsc::sync_channel::<Vec<u8>>(MAX_WAITING_LOG_LINES);
+        thread::spawn(move || {
+            let folder = data_folder().join("logs");
+            let mut is_reported = false;
+            for line in lines {
+                if let Err(error) = add_to_log(&folder, &line)
+                    && !is_reported
+                {
+                    is_reported = true;
+                    tracing::warn!(error = ?error.kind(), "agent log not written");
+                }
+            }
+        });
+
+        Self(sender)
+    }
+}
+
+impl Write for AgentLog {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let _ = self.0.try_send(line.to_vec());
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Opened for each line: another window of the app may have started a new file.
+fn add_to_log(folder: &Path, line: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let path = folder.join("agent.log");
+    let size = path.metadata().map_or(0, |log| log.len());
+    if size + line.len() as u64 > MAX_LOG_BYTES {
+        fs::rename(&path, folder.join("agent.old.log"))?;
+    }
+
+    File::options()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(line)
 }
 
 fn data_folder() -> PathBuf {
@@ -661,13 +717,13 @@ fn project_source_is_generated(source: &Path) -> bool {
 }
 
 pub fn render_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf> {
+    // A custom export brings the typed name: it must not leave the folder or hide the file.
+    if Path::new(name).file_name() != Some(name.as_ref()) || name.starts_with('.') {
+        bail!("not a file name");
+    }
     let renders = renders_folder(folder)?;
 
-    Ok(free_path(
-        &renders,
-        &safe_name(name),
-        &format!(".{extension}"),
-    ))
+    Ok(free_path(&renders, name, &format!(".{extension}")))
 }
 
 /// A new text file beside the exports; it never replaces one.
@@ -677,7 +733,7 @@ pub fn write_beside_renders(
     extension: &str,
     text: &str,
 ) -> Result<PathBuf> {
-    let path = render_path(folder, name, extension)?;
+    let path = render_path(folder, &safe_name(name), extension)?;
     File::create_new(&path)?.write_all(text.as_bytes())?;
 
     Ok(path)

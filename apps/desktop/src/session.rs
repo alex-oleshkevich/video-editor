@@ -158,10 +158,15 @@ pub enum LibrarySave {
     Saved,
 }
 
+pub enum ExportFiles {
+    Platforms(Vec<(SharedString, Option<Range<i64>>)>),
+    Custom(SharedString),
+}
+
 pub struct Export {
     pub name: SharedString,
-    /// The person's folder for a custom export; `None` saves into the project.
-    target: Option<PathBuf>,
+    pub target: Option<PathBuf>,
+    is_custom: bool,
     settings: ExportSettings,
     project: Arc<Project>,
     edit: Arc<Project>,
@@ -184,6 +189,11 @@ impl EventEmitter<ExportNotice> for Session {}
 pub struct PersonEdited(pub VideoId);
 
 impl EventEmitter<PersonEdited> for Session {}
+
+/// Another video is open. An event, not a look at the state: a switch there and back counts.
+pub struct VideoSwitched;
+
+impl EventEmitter<VideoSwitched> for Session {}
 
 pub enum ExportState {
     /// A video for a platform that takes parts, held until the pauses of these media are known.
@@ -868,6 +878,18 @@ impl Session {
                 self.message = Some(self.locked_message(kind, index));
                 cx.notify();
             }
+            Err(OperationError::DetachedSound) => {
+                self.message = Some(
+                    tr(
+                        "The sound of this clip is detached and has no speed. Delete that sound \
+                         and turn the clip's sound back on, then change the pace",
+                        "Звук этого клипа отделён и не меняет темп. Удалите этот звук, включите \
+                         звук клипа и затем меняйте темп",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+            }
             Err(OperationError::InvalidProject(reason)) => {
                 tracing::info!(reason, "operation refused");
                 self.message = Some(invalid_edit_text(&reason).to_owned());
@@ -980,7 +1002,11 @@ impl Session {
                 self.finish_operation(Ok(()), window, cx);
                 self.tell_person_edit(&before, cx);
             }
-            Err(error @ (OperationError::LockedTrack(..) | OperationError::InvalidProject(_))) => {
+            Err(
+                error @ (OperationError::LockedTrack(..)
+                | OperationError::InvalidProject(_)
+                | OperationError::DetachedSound),
+            ) => {
                 self.finish_operation(Err(error), window, cx);
             }
             _ => {}
@@ -1172,6 +1198,11 @@ impl Session {
     }
 
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
+        // Before and after belongs to the video it was started on.
+        if self.video_id != video_id {
+            self.compare = None;
+            cx.emit(VideoSwitched);
+        }
         self.video_id = video_id;
         if self.has_selection() {
             self.left = self.left.deselected();
@@ -2228,6 +2259,15 @@ impl Session {
         cx.notify();
     }
 
+    /// Before and after is drawn on the video, so a source preview over it closes.
+    pub fn set_compare(&mut self, before: Option<Arc<Project>>, cx: &mut Context<Self>) {
+        if before.is_some() {
+            self.close_source_preview(cx);
+        }
+        self.compare = before;
+        cx.notify();
+    }
+
     pub fn close_source_preview(&mut self, cx: &mut Context<Self>) {
         self.screen_pick = None;
         self.source_picture_job = None;
@@ -2334,7 +2374,7 @@ impl Session {
     pub fn start_exports(
         &mut self,
         source: (&Project, VideoId),
-        names: &[(SharedString, Option<Range<i64>>)],
+        files: ExportFiles,
         target: Option<PathBuf>,
         settings: &ExportSettings,
         message_id: Option<MessageId>,
@@ -2355,11 +2395,17 @@ impl Session {
         });
         let project = project.with_frame_rate(video_id, settings.frame_rate);
         let project = Arc::new(project);
+        let is_custom = matches!(files, ExportFiles::Custom(_));
+        let names = match files {
+            ExportFiles::Platforms(names) => names,
+            ExportFiles::Custom(name) => vec![(name, None)],
+        };
         for (name, frames) in names {
             self.exports.push(Export {
-                name: name.clone(),
-                frames: frames.clone(),
+                name,
+                frames,
                 target: target.clone(),
+                is_custom,
                 settings: settings.clone(),
                 project: project.clone(),
                 edit: edit.clone(),
@@ -2404,6 +2450,7 @@ impl Session {
                         name: part_name(&held.name, number + 1, count),
                         frames: Some(frames),
                         target: held.target.clone(),
+                        is_custom: held.is_custom,
                         settings: held.settings.clone(),
                         project: held.project.clone(),
                         edit: held.edit.clone(),
@@ -2603,23 +2650,34 @@ impl Session {
             return;
         };
         let extension = export.settings.file_extension();
-        let name = export.name.clone();
+        let name = export.render_name();
+        let project_folder = self.folder.join(files::RENDERS);
         self.prepare_export(
             index,
             move || {
-                std::fs::create_dir_all(&target)?;
-                Ok(free_path(&target, &name, &format!(".{extension}")))
+                let resolved = target.canonicalize()?;
+                if project_folder
+                    .canonicalize()
+                    .is_ok_and(|folder| folder == resolved)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(free_path(&target, &name, &format!(".{extension}"))))
             },
-            move |session, index, path: Result<PathBuf>| {
+            move |session, index, path: Result<Option<PathBuf>>| {
                 let export = &mut session.exports[index];
-                export.state =
-                    match path.and_then(|path| export.copy_export(rendered.clone(), path)) {
-                        Ok(job) => ExportState::Copying { job, rendered },
-                        Err(error) => ExportState::CopyFailed {
-                            rendered,
-                            reason: error.downcast_ref().map(std::io::Error::kind),
-                        },
-                    };
+                let copy = path.and_then(|path| {
+                    path.map(|path| export.copy_export(rendered.clone(), path))
+                        .transpose()
+                });
+                export.state = match copy {
+                    Ok(Some(job)) => ExportState::Copying { job, rendered },
+                    Ok(None) => ExportState::Done(rendered),
+                    Err(error) => ExportState::CopyFailed {
+                        rendered,
+                        reason: error.downcast_ref().map(std::io::Error::kind),
+                    },
+                };
             },
             cx,
         );
@@ -2674,6 +2732,13 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// Whether an export that a reply asked for has yet to tell the chat.
+    pub fn is_exporting_for(&self, message_id: MessageId) -> bool {
+        self.exports
+            .iter()
+            .any(|export| export.message_id == Some(message_id))
     }
 
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
@@ -2793,21 +2858,19 @@ impl Export {
     }
 
     fn render_name(&self) -> String {
+        if self.is_custom {
+            return self.name.to_string();
+        }
+
         let video_name = self
             .project
             .video(self.video_id)
             .map_or(tr("Video", "Видео"), |video| video.name.as_str());
-        match self.target {
-            Some(_) => self.name.to_string(),
-            None => {
-                // `safe_name` cuts the end, and the platform and the part must stay.
-                let room =
-                    files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
-                let video_name: String = video_name.chars().take(room).collect();
-                let video_name = video_name.trim_end_matches([' ', ',']);
-                format!("{video_name}, {}", self.name)
-            }
-        }
+        // `safe_name` cuts the end, and the platform and the part must stay.
+        let room = files::MAX_NAME_CHARS.saturating_sub(self.name.chars().count() + ", ".len());
+        let video_name: String = video_name.chars().take(room).collect();
+        let video_name = video_name.trim_end_matches([' ', ',']);
+        files::safe_name(&format!("{video_name}, {}", self.name))
     }
 
     fn start(

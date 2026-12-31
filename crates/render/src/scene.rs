@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, Clip, ClipBackground, FrameRate, Mask, Media, MediaKind, Overlay, PlacedClip,
-    PlacedTransition, Pose, ProgressBar, Property, TrackKind, Video, VideoFrame,
+    Caption, CaptionWord, Clip, ClipBackground, FrameRate, Mask, Media, MediaKind, Overlay,
+    PlacedClip, PlacedTransition, Pose, ProgressBar, Property, TrackKind, Video, VideoFrame,
 };
 
 use crate::{
     Backdrop, CaptionLayer, ClipLayout, FrameScene, Incoming, LayerLook, MAX_SHOWN_OVERLAYS,
-    OverlayPicture, Picture, ScreenColor,
+    OverlayPicture, Picture, SaidWords, ScreenColor,
 };
 
 const MICROS_PER_SECOND: f32 = 1_000_000.0;
@@ -192,33 +192,54 @@ pub fn frame_scene<'a>(
 }
 
 pub fn caption_layer(video: &Video, frame: i64) -> Option<CaptionLayer<'_>> {
-    video.caption_at(frame).map(|caption| CaptionLayer {
-        word_percent: word_percent(caption, frame - caption.start),
-        keys: caption.key_words(),
-        key_look: video.caption_key_look_of(caption),
-        text: &caption.text,
-        style: video.caption_style_of(caption),
-        look: video.caption_look_of(caption),
-        progress_percent: ((frame - caption.start) * 100 / caption.duration) as u32,
-        words_said: (!caption.words.is_empty()).then(|| {
-            let into = frame - caption.start;
-            caption
-                .words
-                .iter()
-                .filter(|word| word.start <= into)
-                .count()
-        }),
-        words_per_line: video.words_per_line,
-        center_y: video.caption_center_y,
+    video.caption_at(frame).map(|caption| {
+        let (words_said, word_percent) = words_said(caption, frame - caption.start);
+
+        CaptionLayer {
+            word_percent,
+            keys: caption.key_words(),
+            key_look: video.caption_key_look_of(caption),
+            text: &caption.text,
+            style: video.caption_style_of(caption),
+            look: video.caption_look_of(caption),
+            progress_percent: ((frame - caption.start) * 100 / caption.duration) as u32,
+            words_said,
+            words_per_line: video.words_per_line,
+            center_y: video.caption_center_y,
+        }
     })
 }
 
-/// How much of the last word started has sounded, `into` frames after the caption appears.
-fn word_percent(caption: &Caption, into: i64) -> u32 {
-    let last = caption.words.iter().rfind(|word| word.start <= into);
-    let percent = last.map_or(0, |word| (into - word.start) * 100 / word.duration.max(1));
+/// The words said `into` frames after the caption appears, and how much of the one being said has
+/// sounded. A word with no frame is never that one: it only stays in the text.
+fn words_said(caption: &Caption, into: i64) -> (Option<SaidWords>, u32) {
+    let words = &caption.words;
+    if words.is_empty() {
+        return (None, 0);
+    }
+    let has_frame = |word: &CaptionWord| word.duration > 0;
+    let first = words.iter().position(has_frame);
+    let sounding = words
+        .iter()
+        .rposition(|word| has_frame(word) && word.start <= into);
+    // With no word to sound, the whole text stands as said.
+    let silent = match first {
+        Some(_) => (0, 0),
+        None => (words.len(), 100),
+    };
+    let (count, percent) = sounding.map_or(silent, |index| {
+        let word = &words[index];
+        let percent = (into - word.start) * 100 / word.duration;
 
-    percent.clamp(0, 100) as u32
+        (index + 1, percent.clamp(0, 100) as u32)
+    });
+    let said = SaidWords {
+        count,
+        current: sounding.or(first),
+        is_last: sounding == words.iter().rposition(has_frame),
+    };
+
+    (Some(said), percent)
 }
 
 fn clip_layout<'a>(clip: &Clip, around: &'a ClipSurround, pose: Pose) -> ClipLayout<'a> {

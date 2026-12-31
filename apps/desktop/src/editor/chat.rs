@@ -1,61 +1,65 @@
+mod create_form;
+mod orders;
 mod permission_card;
 mod review_panel;
 mod selection;
 mod shot_card;
 mod work;
 
+pub(super) use create_form::Making;
 pub(super) use work::stop_button;
 
-use std::collections::HashSet;
+use create_form::{Closed, CreateForm, Ordered};
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_agent::{
-    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, dollars,
+    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, Shortfall, dollars,
 };
 use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
-    Anchor, AnimationElement, AnyElement, App, AppContext, Context, Div, ElementId, Entity,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
     FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{MarkdownExtensions, TextView};
-use gpui_component::{Sizable, Size};
+use gpui_component::{Icon, Sizable, Size};
 
-use super::CloseTop;
-use super::create_tab::problem_text as creation_problem_text;
-use super::created::{
-    act_button, add_label, aside_note, earlier_charge, may_stop_asking, show_clip, show_version,
-    stop_asking_line, task_questions, use_variant, variant_picture,
-};
+use super::created::{add_label, earlier_charge, may_stop_asking, show_clip, stop_asking_line};
 use super::history_text::EditKind;
 use super::status_bar::{Activity, activity};
 use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
-    Assistant, Exchange, Pause, PlanState, Problem, StepKind, THOROUGHNESS, TurnState, Watching,
+    Assistant, Exchange, Pause, PlanState, Problem, Step, StepKind, THOROUGHNESS, TurnState,
+    Watching,
 };
-use crate::creation::{self, Change as ClipChange, Jobs, Kind, State};
+use crate::creation::{self, Job, Jobs, State};
 use crate::language::{Language, tr};
 use crate::parts::{
-    Segmented, clock_text, fade_in, field_ring, icon, plain_button, primary_button, quiet_button,
-    spinner,
+    Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
+use crate::playback::Listening;
 use crate::projects::plural;
-use crate::session::{Panel, RequestFiles, Session};
+use crate::session::{RequestFiles, Session};
 use crate::settings::{AgentKind, Page, Settings, chat_model_name};
 use crate::theme;
 
 const INPUT_LINES: usize = 6;
 const STEP_HEIGHT: f32 = 32.0;
+// The list follows new text only this close to its end; a larger gap takes back small scrolls.
+const FOLLOW_SLACK: f32 = 1.0;
 const STEP_PICTURE_WIDTH: f32 = 28.0;
 const STEP_PICTURE_HEIGHT: f32 = 50.0;
 const MICRO_DOLLARS_PER_CENT: i64 = 10_000;
-const VARIANT_SIZE: (f32, f32) = (92.0, 164.0);
 const REQUEST_PICTURE_SIZE: (f32, f32) = (30.0, 40.0);
 const MAX_REQUEST_PICTURES: usize = 8;
 
@@ -103,19 +107,35 @@ pub struct ChatView {
     first: Option<FirstRequest>,
     /// The files the first request was sent with.
     first_files: Vec<MediaId>,
-    /// The variant the person marked in the row under a reply.
-    chosen: Option<MediaId>,
     /// The long blocks of the permission questions that the person opened.
     unfolded: HashSet<(usize, usize)>,
     /// The reply whose return the person was asked about.
     returning: Option<usize>,
-    /// The finished replies whose steps the person opened.
-    opened_steps: HashSet<usize>,
+    /// The groups of steps the person opened: the reply, and where in its text the group is.
+    opened_steps: HashSet<(usize, usize)>,
     /// What the input says while it is empty.
     placeholder: &'static str,
-    /// The newest change this chat has put side by side with what was there.
-    compared: Option<MediaId>,
-    _subscriptions: [Subscription; 5],
+    /// The jobs that were seen as done: what was done before the chat opened is not news.
+    seen_done: HashSet<u64>,
+    create: Entity<CreateForm>,
+    /// The "+" of the input, where the keyboard goes after an order.
+    create_focus: FocusHandle,
+    /// By `task_id`: how many messages stand before an order, and what the person typed for it.
+    order_places: HashMap<String, (usize, SharedString)>,
+    /// The messages that were there when the project opened.
+    opened_with: usize,
+    /// The job whose cancel waits for the person's yes.
+    cancelling: Option<u64>,
+    listening: Listening,
+    /// The sound that plays and its checked file.
+    listening_to: Option<(MediaId, PathBuf)>,
+    /// The sound that was pressed, while its file is looked up.
+    finding_sound: Option<(MediaId, Task<()>)>,
+    /// The result the person marked, with the task it belongs to.
+    chosen_result: Option<(String, MediaId)>,
+    /// The count of key changes that the last look at the key saw.
+    key_changes: Option<u64>,
+    _subscriptions: [Subscription; 8],
 }
 
 /// A message of the person, at the right edge.
@@ -170,9 +190,19 @@ impl ChatView {
             input
         });
         let jobs = creation::jobs(cx);
+        let create = cx.new(|cx| CreateForm::new(session.clone(), workspace.clone(), window, cx));
         let subscriptions = [
+            // The chat is drawn from its cache, so a change in the form has to reach it.
+            cx.observe(&create, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&create, window, |chat, _, ordered: &Ordered, window, cx| {
+                chat.note_order(ordered, window, cx);
+            }),
+            cx.subscribe_in(&create, window, |chat, _, _: &Closed, window, cx| {
+                chat.message
+                    .update(cx, |message, cx| message.focus(window, cx));
+            }),
             cx.observe_in(&jobs, window, |chat, _, window, cx| {
-                chat.compare_newest(window, cx);
+                chat.compare_finished(window, cx);
                 cx.notify();
             }),
             cx.observe_in(&assistant, window, |chat, _, window, cx| {
@@ -201,7 +231,25 @@ impl ChatView {
 
         Self::read_catalog(cx);
 
+        let opened_with = assistant.read(cx).exchanges.len();
+        let seen_done = jobs
+            .read(cx)
+            .list
+            .iter()
+            .filter(|job| matches!(job.state, State::Done { .. }))
+            .map(|job| job.job_id)
+            .collect();
         let mut chat = Self {
+            create,
+            create_focus: cx.focus_handle().tab_stop(true),
+            order_places: HashMap::new(),
+            opened_with,
+            cancelling: None,
+            listening: Listening::default(),
+            listening_to: None,
+            finding_sound: None,
+            chosen_result: None,
+            key_changes: None,
             session,
             workspace,
             assistant,
@@ -212,17 +260,41 @@ impl ChatView {
             waiting: None,
             first,
             first_files: Vec::new(),
-            chosen: None,
             unfolded: HashSet::new(),
             returning: None,
             opened_steps: HashSet::new(),
             placeholder: "",
-            compared: None,
+            seen_done,
             _subscriptions: subscriptions,
         };
         chat.update_placeholder(window, cx);
 
         chat
+    }
+
+    pub(in crate::editor) fn open_form(
+        &mut self,
+        making: Making,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create
+            .update(cx, |create, cx| create.open(making, window, cx));
+    }
+
+    fn note_order(&mut self, ordered: &Ordered, window: &mut Window, cx: &mut Context<Self>) {
+        let jobs = self.jobs.read(cx);
+        let job = jobs.list.iter().find(|job| job.job_id == ordered.job_id);
+        if let Some(task_id) = job.map(|job| job.task_id.clone()) {
+            let before = self.assistant.read(cx).exchanges.len();
+            self.order_places
+                .insert(task_id, (before, ordered.typed.clone()));
+        }
+        self.scroll.scroll_to_bottom();
+        // Deferred: the dialog about the face gives the focus back to what it came from.
+        let plus = self.create_focus.clone();
+        window.defer(cx, move |window, cx| plus.focus(window, cx));
+        cx.notify();
     }
 
     fn update_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -254,269 +326,43 @@ impl ChatView {
         .detach();
     }
 
-    /// The changes of a clip that this chat's requests made, the newest first, with the
-    /// message that asked for the newest.
-    fn changes(&self, cx: &Context<Self>) -> (Option<usize>, Vec<(MediaId, ClipChange)>) {
-        let folder = self.session.read(cx).folder();
-        let video_id = self.session.read(cx).video_id();
-        let tasks: Vec<String> = self
-            .assistant
-            .read(cx)
-            .exchanges
-            .iter()
-            .map(Exchange::task_id)
-            .collect();
-        let mut asked_by = None;
-        let mut changes: Vec<(MediaId, ClipChange)> = Vec::new();
-        for job in self.jobs.read(cx).list.iter().rev() {
-            let (
-                State::Done {
-                    media_id, aside, ..
-                },
-                Some(change),
-            ) = (&job.state, &job.order.change)
-            else {
+    /// A change of the agent shows before and after when it takes its place in front of the
+    /// person. Each finished job is looked at once.
+    fn compare_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let mut newest = None;
+        for job in &self.jobs.read(cx).list {
+            let State::Done { aside, .. } = &job.state else {
                 continue;
             };
-            if matches!(aside, Some(creation::Aside::AdviceOnly))
-                || job.folder != folder
-                || change.video_id != video_id
-                || change.is_extension
-                || !change.is_placed
-            {
+            if !self.seen_done.insert(job.job_id) {
                 continue;
             }
-            let exchange = tasks.iter().position(|task| *task == job.task_id);
-            match changes.first() {
-                Some((_, newest)) if newest.clip.clip_id != change.clip.clip_id => continue,
-                Some(_) => {}
-                None if exchange.is_none() => continue,
-                None => asked_by = exchange,
+            let Some(change) = &job.order.change else {
+                continue;
+            };
+            if job.is_asked_by_agent()
+                && job.folder == session.folder()
+                && change.video_id == session.video_id()
+                && !change.is_extension
+                && change.is_placed
+                && aside.is_none()
+            {
+                newest = Some((job.task_id.clone(), change.clone()));
             }
-            changes.push((*media_id, change.clone()));
         }
-
-        (asked_by, changes)
-    }
-
-    /// A change that was asked for here shows before and after as soon as it arrives.
-    fn compare_newest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, changes) = self.changes(cx);
-        let Some((media_id, change)) = changes.first() else {
+        let Some((task_id, change)) = newest else {
             return;
         };
-        if self.compared == Some(*media_id) {
+        let before = orders::project_before(session, &change);
+        self.chosen_result.take_if(|(task, _)| *task == task_id);
+        if before.is_none() {
             return;
         }
-        self.compared = Some(*media_id);
-        self.chosen = None;
 
         show_clip(&self.session, change.clip.clip_id, window, cx);
-        self.session.update(cx, |session, cx| {
-            session.compare = change.before.clone();
-            cx.notify();
-        });
-    }
-
-    fn stop_comparing(&self, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| {
-            session.compare = None;
-            cx.notify();
-        });
-    }
-
-    fn aside_notes(&self, exchange: &Exchange, cx: &Context<Self>) -> Vec<Div> {
-        let session = self.session.read(cx);
-        let folder = session.folder();
-        let task_id = exchange.task_id();
-
-        self.jobs
-            .read(cx)
-            .list
-            .iter()
-            .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| match job.state {
-                State::Done { aside, .. } => aside.map(|aside| (job, aside)),
-                _ => None,
-            })
-            .map(|(job, aside)| aside_note(job, aside, session.project()).mt(px(20.0)))
-            .collect()
-    }
-
-    /// The new videos made in variants. None is on the timeline: a click opens Media, where the
-    /// person takes one from.
-    fn new_variants(
-        &self,
-        index: usize,
-        exchange: &Exchange,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let session = self.session.read(cx);
-        let tiles: Vec<_> = self
-            .jobs
-            .read(cx)
-            .new_variants(session.folder(), &exchange.task_id())
-            .into_iter()
-            .enumerate()
-            .filter_map(|(at, media_id)| {
-                let tile =
-                    variant_picture(session, media_id, ("new-variant", at), VARIANT_SIZE, false)?;
-
-                Some(tile.on_click(cx.listener(|chat, _, _, cx| {
-                    chat.session.update(cx, |session, cx| {
-                        session.show_panel(Some(Panel::Media), cx);
-                    });
-                })))
-            })
-            .collect();
-
-        (!tiles.is_empty()).then(|| {
-            div()
-                .id(("new-variants", index))
-                .mt(px(16.0))
-                .flex()
-                .flex_wrap()
-                .gap(px(8.0))
-                .children(tiles)
-        })
-    }
-
-    /// A request sent again shows its jobs once, under the newest reply.
-    fn has_newer_reply(&self, index: usize, cx: &App) -> bool {
-        let exchanges = &self.assistant.read(cx).exchanges;
-        let task_id = exchanges[index].task_id();
-
-        exchanges[index + 1..]
-            .iter()
-            .any(|later| later.task_id() == task_id)
-    }
-
-    /// The questions about a price that the jobs of this message wait on.
-    fn questions(
-        &self,
-        index: usize,
-        exchange: &Exchange,
-        cx: &Context<Self>,
-    ) -> Vec<AnimationElement<Div>> {
-        if self.has_newer_reply(index, cx) {
-            return Vec::new();
-        }
-        let folder = self.session.read(cx).folder();
-
-        task_questions(folder, &exchange.task_id(), cx)
-            .into_iter()
-            .map(|(job_id, card)| fade_in(("question-in", job_id), card.mt(px(20.0))))
-            .collect()
-    }
-
-    /// What the agent's creations are doing, when no card asks about them.
-    fn job_rows(&self, index: usize, cx: &Context<Self>) -> Vec<AnyElement> {
-        if self.has_newer_reply(index, cx) {
-            return Vec::new();
-        }
-        let task_id = self.assistant.read(cx).exchanges[index].task_id();
-        let folder = self.session.read(cx).folder();
-
-        self.jobs
-            .read(cx)
-            .list
-            .iter()
-            .filter(|job| job.folder == folder && job.task_id == task_id)
-            .filter_map(|job| match job.state {
-                State::Running => {
-                    let text = creating_text(job.order.kind).into();
-                    Some(step_row(job.job_id as usize, text, true))
-                }
-                State::Failed { problem, .. } => Some(
-                    div()
-                        .flex()
-                        .gap(px(12.0))
-                        .child(icon("warning", px(16.0), theme::text()).mt(px(3.0)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(creation_problem_text(problem)),
-                        )
-                        .into_any_element(),
-                ),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn variants(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
-        let (asked_by, changes) = self.changes(cx);
-        if asked_by != Some(index) {
-            return None;
-        }
-        let (newest, _) = changes.first()?;
-        let (_, original) = changes.last()?;
-        let session = self.session.read(cx);
-        let on_clip = session
-            .video()
-            .clips
-            .iter()
-            .find(|clip| clip.clip_id == original.clip.clip_id)
-            .map(|clip| clip.media_id);
-        let is_listed = |media_id: &MediaId| changes.iter().any(|(id, _)| id == media_id);
-        let chosen = self.chosen.or(on_clip.filter(is_listed)).unwrap_or(*newest);
-        let tiles: Vec<_> = changes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (media_id, _))| {
-                let media_id = *media_id;
-                let tile = variant_picture(
-                    session,
-                    media_id,
-                    ("chat-variant", index),
-                    VARIANT_SIZE,
-                    media_id == chosen,
-                )?;
-
-                Some(tile.on_click(cx.listener(move |chat, _, _, cx| {
-                    chat.chosen = Some(media_id);
-                    cx.notify();
-                })))
-            })
-            .collect();
-        let change = changes.iter().find(|(id, _)| *id == chosen)?.1.clone();
-        let original = original.clone();
-
-        let keep = tr("Keep", "Оставить");
-        let buttons = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(16.0))
-            .child(primary_button("keep-variant", keep).on_click(cx.listener(
-                move |chat, _, window, cx| {
-                    chat.stop_comparing(cx);
-                    use_variant(&chat.session, chosen, &change, window, cx);
-                },
-            )))
-            .child(
-                act_button(
-                    "restore-variant",
-                    tr("Back to the original", "Вернуть как было"),
-                )
-                .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.stop_comparing(cx);
-                    chat.chosen = None;
-                    let clip = original.clip.clone();
-                    show_version(&chat.session, &original, clip, window, cx);
-                })),
-            );
-
-        Some(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(div().flex().flex_wrap().gap(px(8.0)).children(tiles))
-                .child(buttons),
-        )
+        self.session
+            .update(cx, |session, cx| session.set_compare(before, cx));
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -672,9 +518,13 @@ impl ChatView {
         cx.notify();
     }
 
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.create.read(cx).making().is_some() {
+            self.create.update(cx, |create, cx| create.close(cx));
+            self.message
+                .update(cx, |message, cx| message.focus(window, cx));
         // A card that asks is answered first.
-        if self.returning.take().is_some() {
+        } else if self.returning.take().is_some() {
             cx.notify();
         } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
             self.stop(window, cx);
@@ -755,27 +605,27 @@ impl ChatView {
             exchange.question.clone(),
             theme::text(),
         );
-        let questions = self.questions(index, exchange, cx);
-        let job_rows = self.job_rows(index, cx);
+        let task_id = exchange.task_id();
+        let exchanges = &self.assistant.read(cx).exchanges;
+        // A request sent again shows its jobs once, under the newest reply.
+        let is_newest_of_task = !exchanges[index + 1..]
+            .iter()
+            .any(|later| later.task_id() == task_id);
+        let made = if is_newest_of_task {
+            self.made(&task_id, cx)
+        } else {
+            Vec::new()
+        };
+        let folder = self.session.read(cx).folder();
+        let is_asking = self.jobs.read(cx).of_task(folder, &task_id).any(Job::asks);
         // While it waits for the person there is nothing to wait for on their side.
-        let steps = (exchange.is_busy() && questions.is_empty())
-            .then(|| steps(exchange))
-            .flatten();
-        let done_steps = (!exchange.is_busy())
-            .then(|| self.done_steps(index, exchange, cx))
-            .flatten();
-        let reply = (!exchange.reply.is_empty()).then(|| {
-            div()
-                .id(("reply", index))
-                .mt(px(20.0))
-                .line_height(px(22.0))
-                .child(formatted(index, exchange.reply.clone().into()))
-        });
+        let shows_steps = !(exchange.is_busy() && is_asking);
+        let reply = self.reply(index, exchange, shows_steps, cx);
         let assistant = self.assistant.read(cx);
         let advises_only = cx.global::<Settings>().advises_only;
         let suggestions = (index + 1 == assistant.exchanges.len()
             && exchange.state == TurnState::Done
-            && reply.is_some()
+            && !exchange.reply.is_empty()
             && !exchange.suggestions.is_empty())
         .then(|| {
             div().mt(px(12.0)).flex().flex_col().gap(px(4.0)).children(
@@ -831,17 +681,15 @@ impl ChatView {
             .flex_none()
             .children((index == 0).then(|| self.request_pictures(cx)).flatten())
             .child(question)
-            .children(done_steps)
             .children(reply)
-            .children(self.variants(index, cx))
-            .children(self.new_variants(index, exchange, cx))
-            .children(steps)
-            .children(
-                (!job_rows.is_empty())
-                    .then(|| div().mt(px(16.0)).flex().flex_col().children(job_rows)),
-            )
-            .children(questions)
-            .children(self.aside_notes(exchange, cx))
+            .children((!made.is_empty()).then(|| {
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(made)
+            }))
             .children(self.change_row(index, exchange, cx))
             .children(self.stopped_row(index, exchange, cx))
             .children(self.return_card(index, exchange, cx))
@@ -872,35 +720,110 @@ impl ChatView {
             .children(self.send_again(index, exchange, cx))
     }
 
-    /// A stopped last reply shows its steps; any other ended one folds them into one row.
-    fn done_steps(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
+    /// What the agent wrote and did, in order. The steps between two texts fold into one row;
+    /// a reply that runs, or was stopped last, also shows the step it is at.
+    fn reply(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        shows_steps: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let is_stopped_last = index + 1 == self.assistant.read(cx).exchanges.len()
             && exchange.state == TurnState::Cancelled
             && !exchange.is_restored;
-        if is_stopped_last {
-            return steps(exchange);
+        let is_open_ended = exchange.is_busy() || is_stopped_last;
+        let is_blank = |from: usize, to: usize| exchange.reply[from..to].trim().is_empty();
+        let mut groups: Vec<(usize, Vec<Row>)> = Vec::new();
+        for (reply_len, row) in work_rows(exchange) {
+            match groups.last_mut() {
+                Some((start, rows)) if is_blank(*start, reply_len) => rows.push(row),
+                _ => groups.push((reply_len, vec![row])),
+            }
         }
-        let count = (exchange.steps.iter().filter(|step| !step.is_cut).count()
-            + usize::from(watching_state(exchange).is_some())
-            + usize::from(is_pause_shown(exchange))) as u64;
-        if count == 0 {
-            return None;
+        if !shows_steps {
+            groups.clear();
         }
-        let label: SharedString = match Language::current() {
-            Language::English if count == 1 => "1 step".into(),
-            Language::English => format!("{count} steps").into(),
+
+        let text = |from: usize, to: usize| {
+            (!is_blank(from, to)).then(|| {
+                let text = exchange.reply[from..to].trim().to_owned();
+
+                div()
+                    .id(SharedString::from(format!("reply-{index}-{from}")))
+                    .mt(px(20.0))
+                    .line_height(px(22.0))
+                    .child(formatted(index, from, text.into()))
+                    .into_any_element()
+            })
+        };
+        let mut shown = Vec::new();
+        let mut from = 0;
+        // Rows are numbered over the whole reply: their spinners need ids of their own.
+        let mut first = 0;
+        let group_count = groups.len();
+        for (number, (start, mut rows)) in groups.into_iter().enumerate() {
+            shown.extend(text(from, start));
+            from = start;
+            let is_last = number + 1 == group_count;
+            let current = (is_open_ended && is_blank(start, exchange.reply.len()))
+                .then(|| rows.pop())
+                .flatten()
+                .map(|row| row_element(first + rows.len(), row));
+            // The time of the whole turn, on its last row.
+            let seconds = (is_last && !is_open_ended).then_some(exchange.worked_seconds);
+            let folded = (!rows.is_empty())
+                .then(|| self.folded_steps((index, start), &rows, first, seconds, cx));
+            first += rows.len() + usize::from(current.is_some());
+            shown.push(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .children(folded)
+                    .children(current)
+                    .into_any_element(),
+            );
+        }
+        shown.extend(text(from, exchange.reply.len()));
+
+        shown
+    }
+
+    /// "N steps": the rows under it are built once the person opens it.
+    fn folded_steps(
+        &self,
+        group: (usize, usize),
+        rows: &[Row],
+        first: usize,
+        seconds: Option<u64>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let count = rows.len() as u64;
+        let mut label = match Language::current() {
+            Language::English if count == 1 => "1 step".to_owned(),
+            Language::English => format!("{count} steps"),
             Language::Russian => {
                 let unit = plural(count, ["шаг", "шага", "шагов"]);
-                format!("{count} {unit}").into()
+                format!("{count} {unit}")
             }
         };
-        let is_opened = self.opened_steps.contains(&index);
+        let failed_count = rows.iter().filter(|row| row.is_failed()).count();
+        let mark = if failed_count > 0 {
+            label = format!("{label} · {}: {failed_count}", tr("failed", "не вышло"));
+            icon("warning", px(16.0), theme::text())
+        } else {
+            icon("check", px(16.0), theme::muted())
+        };
+        let label = SharedString::from(label);
+        let is_opened = self.opened_steps.contains(&group);
         let chevron = if is_opened {
             "chevron-down"
         } else {
             "chevron-right"
         };
-        let row = plain_button(("steps", index), label.clone())
+        let id = SharedString::from(format!("steps-{}-{}", group.0, group.1));
+        let row = plain_button(id, label.clone())
             .aria_expanded(is_opened)
             .w_full()
             .h(px(STEP_HEIGHT))
@@ -908,12 +831,12 @@ impl ChatView {
             .text_color(theme::muted())
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if !chat.opened_steps.remove(&index) {
-                    chat.opened_steps.insert(index);
+                if !chat.opened_steps.remove(&group) {
+                    chat.opened_steps.insert(group);
                 }
                 cx.notify();
             }))
-            .child(icon("check", px(16.0), theme::muted()))
+            .child(mark)
             .child(
                 div()
                     .flex()
@@ -923,16 +846,19 @@ impl ChatView {
                     .child(icon(chevron, px(14.0), theme::muted())),
             )
             .child(div().flex_1())
-            .child(clock_text(exchange.worked_seconds as i64));
+            .children(seconds.map(|seconds| clock_text(seconds as i64)));
 
-        Some(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .flex_col()
-                .child(row)
-                .children(is_opened.then(|| steps(exchange)).flatten()),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(is_opened.then(|| {
+                let rows = rows.iter().enumerate();
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(rows.map(|(number, row)| row_element(first + number, *row)))
+            }))
     }
 
     fn plan(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
@@ -1021,6 +947,7 @@ impl ChatView {
                     .child(
                         quiet_button(("change-plan", index), change).on_click(cx.listener(
                             move |chat, _, window, cx| {
+                                chat.create.update(cx, |create, cx| create.close(cx));
                                 chat.assistant.update(cx, |assistant, cx| {
                                     assistant.decline_plan(index, cx);
                                 });
@@ -1448,7 +1375,63 @@ impl ChatView {
         });
     }
 
+    /// The "+" that opens the menu of what can be created.
+    fn create_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let chat = cx.weak_entity();
+
+        Button::new("chat-create")
+            .ghost()
+            .with_size(Size::Small)
+            .icon(Icon::empty().path("icons/plus.svg"))
+            .accessibility_label(tr("Create", "Создать"))
+            .track_focus(&self.create_focus)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let menu = menu.label(tr("Create", "Создать"));
+                Making::ALL.into_iter().fold(menu, |menu, making| {
+                    let menu = if making == Making::Change {
+                        menu.separator()
+                    } else {
+                        menu
+                    };
+                    let icon = Icon::empty().path(format!("icons/{}.svg", making.mark()));
+                    let item = PopupMenuItem::new(making.label()).icon(icon);
+                    let chat = chat.clone();
+
+                    menu.item(item.on_click(move |_, window, cx| {
+                        let chat = chat.clone();
+                        // After the menu has given the focus back.
+                        window.defer(cx, move |window, cx| {
+                            let _ = chat.update(cx, |chat, cx| {
+                                chat.open_form(making, window, cx);
+                            });
+                        });
+                    }))
+                })
+            })
+    }
+
     fn input(&self, can_send: bool, cx: &Context<Self>) -> Div {
+        if self.create.read(cx).making().is_some() {
+            let prompt = self.create.read(cx).prompt();
+
+            return div()
+                .mt(px(16.0))
+                .flex_none()
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(theme::raised())
+                .relative()
+                .child(self.create.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .bottom(px(8.0))
+                        .child(self.create_menu(cx)),
+                )
+                .child(field_ring(prompt, 12.0));
+        }
+
         let (ground, mark) = if can_send {
             (theme::white(), theme::black())
         } else {
@@ -1460,11 +1443,14 @@ impl ChatView {
             .rounded(px(14.0))
             .bg(ground)
             .hover(|style| style.opacity(0.9))
-            .on_click(cx.listener(|chat, _, window, cx| {
+            .on_click(cx.listener(|chat, event: &ClickEvent, window, cx| {
                 // The press took the focus: the next letters would edit the video.
                 chat.message
                     .update(cx, |message, cx| message.focus(window, cx));
-                chat.send(window, cx);
+                // The second press of a double click that bought must not send.
+                if event.click_count() <= 1 {
+                    chat.send(window, cx);
+                }
             }))
             .child(icon("send", px(16.0), mark));
 
@@ -1494,6 +1480,7 @@ impl ChatView {
                     .items_center()
                     .gap(px(4.0))
                     .mb(px(6.0))
+                    .child(div().flex_none().child(self.create_menu(cx)))
                     .child(div().flex_none().child(mode_menu(cx)))
                     .child(div().flex_1().min_w_0().flex().child(model_button(
                         &self.workspace,
@@ -1655,6 +1642,9 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
             | Problem::Timeout
             | Problem::RateLimit
             | Problem::NoModels
+            | Problem::Unfinished(Shortfall::Silent | Shortfall::Failed)
+            | Problem::BrokenStream
+            | Problem::ServerError
     );
     if asks_to_send
         && crate::creation::jobs(cx).read(cx).unanswered.is_some()
@@ -1737,6 +1727,46 @@ fn problem_text(problem: &Problem) -> String {
             "The model did not answer. Send again",
             "Модель не ответила. Отправьте ещё раз",
         ),
+        Problem::Unfinished(Shortfall::Silent) => tr(
+            "The answer came back empty. Send again",
+            "Пришёл пустой ответ. Отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::CutOff) => tr(
+            "The answer was cut off at the length limit. Ask to go on, or send again",
+            "Ответ обрезан по лимиту длины. Попросите продолжить или отправьте ещё раз",
+        ),
+        Problem::Unfinished(Shortfall::Filtered) => tr(
+            "A content filter stopped the answer. Try other words",
+            "Ответ остановил фильтр содержимого. Попробуйте другими словами",
+        ),
+        Problem::Unfinished(Shortfall::Refused) => tr(
+            "The model refused to answer. Try other words or another model",
+            "Модель отказалась отвечать. Попробуйте другими словами или другую модель",
+        ),
+        Problem::Unfinished(Shortfall::Failed) => tr(
+            "The answer stopped with an error. Send again",
+            "Ответ прервался из-за ошибки. Отправьте ещё раз",
+        ),
+        Problem::BrokenStream => tr(
+            "The answer broke off before the end. Send again",
+            "Ответ оборвался на середине. Отправьте ещё раз",
+        ),
+        Problem::BadRequest => tr(
+            "The model did not accept the request. Send again or choose another model",
+            "Модель не приняла запрос. Отправьте ещё раз или выберите другую модель",
+        ),
+        Problem::Blocked => tr(
+            "OpenRouter blocked the request. Try other words or another model",
+            "OpenRouter заблокировал запрос. Попробуйте другими словами или другую модель",
+        ),
+        Problem::TooLarge => tr(
+            "The request is too large for the model. Select less and send again",
+            "Запрос слишком большой для модели. Выделите меньше и отправьте ещё раз",
+        ),
+        Problem::ServerError => tr(
+            "OpenRouter or the model has a fault now. Send again in a minute",
+            "Сейчас сбой у OpenRouter или у модели. Отправьте ещё раз через минуту",
+        ),
         Problem::NoProvider => tr(
             "No provider offers this model at its usual price now. Choose another model",
             "Сейчас никто не даёт эту модель по обычной цене. Выберите другую",
@@ -1771,55 +1801,86 @@ fn selectable(text: SharedString) -> Label {
 }
 
 // The text of an agent is not trusted: it is formatted, but opens and loads nothing.
-fn formatted(index: usize, text: SharedString) -> TextView {
-    TextView::markdown(("reply-text", index), text)
+fn formatted(index: usize, from: usize, text: SharedString) -> TextView {
+    let id = SharedString::from(format!("reply-text-{index}-{from}"));
+
+    TextView::markdown(id, text)
         .selectable(true)
         .markdown_extensions(MarkdownExtensions::default().raw_html(false))
         .link(|_, _| None)
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-fn steps(exchange: &Exchange) -> Option<Div> {
-    let rows = step_rows(exchange);
-
-    (!rows.is_empty()).then(|| div().mt(px(16.0)).flex().flex_col().children(rows))
+/// A line of the work on a reply. Its element is built only when it shows.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Step(&'a Step),
+    Watching { is_running: bool },
+    Paused,
 }
 
-fn step_rows(exchange: &Exchange) -> Vec<AnyElement> {
-    let mut rows: Vec<AnyElement> = exchange
+impl Row<'_> {
+    fn is_failed(self) -> bool {
+        matches!(self, Self::Step(step) if step.is_failed && step.running == 0)
+    }
+}
+
+/// Each row with the length of the reply when it began.
+fn work_rows(exchange: &Exchange) -> Vec<(usize, Row<'_>)> {
+    let mut rows: Vec<(usize, Row)> = exchange
         .steps
         .iter()
         // A step that a stop cut off was not done.
         .filter(|step| !step.is_cut)
-        .enumerate()
-        .map(|(index, step)| {
+        .map(|step| (step.reply_len, Row::Step(step)))
+        .collect();
+
+    if let Some(is_running) = watching_state(exchange) {
+        let began = exchange.watch_reply_len;
+        // A watch that ended goes before the steps of its place, so it never stands as current.
+        let position = rows.partition_point(|&(reply_len, _)| {
+            reply_len < began || (is_running && reply_len == began)
+        });
+        rows.insert(position, (began, Row::Watching { is_running }));
+    }
+    if is_pause_shown(exchange) {
+        rows.push((exchange.reply.len(), Row::Paused));
+    }
+
+    rows
+}
+
+fn row_element(number: usize, row: Row) -> AnyElement {
+    match row {
+        Row::Step(step) => {
             let is_running = step.running > 0;
             let label = step_text(step.kind, is_running);
+            if row.is_failed() {
+                let text = format!("{label} · {}", tr("failed", "не вышло"));
+                let mark = icon("warning", px(16.0), theme::text()).into_any_element();
+
+                return marked_row(mark, text.into(), theme::text());
+            }
             let text = match step.percent.filter(|_| is_running) {
                 Some(percent) => format!("{label} · {percent}%").into(),
                 None => SharedString::from(label),
             };
-            step_row(index, text, is_running)
-        })
-        .collect();
 
-    if let Some(is_running) = watching_state(exchange) {
-        let text = watching_text(is_running).into();
-        rows.push(step_row(rows.len(), text, is_running));
-    }
-    if is_pause_shown(exchange) {
-        let text = tr(
-            "Paused: you are changing the video",
-            "Пауза: вы меняете ролик",
-        );
-        rows.push(marked_row(
-            icon("pause", px(16.0), theme::text()).into_any_element(),
-            text.into(),
-            theme::text(),
-        ));
-    }
+            step_row(number, text, is_running)
+        }
+        Row::Watching { is_running } => {
+            step_row(number, watching_text(is_running).into(), is_running)
+        }
+        Row::Paused => {
+            let text = tr(
+                "Paused: you are changing the video",
+                "Пауза: вы меняете ролик",
+            );
+            let mark = icon("pause", px(16.0), theme::text()).into_any_element();
 
-    rows
+            marked_row(mark, text.into(), theme::text())
+        }
+    }
 }
 
 /// `Some(true)` while the files are watched, `Some(false)` when they were.
@@ -1833,15 +1894,6 @@ fn watching_state(exchange: &Exchange) -> Option<bool> {
 
 fn is_pause_shown(exchange: &Exchange) -> bool {
     exchange.pause == Some(Pause::Asked) && exchange.state == TurnState::Cancelled
-}
-
-fn creating_text(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Video => tr("Creating video", "Создаёт видео"),
-        Kind::Image => tr("Creating image", "Создаёт картинку"),
-        Kind::Music => tr("Creating music", "Создаёт музыку"),
-        Kind::Effect => tr("Creating sound", "Создаёт звук"),
-    }
 }
 
 fn watching_text(is_running: bool) -> &'static str {
@@ -1926,6 +1978,7 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
             tr("Saving to the library", "Сохраняет в библиотеку"),
             tr("Saved to the library", "Сохранено в библиотеку"),
         ),
+        StepKind::Action => (tr("Action", "Действие"), tr("Action", "Действие")),
         StepKind::Undo => (
             tr("Undoing", "Отменяет правку"),
             tr("Undid a change", "Правка отменена"),
@@ -1982,6 +2035,14 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "The assistant could not finish. Send the request again",
             "Помощник не смог закончить. Отправьте запрос ещё раз",
         ),
+        TurnState::Stopped(AgentFailure::SlowStart) => tr(
+            "The agent did not answer while it started. Send the request again",
+            "Агент не ответил при запуске. Отправьте запрос ещё раз",
+        ),
+        TurnState::Stopped(AgentFailure::Quiet) => tr(
+            "The agent stopped answering. Send the request again",
+            "Агент перестал отвечать. Отправьте запрос ещё раз",
+        ),
         TurnState::Stopped(AgentFailure::Crashed) => tr(
             "The assistant stopped. Send the request again",
             "Помощник остановился. Отправьте запрос ещё раз",
@@ -2029,8 +2090,9 @@ fn problem(exchange: &Exchange) -> Option<Div> {
 
 impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.look_for_key(cx);
         // Follows new text, unless the person scrolled up to read.
-        if self.scroll.offset().y + self.scroll.max_offset().y <= px(STEP_HEIGHT) {
+        if self.scroll.offset().y + self.scroll.max_offset().y <= px(FOLLOW_SLACK) {
             self.scroll.scroll_to_bottom();
         }
 
@@ -2040,12 +2102,15 @@ impl Render for ChatView {
             .last()
             .is_some_and(|exchange| exchange.state == TurnState::Cancelling);
         let can_send = !is_stopping && !self.message.read(cx).value().trim().is_empty();
-        let exchanges: Vec<Div> = assistant
-            .exchanges
-            .iter()
-            .enumerate()
-            .map(|(index, exchange)| self.exchange(index, exchange, cx))
-            .collect();
+        let orders = self.orders(cx);
+        let mut messages: Vec<Div> = Vec::new();
+        for count in 0..=assistant.exchanges.len() {
+            if let Some(index) = count.checked_sub(1) {
+                messages.push(self.exchange(index, &assistant.exchanges[index], cx));
+            }
+            let ordered = orders.iter().filter(|(before, _)| *before == count);
+            messages.extend(ordered.filter_map(|(_, task_id)| self.order(task_id, cx)));
+        }
 
         div()
             .size_full()
@@ -2056,20 +2121,20 @@ impl Render for ChatView {
             .pb(px(12.0))
             .text_size(px(12.0))
             .line_height(px(18.0))
-            // In the text field Escape comes as the field's own action, elsewhere as the editor's.
+            // In the text field Escape comes as the field's own action, elsewhere as `CloseTop`.
             .on_action(cx.listener(|chat, _: &Escape, window, cx| chat.escape(window, cx)))
-            .on_action(cx.listener(|chat, _: &CloseTop, window, cx| chat.escape(window, cx)))
-            .child(
-                div()
+            .child({
+                let list = div()
                     .id("chat")
                     .min_h_0()
+                    .px(px(16.0))
                     .pt(px(8.0))
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(exchanges)
+                    .children(messages)
                     .children(self.first.as_ref().map(|first| {
                         bubble("first-message", first.text.clone().into(), theme::muted())
                     }))
@@ -2094,8 +2159,19 @@ impl Render for ChatView {
                             )
                     }))
                     .children(super::created::unanswered_payment(cx))
-                    .children(unread_settings_warning(cx)),
-            )
+                    .children(unread_settings_warning(cx));
+                let bar = Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always);
+
+                // Out to the edges of the panel, so the bar does not cover the messages.
+                div()
+                    .relative()
+                    .min_h_0()
+                    .mx(px(-16.0))
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(div().absolute().inset_0().child(bar))
+            })
             .children(self.docked(cx))
             .child(self.input(can_send, cx))
     }
