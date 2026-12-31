@@ -1086,6 +1086,12 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A timeline that is not drawn never hears the button come up.
+        if self.files.is_some() || self.full_screen.is_some() || !is_timeline_shown(cx) {
+            self.timeline
+                .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+        }
+
         if let Some(files) = &self.files {
             return files.clone().into_any_element();
         }
@@ -1272,11 +1278,10 @@ impl Render for EditorView {
                 editor.toggle_left(LeftArea::toggled_properties, cx);
             }))
             .on_action(cx.listener(|editor, _: &ToggleTimeline, window, cx| {
-                // It is not drawn while hidden, so a held target or handle would wait in it.
-                editor.timeline.update(cx, |timeline, cx| {
-                    timeline.forget_drop(window, cx);
-                    timeline.cancel_trim(window, cx);
-                });
+                // It is not drawn while hidden, so a held target would wait in it.
+                editor
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.forget_drop(window, cx));
                 let was_shown = is_timeline_shown(cx);
                 // What opened it would open it again.
                 if was_shown {

@@ -6,6 +6,9 @@ use gpui::{AppContext as _, Context, Task, Window};
 use super::{DRAG_START, Drag, TimelineView};
 use crate::session::Session;
 
+/// How many frames in a row rounding is expected to refuse, and one more.
+const HOLE_REACH: i64 = 4;
+
 /// A handle of a clip being dragged. The project does not change until it is let go.
 pub(super) struct Trim {
     clip_id: ClipId,
@@ -207,12 +210,18 @@ impl TimelineView {
             clip_id,
             edge,
             grabbed,
+            by,
+            asked,
+            answer,
             ..
         } = trim;
         let session = self.session.read(cx);
         let (playback, video_id) = (session.playback.clone(), session.video_id());
-        // Asked again, not read from the last answer: the pointer may be ahead of it.
-        let (by, _) = accepted(&grabbed, video_id, clip_id, edge, wanted);
+        // The last answer stands only for what it was asked: the pointer may be ahead of it.
+        let by = match by {
+            Some(by) if asked == Some(wanted) && answer.is_none() => by,
+            _ => accepted(&grabbed, video_id, clip_id, edge, wanted).0,
+        };
         // Where nothing can move, core is asked for what the pointer asked, so that it says why.
         let operation = Operation::TrimClip {
             video_id,
@@ -242,8 +251,9 @@ fn edge_frame(placed: PlacedClip, edge: Edge) -> i64 {
     }
 }
 
-/// The trim core takes that is nearest to `wanted`, with the project it makes. `wanted` itself
-/// is tried first: rounding of source ticks can refuse a shorter trim than one it takes.
+/// The trim core takes that is nearest to `wanted`, with the project it makes. Rounding of
+/// source ticks refuses single frames among the ones it takes, so each guess also tries the
+/// frames next to it.
 fn accepted(
     project: &Project,
     video_id: VideoId,
@@ -259,20 +269,26 @@ fn accepted(
             by,
         };
         let mut trimmed = project.clone();
-        operation.apply(&mut trimmed).ok().map(|()| trimmed)
+        operation.apply(&mut trimmed).ok().map(|()| (by, trimmed))
     };
-    if let Some(trimmed) = trimmed_by(wanted) {
-        return (wanted, trimmed);
+    let step = wanted.signum();
+    // The first taken frame from `far` back toward no trim.
+    let near =
+        |far: i64| (0..HOLE_REACH.min(far.abs())).find_map(|back| trimmed_by(far - step * back));
+    if let Some(found) = near(wanted) {
+        return found;
     }
 
-    let (mut taken, mut refused) = ((0, project.clone()), wanted);
-    while (refused - taken.0).abs() > 1 {
-        let middle = taken.0 + (refused - taken.0) / 2;
-        match trimmed_by(middle) {
-            Some(trimmed) => taken = (middle, trimmed),
+    let (mut taken, mut refused) = (0, wanted);
+    while (refused - taken).abs() > 1 {
+        let middle = taken + (refused - taken) / 2;
+        match near(middle).filter(|(by, _)| by.abs() > taken.abs()) {
+            Some((by, _)) => taken = by,
             None => refused = middle,
         }
     }
 
-    taken
+    near(taken + step * HOLE_REACH.min((wanted - taken).abs()))
+        .or_else(|| trimmed_by(taken))
+        .unwrap_or_else(|| (0, project.clone()))
 }
