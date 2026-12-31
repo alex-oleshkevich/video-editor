@@ -1370,8 +1370,17 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         Err(LedgerError::UnconfirmedPayment)
     ));
     lookup.unlock().unwrap();
+    // The held call is under way again: another step waits for its price, other work does not.
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnsettledStep)
+    ));
+    let watching = ChatRequest {
+        is_watching: true,
+        ..request()
+    };
     reopened
-        .reserve_for("task", "project", &model, request(), None)
+        .reserve_for("task", "project", &model, watching, None)
         .unwrap()
         .release();
     drop(active);
