@@ -855,7 +855,7 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
 }
 
 // An overrun found right before sending is told as an overrun.
-// GIVEN two reserved chats
+// GIVEN two reserved watching requests
 // WHEN the first is charged $0.50 and then the second is sent
 // THEN the second fails with that overrun, its cost and its estimate
 // AND it is not sent and its money is given back
@@ -867,7 +867,7 @@ async fn an_overrun_before_sending_keeps_the_next_request_home() {
         messages: &[],
         tools: &[],
         max_output_tokens: 1000,
-        is_watching: false,
+        is_watching: true,
         counted: None,
     };
     let first = ledger
@@ -1493,6 +1493,57 @@ fn stopping_chat_keeps_the_receipt_and_allows_the_next_turn() {
     assert_eq!(ledger.spent_on_task("first").unwrap(), 1);
     assert_eq!(ledger.spent_on_task("second").unwrap(), 1);
     assert_eq!(server.requests().len(), 2);
+}
+
+// A stopped step is paid for before the next one starts, so a limit is passed by one step at most.
+// GIVEN a task limit of $1.00, and a step that costs $1.20 and is stopped before its price comes
+// WHEN the person goes on with the same task, and the holds of both steps fit
+// THEN the next step waits for the price of the first one, and is then refused
+// AND the server got one request, and the task has spent $1.20
+#[test]
+fn the_next_step_waits_for_the_price_of_a_stopped_one() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(DOLLAR)).unwrap();
+    let server = Server::start(|_, _| {
+        let text = json!({ "choices": [{ "delta": { "content": "first part" } }] });
+        let usage = json!({ "usage": { "cost": 1.2 } });
+        let gap = " ".repeat(128);
+        Answer::Halves(format!("data: {text}\n:{gap}\ndata: {usage}\ndata: [DONE]\n").into_bytes())
+    });
+    let (agent, events) = start(&server, &folder);
+    agent.send(message("cut the start"));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::Text(_)
+    ));
+    agent.cancel();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Cancelled)
+    ));
+
+    agent.send(message("cut the start"));
+    let halt = loop {
+        if let AgentEvent::Halted(halt) = events.recv_timeout(WAIT).unwrap() {
+            break halt;
+        }
+    };
+
+    assert!(matches!(
+        halt,
+        Halt::Budget(
+            LedgerError::CostIncreased {
+                cost: 1_200_000,
+                ..
+            },
+            _
+        )
+    ));
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        folder.ledger().spent_on_task("cut the start").unwrap(),
+        1_200_000
+    );
 }
 
 // Stop releases a video reservation before the purchase.
@@ -2388,10 +2439,10 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
         .unwrap()
         .settle(1_800_000, None)
         .unwrap();
-    // 1000 output tokens at $100 a million are $0.10.
+    // 1000 output tokens at a ceiling of $100 a million are $0.10.
     let model = media_model(Price::Tokens {
         input: 0,
-        output: 100_000_000,
+        output: 50_000_000,
         request: 0,
         long: Vec::new(),
         cache_writes: Vec::new(),
@@ -2401,7 +2452,7 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
             messages: &[],
             tools: &[],
             max_output_tokens: 1000,
-            is_watching: false,
+            is_watching: true,
             counted: None,
         };
         ledger

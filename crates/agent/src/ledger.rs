@@ -44,9 +44,11 @@ const SCAN_RETRY: Duration = Duration::from_millis(5);
 const WRITE_ATTEMPTS: u32 = 20;
 const FIRST_WRITE_DELAY: Duration = Duration::from_millis(50);
 const MAX_WRITE_DELAY: Duration = Duration::from_secs(5);
-pub(crate) const SOUND_POLL: Duration = Duration::from_millis(200);
-// Far above the time one sound takes. Older rows can come from before calls were marked as sent.
-const UNPRICED_SOUND_SECONDS: i64 = 24 * 60 * 60;
+pub(crate) const PRICE_POLL: Duration = Duration::from_millis(200);
+// A request ends long before: by its last token, or when it brings no data.
+const STEP_WAIT: Duration = Duration::from_secs(10 * 60);
+// Far above the time one call takes. Older rows can come from before calls were marked as sent.
+const UNPRICED_CALL_SECONDS: i64 = 24 * 60 * 60;
 const OPEN_ATTEMPTS: u32 = 100;
 const OPEN_DELAY: Duration = Duration::from_millis(50);
 const SETTLE: &str = "UPDATE calls SET cost = ?2, units = COALESCE(?3, units) WHERE call_id = ?1";
@@ -131,6 +133,8 @@ pub enum LedgerError {
     UnconfirmedPayment,
     #[error("a sound that is being made has no price yet")]
     UnpricedSound,
+    #[error("another step of an agent has no price yet")]
+    UnsettledStep,
     #[error("the provider is being asked for the cost")]
     PaymentLookup,
     #[error("the budget limit changed in another window")]
@@ -898,14 +902,17 @@ impl Ledger {
         name.into()
     }
 
-    /// Reserves once no sound is being made and no price is being asked for. Dropping the future
-    /// stops the wait, and a price that does not come ends it with `UnconfirmedPayment`.
+    /// Reserves once no sound is being made and no price is being asked for, and a step of an agent
+    /// once no other one is out. Dropping the future stops the wait, and a price that does not come
+    /// ends it with `UnconfirmedPayment`.
     pub async fn after_sounds<T>(
         &self,
         mut reserve: impl FnMut() -> Result<T, LedgerError>,
     ) -> Result<T, LedgerError> {
+        let started = Instant::now();
         loop {
             match reserve() {
+                Err(LedgerError::UnsettledStep) => self.step_settled(started).await?,
                 Err(error) if error.is_price_pending() => self.sounds_priced().await,
                 reserved => return reserved,
             }
@@ -915,8 +922,26 @@ impl Ledger {
     /// Returns also when a sound will get no price: the next reservation then says so.
     pub(crate) async fn sounds_priced(&self) {
         while matches!(self.check_payments(), Err(error) if error.is_price_pending()) {
-            sleep(SOUND_POLL).await;
+            sleep(PRICE_POLL).await;
         }
+    }
+
+    /// Waits for the price of the step that is out, also of one the person stopped.
+    pub(crate) async fn step_settled(&self, since: Instant) -> Result<(), LedgerError> {
+        while matches!(self.check_step_payment(), Err(LedgerError::UnsettledStep)) {
+            if since.elapsed() >= STEP_WAIT {
+                return Err(LedgerError::UnsettledStep);
+            }
+            sleep(PRICE_POLL).await;
+        }
+        Ok(())
+    }
+
+    fn check_step_payment(&self) -> Result<(), LedgerError> {
+        let mut store = self.store();
+        store.replay(Duration::ZERO)?;
+        self.check_unanswered(&store)?;
+        check_steps(&store.connection)
     }
 
     fn check_payments(&self) -> Result<(), LedgerError> {
@@ -1318,6 +1343,9 @@ impl Ledger {
             },
             |change| {
                 check_sounds(&change, None)?;
+                if charge.work == Work::Chat {
+                    check_steps(&change)?;
+                }
                 check_cost_hold(&change, &charge.task_id)?;
                 let (at, month): (i64, String) = change.query_row(
                     &format!("SELECT unixepoch('now'), {THIS_MONTH}"),
@@ -1773,16 +1801,31 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
 // The API names no longest clip, so the hold of a sound does not cap its price: nothing else is
 // bought beside it. `sending` is the call that asks, when its own money is held already.
 fn check_sounds(connection: &Connection, sending: Option<&str>) -> Result<(), LedgerError> {
-    let is_unpriced = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM calls WHERE work = ?1 AND cost IS NULL
-            AND call_id IS NOT ?2 AND at > unixepoch('now') - ?3)",
-        params![Work::Sound.name(), sending, UNPRICED_SOUND_SECONDS],
-        |row| row.get(0),
-    )?;
-    if is_unpriced {
+    if has_unpriced(connection, Work::Sound, sending)? {
         return Err(LedgerError::UnpricedSound);
     }
     Ok(())
+}
+
+// A step can cost more than its hold: one at a time, for all projects, as they share the month.
+fn check_steps(connection: &Connection) -> Result<(), LedgerError> {
+    if has_unpriced(connection, Work::Chat, None)? {
+        return Err(LedgerError::UnsettledStep);
+    }
+    Ok(())
+}
+
+fn has_unpriced(
+    connection: &Connection,
+    work: Work,
+    except: Option<&str>,
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calls WHERE work = ?1 AND cost IS NULL
+            AND call_id IS NOT ?2 AND at > unixepoch('now') - ?3)",
+        params![work.name(), except, UNPRICED_CALL_SECONDS],
+        |row| row.get(0),
+    )
 }
 
 // One overrun of a call the person was asked about stops all paid calls. Those of calls made with

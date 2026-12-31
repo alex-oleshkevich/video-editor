@@ -22,7 +22,7 @@ use ulid::Ulid;
 
 use crate::Shortfall;
 use crate::key::ApiKey;
-use crate::ledger::{LedgerError, Reservation, SOUND_POLL, UnfinishedVideo};
+use crate::ledger::{LedgerError, PRICE_POLL, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, Submission,
@@ -225,7 +225,7 @@ pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), 
     let checked = loop {
         match reservation.check_before_sending() {
             Err(error) if error.is_price_pending() && !is_stopped(reservation) => {
-                sleep(SOUND_POLL).await;
+                sleep(PRICE_POLL).await;
             }
             checked => break checked,
         }

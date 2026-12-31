@@ -426,6 +426,11 @@ impl Session {
         confirmation: Option<&mut Confirmation>,
         tools: &[Value],
     ) -> Result<Reply, Halt> {
+        self.settings
+            .ledger
+            .step_settled(Instant::now())
+            .await
+            .map_err(|error| Halt::Budget(error, None))?;
         self.settings.ledger.sounds_priced().await;
         // The budget is read before every call, so the model sees what earlier steps left.
         let left = self
