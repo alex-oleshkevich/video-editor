@@ -1,3 +1,4 @@
+mod agent_marks;
 mod beats;
 mod blocks;
 mod clip_waves;
@@ -10,11 +11,12 @@ mod rows;
 mod volume;
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
+    Clip, ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
     Operation, Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
@@ -46,6 +48,7 @@ use crate::playback::Playback;
 use crate::session::{Filmstrip, Panel, Session, loudest};
 use crate::settings::Settings;
 use crate::theme;
+use agent_marks::{ABOVE_ROWS, AgentMarks, Ground};
 use beats::BeatMarks;
 pub(super) use beats::CutBy;
 use clip_waves::{ClipWaves, Picture as WavePicture, Sampling};
@@ -257,6 +260,7 @@ pub(super) fn track_list(video: &Video) -> Vec<(TrackKind, u32)> {
 pub struct TimelineView {
     session: Entity<Session>,
     playhead: Entity<PlayheadView>,
+    agent_marks: Entity<AgentMarks>,
     play_controls: Entity<PlayControls>,
     zoom: f32,
     pinch: Option<Pinch>,
@@ -313,6 +317,7 @@ impl TimelineView {
 
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
+            agent_marks: cx.new(|cx| AgentMarks::new(session.clone(), &timeline, cx)),
             play_controls: cx.new(|cx| PlayControls::new(session.clone(), playback, cx)),
             _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, echo, cx| {
                 if echo.read(cx).is_look_only {
@@ -866,6 +871,10 @@ impl TimelineView {
             return;
         };
         let (new_x, new_y) = self.place(position);
+        if !matches!(self.drag, None | Some(Drag::Playhead)) {
+            let layer = self.session.read(cx).agent_layer.clone();
+            layer.update(cx, |layer, cx| layer.hide(cx));
+        }
         match &mut self.drag {
             None | Some(Drag::Keyframe { .. }) => {}
             Some(Drag::Frame { .. }) => self.draw_frame((new_x, new_y), cx),
@@ -1532,14 +1541,8 @@ impl TimelineView {
                     .max(0.0) as usize;
                 let visible_right = right.min(self.width - offset);
                 let slots = ((visible_right - left) / THUMBNAIL_WIDTH).ceil().max(0.0) as usize;
-                let pictures = (first_slot..slots)
-                    .map(|slot| {
-                        let middle = (slot as f32 + 0.5) * THUMBNAIL_WIDTH;
-                        let frames = scale.frames_in(middle.min(right - left));
-                        let ticks = clip.source_ticks_at(frames, video.frame_rate, media.time_base);
-                        (slot, strip.and_then(|strip| strip.at(ticks)).cloned())
-                    })
-                    .collect();
+                let pictures =
+                    slot_pictures(session, clip, media, scale, first_slot..slots, right - left);
 
                 let has_sound = media.has_audio && !clip.is_frozen;
                 let is_audible = has_sound && video.is_clip_audible(clip);
@@ -2074,6 +2077,27 @@ impl ClipPicture {
     }
 }
 
+/// The thumbnails in the slots of a clip that is `width` wide.
+fn slot_pictures(
+    session: &Session,
+    clip: &Clip,
+    media: &Media,
+    scale: &Scale,
+    slots: Range<usize>,
+    width: f32,
+) -> Vec<(usize, Option<Arc<RenderImage>>)> {
+    let strip = session.filmstrip(clip.media_id);
+
+    slots
+        .map(|slot| {
+            let middle = (slot as f32 + 0.5) * THUMBNAIL_WIDTH;
+            let frames = scale.frames_in(middle.min(width));
+            let ticks = clip.source_ticks_at(frames, scale.frame_rate, media.time_base);
+            (slot, strip.and_then(|strip| strip.at(ticks)).cloned())
+        })
+        .collect()
+}
+
 fn unreadable_mark(name: &str, (left, top): (f32, f32), width: f32) -> Div {
     let label = format!(
         "{}: {name}",
@@ -2358,6 +2382,15 @@ impl Render for TimelineView {
         self.playhead.update(cx, |playhead, cx| {
             playhead.set_ruler(scale, labels, marks_of_range, cx)
         });
+        let ground = Ground {
+            scale,
+            rows: rows.clone(),
+            scroll_y,
+            width: self.width,
+            height: self.height,
+        };
+        self.agent_marks
+            .update(cx, |marks, cx| marks.set_ground(ground, cx));
 
         let marks: Vec<_> = cuts
             .into_iter()
@@ -2539,6 +2572,35 @@ impl Render for TimelineView {
 }
 
 impl TimelineView {
+    /// What the agent changes, over the rows right of the track names.
+    pub fn agent_parts(&self) -> Div {
+        let top = ROWS_TOP - ABOVE_ROWS;
+
+        div().absolute().top_0().left_0().size_full().child(
+            div()
+                .absolute()
+                .top(px(top))
+                .bottom_0()
+                .left(px(HEADS_WIDTH))
+                .right_0()
+                .overflow_hidden()
+                // Inside, a point is where it is on the timeline.
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-top))
+                        .bottom_0()
+                        .left(px(-HEADS_WIDTH))
+                        .right_0()
+                        .child(
+                            self.agent_marks
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                ),
+        )
+    }
+
     /// What playback moves. It is drawn beside the timeline, not in it: GPUI draws every ancestor
     /// of a view that changed again, and the timeline is costly.
     pub fn moving_parts(&self) -> Div {

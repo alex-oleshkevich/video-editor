@@ -26,6 +26,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::agent_layer::AgentLayer;
 use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch, stored_voice_words};
@@ -306,6 +307,7 @@ pub struct Session {
     /// The step of a drag changed nothing the timeline shows.
     pub is_look_only: bool,
     pub echo: Entity<Echo>,
+    pub agent_layer: Entity<AgentLayer>,
     pub playback: Entity<Playback>,
     filmstrips: HashMap<MediaId, Filmstrip>,
     peaks: HashMap<MediaId, Arc<Vec<u8>>>,
@@ -402,6 +404,7 @@ impl Session {
                     let session = cx.entity();
                     cx.new(|cx| Echo::new(&session, &playback, cx))
                 },
+                agent_layer: cx.new(|_| AgentLayer::default()),
                 playback,
                 filmstrips: HashMap::new(),
                 peaks: HashMap::new(),
@@ -867,6 +870,7 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return;
         }
+        self.agent_layer.update(cx, |layer, cx| layer.hide(cx));
         // A video that was not there before is not a changed one: the agent adds videos too.
         for video in &before.videos {
             if after.video(video.video_id) != Some(video) {
@@ -1106,12 +1110,14 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let before = self.project().clone();
         let result = self.editor.apply_as(Author::Agent(message_id), operation);
-        self.finish_agent_edit(result, window, cx)
+        self.finish_agent_edit(before, result, window, cx)
     }
 
     fn finish_agent_edit(
         &mut self,
+        before: Arc<Project>,
         result: Result<(), OperationError>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1123,8 +1129,16 @@ impl Session {
             error => error.into(),
         })?;
         self.finish_edit(Ok(()), window, cx);
+        self.show_agent_edit(before, cx);
 
         Ok(())
+    }
+
+    fn show_agent_edit(&self, before: Arc<Project>, cx: &mut Context<Self>) {
+        let after = self.project();
+        let video_id = self.video_id;
+        self.agent_layer
+            .update(cx, |layer, cx| layer.edited(before, after, video_id, cx));
     }
 
     pub fn applied_steps(&self) -> usize {
@@ -1156,8 +1170,9 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let before = self.project().clone();
         let result = self.editor.undo_as(Author::Agent(message_id), video_id);
-        self.finish_agent_edit(result, window, cx)
+        self.finish_agent_edit(before, result, window, cx)
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1182,7 +1197,7 @@ impl Session {
         }
 
         if author != Author::Person {
-            return self.finish_agent_edit(result, window, cx);
+            return self.finish_agent_edit(before, result, window, cx);
         }
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
@@ -1287,6 +1302,7 @@ impl Session {
         // Before and after belongs to the video it was started on.
         if self.video_id != video_id {
             self.compare = None;
+            self.agent_layer.update(cx, |layer, cx| layer.hide(cx));
             cx.emit(VideoSwitched);
         }
         self.video_id = video_id;
@@ -1933,6 +1949,7 @@ impl Session {
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
         let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
+        let before = self.project().clone();
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_arrival(author, operation) {
             Err(error) => {
@@ -1953,6 +1970,9 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
+        if asked_by.is_some() {
+            self.show_agent_edit(before, cx);
+        }
 
         aside
     }

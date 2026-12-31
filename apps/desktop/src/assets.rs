@@ -30,6 +30,8 @@ icons!(
     "color",
     "copy",
     "crop",
+    "cursor",
+    "cursor-edge",
     "download",
     "effects",
     "eye",

@@ -94,6 +94,7 @@ use status_bar::StatusBar;
 use text_panel::TextPanel;
 use timeline::{TimelineView, Toward};
 use title_bar::TitleBarView;
+pub use transitions_panel::TRANSITIONS;
 use transitions_panel::TransitionsPanel;
 
 pub const TITLE_HEIGHT: Pixels = px(40.0);
@@ -307,6 +308,7 @@ pub struct EditorView {
     full_screen: Option<FullScreen>,
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
+    _turn_changed: [Subscription; 2],
     _focus_lost: Subscription,
     _focus_moved: Subscription,
     _window_back: Subscription,
@@ -429,6 +431,7 @@ impl EditorView {
         let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), chat.clone(), cx));
+        let assistant = chat.read(cx).assistant().clone();
 
         Self {
             workspace: workspace.clone(),
@@ -461,6 +464,12 @@ impl EditorView {
             full_screen: None,
             measured: None,
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            _turn_changed: [
+                cx.observe(&assistant, |editor, _, cx| editor.tell_turn(cx)),
+                cx.observe(&crate::creation::jobs(cx), |editor, _, cx| {
+                    editor.tell_turn(cx)
+                }),
+            ],
             // The person may have put a missing file back while the window was away.
             _window_back: cx.observe_window_activation(window, |editor, window, cx| {
                 if window.is_window_active() {
@@ -895,6 +904,17 @@ impl EditorView {
         }
     }
 
+    /// The marks of the agent over the editor follow its turn.
+    fn tell_turn(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let assistant = self.chat.read(cx).assistant().read(cx);
+        let turn = status_bar::turn(assistant, session.folder(), cx);
+        session
+            .agent_layer
+            .clone()
+            .update(cx, |layer, cx| layer.set_turn(turn, cx));
+    }
+
     fn toggle_left(&mut self, toggle: fn(LeftArea) -> LeftArea, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             session.arrange_left(toggle(session.left()), cx);
@@ -1199,6 +1219,7 @@ impl Render for EditorView {
         let overlay = self.overlay(cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
+        let agent_parts = self.timeline.read(cx).agent_parts();
 
         div()
             .id("editor")
@@ -1626,6 +1647,8 @@ impl Render for EditorView {
                         .border_t_1()
                         .border_color(theme::line())
                         .child(self.timeline.clone().cached(fill.clone()))
+                        // Under the playhead, which stays readable over a change.
+                        .child(agent_parts)
                         .child(moving_parts)
                         .children(timeline_veil)
                 }))
