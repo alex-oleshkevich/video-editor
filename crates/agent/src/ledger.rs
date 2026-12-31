@@ -14,6 +14,7 @@ use rusqlite::{
     params_from_iter,
 };
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::Notify;
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
@@ -605,6 +606,7 @@ pub struct Ledger {
     wait: Duration,
     /// The live speech sessions that are not paid yet, by call id.
     pub(crate) dictations: Arc<Mutex<BTreeMap<String, OpenSession>>>,
+    pub(crate) price_asked: Arc<Notify>,
 }
 
 impl Ledger {
@@ -695,6 +697,7 @@ impl Ledger {
             file: file.into(),
             wait: WRITE_WAIT,
             dictations: Arc::default(),
+            price_asked: Arc::default(),
         })
     }
 
@@ -992,6 +995,11 @@ impl Ledger {
         Ok(())
     }
 
+    /// Waits until a price that was asked for after its call has come, or was given up.
+    pub async fn price_asked(&self) {
+        self.price_asked.notified().await;
+    }
+
     pub fn count_unanswered_at_estimate(&self, call_id: &str) -> Result<(), LedgerError> {
         // Before the locks: a busy file must not hold back other purchases.
         self.flush()?;
@@ -999,9 +1007,9 @@ impl Ledger {
         let claim = self.payment_claim(call_id)?;
         let estimate = Self::unanswered_estimate(&self.store(), call_id)?;
         if let Some(estimate) = estimate {
-            self.receipt(call_id, "cost", None, Some(estimate), None)?;
-            // The totals go on to show it as an estimate, not as a price.
+            // Marked before the cost is there, so no reader takes the estimate for a price.
             self.write(UNCONFIRMED, vec![Value::from(call_id.to_owned())]);
+            self.receipt(call_id, "cost", None, Some(estimate), None)?;
         }
         drop((scan, claim));
         self.flush()
@@ -1520,6 +1528,21 @@ impl Ledger {
                 [call_id],
                 |row| row.get(0),
             )
+        })
+    }
+
+    /// The price that OpenRouter gave; `None` while only an estimate is known.
+    pub fn confirmed_cost_of(&self, call_id: &str) -> Result<Option<i64>, LedgerError> {
+        self.read_spending(|spending| {
+            spending
+                .query_row(
+                    "SELECT cost FROM spending
+                 WHERE call_id = ?1 AND COALESCE(is_unconfirmed, 0) = 0",
+                    [call_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map(Option::flatten)
         })
     }
 

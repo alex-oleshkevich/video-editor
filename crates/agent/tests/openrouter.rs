@@ -319,13 +319,13 @@ async fn a_paid_submit_is_not_repeated_after_a_timeout() {
     ));
 }
 
-// A price that OpenRouter does not have yet is asked again, and the estimate stays held until then.
-// GIVEN a sound held at $0.90 whose price is not there at the first question
+// A price that OpenRouter does not have yet pauses spending, and is asked again until it comes.
+// GIVEN a task limit of $1.00 and a sound held at $0.90 whose price is not there at first
 // WHEN the sound is made
-// THEN $0.90 stays counted and spending is not paused
-// AND the price of $0.0572 replaces it once OpenRouter has it
+// THEN a purchase of $0.10 is refused, as speech may cost more than its estimate
+// AND once the price of $0.0572 has come, it replaces the estimate and spending goes on
 #[tokio::test]
-async fn a_late_sound_price_replaces_the_held_estimate() {
+async fn a_late_sound_price_pauses_spending_until_it_comes() {
     let folder = Folder::new();
     let ledger = folder.ledger();
     set_limits(&ledger, limits(DOLLAR)).unwrap();
@@ -354,15 +354,20 @@ async fn a_late_sound_price_replaces_the_held_estimate() {
         .unwrap();
 
     assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
-    assert_eq!(ledger.unanswered_payment().unwrap(), None);
-    tokio::time::timeout(WAIT, async {
-        while !ledger.was_settled(&call_id).unwrap() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), None);
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    tokio::time::timeout(WAIT, ledger.price_asked())
+        .await
+        .unwrap();
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), Some(57_200));
     assert_eq!(ledger.spent_on_task("task").unwrap(), 57_200);
+    ledger
+        .reserve(charge("a/picture", 100_000), None)
+        .unwrap()
+        .release();
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
@@ -1090,6 +1095,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
     assert!(reopened.was_settled(&call_id).unwrap());
     assert_eq!(reopened.spent_on_task("task").unwrap(), estimate);
     assert!(reopened.totals(Grouping::Task, None).unwrap()[0].is_estimate);
+    assert_eq!(reopened.confirmed_cost_of(&call_id).unwrap(), None);
     lookup.try_lock().unwrap();
     assert!(matches!(
         reopened.reserve_for("task", "project", &model, request(), None),

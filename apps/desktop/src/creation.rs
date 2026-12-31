@@ -647,6 +647,7 @@ pub struct Jobs {
     pub unanswered_failed: bool,
     pub payment_claimed: bool,
     checking_payment: bool,
+    is_payment_stale: bool,
     /// What the file of waiting requests holds; none until it is read.
     saved_waiting: Option<Vec<waiting::Waiting>>,
 }
@@ -662,10 +663,12 @@ pub fn init(cx: &mut App) {
             unanswered_failed: false,
             payment_claimed: false,
             checking_payment: false,
+            is_payment_stale: false,
             saved_waiting: None,
         };
         jobs.restore_waiting(cx);
         jobs.take_up_unfinished(cx);
+        jobs.follow_later_prices(cx);
         jobs.refresh_payment(cx);
         jobs
     });
@@ -1232,7 +1235,25 @@ impl EventEmitter<CostAccepted> for Jobs {}
 
 impl Jobs {
     pub fn refresh_payment(&mut self, cx: &mut Context<Self>) {
+        // A check that runs now may have read the state of before.
+        self.is_payment_stale = self.checking_payment;
         self.check_payment(None, cx);
+    }
+
+    fn follow_later_prices(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |jobs, cx| {
+            let opened = cx.background_spawn(async { account::ledger() }).await;
+            let Ok(ledger) = opened else {
+                return;
+            };
+            loop {
+                ledger.price_asked().await;
+                if jobs.update(cx, Jobs::refresh_payment).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn count_payment(&mut self, call_id: String, cx: &mut Context<Self>) {
@@ -1282,6 +1303,9 @@ impl Jobs {
                     cx.emit(SpendingChanged(None));
                 }
                 cx.notify();
+                if std::mem::take(&mut jobs.is_payment_stale) {
+                    jobs.check_payment(None, cx);
+                }
             });
         })
         .detach();
@@ -2371,8 +2395,8 @@ struct Made {
     folder: PathBuf,
     model_id: String,
     cost_micro_dollars: i64,
-    /// False while `cost_micro_dollars` is only the estimate that is held.
-    is_price_known: bool,
+    /// `None` while `cost_micro_dollars` is only an estimate.
+    confirmed_cost_micro_dollars: Option<i64>,
     price_increased: Option<i64>,
     call_id: String,
 }
@@ -2699,7 +2723,7 @@ fn finished(
         folder,
         model_id,
         cost_micro_dollars,
-        is_price_known: ledger.was_settled(&call_id).unwrap_or(false),
+        confirmed_cost_micro_dollars: ledger.confirmed_cost_of(&call_id).unwrap_or_default(),
         price_increased: ledger
             .estimate_of(&call_id)
             .ok()
@@ -2809,11 +2833,7 @@ fn add_to_library(file: &Path, media: &Media, made: &Made) -> Result<()> {
             prompt: made.order.prompt.clone(),
             model: made.model_id.clone(),
             // The library keeps a price for good: an estimate does not go there.
-            cost_micro_dollars: if made.is_price_known {
-                made.cost_micro_dollars
-            } else {
-                0
-            },
+            cost_micro_dollars: made.confirmed_cost_micro_dollars.unwrap_or(0),
         },
     };
     Library::open(&files::library_folder())?.add(file, item)?;

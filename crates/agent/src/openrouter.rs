@@ -635,30 +635,32 @@ impl Client {
             Some(cost) => {
                 let _ = reservation.settle(cost, None);
             }
-            None => self.settle_later(reservation, generation_id),
+            None if generation_id.is_some() => self.ask_price_later(reservation),
+            None => {}
         }
 
         saved
     }
 
-    // The task owns the reservation: the estimate stays held, and the call counts as still running,
-    // so it does not pause spending. When the task gives up, the person is asked about it.
-    fn settle_later(&self, reservation: Reservation, generation_id: Option<String>) {
-        let Some(generation_id) = generation_id else {
-            return;
-        };
+    // The claim ends first, so spending stays paused while the price is pending: the API names no
+    // longest clip, so nothing proves that speech costs at most its estimate.
+    fn ask_price_later(&self, reservation: Reservation) {
         let client = self.clone();
+        let ledger = reservation.ledger.clone();
+        let call_id = reservation.call_id().to_owned();
+        drop(reservation);
         tokio::spawn(async move {
             let mut delay = FIRST_PRICE_DELAY;
             for _ in 0..PRICE_ATTEMPTS {
                 sleep(delay).await;
                 delay *= 2;
-                if let Some(cost) = client.generation_cost(Some(&generation_id)).await {
-                    let _ = reservation.settle(cost, None);
-                    return;
+                // It fails while another one asks; the person can also count the estimate.
+                let _ = ledger.recover_payment(&client, &call_id).await;
+                if matches!(ledger.was_settled(&call_id), Ok(true)) {
+                    break;
                 }
             }
-            tracing::warn!(call_id = %reservation.call_id(), "price not confirmed");
+            ledger.price_asked.notify_one();
         });
     }
 
