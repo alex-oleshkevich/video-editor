@@ -525,11 +525,11 @@ pub struct Assistant {
     session: Entity<Session>,
     pub exchanges: Vec<Exchange>,
     running: Option<Running>,
-    spent_before: i64,
     /// The task limit of the built-in agent, for the line under the input.
     pub task_limit: Option<i64>,
     /// What the whole project spent and its limit, as the ledger last had them.
     pub project_spending: Option<(i64, Option<i64>)>,
+    _project_spending: Task<()>,
     heard_at: Instant,
     preparing: Option<Task<()>>,
     polling: Option<Task<()>>,
@@ -599,13 +599,36 @@ impl Assistant {
             .into_iter()
             .map(|message| Exchange::restored(message, agent))
             .collect();
+        // Every payment of the project moves its sum, also one the chat knows nothing of.
+        let project_id = session.read(cx).project().project_id.to_string();
+        let project_reads = cx.spawn(async move |assistant, cx| {
+            let opened = cx.background_spawn(async { account::ledger() }).await;
+            let Ok(ledger) = opened else {
+                return;
+            };
+            loop {
+                let changed = ledger.next_change();
+                let (reader, project_id) = (ledger.clone(), project_id.clone());
+                let read = cx
+                    .background_spawn(async move { reader.project_spending(&project_id) })
+                    .await;
+                let shown = assistant.update(cx, |assistant, cx| {
+                    assistant.project_spending = read.ok();
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+                changed.await;
+            }
+        });
         let mut assistant = Self {
             session,
             exchanges,
             running: None,
-            spent_before: 0,
             task_limit: None,
             project_spending: None,
+            _project_spending: project_reads,
             heard_at: Instant::now(),
             preparing: None,
             polling: None,
@@ -647,12 +670,6 @@ impl Assistant {
                 .exchanges
                 .iter()
                 .any(|exchange| matches!(exchange.watching, Some(Watching::Looking(_))))
-    }
-
-    pub fn spent_micro_dollars(&self) -> i64 {
-        let running = self.running.as_ref();
-        let paid = running.filter(|running| !running.is_on_subscription);
-        self.spent_before + paid.map_or(0, |running| running.cost_micro_dollars)
     }
 
     pub fn is_on_subscription(&self) -> bool {
@@ -1151,7 +1168,7 @@ impl Assistant {
             })
         {
             // Dropping an outside agent waits for its thread.
-            let old = self.drop_agent();
+            let old = self.running.take();
             cx.background_spawn(async move { drop(old) }).detach();
         }
         let cost_now = self
@@ -1377,7 +1394,7 @@ impl Assistant {
                     exchange.end(TurnState::Cancelled);
                 }
                 self.stop_reported = self.saving_stop;
-                self.drop_agent();
+                self.running.take();
             }
             _ => {}
         }
@@ -1642,11 +1659,6 @@ impl Assistant {
         cx.notify();
     }
 
-    fn drop_agent(&mut self) -> Option<Running> {
-        self.spent_before = self.spent_micro_dollars();
-        self.running.take()
-    }
-
     fn stop(&mut self, failure: AgentFailure, cx: &mut Context<Self>) {
         tracing::warn!(?failure, "the agent stopped");
         match failure {
@@ -1659,7 +1671,7 @@ impl Assistant {
             | AgentFailure::Quiet
             | AgentFailure::Crashed => {}
         }
-        self.drop_agent();
+        self.running.take();
         if let Some(exchange) = self.exchanges.last_mut()
             && exchange.is_busy()
         {
@@ -1761,7 +1773,7 @@ impl Assistant {
                 ) =>
             {
                 self.fail(Problem::KeyRefused, cx);
-                self.drop_agent();
+                self.running.take();
             }
             AgentEvent::Stopped(failure) => self.stop(failure, cx),
             AgentEvent::TaskSpent { task_id } => {
@@ -1909,21 +1921,18 @@ impl Assistant {
             return;
         };
         let task_id = task_id.to_owned();
-        let project_id = self.session.read(cx).project().project_id.to_string();
         self.exchanges[index].spent_read = Some(cx.spawn(async move |assistant, cx| {
             let sums = cx
                 .background_spawn(async move {
                     let ledger = account::ledger().ok()?;
                     let spent = ledger.spent_on_task(&task_id).ok()?;
-                    let project = ledger.project_spending(&project_id).ok()?;
-                    Some((spent, ledger.task_limit(&task_id).ok()?, project))
+                    Some((spent, ledger.task_limit(&task_id).ok()?))
                 })
                 .await;
-            let Some((spent, limit, project)) = sums else {
+            let Some((spent, limit)) = sums else {
                 return;
             };
             let _ = assistant.update(cx, |assistant, cx| {
-                assistant.project_spending = Some(project);
                 if index + 1 == assistant.exchanges.len() {
                     assistant.task_limit = limit;
                 }
@@ -3370,7 +3379,7 @@ impl Assistant {
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
-            let (spent, looked) = see::watch(
+            let looked = see::watch(
                 offer.clone(),
                 folder,
                 project_id,
@@ -3380,7 +3389,6 @@ impl Assistant {
             )
             .await;
             let _ = assistant.update(cx, |assistant, cx| {
-                assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
                     // The line under the input counts the whole task, so the look too.
                     let task_id = exchange.task_id();

@@ -62,44 +62,37 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
     }
 }
 
-/// What the last task or the project cost so far, and the limit of the task.
+/// What the last task and the whole project cost so far, each with its limit.
 fn spent_text(assistant: &Assistant, agent_kind: AgentKind) -> Option<String> {
     let task = assistant
         .exchanges
         .last()
         .filter(|task| !task.is_restored)
         .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
-    let spent = tr("Spent", "Потрачено");
-
-    if let Some(exchange) = task.filter(|task| task.spent_micro_dollars > 0) {
-        let of_limit = |sum: i64, limit: Option<i64>| {
-            let limit = limit.map(|limit| {
-                let limit = dollars(limit);
-                format!(" {} {}", tr("of", "из"), limit.trim_end_matches(".00"))
-            });
-            spent_dollars(sum) + &limit.unwrap_or_default()
-        };
-        // Each sum is named: the last request alone reads as all that was spent.
-        let request = tr("request", "запрос");
-        let sum = of_limit(exchange.spent_micro_dollars, assistant.task_limit);
-        let project = assistant
-            .project_spending
-            .map(|(sum, limit)| format!(" · {} {}", tr("project", "проект"), of_limit(sum, limit)));
-
-        Some(format!(
-            "{spent}: {request} {sum}{}",
-            project.unwrap_or_default()
-        ))
-    } else if task.is_none() && assistant.spent_micro_dollars() > 0 {
-        Some(format!(
-            "{spent} {}",
-            spent_dollars(assistant.spent_micro_dollars())
-        ))
-    } else {
-        assistant
-            .is_on_subscription()
-            .then(|| tr("On your subscription", "По подписке").to_owned())
+    let of_limit = |sum: i64, limit: Option<i64>| {
+        let limit = limit.map(|limit| {
+            let limit = dollars(limit);
+            format!(" {} {}", tr("of", "из"), limit.trim_end_matches(".00"))
+        });
+        spent_dollars(sum) + &limit.unwrap_or_default()
+    };
+    // Each sum is named: the last request alone reads as all that was spent.
+    let request = task
+        .filter(|task| task.spent_micro_dollars > 0)
+        .map(|task| {
+            let sum = of_limit(task.spent_micro_dollars, assistant.task_limit);
+            format!("{} {sum}", tr("request", "запрос"))
+        });
+    if request.is_none() && assistant.is_on_subscription() {
+        return Some(tr("On your subscription", "По подписке").to_owned());
     }
+    let project = assistant
+        .project_spending
+        .filter(|&(sum, _)| sum > 0)
+        .map(|(sum, limit)| format!("{} {}", tr("project", "проект"), of_limit(sum, limit)));
+    let sums: Vec<String> = [request, project].into_iter().flatten().collect();
+
+    (!sums.is_empty()).then(|| format!("{} {}", tr("Spent:", "Потрачено:"), sums.join(" · ")))
 }
 
 impl StatusBar {
