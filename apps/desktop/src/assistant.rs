@@ -65,9 +65,11 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            way. Name each edit, its time and the reason, and offer it with \
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
-                           with suggest, with its time and the reason.";
-const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: apply the edits, and call propose_plan \
-                                 only if the person asks for a plan.";
+                           with suggest, with its time and the reason. A press there agrees to \
+                           edits, so ask a question in plain text, without suggest.";
+const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: say the plan in the chat and apply the \
+                                 edits. Call propose_plan only if the person asks for a plan. Your \
+                                 one question about a vague request still comes first.";
 const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
                                    creation only when they asked in this request to create \
                                    something. Put your own idea in suggest, with its price in \
