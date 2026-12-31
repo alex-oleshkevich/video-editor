@@ -1,7 +1,12 @@
 //! A plan the person agrees to before a big edit.
 
+use std::collections::HashSet;
+use std::iter;
+
 use anyhow::{Result, ensure};
-use editor_core::{MediaId, VideoId};
+use editor_core::{
+    Clip, ClipId, EffectId, MediaId, MusicId, OverlayId, Project, TitleId, Video, VideoId,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -143,4 +148,120 @@ impl Changes {
             || (adds_clip && self.clips_added > 0)
             || length_after < length_before - length_before / 5
     }
+}
+
+/// Something of a video that is there or not.
+#[derive(PartialEq, Eq, Hash)]
+enum Part {
+    ClipEffect(ClipId),
+    ClipFilter(ClipId),
+    Title(TitleId),
+    Sound(MusicId),
+    Overlay(OverlayId),
+    Layer(EffectId),
+    LayerEffect(EffectId),
+    LayerFilter(EffectId),
+}
+
+/// Whether the video lacks something in `after` that it has in `before`: a part of the footage of
+/// a clip, words of its captions, or a text, a sound, an overlay, an effect or a filter.
+pub fn removes_material(before: &Project, after: &Project, video_id: VideoId) -> bool {
+    let (Some(old), Some(new)) = (before.video(video_id), after.video(video_id)) else {
+        return true;
+    };
+    let old_ids: HashSet<ClipId> = old.clips.iter().map(|clip| clip.clip_id).collect();
+
+    old.clips
+        .iter()
+        .any(|clip| !keeps_footage(before, (old, clip), new, &old_ids))
+        || caption_words(new) < caption_words(old)
+        || !parts(old).is_subset(&parts(new))
+}
+
+/// Whether the clip is there and still shows all of its source range, alone or with the new clips
+/// right after it: a split puts what it takes from the clip there, under a new id.
+fn keeps_footage(
+    project: &Project,
+    (old, clip): (&Video, &Clip),
+    new: &Video,
+    old_ids: &HashSet<ClipId>,
+) -> bool {
+    let index = new.clips.iter().position(|it| it.clip_id == clip.clip_id);
+    let (Some(index), Some(media)) = (index, project.media(clip.media_id)) else {
+        return false;
+    };
+    let same = &new.clips[index];
+    let added = new.clips[index + 1..]
+        .iter()
+        .take_while(|piece| !old_ids.contains(&piece.clip_id));
+    let pieces: Vec<&Clip> = iter::once(same)
+        .chain(added)
+        .filter(|piece| piece.media_id == clip.media_id && piece.is_frozen == clip.is_frozen)
+        .collect();
+    if clip.is_frozen {
+        let held = pieces
+            .iter()
+            .filter(|piece| piece.source_start == clip.source_start);
+        return held.map(|piece| piece.duration).sum::<i64>() >= clip.duration;
+    }
+
+    // Frames of the source, in hundredths. A new speed drops what does not fill a whole frame.
+    let amount = |clip: &Clip| clip.duration * i64::from(clip.speed_percent);
+    let is_retimed = same.speed_percent != clip.speed_percent;
+    let dropped = if is_retimed {
+        amount(clip) % i64::from(same.speed_percent)
+    } else {
+        0
+    };
+    if pieces.iter().map(|piece| amount(piece)).sum::<i64>() + dropped < amount(clip) {
+        return false;
+    }
+
+    // Ticks are whole, so a split or a new speed can move an edge by one.
+    let tick = i64::from(is_retimed || pieces.len() > 1);
+    let dropped_ticks = media.time_base.ticks_of_frames(dropped, new.frame_rate, 1);
+    let mut ranges: Vec<(i64, i64)> = pieces
+        .iter()
+        .map(|piece| {
+            let end = piece.source_ticks_at(piece.duration, new.frame_rate, media.time_base);
+            (piece.source_start, end)
+        })
+        .collect();
+    ranges.sort_unstable();
+
+    let mut shown_to = clip.source_start;
+    for (from, to) in ranges {
+        if from <= shown_to + tick {
+            shown_to = shown_to.max(to);
+        }
+    }
+
+    shown_to + tick + dropped_ticks
+        >= clip.source_ticks_at(clip.duration, old.frame_rate, media.time_base)
+}
+
+fn parts(video: &Video) -> HashSet<Part> {
+    let mut parts = HashSet::new();
+    for clip in &video.clips {
+        parts.extend(clip.effect.map(|_| Part::ClipEffect(clip.clip_id)));
+        parts.extend(clip.filter.map(|_| Part::ClipFilter(clip.clip_id)));
+    }
+    for layer in &video.effects {
+        parts.insert(Part::Layer(layer.effect_id));
+        parts.extend(layer.kind.map(|_| Part::LayerEffect(layer.effect_id)));
+        parts.extend(layer.filter.map(|_| Part::LayerFilter(layer.effect_id)));
+    }
+    parts.extend(video.titles.iter().map(|title| Part::Title(title.title_id)));
+    parts.extend(video.music.iter().map(|music| Part::Sound(music.music_id)));
+    let overlays = video.overlays.iter();
+    parts.extend(overlays.map(|overlay| Part::Overlay(overlay.overlay_id)));
+
+    parts
+}
+
+fn caption_words(video: &Video) -> usize {
+    let captions = video.captions.iter();
+    captions
+        .map(|caption| caption.text.split_whitespace().count())
+        .sum()
 }

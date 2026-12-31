@@ -36,6 +36,9 @@ const REFUSED: &str = "Refused: ";
 const LOOPING: &str = "you repeat the same edits or returns, so the editor makes no more of them \
      in this reply. The video stays as it is now. Call no more tools: tell the person what is done, \
      what is not and what you propose.";
+const HANDED_OVER: &str = "From the editor: you take this task over from another model. What the \
+     calls above did is done. Do only what is left of the request below, and change nothing that \
+     it does not ask for. The request: ";
 const NO_PICTURES: &str = "This model takes no pictures, so you did not see the frames. Say so if \
      the answer needs them.";
 
@@ -82,6 +85,8 @@ enum Command {
 struct Task {
     submission: Submission,
     task_id: String,
+    /// What the person asked, for a model that takes the task over.
+    request: String,
     model: Model,
     turn: Vec<Value>,
     has_words: bool,
@@ -245,7 +250,7 @@ impl Session {
                     match (self.halted.take(), &self.settings.cheaper) {
                         (Some(mut task), Some(cheaper)) => {
                             task.model = cheaper.clone();
-                            fit_to(&task.model, &mut task.turn);
+                            hand_over(&task.model, &task.request, &mut task.turn);
                             (task, confirmation)
                         }
                         (halted, _) => {
@@ -324,6 +329,7 @@ impl Session {
     }
 
     fn new_task(&self, message: Message, submission: Submission) -> Task {
+        let request = message.text.clone();
         let mut content = vec![
             json!({ "type": "text", "text": message.view }),
             json!({ "type": "text", "text": message.text }),
@@ -337,6 +343,7 @@ impl Session {
         Task {
             submission,
             task_id: message.task_id,
+            request,
             model: settings.model.clone(),
             turn: vec![json!({ "role": "user", "content": content })],
             has_words: false,
@@ -474,7 +481,7 @@ impl Session {
                         .as_ref()
                         .and_then(|cheaper| {
                             let mut turn = task.turn.clone();
-                            fit_to(cheaper, &mut turn);
+                            hand_over(cheaper, &task.request, &mut turn);
                             let messages = messages_with(&turn);
                             let request = ChatRequest {
                                 messages: &messages,
@@ -740,12 +747,15 @@ fn add_line(message: Option<&mut Value>, line: Option<&str>) {
     }
 }
 
-/// What another model can take of a turn that is not over.
-fn fit_to(model: &Model, turn: &mut [Value]) {
+/// What another model can take of a turn that is not over, with the request again at its end.
+fn hand_over(model: &Model, request: &str, turn: &mut [Value]) {
     if !takes_images(model) {
         drop_pictures(turn);
     }
     drop_reasoning(turn);
+
+    let line = format!("{HANDED_OVER}{request}");
+    add_line(turn.last_mut(), Some(&line));
 }
 
 // Only the steps of one turn need it, and another model may refuse it.
