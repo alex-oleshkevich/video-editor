@@ -13,7 +13,7 @@ use editor_core::{
     MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
     Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, Project, ProjectHold, Refused,
     SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
-    load_project, media_path,
+    captions_off_voice, load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
-use crate::editor::speech_job::{installed_model, prefetch};
+use crate::editor::speech_job::{installed_model, prefetch, stored_voice_words};
 use crate::editor::track_name;
 use crate::files;
 use crate::language::{Language, tr};
@@ -342,6 +342,8 @@ pub struct Session {
     importing: Option<(SharedString, u64)>,
     /// The additions of files still under way: one for all the files added together.
     running_imports: usize,
+    /// An edit of a group of files runs: the group is checked once, when it is finished.
+    is_joining: bool,
     /// Set to end the copies under way, each of which holds it.
     import_stop: Arc<AtomicBool>,
     saving: Option<Task<()>>,
@@ -425,6 +427,7 @@ impl Session {
                 done_message: None,
                 importing: None,
                 running_imports: 0,
+                is_joining: false,
                 import_stop: Arc::default(),
                 saving: None,
                 save_due: None,
@@ -810,6 +813,9 @@ impl Session {
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
+        if !self.is_joining {
+            self.warn_captions_off_voice(before, self.video_id, cx);
+        }
         if let Some(media_id) = removed {
             self.removed_media = Some((media_id, self.project().clone()));
         }
@@ -862,6 +868,54 @@ impl Session {
                 cx.emit(PersonEdited(video.video_id));
             }
         }
+    }
+
+    /// Says when an edit by hand took captions off the voiceover they were on.
+    fn warn_captions_off_voice(
+        &self,
+        before: Arc<Project>,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
+        let after = self.project().clone();
+        if Arc::ptr_eq(&before, &after) {
+            return;
+        }
+        let folder = self.folder.clone();
+        cx.spawn(async move |session, cx| {
+            let edited = after.clone();
+            let is_off = cx
+                .background_spawn(async move {
+                    let speech = stored_voice_words(&folder, &before, video_id);
+                    let videos = (before.video(video_id), edited.video(video_id));
+                    let (Some(old), Some(new)) = videos else {
+                        return false;
+                    };
+                    !captions_off_voice(&edited, old, new, &speech).is_empty()
+                })
+                .await;
+            let _ = session.update(cx, |session, cx| {
+                // A newer edit makes this old news.
+                if is_off && Arc::ptr_eq(&after, session.project()) {
+                    let warning = tr(
+                        "Captions no longer match the voiceover. Undo, or use \
+                         Captions from speech again",
+                        "Субтитры разошлись с озвучкой. Отмените правку или снова \
+                         сделайте субтитры из речи",
+                    );
+                    match &mut session.message {
+                        None => session.message = Some(warning.into()),
+                        // A refused file of the same drop keeps its reason.
+                        Some(message) if !message.contains(warning) => {
+                            *message = format!("{message}. {warning}");
+                        }
+                        Some(_) => {}
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Tells the person why an operation was refused.
@@ -1668,6 +1722,9 @@ impl Session {
             });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
+                if let Some((_, original)) = step {
+                    session.warn_captions_off_voice(original, video_id, cx);
+                }
                 if !added.is_empty() {
                     session.show_panel(Some(Panel::Media), cx);
                     session.is_media_revealed = true;
@@ -1721,26 +1778,36 @@ impl Session {
     }
 
     /// Runs the edit for one file and joins its history step to `step`, that of the files added
-    /// with it before: one undo takes all of them back.
+    /// with it before: one undo takes all of them back. `step` also keeps the project as it was
+    /// before the first of them.
     fn join_step(
         &mut self,
-        step: &mut Option<SystemTime>,
+        step: &mut Option<(SystemTime, Arc<Project>)>,
         video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
     ) -> bool {
         let before = self.newest_step(video_id);
+        let project = self.project().clone();
+        self.is_joining = true;
         add(self, cx);
+        self.is_joining = false;
         let added = self.newest_step(video_id);
-        if added == before {
+        let Some(added_at) = added.filter(|_| added != before) else {
             return false;
-        }
-        // An edit the person made while the files were copied stays a step of its own.
-        if step.is_some() && *step == before {
-            self.editor.join_last_step(video_id);
-            self.save_soon(cx);
-        }
-        *step = added;
+        };
+        let original = match step.take() {
+            Some((at, original)) => {
+                // An edit the person made while the files were copied stays a step of its own.
+                if Some(at) == before {
+                    self.editor.join_last_step(video_id);
+                    self.save_soon(cx);
+                }
+                original
+            }
+            None => project,
+        };
+        *step = Some((added_at, original));
 
         true
     }

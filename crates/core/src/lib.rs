@@ -31,7 +31,7 @@ pub const DEFAULT_GREEN_STRENGTH: u32 = 50;
 pub const DEFAULT_PICTURE_MICROS: i64 = 3_000_000;
 
 pub use animation::{Camera, CameraKind, CameraTiming, Keyframe, Pose, Property, value_at};
-pub use caption::{SpokenWord, captions_from_speech, find_key_words};
+pub use caption::{SpokenWord, captions_from_speech, captions_off_voice, find_key_words};
 pub use chat::{ChatMessage, ChatPlan, ChatPlanState, ChatTurn, read_chat, write_chat};
 pub use crop::{Handle, drag_crop, moved_crop, shaped_crop};
 pub use frame::{

@@ -38,6 +38,7 @@ use crate::creation::{
 use crate::cut;
 use crate::editor::history_text::{EditKind, age_text, edit_kind, sentence};
 use crate::editor::is_cropping;
+use crate::editor::speech_job::stored_voice_words;
 use crate::insert;
 use crate::language::tr;
 use crate::see::{self, Offer, WatchConsent};
@@ -2956,9 +2957,11 @@ impl Assistant {
             return;
         };
         let after = self.session.read(cx).project().clone();
+        let folder = self.session.read(cx).folder().to_owned();
         cx.background_spawn(async move {
             let length = length_text(&after, video_id);
-            let changes = describe_changes(&before, &after, video_id);
+            let speech = stored_voice_words(&folder, &before, video_id);
+            let changes = describe_changes(&before, &after, video_id, &speech);
             let text = format!("{text} {length}. Changes: {changes}");
             let is_changed = before.video(video_id) != after.video(video_id);
             let _ = reply.send(if is_changed {
