@@ -31,6 +31,8 @@ pub struct Playback {
     pub failure: Option<PlayerFailure>,
     pub missing_overlay: Option<MediaId>,
     pub dubbing: Option<Dubbing>,
+    /// The frame shown in place of the playhead's, of a project that only a drag holds.
+    held_frame: Option<i64>,
 }
 
 impl Playback {
@@ -52,6 +54,7 @@ impl Playback {
             failure: None,
             missing_overlay: None,
             dubbing: None,
+            held_frame: None,
         })
     }
 
@@ -113,12 +116,28 @@ impl Playback {
         cx.notify();
     }
 
+    /// Draws a frame of what a drag holds. The playhead stays, and a seek ends it.
+    pub fn draw_held(
+        &mut self,
+        project: Arc<Project>,
+        video_id: VideoId,
+        frame: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.held_frame = Some(frame);
+        self.player.set_project(project, video_id);
+        self.player.seek(frame);
+        self.start_ticking(window, cx);
+    }
+
     /// Goes to a frame and stops there.
     pub fn seek(&mut self, frame: i64, window: &mut Window, cx: &mut Context<Self>) {
         let frame = frame.clamp(0, (self.duration - 1).max(0));
 
         self.move_to(frame);
         self.is_playing = false;
+        self.held_frame = None;
         self.player.seek(frame);
         self.start_ticking(window, cx);
         cx.notify();
@@ -175,6 +194,7 @@ impl Playback {
     fn play_from(&mut self, from_frame: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.micros = self.frame_rate.frames_to_micros(from_frame);
         self.is_playing = true;
+        self.held_frame = None;
         self.player.play(from_frame);
         self.start_ticking(window, cx);
         cx.notify();
@@ -207,7 +227,8 @@ impl Playback {
             cx.notify();
         }
 
-        if let Some((ready, passed_over)) = self.player.take_frame(self.frame()) {
+        let shown = self.held_frame.unwrap_or_else(|| self.frame());
+        if let Some((ready, passed_over)) = self.player.take_frame(shown) {
             self.skipped_frames += passed_over;
             if let Some(old) = self.picture.take() {
                 cx.drop_image(old, Some(window));

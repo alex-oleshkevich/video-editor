@@ -7,6 +7,7 @@ mod fade;
 mod pointing;
 mod range;
 mod rows;
+mod trim;
 mod volume;
 
 use std::collections::BTreeSet;
@@ -33,6 +34,7 @@ use super::captions_panel::subtitle_file;
 use super::crop;
 use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle};
 use super::menus;
+use super::speech_tab::seconds_text;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
 use super::{
@@ -56,6 +58,7 @@ use gpui_component::tooltip::Tooltip;
 use range::{BAR_HEIGHT, RangeMarks, paint_range, range_bar};
 use rows::{FILM_HEIGHT, Rows, RowsScroll};
 pub use rows::{Row, Toward};
+use trim::{Trim, as_drawn};
 
 const GUTTER: f32 = 24.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -172,14 +175,7 @@ enum Drag {
         scale: Scale,
         duration: i64,
     },
-    Trim {
-        clip_id: ClipId,
-        edge: Edge,
-        from_x: f32,
-        /// Where the cut after the clip was when it was grabbed.
-        cut: i64,
-        has_started: bool,
-    },
+    Trim(Trim),
     Clip {
         clip_id: ClipId,
         from_x: f32,
@@ -595,7 +591,7 @@ impl TimelineView {
             playback.update(cx, |playback, cx| playback.toggle(window, cx));
         }
         match item {
-            Item::Clip(clip_id) => self.press_clip(clip_id, x, cx),
+            Item::Clip(clip_id) => self.press_clip(clip_id, x, window, cx),
             Item::Overlay(_) => {
                 self.grab_overlay(x, cx);
             }
@@ -635,29 +631,26 @@ impl TimelineView {
             .update(cx, |session, cx| session.select_item(item, cx));
     }
 
-    fn press_clip(&mut self, clip_id: ClipId, x: f32, cx: &mut Context<Self>) {
+    fn press_clip(&mut self, clip_id: ClipId, x: f32, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
-        if let Some((clip_id, edge, cut)) = session.selected_clip().and_then(|placed| {
+        if let Some((clip_id, edge)) = session.selected_clip().and_then(|placed| {
             let left = scale.x(placed.start);
             let right = scale.x(placed.end());
-            let clip_id = placed.clip.clip_id;
-            if (left - FRAME_BORDER..left + HANDLE_WIDTH).contains(&x) {
-                Some((clip_id, Edge::Start, placed.end()))
-            } else if (right - HANDLE_WIDTH..right + FRAME_BORDER).contains(&x) {
-                Some((clip_id, Edge::End, placed.end()))
+            let is_at_start = (left - FRAME_BORDER..left + HANDLE_WIDTH).contains(&x);
+            let is_at_end = (right - HANDLE_WIDTH..right + FRAME_BORDER).contains(&x);
+            // On a short clip both handles can be under the pointer: the nearer edge wins.
+            let edge = if is_at_start && (!is_at_end || x - left <= right - x) {
+                Edge::Start
+            } else if is_at_end {
+                Edge::End
             } else {
-                None
-            }
+                return None;
+            };
+            Some((placed.clip.clip_id, edge))
         }) {
-            self.drag = Some(Drag::Trim {
-                clip_id,
-                edge,
-                from_x: x,
-                cut,
-                has_started: false,
-            });
+            self.start_trim(clip_id, edge, x, window, cx);
             return;
         }
 
@@ -820,48 +813,7 @@ impl TimelineView {
                 *x = new_x;
                 cx.notify();
             }
-            Some(Drag::Trim {
-                clip_id,
-                edge,
-                from_x,
-                cut,
-                has_started,
-            }) => {
-                let cut = *cut;
-                let (clip_id, edge, moved) = (*clip_id, *edge, new_x - *from_x);
-                let is_first = !*has_started;
-                let session = self.session.read(cx);
-                let scale = self.scale(session.video());
-                let by = scale.frames_in(moved);
-                // Snapping waits for a real move, or a click would nudge the cut.
-                let by = if moved.abs() < DRAG_START {
-                    by
-                } else {
-                    let start = session.video().placed_clip(clip_id);
-                    let start = start.map_or(cut, |placed| placed.start);
-                    self.snapped_trim(start, cut, edge, by, &scale, cx)
-                };
-                let operation = Operation::TrimClip {
-                    video_id: session.video_id(),
-                    clip_id,
-                    edge,
-                    by,
-                };
-                if is_first && by == 0 {
-                    return;
-                }
-
-                self.session.update(cx, |session, cx| {
-                    if is_first {
-                        session.apply(operation, window, cx);
-                    } else {
-                        session.apply_drag(operation, window, cx);
-                    }
-                });
-                if let Some(Drag::Trim { has_started, .. }) = &mut self.drag {
-                    *has_started = true;
-                }
-            }
+            Some(Drag::Trim(_)) => self.drag_trim(new_x, window, cx),
         }
     }
 
@@ -892,6 +844,10 @@ impl TimelineView {
         } = drag
         {
             self.end_range(has_started.then_some((fixed, moving)), cx);
+            return;
+        }
+        if let Drag::Trim(trim) = drag {
+            self.end_trim(trim, window, cx);
             return;
         }
         let x = self.place(window.mouse_position()).0;
@@ -1428,6 +1384,10 @@ impl TimelineView {
             }
             _ => None,
         };
+        let trimmed = match &self.drag {
+            Some(Drag::Trim(trim)) => trim.drawn(session),
+            _ => None,
+        };
         let last = video.clips.len().saturating_sub(1);
         let film_top = rows
             .get(TrackKind::Main, 0)
@@ -1437,11 +1397,19 @@ impl TimelineView {
         let clip_waves = &mut self.clip_waves;
         let picked = session.picked();
 
-        let clips = video
+        let mut clips: Vec<_> = video
             .placed_clips()
             .take(if film_visible { video.clips.len() } else { 0 })
             .filter_map(|placed| {
+                let placed = as_drawn(placed, trimmed.as_ref());
                 let clip = placed.clip;
+                let trimmed_duration = trimmed
+                    .as_ref()
+                    .filter(|(_, trimmed)| trimmed.clip_id == clip.clip_id)
+                    .map(|(_, trimmed)| {
+                        let micros = video.frame_rate.frames_to_micros(trimmed.duration);
+                        SharedString::from(seconds_text(micros / 1_000))
+                    });
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
                     scale.x(placed.end()) - if placed.index < last { HALF_GAP } else { 0.0 };
@@ -1510,9 +1478,14 @@ impl TimelineView {
                     shift,
                     has_sound,
                     wave,
+                    trimmed_duration,
                 })
             })
             .collect();
+        let trimmed_picture = clips
+            .iter()
+            .position(|clip| clip.trimmed_duration.is_some())
+            .map(|at| clips.remove(at));
 
         let landing = self.drop_line(scale);
         let drop_x = dragged.and_then(|(clip_id, _)| {
@@ -1525,6 +1498,7 @@ impl TimelineView {
             .selected_clip()
             .filter(|_| dragged.is_none())
             .map(|placed| {
+                let placed = as_drawn(placed, trimmed.as_ref());
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
                     scale.x(placed.end()) - if placed.index < last { HALF_GAP } else { 0.0 };
@@ -1537,6 +1511,7 @@ impl TimelineView {
             film_top,
             sounds,
             clips,
+            trimmed: trimmed_picture,
             selection,
             dragged_x: dragged.and_then(|(clip_id, shift)| {
                 let placed = video.placed_clip(clip_id)?;
@@ -1744,6 +1719,8 @@ struct Picture {
     /// The grounds of the music blocks, and whether their track is silent.
     sounds: Vec<(Area, bool)>,
     clips: Vec<ClipPicture>,
+    /// The clip whose handle is held. It lies over its neighbors.
+    trimmed: Option<ClipPicture>,
     selection: Option<(f32, f32)>,
     dragged_x: Option<(f32, f32)>,
     drop_x: Option<f32>,
@@ -1772,6 +1749,8 @@ struct ClipPicture {
     shift: Option<f32>,
     has_sound: bool,
     wave: Vec<WavePicture>,
+    /// The new length of a clip whose handle is held.
+    trimmed_duration: Option<SharedString>,
 }
 
 impl Picture {
@@ -1832,6 +1811,10 @@ impl Picture {
             let frame = area(bounds, left, top, width, height);
             window.paint_quad(gpui::outline(frame, theme::accent(), border));
         }
+        // After the shade of what is past the end, which it may be extended into.
+        if let Some(clip) = &self.trimmed {
+            clip.paint(bounds, film_top, window);
+        }
         if let Some((from, to)) = self.frame {
             let frame = area(
                 bounds,
@@ -1862,10 +1845,15 @@ impl Picture {
 
 impl ClipPicture {
     /// The clip's name over its pictures and, on a silent one, a word where the wave would be.
-    fn labels(&self, film_top: f32, view_width: f32) -> impl Iterator<Item = Div> {
+    fn labels(
+        &self,
+        film_top: f32,
+        view_width: f32,
+        trimmed: Option<(f32, f32)>,
+    ) -> impl Iterator<Item = Div> {
         let shift = self.shift.unwrap_or(0.0);
         let left = (self.left + shift).max(HEADS_WIDTH);
-        let width = (self.right + shift).min(view_width) - left;
+        let width = words_end(left, (self.right + shift).min(view_width), trimmed) - left;
         // A picked clip has its trim handle and fade dot at this edge.
         let inset = if self.is_picked {
             PICKED_INSET
@@ -1878,7 +1866,6 @@ impl ClipPicture {
                 .absolute()
                 .left(px(left + inset))
                 .top(px(top))
-                .max_w(px(room))
                 .h(px(LABEL_HEIGHT))
                 .px(px(4.0))
                 .flex()
@@ -1890,18 +1877,27 @@ impl ClipPicture {
                 .line_height(px(LABEL_HEIGHT))
         };
 
-        let name = self
-            .name
-            .clone()
-            .filter(|_| width >= NAME_FROM)
-            .map(|name| {
-                tag(film_top + LABEL_INSET)
-                    .bg(theme::shade())
-                    .text_color(theme::white())
-                    .child(div().min_w_0().truncate().child(name))
-            });
+        let top_tag = move || {
+            tag(film_top + LABEL_INSET)
+                .bg(theme::shade())
+                .text_color(theme::white())
+        };
+        let name = match &self.trimmed_duration {
+            // Also on a clip too narrow for its name, over its neighbor if need be.
+            Some(duration) => Some(top_tag().whitespace_nowrap().child(duration.clone())),
+            None => self
+                .name
+                .clone()
+                .filter(|_| width >= NAME_FROM)
+                .map(|name| {
+                    top_tag()
+                        .max_w(px(room))
+                        .child(div().min_w_0().truncate().child(name))
+                }),
+        };
         let silent = (self.is_silent && width >= NAME_FROM).then(|| {
             tag(film_top + FILM_HEIGHT - LABEL_HEIGHT - 2.0)
+                .max_w(px(room))
                 .bg(theme::raised())
                 .text_color(theme::muted())
                 .child(icon("volume-off", px(14.0), theme::muted()))
@@ -1998,6 +1994,14 @@ impl ClipPicture {
                 tracing::warn!(%error, "cannot draw a waveform tile");
             }
         }
+    }
+}
+
+/// Where the words of a clip must stop: a clip that is being trimmed lies over its neighbors.
+fn words_end(left: f32, right: f32, trimmed: Option<(f32, f32)>) -> f32 {
+    match trimmed {
+        Some((from, to)) if left < to => right.min(from),
+        _ => right,
     }
 }
 
@@ -2189,6 +2193,7 @@ impl Render for TimelineView {
         let scale = self.scale(video);
         self.clip_waves.begin_frame(window);
         let picture = self.picture(session, &scale, &rows);
+        let trimmed = picture.trimmed.as_ref().map(|clip| (clip.left, clip.right));
         let duration = video.frame_rate.frames_to_micros(video.duration());
         let selected = session
             .selected_clip()
@@ -2208,7 +2213,9 @@ impl Render for TimelineView {
             })
             .filter_map(|(before, after)| {
                 let cut = after.start;
-                let is_visible = (START..self.width).contains(&scale.x(cut));
+                let is_covered =
+                    trimmed.is_some_and(|(from, to)| (from..to).contains(&scale.x(cut)));
+                let is_visible = (START..self.width).contains(&scale.x(cut)) && !is_covered;
                 let has_handle = selected.is_some_and(|(start, end)| cut == start || cut == end);
                 (is_visible && !has_handle && !is_range_on)
                     .then_some((cut, before.clip.transition.is_some()))
@@ -2226,7 +2233,7 @@ impl Render for TimelineView {
             .filter_map(|placed| {
                 let media = session.project().media(placed.clip.media_id)?;
                 let left = scale.x(placed.start).max(HEADS_WIDTH);
-                let width = scale.x(placed.end()) - left;
+                let width = words_end(left, scale.x(placed.end()), trimmed) - left;
                 (width > 0.0 && left < self.width)
                     .then(|| unreadable_mark(&media.name, (left, film_top), width))
             })
@@ -2234,12 +2241,19 @@ impl Render for TimelineView {
         let labels_of_clips: Vec<_> = picture
             .clips
             .iter()
-            .flat_map(|clip| clip.labels(film_top, self.width))
+            .flat_map(|clip| clip.labels(film_top, self.width, trimmed))
+            .chain(
+                picture
+                    .trimmed
+                    .iter()
+                    .flat_map(|clip| clip.labels(film_top, self.width, None)),
+            )
             .collect();
         let height = self.height - ROWS_TOP;
         let layout = (scale, scroll_y, self.width, height);
         let visible = (scroll_y, self.width, height);
-        let block_elements: Vec<_> = if matches!(self.drag, Some(Drag::Clip { .. })) {
+        let block_elements: Vec<_> = if matches!(self.drag, Some(Drag::Clip { .. } | Drag::Trim(_)))
+        {
             if self
                 .drag_blocks
                 .as_ref()
@@ -2271,9 +2285,11 @@ impl Render for TimelineView {
         let drop_block = self.drop_block(session, &scale, &rows, new_row);
         let drop_head = self.drop_head(new_row);
         let drop_label = self.drop_label(session, &scale, &rows);
+        // Its dots and keyframes are where the clip was, not where its edge is held.
         let fade_dots: Vec<_> = self
             .fade_handles(session)
             .into_iter()
+            .filter(|_| trimmed.is_none())
             .map(fade::fade_dot)
             .collect();
         let has_picked = !session.picked().is_empty();
@@ -2332,7 +2348,11 @@ impl Render for TimelineView {
         let rows_view = self.rows_scroll.view.clone();
         let is_dragging = self.drag.is_some();
         let menu_session = self.session.clone();
-        let keyframe_marks = self.keyframe_marks(&rows, &scale, scroll_y, cx);
+        let keyframe_marks = if trimmed.is_none() {
+            self.keyframe_marks(&rows, &scale, scroll_y, cx)
+        } else {
+            Vec::new()
+        };
 
         div()
             .id("timeline")
