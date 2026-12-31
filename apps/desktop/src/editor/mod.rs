@@ -1200,10 +1200,11 @@ impl Render for EditorView {
                 editor.toggle_left(LeftArea::toggled_properties, cx);
             }))
             .on_action(cx.listener(|editor, _: &ToggleTimeline, window, cx| {
-                // It is not drawn while hidden, so a held target would wait in it.
-                editor
-                    .timeline
-                    .update(cx, |timeline, cx| timeline.forget_drop(window, cx));
+                // It is not drawn while hidden, so a held target or handle would wait in it.
+                editor.timeline.update(cx, |timeline, cx| {
+                    timeline.forget_drop(window, cx);
+                    timeline.cancel_trim(window, cx);
+                });
                 editor.change_areas(|settings| settings.is_timeline_hidden ^= true, cx);
             }))
             .on_action(cx.listener(|editor, _: &ToggleAgent, _, cx| {

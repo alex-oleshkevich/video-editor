@@ -61,6 +61,8 @@ pub use rows::{Row, Toward};
 use trim::{Trim, as_drawn};
 
 const GUTTER: f32 = 24.0;
+/// One frame is not shown as no length at all.
+const MIN_SHOWN_MILLIS: i64 = 100;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const TOOLS_LEFT: f32 = 14.0;
 /// A tool button without its label (paddings, icon, the gap to the next one) and the room one
@@ -591,7 +593,7 @@ impl TimelineView {
             playback.update(cx, |playback, cx| playback.toggle(window, cx));
         }
         match item {
-            Item::Clip(clip_id) => self.press_clip(clip_id, x, window, cx),
+            Item::Clip(clip_id) => self.press_clip(clip_id, x, cx),
             Item::Overlay(_) => {
                 self.grab_overlay(x, cx);
             }
@@ -631,7 +633,7 @@ impl TimelineView {
             .update(cx, |session, cx| session.select_item(item, cx));
     }
 
-    fn press_clip(&mut self, clip_id: ClipId, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+    fn press_clip(&mut self, clip_id: ClipId, x: f32, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
@@ -650,7 +652,7 @@ impl TimelineView {
             };
             Some((placed.clip.clip_id, edge))
         }) {
-            self.start_trim(clip_id, edge, x, window, cx);
+            self.start_trim(clip_id, edge, x, cx);
             return;
         }
 
@@ -1408,7 +1410,7 @@ impl TimelineView {
                     .filter(|(_, trimmed)| trimmed.clip_id == clip.clip_id)
                     .map(|(_, trimmed)| {
                         let micros = video.frame_rate.frames_to_micros(trimmed.duration);
-                        SharedString::from(seconds_text(micros / 1_000))
+                        SharedString::from(seconds_text((micros / 1_000).max(MIN_SHOWN_MILLIS)))
                     });
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
