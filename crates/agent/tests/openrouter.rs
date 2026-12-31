@@ -11,8 +11,8 @@ use editor_agent::{
     AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
     ChatRequest, Checked, Client, Confirmation, Dictated, EditRequest, Grouping, Halt,
     ImageRequest, Ledger, LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable,
-    Shortfall, Submission, ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage, VideoRequest,
-    Work, audio_channel, cancel_channel, in_background, search,
+    Shortfall, SoundRequest, Submission, ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage,
+    VideoRequest, Work, audio_channel, cancel_channel, in_background, search,
 };
 use editor_core::{MediaId, VideoId};
 use futures_util::{SinkExt, StreamExt};
@@ -317,6 +317,52 @@ async fn a_paid_submit_is_not_repeated_after_a_timeout() {
         ),
         Err(LedgerError::UnconfirmedPayment)
     ));
+}
+
+// A price that OpenRouter does not have yet is asked again, and the estimate stays held until then.
+// GIVEN a sound held at $0.90 whose price is not there at the first question
+// WHEN the sound is made
+// THEN $0.90 stays counted and spending is not paused
+// AND the price of $0.0572 replaces it once OpenRouter has it
+#[tokio::test]
+async fn a_late_sound_price_replaces_the_held_estimate() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Json(json!({ "data": { "total_cost": 0.0572 } }).to_string())
+        }
+    });
+
+    let model = media_model(Price::AudioSecond(2_500_000_000));
+    let request = SoundRequest { prompt: "a line" };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let destination = folder.0.join("line.mp3");
+    server
+        .client()
+        .sound(checked(reserved), &destination)
+        .await
+        .unwrap();
+
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
+    assert_eq!(ledger.unanswered_payment().unwrap(), None);
+    tokio::time::timeout(WAIT, async {
+        while !ledger.was_settled(&call_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 57_200);
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
@@ -1043,6 +1089,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
     assert_eq!(reopened.unanswered_payment().unwrap(), None);
     assert!(reopened.was_settled(&call_id).unwrap());
     assert_eq!(reopened.spent_on_task("task").unwrap(), estimate);
+    assert!(reopened.totals(Grouping::Task, None).unwrap()[0].is_estimate);
     lookup.try_lock().unwrap();
     assert!(matches!(
         reopened.reserve_for("task", "project", &model, request(), None),

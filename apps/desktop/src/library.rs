@@ -1016,6 +1016,12 @@ fn source_text(origin: &Origin) -> String {
         )
         .into(),
         Origin::Created { model, .. } if model.is_empty() => tr("Made by AI", "Создано ИИ").into(),
+        // No price is known: a zero would read as free.
+        Origin::Created {
+            model,
+            cost_micro_dollars: 0,
+            ..
+        } => model.clone(),
         Origin::Created {
             model,
             cost_micro_dollars,

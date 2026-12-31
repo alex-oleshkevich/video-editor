@@ -2371,6 +2371,8 @@ struct Made {
     folder: PathBuf,
     model_id: String,
     cost_micro_dollars: i64,
+    /// False while `cost_micro_dollars` is only the estimate that is held.
+    is_price_known: bool,
     price_increased: Option<i64>,
     call_id: String,
 }
@@ -2697,6 +2699,7 @@ fn finished(
         folder,
         model_id,
         cost_micro_dollars,
+        is_price_known: ledger.was_settled(&call_id).unwrap_or(false),
         price_increased: ledger
             .estimate_of(&call_id)
             .ok()
@@ -2805,7 +2808,12 @@ fn add_to_library(file: &Path, media: &Media, made: &Made) -> Result<()> {
         origin: Origin::Created {
             prompt: made.order.prompt.clone(),
             model: made.model_id.clone(),
-            cost_micro_dollars: made.cost_micro_dollars,
+            // The library keeps a price for good: an estimate does not go there.
+            cost_micro_dollars: if made.is_price_known {
+                made.cost_micro_dollars
+            } else {
+                0
+            },
         },
     };
     Library::open(&files::library_folder())?.add(file, item)?;

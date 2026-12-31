@@ -267,27 +267,45 @@ pub fn unanswered_payment(cx: &App) -> Option<Div> {
             "The provider is being asked for the cost. Try again shortly.",
             "Запрашиваем стоимость у поставщика. Попробуйте чуть позже.",
         )
+        .to_owned()
     } else if state.unanswered_failed {
         crate::language::tr(
             "The budget could not be updated. Try again.",
             "Не удалось обновить бюджет. Попробуйте ещё раз.",
         )
+        .to_owned()
     } else {
-        crate::language::tr(
-            "Spending is paused. Count the full estimate in the budget to continue.",
-            "Расходы приостановлены. Учтите полную оценку в бюджете, чтобы продолжить.",
+        format!(
+            "{} {} {}",
+            tr(
+                "Spending is paused. The real price is not known yet:",
+                "Расходы приостановлены. Настоящая цена пока неизвестна:",
+            ),
+            price_up(estimate),
+            tr(
+                "is only the estimate that is held. Ask again, or count the estimate as spent.",
+                "— это лишь зарезервированная оценка. Спросите ещё раз или учтите оценку как расход.",
+            )
         )
     };
     let label = format!(
         "{} {}",
-        crate::language::tr("Count", "Учесть"),
+        crate::language::tr("Count estimate", "Учесть оценку"),
         price_up(estimate)
     );
+    let asking = jobs.clone();
     Some(card(
         "warning",
         title.into(),
         text.into(),
         vec![
+            act_button(
+                "ask-unanswered-payment",
+                tr("Ask again", "Спросить ещё раз"),
+            )
+            .on_click(move |_, _, cx| {
+                asking.update(cx, Jobs::refresh_payment);
+            }),
             act_button("count-unanswered-payment", label).on_click(move |_, _, cx| {
                 jobs.update(cx, |jobs, cx| jobs.count_payment(call_id.clone(), cx));
             }),

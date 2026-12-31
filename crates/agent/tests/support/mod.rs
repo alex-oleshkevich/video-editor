@@ -66,6 +66,8 @@ pub enum Answer {
     /// Events, then a line that cannot be read, in place of the end.
     Broken(Vec<Value>),
     Bytes(Vec<u8>),
+    /// A file with the id under which its price is asked.
+    Speech(Vec<u8>),
     Never,
     Status(u16),
     Refusal(u16, Value),
@@ -145,6 +147,7 @@ async fn serve(
 
     let mut status = 200;
     let mut is_slow = false;
+    let mut header = "";
     let (kind, body) = match answer(&request, &base) {
         Answer::Json(text) => ("application/json", text.into_bytes()),
         Answer::Events(events) => {
@@ -158,6 +161,10 @@ async fn serve(
             ("text/event-stream", text.into_bytes())
         }
         Answer::Bytes(bytes) => ("application/octet-stream", bytes),
+        Answer::Speech(bytes) => {
+            header = "x-generation-id: gen-speech\r\n";
+            ("audio/mpeg", bytes)
+        }
         Answer::Never => return std::future::pending().await,
         Answer::KeepAlive => {
             let head = "HTTP/1.1 200 X\r\nconnection: close\r\n\r\n";
@@ -182,7 +189,7 @@ async fn serve(
         }
     };
     let head = format!(
-        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n{header}\r\n",
         body.len()
     );
     // The client may stop reading a body that is too large.

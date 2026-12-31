@@ -1000,6 +1000,8 @@ impl Ledger {
         let estimate = Self::unanswered_estimate(&self.store(), call_id)?;
         if let Some(estimate) = estimate {
             self.receipt(call_id, "cost", None, Some(estimate), None)?;
+            // The totals go on to show it as an estimate, not as a price.
+            self.write(UNCONFIRMED, vec![Value::from(call_id.to_owned())]);
         }
         drop((scan, claim));
         self.flush()

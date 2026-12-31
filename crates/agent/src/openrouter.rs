@@ -43,6 +43,9 @@ const MAX_POLL_DELAY: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: u32 = 3;
+// Each wait is twice the one before: together about eight minutes.
+const FIRST_PRICE_DELAY: Duration = Duration::from_secs(1);
+const PRICE_ATTEMPTS: u32 = 9;
 const MAX_REDIRECTS: u32 = 3;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -596,7 +599,8 @@ impl Client {
         saved
     }
 
-    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
+    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read,
+    /// which goes on after the answer while OpenRouter does not have it yet.
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
@@ -627,11 +631,35 @@ impl Client {
             Ok(audio) => save(destination, &audio).await,
             Err(error) => Err(error),
         };
-        if let Some(cost) = self.generation_cost(generation_id.as_deref()).await {
-            let _ = reservation.settle(cost, None);
+        match self.generation_cost(generation_id.as_deref()).await {
+            Some(cost) => {
+                let _ = reservation.settle(cost, None);
+            }
+            None => self.settle_later(reservation, generation_id),
         }
 
         saved
+    }
+
+    // The task owns the reservation: the estimate stays held, and the call counts as still running,
+    // so it does not pause spending. When the task gives up, the person is asked about it.
+    fn settle_later(&self, reservation: Reservation, generation_id: Option<String>) {
+        let Some(generation_id) = generation_id else {
+            return;
+        };
+        let client = self.clone();
+        tokio::spawn(async move {
+            let mut delay = FIRST_PRICE_DELAY;
+            for _ in 0..PRICE_ATTEMPTS {
+                sleep(delay).await;
+                delay *= 2;
+                if let Some(cost) = client.generation_cost(Some(&generation_id)).await {
+                    let _ = reservation.settle(cost, None);
+                    return;
+                }
+            }
+            tracing::warn!(call_id = %reservation.call_id(), "price not confirmed");
+        });
     }
 
     /// A picture, saved to `destination`.
