@@ -13,7 +13,7 @@ use editor_core::{
     MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
     Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, Project, ProjectHold, Refused,
     SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
-    load_project, media_path,
+    captions_off_voice, load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
-use crate::editor::speech_job::{installed_model, prefetch};
+use crate::editor::speech_job::{installed_model, prefetch, stored_voice_words};
 use crate::editor::track_name;
 use crate::files;
 use crate::language::{Language, tr};
@@ -810,6 +810,7 @@ impl Session {
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
+        self.warn_captions_off_voice(before, cx);
         if let Some(media_id) = removed {
             self.removed_media = Some((media_id, self.project().clone()));
         }
@@ -862,6 +863,44 @@ impl Session {
                 cx.emit(PersonEdited(video.video_id));
             }
         }
+    }
+
+    /// Says when an edit by hand took captions off the voiceover they were on.
+    fn warn_captions_off_voice(&self, before: Arc<Project>, cx: &mut Context<Self>) {
+        let after = self.project().clone();
+        if Arc::ptr_eq(&before, &after) {
+            return;
+        }
+        let (folder, video_id) = (self.folder.clone(), self.video_id);
+        cx.spawn(async move |session, cx| {
+            let edited = after.clone();
+            let is_off = cx
+                .background_spawn(async move {
+                    let speech = stored_voice_words(&folder, &before, video_id);
+                    let videos = (before.video(video_id), edited.video(video_id));
+                    let (Some(old), Some(new)) = videos else {
+                        return false;
+                    };
+                    !captions_off_voice(&edited, old, new, &speech).is_empty()
+                })
+                .await;
+            let _ = session.update(cx, |session, cx| {
+                // A newer edit makes this old news.
+                if is_off && Arc::ptr_eq(&after, session.project()) {
+                    session.message = Some(
+                        tr(
+                            "Captions no longer match the voiceover. Undo, or use \
+                             Captions from speech again",
+                            "Субтитры разошлись с озвучкой. Отмените правку или снова \
+                             сделайте субтитры из речи",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Tells the person why an operation was refused.

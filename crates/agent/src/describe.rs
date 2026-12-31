@@ -5,8 +5,8 @@ use crate::cut::word_id;
 use crate::edit::checked_micros;
 use anyhow::{Context, Result, ensure};
 use editor_core::{
-    ColorAdjustment, Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Track,
-    TrackKind, Video, VideoId,
+    ColorAdjustment, Item, Keyframe, MediaId, Motion, PlatformTable, Project, SpokenWord, TextLook,
+    Track, TrackKind, Video, VideoId, captions_off_voice,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -21,6 +21,11 @@ const MAX_DESCRIBED_ITEMS: usize = 10;
 const MAX_QUOTED_CHARS: usize = 80;
 // About 150 new captions, a few minutes of speech; `get_project` lists the rest.
 const MAX_CHANGES_BYTES: usize = 32_000;
+const MAX_LISTED_OFF_VOICE: usize = 50;
+const OFF_VOICE_WARNING: &str = "These captions showed the words of the voiceover as it said them, \
+     and after this edit they do not. Do not say they are in sync. Make them from the voice again: \
+     make_captions with the media_ids of all speech sources (it replaces all captions), or \
+     replace_captions with the new times. Until then tell the person they are out of sync.";
 
 /// What the person has on the screen when they send a message.
 #[derive(Clone)]
@@ -161,8 +166,18 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
 }
 
 /// What an edit did, in the fields of `get_project`: a new item whole, a changed one by its id and
-/// new values, a deleted one by its id. A value that is gone is null.
-pub fn describe_changes(before: &Project, after: &Project, video_id: VideoId) -> String {
+/// new values, a deleted one by its id. A value that is gone is null. `speech` holds the words of
+/// the voice sounds, to say which captions the edit took off them.
+pub fn describe_changes(
+    before: &Project,
+    after: &Project,
+    video_id: VideoId,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> String {
+    let off_voice = match (before.video(video_id), after.video(video_id)) {
+        (Some(old), Some(new)) => captions_off_voice(after, old, new, speech),
+        _ => Vec::new(),
+    };
     let before = project_value(before, video_id);
     let after = project_value(after, video_id);
     let mut changes = changed_fields(&before, &after);
@@ -234,6 +249,16 @@ pub fn describe_changes(before: &Project, after: &Project, video_id: VideoId) ->
     if is_cut_off {
         let note = "Too many changes to list: get_project shows them all.";
         changes.insert("note".to_owned(), json!(note));
+    }
+    // Added after the cut-off, which must never drop it.
+    if !off_voice.is_empty() {
+        let listed = &off_voice[..off_voice.len().min(MAX_LISTED_OFF_VOICE)];
+        let warning = json!({
+            "count": off_voice.len(),
+            "caption_ids": listed,
+            "warning": OFF_VOICE_WARNING,
+        });
+        changes.insert("captions_off_voice".to_owned(), warning);
     }
 
     Value::from(changes).to_string()

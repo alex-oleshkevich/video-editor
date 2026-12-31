@@ -11,6 +11,8 @@ const MAX_CAPTION_CHARS: usize = 40;
 const MAX_LINES: usize = 2;
 const LONG_WORD_LETTERS: usize = 7;
 const SHORT_PHRASE_WORDS: usize = 4;
+/// How far from its sound a word of a caption may show and still count as on it.
+const SYNC_TOLERANCE_MICROS: i64 = 300_000;
 
 /// A word heard in a source, with times in microseconds of that source.
 #[derive(Clone, Debug)]
@@ -190,10 +192,6 @@ impl Caption {
 /// The captions whose key words change when a plain rule picks them: numbers, names inside a
 /// sentence and long words said once; one in a short phrase, two in a longer one.
 pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
-    let bare = |word: &str| {
-        word.trim_matches(|letter: char| !letter.is_alphanumeric())
-            .to_owned()
-    };
     let mut uses: HashMap<String, u32> = HashMap::new();
     for word in captions
         .iter()
@@ -247,6 +245,10 @@ pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
         .collect()
 }
 
+fn bare(word: &str) -> &str {
+    word.trim_matches(|letter: char| !letter.is_alphanumeric())
+}
+
 /// A stretch of a source as the video plays it.
 struct Played<'a> {
     media_id: MediaId,
@@ -266,14 +268,7 @@ pub fn captions_from_speech(
     video: &Video,
     speech: &HashMap<MediaId, Vec<SpokenWord>>,
 ) -> Vec<Caption> {
-    let voices = video.heard_voices().map(|music| Played {
-        media_id: music.media_id,
-        source_start: music.source_start,
-        start: music.start,
-        duration: music.duration.min(video.duration() - music.start),
-        speed_percent: 100,
-        voice: Some(music),
-    });
+    let voices = played_voices(video);
     let clips = video
         .placed_clips()
         .filter(|placed| video.is_clip_audible(placed.clip))
@@ -314,6 +309,89 @@ pub fn captions_from_speech(
     words.sort_by_key(|word| word.start);
 
     grouped(video, &words)
+}
+
+fn played_voices(video: &Video) -> impl Iterator<Item = Played<'_>> {
+    video.heard_voices().map(|music| Played {
+        media_id: music.media_id,
+        source_start: music.source_start,
+        start: music.start,
+        duration: music.duration.min(video.duration() - music.start),
+        speed_percent: 100,
+        voice: Some(music),
+    })
+}
+
+/// The captions that showed the words of a voice sound in `before`, as it said them, and do not in
+/// `after`. A voice whose words are not in `speech` cannot be checked.
+pub fn captions_off_voice(
+    project: &Project,
+    before: &Video,
+    after: &Video,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> Vec<CaptionId> {
+    // Captions retimed or reworded alone are what their author wants, not drift.
+    if before.clips == after.clips && before.music == after.music {
+        return Vec::new();
+    }
+    let said_before = voice_words(project, before, speech);
+    let said_after = voice_words(project, after, speech);
+    let tolerance = before.frame_rate.micros_to_frames(SYNC_TOLERANCE_MICROS);
+    let now: HashMap<CaptionId, &Caption> = after
+        .captions
+        .iter()
+        .map(|caption| (caption.caption_id, caption))
+        .collect();
+
+    before
+        .captions
+        .iter()
+        .filter(|old| {
+            let Some(new) = now.get(&old.caption_id) else {
+                return false;
+            };
+            let Some(media_id) = voice_of(old, &said_before, tolerance) else {
+                return false;
+            };
+            // Captions of a voice that was taken out have nothing to line up with.
+            after.heard_voices().any(|music| music.media_id == media_id)
+                && voice_of(new, &said_after, tolerance).is_none()
+        })
+        .map(|old| old.caption_id)
+        .collect()
+}
+
+/// The words the voice sounds say, where the video plays them.
+fn voice_words<'a>(
+    project: &Project,
+    video: &Video,
+    speech: &'a HashMap<MediaId, Vec<SpokenWord>>,
+) -> Vec<Heard<'a>> {
+    played_voices(video)
+        .flat_map(|played| {
+            let mut words = heard_words(project, video, speech, &played);
+            words.retain(|word| {
+                let span = word.start..word.end;
+                !played.voice.is_some_and(|music| music.is_silent_over(span))
+            });
+            words
+        })
+        .collect()
+}
+
+/// The voice source that says most words of the caption at the time the caption shows them.
+fn voice_of(caption: &Caption, voice_words: &[Heard], tolerance: i64) -> Option<MediaId> {
+    let words = caption.timed_words();
+    let mut on_sound = words.iter().filter_map(|word| {
+        let shown = caption.start + word.start;
+        voice_words.iter().find(|said| {
+            (said.start - shown).abs() <= tolerance
+                && bare(said.text).to_lowercase() == bare(&word.text).to_lowercase()
+        })
+    });
+    let first = on_sound.next()?;
+
+    ((1 + on_sound.count()) * 2 > words.len()).then_some(first.media_id)
 }
 
 fn heard_words<'a>(

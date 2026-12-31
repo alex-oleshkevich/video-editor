@@ -15,8 +15,9 @@ use editor_agent::{
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
     ClipId, ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
-    MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
+    MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, SpokenWord,
+    TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
+    captions_from_speech,
 };
 use serde_json::json;
 
@@ -676,7 +677,13 @@ fn an_edit_says_what_it_changed() {
         let before = sample.project.clone();
         let operation = request.operation(&before, video_id).unwrap();
         operation.apply(&mut sample.project).unwrap();
-        serde_json::from_str(&describe_changes(&before, &sample.project, video_id)).unwrap()
+        serde_json::from_str(&describe_changes(
+            &before,
+            &sample.project,
+            video_id,
+            &HashMap::new(),
+        ))
+        .unwrap()
     };
 
     let split = changes(EditRequest::SplitClip(arguments(
@@ -724,12 +731,114 @@ fn a_long_list_of_changes_is_cut_off() {
         ..caption.clone()
     }));
 
-    let text = describe_changes(&before, &after, before.videos[0].video_id);
+    let text = describe_changes(&before, &after, before.videos[0].video_id, &HashMap::new());
 
     assert!(text.len() < 40_000);
     let changes: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(changes["new_captions"][0]["caption_id"].is_string());
     assert!(changes["note"].as_str().unwrap().contains("get_project"));
+}
+
+/// The sample with a voiceover from the start and one more source for its sound.
+fn narrated() -> (Project, MediaId) {
+    let mut project = sample().project;
+    let media_id = MediaId::new();
+    let voice = Media {
+        media_id,
+        name: "voice.wav".into(),
+        file: "sources/voice.wav".into(),
+        ..project.media[0].clone()
+    };
+    project.media.push(voice);
+    let video = &mut project.videos[0];
+    video.music = vec![MusicClip {
+        media_id,
+        is_voice: true,
+        anchor_clip_id: None,
+        start: 0,
+        source_start: 0,
+        duration: video.duration(),
+        ..video.music[0].clone()
+    }];
+
+    (project, media_id)
+}
+
+fn spoken(words: &[(i64, &str)]) -> Vec<SpokenWord> {
+    words
+        .iter()
+        .map(|&(start_ms, text)| SpokenWord {
+            start: start_ms * 1000,
+            end: start_ms * 1000 + 300_000,
+            text: text.into(),
+        })
+        .collect()
+}
+
+/// The reply to a copy of the first clip put at the start.
+fn copy_first_clip_to_start(
+    before: &Project,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> serde_json::Value {
+    let video_id = before.videos[0].video_id;
+    let mut after = before.clone();
+    let clip = Clip {
+        clip_id: ClipId::new(),
+        ..before.videos[0].clips[0].clone()
+    };
+    Operation::InsertClip {
+        video_id,
+        index: 0,
+        clip,
+    }
+    .apply(&mut after)
+    .unwrap();
+
+    serde_json::from_str(&describe_changes(before, &after, video_id, speech)).unwrap()
+}
+
+// The reply to an edit names the captions it took off the voiceover.
+// GIVEN a voiceover that says "fresh coffee" at 0.5 s and captions made from it
+// WHEN a copy of the first clip is put at the start
+// THEN the reply names that caption as off the voice
+// AND tells the agent to make it from the voice again
+#[test]
+fn an_edit_names_the_captions_it_took_off_the_voiceover() {
+    let (mut project, voice_id) = narrated();
+    let speech = HashMap::from([(voice_id, spoken(&[(500, "fresh"), (900, "coffee")]))]);
+    let made = captions_from_speech(&project, &project.videos[0], &speech);
+    project.videos[0].captions = made;
+    let caption_id = project.videos[0].captions[0].caption_id;
+
+    let changes = copy_first_clip_to_start(&project, &speech);
+
+    let off_voice = &changes["captions_off_voice"];
+    assert_eq!(off_voice["caption_ids"], json!([caption_id]));
+    assert!(
+        off_voice["warning"]
+            .as_str()
+            .unwrap()
+            .contains("make_captions")
+    );
+}
+
+// Captions of a talking clip move with it under a background voice, and that is right.
+// GIVEN a caption "grind it fine" on the clip and a voice that says other words at that time
+// WHEN a copy of the first clip is put at the start
+// THEN the reply names no caption as off the voice
+#[test]
+fn a_talking_clip_caption_under_another_voice_is_not_reported() {
+    let (mut project, voice_id) = narrated();
+    let said = spoken(&[(500, "welcome"), (900, "back"), (1300, "friends")]);
+    let speech = HashMap::from([(voice_id, said)]);
+    let caption = &mut project.videos[0].captions[0];
+    (caption.start, caption.duration) = (15, 45);
+    caption.text = "grind it fine".into();
+    caption.words = Vec::new();
+
+    let changes = copy_first_clip_to_start(&project, &speech);
+
+    assert!(changes.get("captions_off_voice").is_none());
 }
 
 /// The arguments of a tool call as the agent sends them.
