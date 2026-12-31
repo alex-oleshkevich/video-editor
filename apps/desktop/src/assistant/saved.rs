@@ -125,6 +125,17 @@ impl Assistant {
             .collect()
     }
 
+    /// The chat for an agent that starts now. A new message is not in it; one that goes on is,
+    /// with what was answered before the stop.
+    pub(super) fn earlier_chat(&self) -> Vec<ChatMessage> {
+        self.exchanges
+            .iter()
+            .enumerate()
+            .filter(|(index, exchange)| index + 1 < self.exchanges.len() || exchange.run > 0)
+            .map(|(_, exchange)| exchange.saved())
+            .collect()
+    }
+
     /// Writes the chat when a turn starts or ends or a plan is answered, not on every token.
     pub(super) fn save_chat(&mut self, cx: &mut Context<Self>) {
         let turns = self.turns();

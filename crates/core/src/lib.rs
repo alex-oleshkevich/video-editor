@@ -49,6 +49,7 @@ pub use look::{
 };
 pub use operation::{
     Edge, MAX_HASHTAGS, MAX_POST_CHARS, Operation, OperationError, can_replace_source, check_post,
+    trimmed_clip,
 };
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
 pub use platform::{

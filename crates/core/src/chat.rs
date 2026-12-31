@@ -32,6 +32,22 @@ pub struct ChatMessage {
     pub plan: Option<ChatPlan>,
 }
 
+impl ChatMessage {
+    /// Keys and the paths of this computer stay out of a shared project and of a model.
+    pub fn without_secrets(&self) -> Self {
+        let mut message = self.clone();
+        message.question = hidden(&message.question);
+        message.reply = hidden(&message.reply);
+        if let Some(plan) = &mut message.plan {
+            for step in &mut plan.steps {
+                *step = hidden(step);
+            }
+        }
+
+        message
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatTurn {
@@ -88,7 +104,10 @@ pub fn read_chat(project: &Path) -> Vec<ChatMessage> {
 /// Replaces the saved chat with the newest messages that fit its limits.
 pub fn write_chat(project: &Path, messages: &[ChatMessage]) -> io::Result<()> {
     let older = messages.len().saturating_sub(MAX_CHAT_MESSAGES);
-    let mut kept: Vec<ChatMessage> = messages[older..].iter().map(without_secrets).collect();
+    let mut kept: Vec<ChatMessage> = messages[older..]
+        .iter()
+        .map(ChatMessage::without_secrets)
+        .collect();
     let json = loop {
         let json = serde_json::to_vec(&ChatFile {
             version: CHAT_VERSION,
@@ -109,20 +128,6 @@ pub fn write_chat(project: &Path, messages: &[ChatMessage]) -> io::Result<()> {
     file.sync_all()?;
 
     fs::rename(&pending, folder.join(CHAT_FILE))
-}
-
-/// A project folder may be shared: keys and the paths of this computer stay out of it.
-fn without_secrets(message: &ChatMessage) -> ChatMessage {
-    let mut message = message.clone();
-    message.question = hidden(&message.question);
-    message.reply = hidden(&message.reply);
-    if let Some(plan) = &mut message.plan {
-        for step in &mut plan.steps {
-            *step = hidden(step);
-        }
-    }
-
-    message
 }
 
 fn hidden(text: &str) -> String {
