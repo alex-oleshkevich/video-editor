@@ -286,6 +286,9 @@ impl SaveQueue {
         match file.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(StorageError::AlreadyOpen),
+            // The shared storage of a phone has no locks, and this app is the only one there that opens projects.
+            Err(fs::TryLockError::Error(error))
+                if cfg!(target_os = "android") && error.kind() == io::ErrorKind::Unsupported => {}
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
 

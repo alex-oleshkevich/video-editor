@@ -68,7 +68,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         add { onProgress -> store.create(name, files, onProgress) }
     }
 
-    fun import(tree: Uri) = add { onProgress -> store.import(tree, onProgress) }
+    fun openFolder(tree: Uri) = add { store.openFolder(tree) }
 
     private fun add(work: suspend (onProgress: (ImportedProject) -> Unit) -> String) {
         if (importJob?.isActive == true) return
@@ -85,7 +85,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 if (screen == Screen.Projects) open(projectId)
             } catch (error: IOException) {
                 problem = when (error) {
-                    is NotAProject -> R.string.not_a_project
+                    is FolderNotOnPhone -> R.string.folder_not_on_phone
+                    is UnreadableFolder -> R.string.folder_not_opened
                     is UnreadableProject -> R.string.project_unreadable
                     is UnreadableFile -> R.string.file_unreadable
                     else -> R.string.project_not_copied

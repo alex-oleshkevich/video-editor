@@ -20,7 +20,7 @@ private const val CHUNK_BYTES = 1 shl 20
 private val FORBIDDEN_IN_NAMES = Regex("[\\p{Cntrl}/\\\\:*?\"<>|]")
 
 /** The finished videos of the app in the gallery of the phone. Nobody sees a file there before it is whole. */
-class Gallery(context: Context) {
+class Gallery(private val context: Context) {
     private val resolver = context.contentResolver
     private val videos = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
@@ -63,19 +63,23 @@ class Gallery(context: Context) {
 
     fun bytes(uri: Uri): Long = open(uri, "r").use { it.statSize }
 
-    /** Files that were being written when the phone ended the app. Other apps' files are not in the answer. */
+    /** Exports that were being written when the phone ended the app. */
     fun deleteUnfinished() {
-        val isPending = "${MediaColumns.IS_PENDING} = 1"
+        // With access to all files the answer has the videos of other apps and of the projects too.
+        val isOwnExport = "${MediaColumns.IS_PENDING} = 1 AND ${MediaColumns.OWNER_PACKAGE_NAME} = ? " +
+            "AND ${MediaColumns.RELATIVE_PATH} = ?"
+        val values = arrayOf(context.packageName, "${Environment.DIRECTORY_MOVIES}/")
         val columns = arrayOf(MediaColumns._ID)
         val rows = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val query = Bundle().apply {
-                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, isPending)
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, isOwnExport)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, values)
                 putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_ONLY)
             }
             resolver.query(videos, columns, query, null)
         } else {
             @Suppress("DEPRECATION")
-            resolver.query(MediaStore.setIncludePending(videos), columns, isPending, null, null)
+            resolver.query(MediaStore.setIncludePending(videos), columns, isOwnExport, values, null)
         }
         rows?.use {
             while (it.moveToNext()) resolver.delete(Uri.withAppendedPath(videos, it.getString(0)), null, null)

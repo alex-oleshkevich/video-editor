@@ -30,6 +30,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 
 /** One on the screen, one on its way there, one being drawn. */
 private const val PICTURES = 3
@@ -44,7 +45,7 @@ private val LONGEST_CLOCK_WAIT = 10.milliseconds
 private val SAVE_DELAY = 500.milliseconds
 
 /** Shows, plays and edits the video of a project. Everything slow runs on its own thread. */
-class Player(context: Context, folder: File, private val cover: File) {
+class Player(context: Context, private val folder: File, private val cover: File) {
     class Picture(val frame: Long, val image: ImageBitmap)
 
     /** A finger holds an edge of this clip. */
@@ -90,6 +91,13 @@ class Player(context: Context, folder: File, private val cover: File) {
     var hasFailed by mutableStateOf(false)
         private set
 
+    /** A folder that has no project yet: the first files make it. */
+    var isNew by mutableStateOf(false)
+        private set
+    private var isClosed = false
+
+    val name get() = if (isNew) folder.name else info?.name.orEmpty()
+
     private var selectedId by mutableStateOf<String?>(null)
     val selected: Clip? get() = info?.clip(selectedId)
 
@@ -118,15 +126,23 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     init {
         scope.launch {
+            if (folder.isDirectory && folder.isWithoutProject) {
+                isNew = true
+                return@launch
+            }
             // The cover is the first frame, so the screen is never empty while the project opens.
             BitmapFactory.decodeFile(cover.path)?.let { picture = Picture(0, it.asImageBitmap()) }
-            runCatching { ProjectSession(folder) }
-                .onSuccess {
-                    session = it
-                    info = it.info
-                }
-                .onFailure { hasFailed = true }
+            openSession()
         }
+    }
+
+    private fun openSession() {
+        runCatching { ProjectSession(folder) }
+            .onSuccess {
+                session = it
+                info = it.info
+            }
+            .onFailure { hasFailed = true }
     }
 
     /** The size of the video on the screen in pixels. */
@@ -211,6 +227,7 @@ class Player(context: Context, folder: File, private val cover: File) {
 
     /** Returns `false` when the project does not take them. */
     suspend fun insertAfterPlayhead(sources: List<Source>): Boolean {
+        if (isNew) return start(sources)
         val inserting = edit {
             val before = info.clipAt(frame)
             insert(info.clips.indexOf(before) + 1, sources)
@@ -221,6 +238,20 @@ class Player(context: Context, folder: File, private val cover: File) {
         save()
         return inserting.await()
     }
+
+    /** Makes the project of a new folder out of its first files. */
+    private suspend fun start(sources: List<Source>): Boolean = edits.async {
+        // A project that came there meanwhile is never written over.
+        val isMade = !isClosed && folder.isWithoutProject &&
+            runCatching { NativeSession.create(folder.path, folder.name, Json.encodeToString(sources)) }.isSuccess
+        if (isMade) {
+            isNew = false
+            openSession()
+            isEdited = true
+            save()
+        }
+        isMade
+    }.await()
 
     /** The first frame of the video as it is now. */
     suspend fun cover(): ImageBitmap? = edits.async { session?.cover()?.asImageBitmap() }.await()
@@ -362,6 +393,7 @@ class Player(context: Context, folder: File, private val cover: File) {
             val isSaved = runCatching { NativeSession.save() }.isSuccess
             session?.use { saveCover() }
             session = null
+            isClosed = true
             onClosed(isSaved)
         }
     }

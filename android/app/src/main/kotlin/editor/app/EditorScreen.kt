@@ -265,7 +265,7 @@ private fun Tools(parts: EditorParts) {
 fun MediaButton(parts: EditorParts, modifier: Modifier) {
     val percent = parts.addedPercent
     val text = if (percent == null) stringResource(R.string.media) else stringResource(R.string.copying_short, percent)
-    ToolButton(Icons.media, text, parts.onAddMedia, modifier, isEnabled = percent == null && parts.player.info != null)
+    ToolButton(Icons.media, text, parts.onAddMedia, modifier, isEnabled = percent == null && (parts.player.info != null || parts.player.isNew))
 }
 
 @Composable
@@ -285,7 +285,12 @@ fun Preview(player: Player, modifier: Modifier) {
             info != null -> info.width to info.height
             picture != null -> picture.image.width to picture.image.height
             else -> {
-                if (player.hasFailed) Text(stringResource(R.string.frame_not_drawn), style = Type.note, textAlign = TextAlign.Center)
+                val message = when {
+                    player.isNew -> R.string.no_video_yet
+                    player.hasFailed -> R.string.frame_not_drawn
+                    else -> null
+                }
+                if (message != null) Text(stringResource(message), style = Type.note, textAlign = TextAlign.Center)
                 return@BoxWithConstraints
             }
         }

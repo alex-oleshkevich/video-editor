@@ -55,7 +55,7 @@ fun TabletEditor(parts: EditorParts, isStanding: Boolean, hasTwoPanes: Boolean) 
         Row(Modifier.padding(start = 12.dp, end = GUTTER, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(Icons.back, stringResource(R.string.back_to_projects), parts.onBack)
             Text(
-                player.info?.name.orEmpty(),
+                player.name,
                 Modifier.weight(1f).semantics { heading() },
                 style = Type.heading,
                 maxLines = 1,

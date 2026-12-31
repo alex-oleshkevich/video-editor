@@ -72,7 +72,7 @@ fun ProjectsScreen(
     @StringRes problem: Int?,
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
-    onImport: () -> Unit,
+    onOpenFolder: () -> Unit,
     onCancelImport: () -> Unit,
     onProblemSeen: () -> Unit,
 ) {
@@ -90,7 +90,7 @@ fun ProjectsScreen(
                     PrimaryButton(stringResource(R.string.new_project), onCreate, Modifier.padding(horizontal = 12.dp).width(152.dp))
                 }
             }
-            if (isEmpty) NoProjects(onCreate) else Covers(projects, importing, isWide, margin, onOpen, onCancelImport)
+            if (isEmpty) NoProjects(onCreate, onOpenFolder) else Covers(projects, importing, isWide, margin, onOpen, onCancelImport)
         }
         if (!isWide && !isEmpty && importing == null) {
             NewProjectButton(onCreate, Modifier.align(Alignment.BottomEnd).padding(GUTTER))
@@ -101,12 +101,12 @@ fun ProjectsScreen(
         Sheet(stringResource(R.string.projects), onClose = { isMenuOpen = false }) {
             MenuRow(
                 Icons.folder,
-                stringResource(R.string.open_project),
+                stringResource(R.string.open_folder),
                 onClick = {
                     isMenuOpen = false
-                    onImport()
+                    onOpenFolder()
                 },
-                stringResource(R.string.open_project_hint),
+                stringResource(R.string.open_folder_hint),
                 isEnabled = importing == null,
             )
         }
@@ -128,7 +128,7 @@ fun ProjectsScreen(
 }
 
 @Composable
-private fun NoProjects(onCreate: () -> Unit) {
+private fun NoProjects(onCreate: () -> Unit, onOpenFolder: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(horizontal = GUTTER), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
             Modifier.weight(1f).padding(horizontal = GUTTER),
@@ -138,7 +138,10 @@ private fun NoProjects(onCreate: () -> Unit) {
             Text(stringResource(R.string.no_projects), style = Type.title, textAlign = TextAlign.Center)
             Text(stringResource(R.string.no_projects_hint), style = Type.note, textAlign = TextAlign.Center)
         }
-        PrimaryButton(stringResource(R.string.choose_video), onCreate, Modifier.padding(bottom = 24.dp).widthIn(max = WIDEST_BUTTON))
+        Column(Modifier.padding(bottom = 24.dp).widthIn(max = WIDEST_BUTTON), Arrangement.spacedBy(8.dp)) {
+            PrimaryButton(stringResource(R.string.choose_video), onCreate)
+            PlainButton(stringResource(R.string.open_folder), onOpenFolder, Palette.raised)
+        }
     }
 }
 

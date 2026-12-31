@@ -11,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.activity.viewModels
@@ -70,7 +69,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun App(model: AppModel) {
-    val folderPicker = rememberLauncherForActivityResult(OpenDocumentTree()) { it?.let(model::import) }
+    val openFolder = rememberFolderOpener(model::openFolder)
     val mediaPicker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) {
         if (it.isNotEmpty()) model.create(it)
     }
@@ -91,7 +90,7 @@ private fun App(model: AppModel) {
                     model.problem,
                     onOpen = model::open,
                     onCreate = { mediaPicker.launch(request) },
-                    onImport = { folderPicker.launch(null) },
+                    onOpenFolder = openFolder,
                     onCancelImport = model::cancelImport,
                     onProblemSeen = model::forgetProblem,
                 )
