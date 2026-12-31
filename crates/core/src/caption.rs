@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::operation::checked_text;
 use crate::project::{Caption, CaptionId, CaptionWord, MediaId, MusicClip, Project, Video};
@@ -342,6 +342,8 @@ pub fn captions_off_voice(
         .iter()
         .map(|caption| (caption.caption_id, caption))
         .collect();
+    // A voice that was taken out leaves its captions nothing to line up with.
+    let still_heard: HashSet<MediaId> = after.heard_voices().map(|music| music.media_id).collect();
 
     before
         .captions
@@ -350,53 +352,68 @@ pub fn captions_off_voice(
             let Some(new) = now.get(&old.caption_id) else {
                 return false;
             };
-            said_before.iter().any(|(media_id, words)| {
-                // A voice that was taken out has no entry: nothing is left to line up with.
-                said_after.get(media_id).is_some_and(|words_now| {
-                    is_said(old, words, tolerance) && !is_said(new, words_now, tolerance)
-                })
+            let spoken = said_during(&said_before, old, tolerance);
+            let spoken_now = said_during(&said_after, new, tolerance);
+            let mut sources: Vec<MediaId> = spoken.iter().map(|said| said.media_id).collect();
+            sources.sort_unstable();
+            sources.dedup();
+
+            sources.into_iter().any(|media_id| {
+                still_heard.contains(&media_id)
+                    && is_said(old, media_id, spoken, tolerance)
+                    && !is_said(new, media_id, spoken_now, tolerance)
             })
         })
         .map(|old| old.caption_id)
         .collect()
 }
 
-/// The words each voice source says where the video plays them, in the order of the timeline.
+/// The words the voice sounds say where the video plays them, in the order of the timeline.
 fn voice_words<'a>(
     project: &Project,
     video: &Video,
     speech: &'a HashMap<MediaId, Vec<SpokenWord>>,
-) -> HashMap<MediaId, Vec<Heard<'a>>> {
-    let mut sources: HashMap<MediaId, Vec<Heard>> = HashMap::new();
-    for played in played_voices(video) {
-        let mut words = heard_words(project, video, speech, &played);
-        words.retain(|word| {
-            let span = word.start..word.end;
-            !played.voice.is_some_and(|music| music.is_silent_over(span))
-        });
-        sources.entry(played.media_id).or_default().extend(words);
-    }
-    for words in sources.values_mut() {
-        words.sort_by_key(|word| word.start);
-    }
+) -> Vec<Heard<'a>> {
+    let mut words: Vec<Heard> = played_voices(video)
+        .flat_map(|played| {
+            let mut words = heard_words(project, video, speech, &played);
+            words.retain(|word| {
+                let span = word.start..word.end;
+                !played.voice.is_some_and(|music| music.is_silent_over(span))
+            });
+            words
+        })
+        .collect();
+    words.sort_by_key(|word| word.start);
 
-    sources
+    words
+}
+
+/// The words said while the caption shows. Found by time, so other narration costs nothing.
+fn said_during<'a>(words: &'a [Heard<'a>], caption: &Caption, tolerance: i64) -> &'a [Heard<'a>] {
+    let first = caption.start - tolerance;
+    let last = caption.start + caption.duration + tolerance;
+    let from = words.partition_point(|said| said.start < first);
+    let to = words.partition_point(|said| said.start <= last);
+
+    &words[from..to]
 }
 
 /// Whether one voice source says most words of the caption, each once and in order, at the times
 /// the caption shows them.
-fn is_said(caption: &Caption, source: &[Heard], tolerance: i64) -> bool {
+fn is_said(caption: &Caption, media_id: MediaId, during: &[Heard], tolerance: i64) -> bool {
     let words = caption.timed_words();
-    let (mut next, mut matched) = (0, 0);
+    let mut rest = during.iter().filter(|said| said.media_id == media_id);
+    let mut matched = 0;
     for word in &words {
         let shown = caption.start + word.start;
-        let from = next.max(source.partition_point(|said| said.start < shown - tolerance));
-        let found = source[from..]
-            .iter()
-            .take_while(|said| said.start <= shown + tolerance)
-            .position(|said| bare(said.text).to_lowercase() == bare(&word.text).to_lowercase());
-        if let Some(found) = found {
-            next = from + found + 1;
+        let mut ahead = rest.clone();
+        let is_found = ahead.any(|said| {
+            (said.start - shown).abs() <= tolerance
+                && bare(said.text).to_lowercase() == bare(&word.text).to_lowercase()
+        });
+        if is_found {
+            rest = ahead;
             matched += 1;
         }
     }

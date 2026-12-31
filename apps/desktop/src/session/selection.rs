@@ -1022,5 +1022,8 @@ impl Session {
             self.message = Some(reasons.join(". "));
             cx.notify();
         }
+        if let Some((_, original)) = step {
+            self.warn_captions_off_voice(original, video_id, cx);
+        }
     }
 }

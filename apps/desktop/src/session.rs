@@ -342,6 +342,8 @@ pub struct Session {
     importing: Option<(SharedString, u64)>,
     /// The additions of files still under way: one for all the files added together.
     running_imports: usize,
+    /// An edit of a group of files runs: the group is checked once, when it is finished.
+    is_joining: bool,
     /// Set to end the copies under way, each of which holds it.
     import_stop: Arc<AtomicBool>,
     saving: Option<Task<()>>,
@@ -425,6 +427,7 @@ impl Session {
                 done_message: None,
                 importing: None,
                 running_imports: 0,
+                is_joining: false,
                 import_stop: Arc::default(),
                 saving: None,
                 save_due: None,
@@ -810,7 +813,9 @@ impl Session {
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
-        self.warn_captions_off_voice(before, self.video_id, cx);
+        if !self.is_joining {
+            self.warn_captions_off_voice(before, self.video_id, cx);
+        }
         if let Some(media_id) = removed {
             self.removed_media = Some((media_id, self.project().clone()));
         }
@@ -1717,6 +1722,9 @@ impl Session {
             });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
+                if let Some((_, original)) = step {
+                    session.warn_captions_off_voice(original, video_id, cx);
+                }
                 if !added.is_empty() {
                     session.show_panel(Some(Panel::Media), cx);
                     session.is_media_revealed = true;
@@ -1781,21 +1789,23 @@ impl Session {
     ) -> bool {
         let before = self.newest_step(video_id);
         let project = self.project().clone();
+        self.is_joining = true;
         add(self, cx);
+        self.is_joining = false;
         let added = self.newest_step(video_id);
         let Some(added_at) = added.filter(|_| added != before) else {
             return false;
         };
-        // An edit the person made while the files were copied stays a step of its own.
         let original = match step.take() {
-            Some((at, original)) if Some(at) == before => {
-                self.editor.join_last_step(video_id);
-                self.save_soon(cx);
-                // Each file was checked alone: the files together may have moved the captions.
-                self.warn_captions_off_voice(original.clone(), video_id, cx);
+            Some((at, original)) => {
+                // An edit the person made while the files were copied stays a step of its own.
+                if Some(at) == before {
+                    self.editor.join_last_step(video_id);
+                    self.save_soon(cx);
+                }
                 original
             }
-            _ => project,
+            None => project,
         };
         *step = Some((added_at, original));
 
