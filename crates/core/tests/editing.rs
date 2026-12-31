@@ -762,7 +762,7 @@ fn a_remembered_result_saves_no_voiceover_captions() {
 
 // The caption of a deleted voiceover is on the picture, so it comes back with the original.
 // GIVEN a caption on frames 5 to 15 of the first clip, whose voiceover was deleted
-// WHEN the clip takes a result of 10 frames, or of 5, and then the original again
+// WHEN the clip takes a result of 12 frames, or of 3, and then the original again
 // THEN the captions are as before, and that one names no sound
 #[test]
 fn going_back_restores_the_caption_of_a_deleted_voiceover() {
@@ -772,7 +772,8 @@ fn going_back_restores_the_caption_of_a_deleted_voiceover() {
     let mut before = editor.project().videos[0].captions.clone();
     before[0].anchor_music_id = None;
 
-    for frames in [10, 5] {
+    // Whole in microseconds: a file even a tick shorter than its clip makes the clip look trimmed.
+    for frames in [12, 3] {
         let mut editor = editor.clone();
         editor
             .apply(Operation::DeleteMusic { video_id, music_id })
