@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation,
-    Overlay, Target, TimeBase, TrackKind, Video, VideoId,
+    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
+    Operation, Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
@@ -31,7 +31,8 @@ use gpui_component::menu::ContextMenuExt;
 
 use super::captions_panel::subtitle_file;
 use super::crop;
-use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle};
+use super::dragged;
+use super::is_timeline_shown;
 use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
@@ -178,7 +179,8 @@ enum Drag {
         from_x: f32,
         /// Where the cut after the clip was when it was grabbed.
         cut: i64,
-        has_started: bool,
+        /// The project as the last step left it. `None`: no step yet.
+        base: Option<Arc<Project>>,
     },
     Clip {
         clip_id: ClipId,
@@ -509,9 +511,11 @@ impl TimelineView {
             scroll: 0.0,
             ..self.scale(video)
         };
-        // What is held past the end can be scrolled to.
+        // A held clip makes the video longer. An edit since may have moved the end it was at.
         let held = self.dropping.as_ref().and_then(Dropping::landed);
-        let held_end = held.map_or(0, |landing| landing.start + landing.duration);
+        let held_end = held
+            .filter(|landing| matches!(landing.on, LandsOn::Track(TrackKind::Main, _)))
+            .map_or(0, |clip| clip.start.min(video.duration()) + clip.duration);
         (scale.x(shown_end(video).max(held_end)) + GUTTER - self.width).max(0.0)
     }
 
@@ -656,7 +660,7 @@ impl TimelineView {
                 edge,
                 from_x: x,
                 cut,
-                has_started: false,
+                base: None,
             });
             return;
         }
@@ -737,7 +741,7 @@ impl TimelineView {
         let by = if (x - from_x).abs() < DRAG_START {
             by
         } else {
-            self.snapped(edges, by, &[], video, &scale, cx)
+            self.snapped(edges, by, &[], video, &scale, false, cx)
         };
         let Some(media) = session.project().media(overlay.media_id) else {
             return;
@@ -825,12 +829,18 @@ impl TimelineView {
                 edge,
                 from_x,
                 cut,
-                has_started,
+                base,
             }) => {
                 let cut = *cut;
                 let (clip_id, edge, moved) = (*clip_id, *edge, new_x - *from_x);
-                let is_first = !*has_started;
+                let is_first = base.is_none();
                 let session = self.session.read(cx);
+                // A trim is measured from the press: over somebody's edit it would count twice.
+                if (base.as_ref()).is_some_and(|base| !session.is_drag_open(base)) {
+                    self.drag = None;
+                    cx.notify();
+                    return;
+                }
                 let scale = self.scale(session.video());
                 let by = scale.frames_in(moved);
                 // Snapping waits for a real move, or a click would nudge the cut.
@@ -851,15 +861,20 @@ impl TimelineView {
                     return;
                 }
 
-                self.session.update(cx, |session, cx| {
+                let left = self.session.update(cx, |session, cx| {
+                    let before = session.project().clone();
                     if is_first {
                         session.apply(operation, window, cx);
                     } else {
                         session.apply_drag(operation, window, cx);
                     }
+                    let project = session.project();
+                    // A refused first step leaves nothing to go on with.
+                    let has_step = !is_first || !Arc::ptr_eq(&before, project);
+                    has_step.then(|| project.clone())
                 });
-                if let Some(Drag::Trim { has_started, .. }) = &mut self.drag {
-                    *has_started = true;
+                if let Some(Drag::Trim { base, .. }) = &mut self.drag {
+                    *base = left;
                 }
             }
         }
@@ -1633,7 +1648,7 @@ impl TimelineView {
         }
 
         if let Some((landing, media_id, source_start)) = self.held_sound()
-            && let Some(row) = rows.get(TrackKind::Music, landing.track)
+            && let Some(row) = rows.of_landing(&landing)
             && let Some(peaks) = session.peaks(media_id)
             && let Some(media) = session.project().media(media_id)
         {
@@ -2127,11 +2142,7 @@ fn dragged_overlay(
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.width = (window_room(window).width - chat_width(cx)).into();
-        if !cx.has_active_drag() {
-            self.forget_drop(window, cx);
-        }
         self.scroll_held(window, cx);
-        self.point_again(cx);
         let session = self.session.read(cx);
         let video = session.video();
         let (clips, frames) = (video.clips.len(), shown_end(video));
@@ -2150,24 +2161,23 @@ impl Render for TimelineView {
         }
         self.fitted.clips = self.fitted.clips.min(clips);
         self.scroll = self.scroll.min(self.max_scroll(video));
+        // After the zoom and the scroll: the release asks with those too.
+        self.point_again(window, cx);
+        let session = self.session.read(cx);
+        let video = session.video();
         let rows = self.rows_of(session);
         self.rows_scroll.content.set(rows.height);
         // Once when the project opens and again for a new track; in between the person scrolls.
         // A row that is there only while something is held does not count.
-        if self.height > 0.0 && !cx.has_active_drag() && rows.list.len() != self.rows_shown {
-            if rows.list.len() > self.rows_shown {
-                self.rows_scroll.offset.set(rows.main_top());
+        if self.height > 0.0 && !cx.has_active_drag() {
+            // A title held over the video stays a frame longer than the drag: only real rows count.
+            let is_held = self.room.is_some() || self.coming(session).is_some();
+            let without_it = is_held.then(|| Rows::of(video));
+            let real = without_it.as_ref().unwrap_or(&rows);
+            if real.list.len() > self.rows_shown {
+                self.rows_scroll.offset.set(real.main_top());
             }
-            self.rows_shown = rows.list.len();
-        }
-        if !cx.has_active_drag()
-            && let Some(below_main) = self.scroll_after_drag.take()
-        {
-            // The preview takes its held title away one frame later, so only the real rows count.
-            let main_top = Rows::of(video).main_top();
-            self.rows_scroll
-                .offset
-                .set((main_top + below_main).max(0.0));
+            self.rows_shown = real.list.len();
         }
         let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
@@ -2270,6 +2280,7 @@ impl Render for TimelineView {
         let session = self.session.read(cx);
         let drop_block = self.drop_block(session, &scale, &rows, new_row);
         let drop_head = self.drop_head(new_row);
+        let lit_cuts = self.lit_cuts(session.video(), &scale, &rows);
         let drop_label = self.drop_label(session, &scale, &rows);
         let fade_dots: Vec<_> = self
             .fade_handles(session)
@@ -2341,28 +2352,11 @@ impl Render for TimelineView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::point_menu))
             .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedMedia>, window, cx| {
-                    let held = Held::media(event.drag(cx), timeline.session.read(cx));
-                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedFile>, window, cx| {
+                |timeline, event: &DragMoveEvent<dragged::Dragged>, window, cx| {
+                    let (position, bounds) = (event.event.position, event.bounds);
                     let rate = timeline.session.read(cx).video().frame_rate;
-                    let held = Held::file(event.drag(cx), rate);
-                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedTitle>, window, cx| {
-                    let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::title(), window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
-                    let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::CaptionStyle, window, cx);
+                    let held = Held::of(event.drag(cx), rate);
+                    timeline.point_drop(position, bounds, held, window, cx);
                 },
             ))
             .on_drag_move(cx.listener(
@@ -2375,17 +2369,9 @@ impl Render for TimelineView {
                     timeline.point_drop(position, bounds, held, window, cx);
                 },
             ))
-            .on_drop(cx.listener(Self::drop_media))
-            .on_drop(cx.listener(Self::drop_title))
-            .on_drop(cx.listener(Self::drop_caption_style))
-            .on_drop(cx.listener(Self::drop_library_file))
+            .on_drop(cx.listener(Self::drop_dragged))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
-                let files = paths
-                    .paths()
-                    .iter()
-                    .map(|path| (path.clone(), None))
-                    .collect();
-                timeline.drop_paths(files, window, cx);
+                timeline.drop_paths(paths.paths().to_vec(), window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2443,6 +2429,7 @@ impl Render for TimelineView {
                     .children(drop_block)
                     .children(fade_dots)
                     .children(marks)
+                    .children(lit_cuts)
                     .children(keyframe_marks)
                     // Over what is scrolled to the left, under nothing.
                     .child(
@@ -2801,7 +2788,7 @@ impl Render for PlayControls {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
 
-        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let has_timeline = is_timeline_shown(cx);
         let time = div()
             .absolute()
             .left(px(16.0))

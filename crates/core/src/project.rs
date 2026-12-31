@@ -21,6 +21,7 @@ use crate::{DEFAULT_GREEN_STRENGTH, DEFAULT_OVERLAY_SCALE_PERCENT, DEFAULT_OVERL
 /// How many tracks of music or of text a video can have.
 pub const MAX_TRACKS: u32 = 32;
 pub const MAX_ACTIVE_EFFECT_LAYERS: usize = 8;
+const MAX_EFFECT_LAYERS: usize = 1000;
 
 /// Draft: version 0 can change without a migration until the owner approves the format.
 pub const SCHEMA_VERSION: u32 = 0;
@@ -902,6 +903,25 @@ pub struct PlacedClip<'a> {
     pub clip: &'a Clip,
 }
 
+/// `spans` are the start and end of every effect layer of a video, by start.
+pub(crate) fn check_layer_count(
+    spans: impl Iterator<Item = (i64, i64)>,
+) -> Result<(), &'static str> {
+    let mut active = Vec::new();
+    for (index, (start, end)) in spans.enumerate() {
+        if index >= MAX_EFFECT_LAYERS {
+            return Err("effect layer");
+        }
+        active.retain(|end| *end > start);
+        active.push(end);
+        if active.len() > MAX_ACTIVE_EFFECT_LAYERS {
+            return Err("too many overlapping effect layers");
+        }
+    }
+
+    Ok(())
+}
+
 /// A transition with its derived position. Short clips make it shorter than it was set.
 #[derive(Clone, Copy, Debug)]
 pub struct PlacedTransition<'a> {
@@ -965,14 +985,19 @@ pub(crate) fn is_footage_file(kind: MediaKind, file: &Path) -> bool {
 
 impl Media {
     pub(crate) fn frame(&self) -> (u32, u32) {
-        let longer = self.width.max(self.height).max(1);
-        let capped = longer.min(MAX_FRAME_SIDE);
-        let fit = |side: u32| {
-            let scaled = u64::from(side) * u64::from(capped) / u64::from(longer);
-            (scaled as u32 & !1).max(MIN_FRAME_SIDE)
-        };
-        (fit(self.width), fit(self.height))
+        frame_of((self.width, self.height))
     }
+}
+
+/// The frame of a video made from a source of this size.
+fn frame_of((width, height): (u32, u32)) -> (u32, u32) {
+    let longer = width.max(height).max(1);
+    let capped = longer.min(MAX_FRAME_SIDE);
+    let fit = |side: u32| {
+        let scaled = u64::from(side) * u64::from(capped) / u64::from(longer);
+        (scaled as u32 & !1).max(MIN_FRAME_SIDE)
+    };
+    (fit(width), fit(height))
 }
 
 impl Overlay {
@@ -1013,6 +1038,22 @@ impl Project {
             })
             .map(|(_, after)| after.start)
             .collect()
+    }
+
+    /// `None`: `video` keeps its frame when a source of this kind and size joins it.
+    pub fn first_video_frame(
+        &self,
+        video: &Video,
+        kind: MediaKind,
+        size: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let is_first_video = kind == MediaKind::Video
+            && video.has_default_frame()
+            // A platform is a format somebody chose.
+            && video.platform.is_none()
+            && self.source_frame(video).is_none();
+
+        is_first_video.then(|| frame_of(size))
     }
 
     pub fn source_frame(&self, video: &Video) -> Option<(u32, u32)> {
@@ -1408,6 +1449,25 @@ impl Video {
                     duration,
                 })
             })
+    }
+
+    pub(crate) fn has_room_for_layer(&self, start: i64, duration: i64) -> bool {
+        let span = |layer: &EffectLayer| (layer.start, layer.end());
+        let (before, after) = self
+            .effects
+            .split_at(self.effects.partition_point(|layer| layer.start <= start));
+        let spans = (before.iter().map(span))
+            .chain([(start, start + duration)])
+            .chain(after.iter().map(span));
+
+        check_layer_count(spans).is_ok()
+    }
+
+    /// The two clips at the cut that is closest to `frame`. Of two as close, the earlier one.
+    pub fn nearest_cut(&self, frame: i64) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
+        self.placed_clips()
+            .zip(self.placed_clips().skip(1))
+            .min_by_key(|(_, to)| (to.start - frame).abs())
     }
 
     pub fn clip_at(&self, frame: i64) -> Option<PlacedClip<'_>> {

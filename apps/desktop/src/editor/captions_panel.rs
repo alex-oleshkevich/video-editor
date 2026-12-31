@@ -23,7 +23,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{Sizable, Size, WindowExt};
 
-use super::dragged::{DragGhost, DraggedCaptionStyle};
+use super::dragged::{DragGhost, Dragged};
 use super::panel::panel_header;
 use super::speech_job::{Heard, Job, audible, fetch_model, installed_model, recognise};
 use super::speech_tab::{SpeechProperties, SpeechTab};
@@ -968,8 +968,8 @@ impl CaptionsPanel {
             .items_start()
             .gap(px(4.0))
             .hover(|tile| tile.opacity(0.9))
-            .on_drag(DraggedCaptionStyle(style), move |_, _, _, cx| {
-                cx.new(|_| DragGhost(name.text().into()))
+            .on_drag(Dragged::CaptionStyle(style), move |_, grabbed, _, cx| {
+                cx.new(|_| DragGhost(name.text().into(), grabbed))
             })
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {

@@ -22,7 +22,7 @@ use crate::project::{
     CaptionWord, Clip, MAX_TRACKS, Media, MediaId, MediaKind, Project, SCHEMA_VERSION, Track,
     TrackKind, Video,
 };
-use crate::project::{ClipLayers, MAX_GENERATED_VARIANTS, MAX_SAVED_LAYERS};
+use crate::project::{ClipLayers, MAX_GENERATED_VARIANTS, MAX_SAVED_LAYERS, check_layer_count};
 use crate::sticker::Sticker;
 use crate::time::TimeBase;
 
@@ -37,7 +37,6 @@ pub(crate) const MAX_FRAMES: i64 = 60 * 60 * 60 * 24;
 const MAX_CAPTION_WORDS: usize = 500;
 const MAX_WORD_CHARS: usize = 500;
 const MAX_TRACK_NAME_BYTES: usize = 160;
-const MAX_EFFECT_LAYERS: usize = 1000;
 const MAX_STYLE_OVERRIDES: usize = 100_000;
 const MAX_PROJECT_FPS: u64 = 240;
 
@@ -606,35 +605,26 @@ fn validate_video(video: &Video) -> Result<(), &'static str> {
         return Err("style overrides");
     }
     let mut effect_ids = HashSet::new();
-    if video.effects.len() > MAX_EFFECT_LAYERS
-        || !video.effects.iter().all(|layer| {
-            effect_ids.insert(layer.effect_id)
-                && is_span(layer.start, layer.duration)
-                && layer.strength_percent <= 100
-                && checked_color(layer.color).is_ok()
-                && checked_filter(layer.filter).is_ok()
-                && layer.keyframes.len() <= crate::operation::MAX_KEYFRAMES
-                && layer.keyframes.iter().all(|keyframe| {
-                    keyframe.at.unsigned_abs() <= crate::operation::MAX_KEYFRAME_AT
-                        && keyframe.property == Property::EffectStrengthPercent
-                        && keyframe.property.range().contains(&keyframe.value)
-                })
-        })
-        || video
-            .effects
-            .windows(2)
-            .any(|pair| pair[0].start > pair[1].start)
+    if !video.effects.iter().all(|layer| {
+        effect_ids.insert(layer.effect_id)
+            && is_span(layer.start, layer.duration)
+            && layer.strength_percent <= 100
+            && checked_color(layer.color).is_ok()
+            && checked_filter(layer.filter).is_ok()
+            && layer.keyframes.len() <= crate::operation::MAX_KEYFRAMES
+            && layer.keyframes.iter().all(|keyframe| {
+                keyframe.at.unsigned_abs() <= crate::operation::MAX_KEYFRAME_AT
+                    && keyframe.property == Property::EffectStrengthPercent
+                    && keyframe.property.range().contains(&keyframe.value)
+            })
+    }) || video
+        .effects
+        .windows(2)
+        .any(|pair| pair[0].start > pair[1].start)
     {
         return Err("effect layer");
     }
-    let mut active = Vec::new();
-    for layer in &video.effects {
-        active.retain(|end| *end > layer.start);
-        active.push(layer.end());
-        if active.len() > crate::project::MAX_ACTIVE_EFFECT_LAYERS {
-            return Err("too many overlapping effect layers");
-        }
-    }
+    check_layer_count(video.effects.iter().map(|layer| (layer.start, layer.end())))?;
     let titles_fit = video.titles.iter().all(|title| {
         let mut animation = title.animation;
         is_span(title.start, title.duration)
