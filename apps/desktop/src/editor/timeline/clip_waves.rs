@@ -44,6 +44,8 @@ pub(super) struct Picture {
 #[derive(Default)]
 pub(super) struct ClipWaves {
     tiles: HashMap<Tile, Cached>,
+    /// The scale of each sound's latest finished tiles, shown while a new scale is drawn.
+    drawn_scales: HashMap<usize, u64>,
     jobs: Vec<Job>,
     working: bool,
 }
@@ -51,9 +53,15 @@ pub(super) struct ClipWaves {
 impl ClipWaves {
     pub fn begin_frame(&mut self, window: &mut Window) {
         if self.tiles.len() >= MAX_TILES && !self.working {
-            for image in self.tiles.drain().filter_map(|(_, cached)| cached.image) {
-                let _ = window.drop_image(image);
-            }
+            // What may stand in for the next scale stays.
+            let drawn_scales = &self.drawn_scales;
+            self.tiles.retain(|tile, cached| {
+                let is_kept = drawn_scales.get(&tile.peaks) == Some(&tile.micros_per_pixel_bits);
+                if !is_kept && let Some(image) = cached.image.take() {
+                    let _ = window.drop_image(image);
+                }
+                is_kept
+            });
         }
     }
 
@@ -69,41 +77,78 @@ impl ClipWaves {
             return Vec::new();
         }
 
-        let source_pixel = peaks.map_or(0.0, |_| {
-            sampling.source_start as f64 / sampling.micros_per_pixel
-        });
-        let tile_width = f64::from(TILE_WIDTH);
+        let sound = peaks.map_or(0, |peaks| Arc::as_ptr(peaks) as usize);
+        let scale = peaks.map_or(0, |_| sampling.micros_per_pixel.to_bits());
+        let (pictures, missing) = self.drawn(sound, scale, &sampling, left, visible);
+        if missing.is_empty() {
+            return pictures;
+        }
+
+        for tile in missing {
+            if !self.working && self.jobs.len() < MAX_BATCH && !self.tiles.contains_key(&tile) {
+                self.tiles.insert(
+                    tile,
+                    Cached {
+                        _peaks: peaks.map(Arc::downgrade),
+                        image: None,
+                    },
+                );
+                self.jobs.push((tile, peaks.cloned()));
+            }
+        }
+        match self.drawn_scales.get(&sound) {
+            Some(&old) if old != scale => self.drawn(sound, old, &sampling, left, visible).0,
+            _ => pictures,
+        }
+    }
+
+    /// The tiles of one scale, stretched to the scale on screen, and those not drawn yet.
+    fn drawn(
+        &self,
+        sound: usize,
+        scale: u64,
+        sampling: &Sampling,
+        left: f32,
+        visible: (f32, f32),
+    ) -> (Vec<Picture>, Vec<Tile>) {
+        // Silence has no scale and no place in a source: one tile repeats.
+        let is_silent = sound == 0;
+        let (source_pixel, stretch) = if is_silent {
+            (0.0, 1.0)
+        } else {
+            (
+                sampling.source_start as f64 / sampling.micros_per_pixel,
+                f64::from_bits(scale) / sampling.micros_per_pixel,
+            )
+        };
+        let tile_width = f64::from(TILE_WIDTH) * stretch;
         let at = |screen: f32| source_pixel + f64::from(screen - left);
         let first = (at(visible.0) / tile_width).floor() as i64;
         let end = (at(visible.1) / tile_width).ceil() as i64;
-        (first..end)
-            .filter_map(|index| {
-                let tile = Tile {
-                    peaks: peaks.map_or(0, |peaks| Arc::as_ptr(peaks) as usize),
-                    micros_per_pixel_bits: peaks.map_or(0, |_| sampling.micros_per_pixel.to_bits()),
-                    index: peaks.map_or(0, |_| index),
-                };
-                if let Some(cached) = self.tiles.get(&tile) {
-                    return cached.image.as_ref().map(|image| Picture {
-                        left: left + (index as f64 * tile_width - source_pixel) as f32,
-                        width: TILE_WIDTH,
-                        visible,
-                        image: image.clone(),
-                    });
-                }
-                if !self.working && self.jobs.len() < MAX_BATCH {
-                    self.tiles.insert(
-                        tile,
-                        Cached {
-                            _peaks: peaks.map(Arc::downgrade),
-                            image: None,
-                        },
-                    );
-                    self.jobs.push((tile, peaks.cloned()));
-                }
-                None
-            })
-            .collect()
+
+        let mut pictures = Vec::new();
+        let mut missing = Vec::new();
+        for index in first..end {
+            let tile = Tile {
+                peaks: sound,
+                micros_per_pixel_bits: scale,
+                index: if is_silent { 0 } else { index },
+            };
+            match self
+                .tiles
+                .get(&tile)
+                .and_then(|cached| cached.image.as_ref())
+            {
+                Some(image) => pictures.push(Picture {
+                    left: left + (index as f64 * tile_width - source_pixel) as f32,
+                    width: tile_width as f32,
+                    visible,
+                    image: image.clone(),
+                }),
+                None => missing.push(tile),
+            }
+        }
+        (pictures, missing)
     }
 
     pub fn prepare(&mut self, cx: &mut Context<TimelineView>) {
@@ -124,6 +169,9 @@ impl ClipWaves {
                 for (tile, image) in images {
                     if let Some(cached) = waves.tiles.get_mut(&tile) {
                         cached.image = image;
+                        waves
+                            .drawn_scales
+                            .insert(tile.peaks, tile.micros_per_pixel_bits);
                     }
                 }
                 waves.working = false;

@@ -18,11 +18,11 @@ use editor_core::{
     Overlay, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
-    App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
-    ExternalPaths, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, point,
-    prelude::*, px, size,
+    App, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent,
+    Entity, ExternalPaths, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
+    RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -250,6 +250,8 @@ pub struct TimelineView {
     playhead: Entity<PlayheadView>,
     play_controls: Entity<PlayControls>,
     zoom: f32,
+    /// The scale of the pinch in progress, counted from its start. Only Linux needs it.
+    pinch_scale: Option<f32>,
     fitted: Fitted,
     /// The video the zoom and the scroll belong to.
     video_shown: Option<VideoId>,
@@ -317,6 +319,7 @@ impl TimelineView {
             _playhead_moved: playhead_moved,
             session,
             zoom: FIT_ZOOM,
+            pinch_scale: None,
             fitted: Fitted::default(),
             video_shown: None,
             scroll: 0.0,
@@ -516,20 +519,63 @@ impl TimelineView {
     }
 
     pub fn zoom_by(&mut self, steps: i32, cx: &mut Context<Self>) {
-        self.set_zoom(self.zoom + steps as f32 * ZOOM_STEP, cx);
+        let zoom = self.zoom + steps as f32 * ZOOM_STEP;
+        self.set_zoom(zoom, self.playhead_micros(cx), cx);
     }
 
-    /// The playhead keeps its place on the screen.
-    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let micros = session.playback.read(cx).micros();
-        let video = session.video();
+    fn playhead_micros(&self, cx: &App) -> i64 {
+        self.session.read(cx).playback.read(cx).micros()
+    }
+
+    /// The moment `micros` keeps its place on the screen.
+    fn set_zoom(&mut self, zoom: f32, micros: i64, cx: &mut Context<Self>) {
+        let zoom = zoom.clamp(0.0, 1.0);
+        if zoom == self.zoom {
+            return;
+        }
+        let video = self.session.read(cx).video();
         let before = self.scale(video).x_of_micros(micros);
 
-        self.zoom = zoom.clamp(0.0, 1.0);
+        self.zoom = zoom;
         let moved = self.scale(video).x_of_micros(micros) - before;
         self.scroll = (self.scroll + moved).clamp(0.0, self.max_scroll(video));
         cx.notify();
+    }
+
+    /// How much a pinch event multiplies the scale, if it does.
+    fn pinch_factor(&mut self, event: &PinchEvent) -> Option<f32> {
+        // Linux sends the change of a scale counted from the start of the gesture, macOS and
+        // Windows the change since the event before.
+        let factor = if cfg!(target_os = "linux") {
+            match event.phase {
+                TouchPhase::Started => self.pinch_scale = Some(1.0),
+                TouchPhase::Ended | TouchPhase::Cancelled => self.pinch_scale = None,
+                TouchPhase::Moved => {}
+            }
+            let previous = self.pinch_scale?;
+            let scale = previous + event.delta;
+            self.pinch_scale = Some(scale);
+            scale / previous
+        } else {
+            1.0 + event.delta
+        };
+
+        // A NaN would stay in the zoom for good.
+        (factor.is_finite() && factor > 0.0 && factor != 1.0).then_some(factor)
+    }
+
+    /// The moment under the pointer keeps its place on the screen.
+    fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        let Some(factor) = self.pinch_factor(event) else {
+            return;
+        };
+        // A drag holds the scale it started with.
+        if self.drag.is_some() || cx.has_active_drag() {
+            return;
+        }
+        let x = f32::from(event.position.x - self.origin.x).max(START);
+        let micros = self.scale(self.session.read(cx).video()).micros(x);
+        self.set_zoom(self.zoom + factor.ln() / ZOOM_RANGE.ln(), micros, cx);
     }
 
     fn scroll_by(&mut self, distance: f32, cx: &mut Context<Self>) {
@@ -1393,7 +1439,9 @@ impl TimelineView {
                 tr("Timeline zoom", "Масштаб таймлайна"),
                 self.zoom,
                 move |value, _, _, cx| {
-                    let _ = timeline.update(cx, |timeline, cx| timeline.set_zoom(value, cx));
+                    let _ = timeline.update(cx, |timeline, cx| {
+                        timeline.set_zoom(value, timeline.playhead_micros(cx), cx)
+                    });
                 },
             )))
             .child(zoom_in)
@@ -2398,7 +2446,7 @@ impl Render for TimelineView {
                 canvas(
                     {
                         let timeline = timeline.clone();
-                        move |bounds, _, cx| {
+                        move |bounds, window, cx| {
                             rows_view.set(Bounds::from_corners(
                                 bounds.origin + point(px(0.0), px(ROWS_TOP)),
                                 bounds.bottom_right(),
@@ -2411,9 +2459,22 @@ impl Render for TimelineView {
                                     cx.notify();
                                 }
                             });
+
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
                         }
                     },
-                    move |bounds, (), window, _| {
+                    move |bounds, hitbox, window, _| {
+                        // Not `.on_pinch`: it ignores the gesture after a key press until the
+                        // mouse moves.
+                        let pinched = timeline.clone();
+                        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && hitbox.is_hovered_at(event.position, window)
+                            {
+                                let _ =
+                                    pinched.update(cx, |timeline, cx| timeline.pinch(event, cx));
+                            }
+                        });
                         let rows_area = Bounds::from_corners(
                             bounds.origin + point(px(0.0), px(ROWS_TOP - MARK_OVERHANG)),
                             bounds.bottom_right(),
