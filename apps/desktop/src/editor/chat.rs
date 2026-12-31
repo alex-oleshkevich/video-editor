@@ -717,7 +717,7 @@ impl ChatView {
             .children(self.turned_down(index, exchange, cx))
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
-            .children(problem(exchange))
+            .children(problem(exchange, cx))
             .children(self.settings_link(index, exchange, cx))
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
@@ -1073,7 +1073,7 @@ impl ChatView {
                             .child(label)
                     });
 
-                Some(card.child(problem_text(problem)).children(models))
+                Some(card.child(shown_problem_text(problem, cx)).children(models))
             }
         }
     }
@@ -1677,14 +1677,19 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
             | Problem::TooLarge
             | Problem::ServerError
     );
-    if asks_to_send
-        && crate::creation::jobs(cx).read(cx).unanswered.is_some()
+    if asks_to_send {
+        drop_advice_while_paused(&mut text, cx);
+    }
+
+    text
+}
+
+fn drop_advice_while_paused(text: &mut String, cx: &App) {
+    if crate::creation::jobs(cx).read(cx).unanswered.is_some()
         && let Some(end) = text.find(". ")
     {
         text.truncate(end);
     }
-
-    text
 }
 
 fn hold_meaning() -> &'static str {
@@ -2067,7 +2072,7 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
     if is_running { present } else { past }
 }
 
-fn problem(exchange: &Exchange) -> Option<Div> {
+fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
     if exchange.problem.is_some() {
         return None;
     }
@@ -2123,6 +2128,20 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "Войдите в агента в терминале",
         ),
     };
+    let mut text = text.to_owned();
+    // The other failures say what to change in the settings, which still helps while paused.
+    if matches!(
+        exchange.state,
+        TurnState::Failed
+            | TurnState::Stopped(
+                AgentFailure::SlowStart
+                    | AgentFailure::Quiet
+                    | AgentFailure::Crashed
+                    | AgentFailure::SlowConfiguration
+            )
+    ) {
+        drop_advice_while_paused(&mut text, cx);
+    }
 
     Some(
         div()
