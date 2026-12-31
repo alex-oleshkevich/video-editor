@@ -1804,16 +1804,16 @@ fn problem_text(problem: &Problem) -> String {
             "Ответ оборвался на середине. Отправьте ещё раз",
         ),
         Problem::BadRequest => tr(
-            "The model did not accept the request. Send again or choose another model",
-            "Модель не приняла запрос. Отправьте ещё раз или выберите другую модель",
+            "The model did not accept the request. Choose another model. Or send again",
+            "Модель не приняла запрос. Выберите другую модель. Или отправьте ещё раз",
         ),
         Problem::Blocked => tr(
             "OpenRouter blocked the request. Try other words or another model",
             "OpenRouter заблокировал запрос. Попробуйте другими словами или другую модель",
         ),
         Problem::TooLarge => tr(
-            "The request is too large for the model. Select less and send again",
-            "Запрос слишком большой для модели. Выделите меньше и отправьте ещё раз",
+            "The request is too large for the model. Select less. Then send again",
+            "Запрос слишком большой для модели. Выделите меньше. Потом отправьте ещё раз",
         ),
         Problem::ServerError => tr(
             "OpenRouter or the model has a fault now. Send again in a minute",
