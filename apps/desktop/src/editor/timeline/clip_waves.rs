@@ -54,6 +54,8 @@ pub(super) struct ClipWaves {
     frame_scales: HashMap<(usize, u32), Option<u64>>,
     frame: u64,
     jobs: Vec<Job>,
+    /// A tile did not fit the jobs, so they do not cover the frame.
+    is_batch_cut: bool,
     working: bool,
 }
 
@@ -110,17 +112,22 @@ impl ClipWaves {
         *frame_scale = None;
 
         for tile in missing {
-            if !self.working && self.jobs.len() < MAX_BATCH && !self.tiles.contains_key(&tile) {
-                self.tiles.insert(
-                    tile,
-                    Cached {
-                        _peaks: peaks.map(Arc::downgrade),
-                        image: None,
-                        shown_in: self.frame,
-                    },
-                );
-                self.jobs.push((tile, peaks.cloned()));
+            if self.working || self.tiles.contains_key(&tile) {
+                continue;
             }
+            if self.jobs.len() >= MAX_BATCH {
+                self.is_batch_cut = true;
+                break;
+            }
+            self.tiles.insert(
+                tile,
+                Cached {
+                    _peaks: peaks.map(Arc::downgrade),
+                    image: None,
+                    shown_in: self.frame,
+                },
+            );
+            self.jobs.push((tile, peaks.cloned()));
         }
         match self.drawn_scales.get(&(sound, speed)) {
             Some(&old) if old != scale => {
@@ -188,6 +195,7 @@ impl ClipWaves {
         }
         self.working = true;
         let jobs = std::mem::take(&mut self.jobs);
+        let is_whole = !std::mem::take(&mut self.is_batch_cut);
         let work = cx.background_spawn(async move {
             jobs.into_iter()
                 .map(|(tile, peaks)| (tile, raster(tile, peaks.as_deref().map(Vec::as_slice))))
@@ -200,8 +208,11 @@ impl ClipWaves {
                 for (tile, image) in images {
                     if let Some(cached) = waves.tiles.get_mut(&tile) {
                         cached.image = image;
-                        let kind = (tile.peaks, tile.speed_percent);
-                        waves.drawn_scales.insert(kind, tile.micros_per_pixel_bits);
+                        // A part of a scale cannot stand in for the next one.
+                        if is_whole {
+                            let kind = (tile.peaks, tile.speed_percent);
+                            waves.drawn_scales.insert(kind, tile.micros_per_pixel_bits);
+                        }
                     }
                 }
                 waves.working = false;
