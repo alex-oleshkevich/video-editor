@@ -274,6 +274,8 @@ pub struct TimelineView {
     rows_shown: usize,
     /// Where a drag has got to since the last frame.
     pointer: Option<Point<Pixels>>,
+    /// Where the pointer was when it first moved in a drag.
+    drag_from: Option<Point<Pixels>>,
     width: f32,
     height: f32,
     /// The track whose name is being typed.
@@ -339,6 +341,7 @@ impl TimelineView {
             rows_scroll: RowsScroll::default(),
             rows_shown: 0,
             pointer: None,
+            drag_from: None,
             width: 0.0,
             height: 0.0,
             renaming: None,
@@ -872,8 +875,12 @@ impl TimelineView {
         };
         let (new_x, new_y) = self.place(position);
         if !matches!(self.drag, None | Some(Drag::Playhead)) {
-            let layer = self.session.read(cx).agent_layer.clone();
-            layer.update(cx, |layer, cx| layer.hide(cx));
+            let from = *self.drag_from.get_or_insert(position);
+            // A hand that shakes in a click is no drag.
+            if (position - from).magnitude() >= f64::from(DRAG_START) {
+                let layer = self.session.read(cx).agent_layer.clone();
+                layer.update(cx, |layer, cx| layer.hide(cx));
+            }
         }
         match &mut self.drag {
             None | Some(Drag::Keyframe { .. }) => {}
@@ -946,6 +953,7 @@ impl TimelineView {
 
     fn mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_pointer(window, cx);
+        self.drag_from = None;
         let Some(drag) = self.drag.take() else {
             return;
         };

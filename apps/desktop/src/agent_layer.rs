@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::mem::discriminant;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -214,16 +215,11 @@ pub fn is_label_flipped(label: &str, x: f32, width: f32) -> bool {
 
 /// What the changes are, in a few words.
 fn label(changes: &[ItemChange], edits: usize, before: &Video, video: &Video) -> SharedString {
-    let cuts: Vec<i64> = changes
-        .iter()
-        .filter_map(|change| match change.kind {
-            ChangeKind::Cut { length, .. } => Some(length),
-            _ => None,
-        })
-        .collect();
+    let shortened = before.duration() - video.duration();
+    let is_cut = |change: &ItemChange| matches!(change.kind, ChangeKind::Cut { .. });
     // A cut takes words and titles with it: one edit with seams is named by them.
-    if !cuts.is_empty() && edits == 1 {
-        return cut_label(&cuts, video.frame_rate).into();
+    if edits == 1 && changes.iter().any(is_cut) {
+        return cut_label(changes, shortened, video.frame_rate).into();
     }
 
     let group = |change: &ItemChange| {
@@ -262,12 +258,13 @@ fn label(changes: &[ItemChange], edits: usize, before: &Video, video: &Video) ->
     }
 
     match (first.kind, first.item) {
-        (ChangeKind::Cut { .. }, _) => cut_label(&cuts, video.frame_rate).into(),
+        (ChangeKind::Cut { .. }, _) => cut_label(changes, shortened, video.frame_rate).into(),
         (ChangeKind::Trimmed { .. }, _) => {
             let grown: i64 = changes.iter().map(grown).sum();
             let sign = if grown < 0 { "−" } else { "+" };
             let seconds = seconds_text(video.frame_rate.frames_to_micros(grown.abs()));
-            format!("{}, {sign}{seconds}", tr("Trim", "Обрезка")).into()
+            let trim = format!("{}, {sign}{seconds}", tr("Trim", "Обрезка"));
+            times(&trim, count)
         }
         (ChangeKind::Transition { kind, .. }, _) => {
             let is_one_kind = changes.iter().all(|change| {
@@ -277,34 +274,38 @@ fn label(changes: &[ItemChange], edits: usize, before: &Video, video: &Video) ->
                 .iter()
                 .find(|(listed, _)| Some(*listed) == kind)
                 .map(|(_, name)| name.text());
-            match name {
-                _ if !is_one_kind => tr("Transitions", "Переходы").into(),
+            let label = match name {
+                _ if !is_one_kind => tr("Transitions", "Переходы").to_owned(),
                 Some(name) => match Language::current() {
                     Language::English => format!("Transition “{name}”"),
                     Language::Russian => format!("Переход «{name}»"),
-                }
-                .into(),
-                None => tr("Transition removed", "Переход убран").into(),
-            }
+                },
+                None => tr("Transition removed", "Переход убран").to_owned(),
+            };
+            times(&label, count)
         }
-        (ChangeKind::Moved { .. }, item) => match item {
-            Item::Clip(_) => tr("Clip moved", "Перенос клипа"),
-            Item::Overlay(_) => tr("Overlay moved", "Перенос наложения"),
-            Item::Title(_) => tr("Text moved", "Перенос текста"),
-            Item::Caption(_) => tr("Captions moved", "Перенос субтитров"),
-            Item::Music(_) => tr("Sound moved", "Перенос звука"),
-            Item::Effect(_) => tr("Effect moved", "Перенос эффекта"),
-        }
-        .into(),
-        (ChangeKind::Removed, item) => match item {
-            Item::Clip(_) => tr("Clip removed", "Удаление клипа"),
-            Item::Overlay(_) => tr("Overlay removed", "Удаление наложения"),
-            Item::Title(_) => tr("Text removed", "Удаление текста"),
-            Item::Caption(_) => tr("Captions removed", "Удаление субтитров"),
-            Item::Music(_) => tr("Sound removed", "Удаление звука"),
-            Item::Effect(_) => tr("Effect removed", "Удаление эффекта"),
-        }
-        .into(),
+        (ChangeKind::Moved { .. }, item) => times(
+            match item {
+                Item::Clip(_) => tr("Clip moved", "Перенос клипа"),
+                Item::Overlay(_) => tr("Overlay moved", "Перенос наложения"),
+                Item::Title(_) => tr("Text moved", "Перенос текста"),
+                Item::Caption(_) => tr("Captions moved", "Перенос субтитров"),
+                Item::Music(_) => tr("Sound moved", "Перенос звука"),
+                Item::Effect(_) => tr("Effect moved", "Перенос эффекта"),
+            },
+            count,
+        ),
+        (ChangeKind::Removed { .. }, item) => times(
+            match item {
+                Item::Clip(_) => tr("Clip removed", "Удаление клипа"),
+                Item::Overlay(_) => tr("Overlay removed", "Удаление наложения"),
+                Item::Title(_) => tr("Text removed", "Удаление текста"),
+                Item::Caption(_) => tr("Captions removed", "Удаление субтитров"),
+                Item::Music(_) => tr("Sound removed", "Удаление звука"),
+                Item::Effect(_) => tr("Effect removed", "Удаление эффекта"),
+            },
+            count,
+        ),
         (ChangeKind::New | ChangeKind::Changed, Item::Caption(_)) => format!(
             "{}, {}",
             tr("Captions", "Субтитры"),
@@ -327,23 +328,29 @@ fn label(changes: &[ItemChange], edits: usize, before: &Video, video: &Video) ->
                 .into(),
             }
         }
-        (ChangeKind::New, item) => match item {
-            Item::Clip(_) => tr("New clip", "Новый клип"),
-            Item::Overlay(_) => tr("New overlay", "Новое наложение"),
-            Item::Music(_) => tr("New sound", "Новый звук"),
-            Item::Effect(_) => tr("New effect", "Новый эффект"),
-            Item::Title(_) | Item::Caption(_) => tr("New text", "Новый текст"),
-        }
-        .into(),
-        (ChangeKind::Changed, item) => match item {
-            Item::Clip(_) if is_recolored(changes, before, video) => tr("Clip color", "Цвет клипа"),
-            Item::Clip(_) => tr("Clip changed", "Клип изменён"),
-            Item::Overlay(_) => tr("Overlay changed", "Наложение изменено"),
-            Item::Music(_) => tr("Sound changed", "Звук изменён"),
-            Item::Effect(_) => tr("Effect changed", "Эффект изменён"),
-            Item::Title(_) | Item::Caption(_) => tr("Text changed", "Текст изменён"),
-        }
-        .into(),
+        (ChangeKind::New, item) => times(
+            match item {
+                Item::Clip(_) => tr("New clip", "Новый клип"),
+                Item::Overlay(_) => tr("New overlay", "Новое наложение"),
+                Item::Music(_) => tr("New sound", "Новый звук"),
+                Item::Effect(_) => tr("New effect", "Новый эффект"),
+                Item::Title(_) | Item::Caption(_) => tr("New text", "Новый текст"),
+            },
+            count,
+        ),
+        (ChangeKind::Changed, item) => times(
+            match item {
+                Item::Clip(_) if is_recolored(changes, before, video) => {
+                    tr("Clip color", "Цвет клипа")
+                }
+                Item::Clip(_) => tr("Clip changed", "Клип изменён"),
+                Item::Overlay(_) => tr("Overlay changed", "Наложение изменено"),
+                Item::Music(_) => tr("Sound changed", "Звук изменён"),
+                Item::Effect(_) => tr("Effect changed", "Эффект изменён"),
+                Item::Title(_) | Item::Caption(_) => tr("Text changed", "Текст изменён"),
+            },
+            count,
+        ),
     }
 }
 
@@ -354,17 +361,50 @@ fn grown(change: &ItemChange) -> i64 {
     }
 }
 
-fn cut_label(lengths: &[i64], frame_rate: FrameRate) -> String {
-    let total: i64 = lengths.iter().sum();
-    if total == 0 {
+/// How many of the same there are goes after the name.
+fn times(name: &str, count: usize) -> SharedString {
+    if count == 1 {
+        name.to_owned().into()
+    } else {
+        format!("{name} ×{count}").into()
+    }
+}
+
+/// `shortened` is by how many frames the video is shorter: a cut also takes the ends of clips and
+/// whole ones.
+fn cut_label(changes: &[ItemChange], shortened: i64, frame_rate: FrameRate) -> String {
+    let mut between = 0;
+    let mut places = HashSet::new();
+    for change in changes {
+        match (change.item, change.kind) {
+            (_, ChangeKind::Cut { at, length }) if length > 0 => {
+                between += length;
+                places.insert(at);
+            }
+            (Item::Clip(_), ChangeKind::Trimmed { from }) => {
+                let (start, end) = change.span;
+                places.extend((from.0 < start).then_some(start));
+                places.extend((from.1 > end).then_some(end));
+            }
+            (Item::Clip(_), ChangeKind::Removed { .. }) => {
+                places.insert(change.span.0);
+            }
+            _ => {}
+        }
+    }
+    if between == 0 {
         return tr("Split", "Разрез").to_owned();
     }
-    let seconds = seconds_text(frame_rate.frames_to_micros(total));
-    let places = lengths.iter().filter(|length| **length > 0).count();
-    if places == 1 {
+    let gone = if shortened > 0 { shortened } else { between };
+    let seconds = seconds_text(frame_rate.frames_to_micros(gone));
+    if places.len() == 1 {
         return format!("{}, −{seconds}", tr("Cut", "Вырезано"));
     }
-    let places = counted(places, ["place", "places"], ["место", "места", "мест"]);
+    let places = counted(
+        places.len(),
+        ["place", "places"],
+        ["место", "места", "мест"],
+    );
 
     format!("{}, {places}, −{seconds}", tr("Pauses", "Паузы"))
 }

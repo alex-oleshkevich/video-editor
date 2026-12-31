@@ -44,19 +44,7 @@ fn a_reordered_clip_is_the_only_one_that_moved() {
 fn an_insert_shows_the_new_clip_and_not_the_title_it_pushed() {
     let (mut editor, video_id, _) = project_with_clips(&[30, 30]);
     let title_id = TitleId::new();
-    let title = |start| Title {
-        title_id,
-        start,
-        duration: 20,
-        text: "Кофе".into(),
-        style: TitleStyle::Large,
-        center_x: 500,
-        center_y: 500,
-        scale_percent: 100,
-        look: Default::default(),
-        track: 0,
-        animation: Default::default(),
-    };
+    let title = |start| title_at(title_id, start);
     editor
         .apply(Operation::AddTitle {
             video_id,
@@ -182,12 +170,218 @@ fn a_trim_and_a_transition_name_what_they_did() {
     );
 }
 
-fn changes_of(editor: &mut Editor, operation: Operation) -> Vec<ItemChange> {
+// A title is named when the person or the agent put it elsewhere, also in the same turn as a cut.
+// GIVEN two clips of 60 and 90 frames, one title on the first and two on the second
+// WHEN frames 10..30 are cut out, one of the titles on the second clip is put 30 frames later and
+//      the title of the first is deleted
+// THEN the title that slid with its clip is no change
+// AND the one put elsewhere moved
+// AND the deleted one would begin where the cut left its frame
+#[test]
+fn a_cut_does_not_hide_a_title_moved_with_it() {
+    let (mut editor, video_id, _) = project_with_clips(&[60, 90]);
+    let (gone, slid, moved) = (TitleId::new(), TitleId::new(), TitleId::new());
+    for title in [title_at(gone, 35), title_at(slid, 62), title_at(moved, 85)] {
+        editor
+            .apply(Operation::AddTitle { video_id, title })
+            .unwrap();
+    }
     let before = editor.project().clone();
-    editor.apply(operation).unwrap();
+
+    let cut = Operation::CutRanges {
+        video_id,
+        ranges: vec![(10, 30)],
+    };
+    editor.apply(cut).unwrap();
+    let mut put = editor.project().videos[0].titles.clone();
+    put.retain(|title| title.title_id == moved);
+    put[0].start += 30;
+    let title = put.remove(0);
+    let to = title.start;
+    editor
+        .apply(Operation::UpdateTitle { video_id, title })
+        .unwrap();
+    editor
+        .apply(Operation::DeleteTitle {
+            video_id,
+            title_id: gone,
+        })
+        .unwrap();
+
+    let titles: Vec<ItemChange> = all_changes(&before, &editor)
+        .into_iter()
+        .filter(|change| matches!(change.item, Item::Title(_)))
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            ItemChange {
+                item: Item::Title(moved),
+                kind: ChangeKind::Moved { from: (85, 105) },
+                span: (to, to + 20),
+            },
+            ItemChange {
+                item: Item::Title(gone),
+                kind: ChangeKind::Removed { track: 0 },
+                span: (15, 35),
+            },
+        ]
+    );
+}
+
+// The end of a clip put first is a move, not a cut that took frames out.
+// GIVEN a clip of 90 frames
+// WHEN it is split at frame 60 and the second part is put first
+// THEN the second part moved from 60..90 to 0..30, and nothing else changed
+#[test]
+fn a_part_split_off_and_put_first_only_moved() {
+    let (mut editor, video_id, clips) = project_with_clips(&[90]);
+    let before = editor.project().clone();
+
+    let second = split(&mut editor, video_id, clips[0], 60);
+    editor
+        .apply(Operation::MoveClip {
+            video_id,
+            clip_id: second,
+            to_index: 0,
+        })
+        .unwrap();
+
+    let moved = ItemChange {
+        item: Item::Clip(second),
+        kind: ChangeKind::Moved { from: (60, 90) },
+        span: (0, 30),
+    };
+    assert_eq!(all_changes(&before, &editor), [moved]);
+}
+
+// A still put in the middle of a clip is a new clip, and no cut.
+// GIVEN a clip of 90 frames split at frame 40
+// WHEN a frozen frame of its source is put between the parts
+// THEN from the whole clip on, the only change is the new clip at 40..70
+#[test]
+fn a_frozen_frame_between_two_parts_is_a_new_clip() {
+    let (mut editor, video_id, clips) = project_with_clips(&[90]);
+    let before = editor.project().clone();
+    split(&mut editor, video_id, clips[0], 40);
+    let media_id = editor.project().media[0].media_id;
+    let still = Clip {
+        is_frozen: true,
+        ..Clip::new(media_id, SOURCE_STEP / 4, 30)
+    };
+    let clip_id = still.clip_id;
+
+    editor
+        .apply(Operation::InsertClip {
+            video_id,
+            index: 1,
+            clip: still,
+        })
+        .unwrap();
+
+    let new = ItemChange {
+        item: Item::Clip(clip_id),
+        kind: ChangeKind::New,
+        span: (40, 70),
+    };
+    assert_eq!(all_changes(&before, &editor), [new]);
+}
+
+// Undoing a split brings nothing new and removes nothing.
+// GIVEN a clip split in two
+// WHEN the split is undone
+// THEN the clip changed, and no clip is removed
+#[test]
+fn a_split_taken_back_removes_nothing() {
+    let (mut editor, video_id, clips) = project_with_clips(&[90, 30]);
+    split(&mut editor, video_id, clips[0], 60);
+    let before = editor.project().clone();
+
+    editor.undo(video_id);
+
+    let whole = ItemChange {
+        item: Item::Clip(clips[0]),
+        kind: ChangeKind::Changed,
+        span: (0, 90),
+    };
+    assert_eq!(all_changes(&before, &editor), [whole]);
+}
+
+// A removed clip is shown where the clips around it meet now.
+// GIVEN three clips of 30 frames
+// WHEN the second half of the first and the whole second are cut out
+// THEN the first is trimmed
+// AND the second would begin at frame 15, where the third is now
+#[test]
+fn a_removed_clip_is_where_its_neighbours_meet() {
+    let (mut editor, video_id, clips) = project_with_clips(&[30, 30, 30]);
+
+    let changes = changes_of(
+        &mut editor,
+        Operation::CutRanges {
+            video_id,
+            ranges: vec![(15, 60)],
+        },
+    );
+
+    assert_eq!(
+        changes,
+        [
+            ItemChange {
+                item: Item::Clip(clips[0]),
+                kind: ChangeKind::Trimmed { from: (0, 30) },
+                span: (0, 15),
+            },
+            ItemChange {
+                item: Item::Clip(clips[1]),
+                kind: ChangeKind::Removed { track: 0 },
+                span: (15, 45),
+            },
+        ]
+    );
+}
+
+fn split(editor: &mut Editor, video_id: VideoId, clip_id: ClipId, at: i64) -> ClipId {
+    editor
+        .apply(Operation::SplitClip {
+            video_id,
+            clip_id,
+            at,
+        })
+        .unwrap();
+    let clips = &editor.project().videos[0].clips;
+    let index = clips.iter().position(|clip| clip.clip_id == clip_id);
+
+    clips[index.unwrap() + 1].clip_id
+}
+
+fn all_changes(before: &Project, editor: &Editor) -> Vec<ItemChange> {
     let after = editor.project();
 
     after.videos[0].changes_since(&before.videos[0], &after.media)
+}
+
+fn changes_of(editor: &mut Editor, operation: Operation) -> Vec<ItemChange> {
+    let before = editor.project().clone();
+    editor.apply(operation).unwrap();
+
+    all_changes(&before, editor)
+}
+
+fn title_at(title_id: TitleId, start: i64) -> Title {
+    Title {
+        title_id,
+        start,
+        duration: 20,
+        text: "Кофе".into(),
+        style: TitleStyle::Large,
+        center_x: 500,
+        center_y: 500,
+        scale_percent: 100,
+        look: Default::default(),
+        track: 0,
+        animation: Default::default(),
+    }
 }
 
 /// Each clip shows its own part of one long source.

@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 use editor_core::{ChangeKind, ClipId, Item, ItemChange, TrackKind, Video};
 use gpui::{
     AnyElement, BoxShadow, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Window, canvas, div, point, px,
+    Styled, Subscription, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 
-use super::rows::Rows;
+use super::rows::{Row, Rows};
 use super::{ClipPicture, HEADS_WIDTH, ROWS_TOP, Scale, TimelineView, slot_pictures};
 use crate::agent_layer::{
     LABEL_HEIGHT, STAGGER, Show, TRAVEL, Turn, brightness, cursor, is_label_flipped,
@@ -53,11 +53,15 @@ struct Place {
 }
 
 impl Ground {
-    /// Where the frames of `item` are, when they can be seen.
-    fn place(&self, video: &Video, item: Item, (start, end): (i64, i64)) -> Option<Place> {
-        let row = self.rows.of_item(video, item);
-        // A removed item has no row of its own any more.
-        let row = row.or_else(|| self.rows.get(kind_of(item), 0))?;
+    fn row(&self, video: &Video, change: &ItemChange) -> Option<Row> {
+        match change.kind {
+            ChangeKind::Removed { track } => Some(self.rows.of_gone(kind_of(change.item), track)),
+            _ => self.rows.of_item(video, change.item),
+        }
+    }
+
+    /// Where these frames of a row are, when they can be seen.
+    fn place(&self, row: Row, (start, end): (i64, i64)) -> Option<Place> {
         let left = self.scale.x(start);
         let place = Place {
             left,
@@ -137,7 +141,7 @@ impl AgentMarks {
             ChangeKind::New | ChangeKind::Changed => {
                 vec![ring(place, RING_FILL, opacity).into_any_element()]
             }
-            ChangeKind::Removed => vec![old_place(place, opacity).into_any_element()],
+            ChangeKind::Removed { .. } => vec![old_place(place, opacity).into_any_element()],
             ChangeKind::Transition { at: cut, .. } => {
                 let mark = Place {
                     left: at(cut) - TRANSITION_SIZE / 2.0,
@@ -281,7 +285,10 @@ impl Render for AgentMarks {
             .changes
             .iter()
             .filter(|_| !is_over)
-            .filter_map(|change| Some((ground.place(video, change.item, change.span)?, *change)))
+            .filter_map(|change| {
+                let row = ground.row(video, change)?;
+                Some((ground.place(row, change.span)?, *change))
+            })
             .collect();
         seen.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
 
@@ -382,7 +389,7 @@ fn target(ground: &Ground, change: &ItemChange, place: Place, travel: f32) -> (f
         }
         ChangeKind::Cut { at: cut, .. } => at(cut) + 2.0,
         ChangeKind::Transition { at: cut, .. } => at(cut) + 6.0,
-        ChangeKind::New | ChangeKind::Removed | ChangeKind::Changed => into,
+        ChangeKind::New | ChangeKind::Removed { .. } | ChangeKind::Changed => into,
     };
 
     (x, middle)
