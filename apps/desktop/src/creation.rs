@@ -91,7 +91,7 @@ impl Kind {
 pub struct Order {
     pub kind: Kind,
     pub prompt: String,
-    /// The length of a video, or of a sound when the agent named one; 0 for other kinds.
+    /// The length of a video; other kinds do not ask for one.
     pub seconds: u32,
     pub aspect_ratio: String,
     #[serde(skip)]
@@ -209,13 +209,6 @@ impl Order {
         }
     }
 
-    fn sound_request(&self) -> SoundRequest<'_> {
-        SoundRequest {
-            prompt: &self.prompt,
-            seconds: self.seconds,
-        }
-    }
-
     fn video_request<'a>(&'a self, model: &'a Model) -> VideoRequest<'a> {
         let resolution = model
             .resolutions
@@ -287,7 +280,7 @@ impl Order {
                     .usage(),
             ),
             Kind::Music => model.estimate(MusicRequest { prompt }.usage()),
-            Kind::Effect => model.estimate(self.sound_request().usage()),
+            Kind::Effect => model.estimate(SoundRequest { prompt }.usage()),
         }
     }
 
@@ -873,11 +866,11 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
     if kind == Kind::Video && order.change.is_none() {
         order.seconds = duration_ms.map_or(DEFAULT_VIDEO_SECONDS, seconds_of);
     } else if let Some(duration_ms) = duration_ms.filter(|_| kind != Kind::Video) {
-        let seconds = seconds_of(duration_ms);
-        order.prompt = format!("{}. About {seconds} seconds long.", order.prompt);
-        if kind == Kind::Effect {
-            order.seconds = seconds;
-        }
+        order.prompt = format!(
+            "{}. About {} seconds long.",
+            order.prompt,
+            seconds_of(duration_ms)
+        );
     }
 
     let catalog = prepare_catalog().map_err(|problem| problem.told())?;
@@ -2511,7 +2504,7 @@ impl Call {
                 client.music(reserved, &download).await
             }
             Kind::Effect => {
-                let request = self.order.sound_request();
+                let request = SoundRequest { prompt };
                 let reserved = ledger
                     .after_sounds(|| {
                         let yes = confirmation.as_deref_mut();
