@@ -213,12 +213,6 @@ pub(crate) fn http_builder() -> reqwest::ClientBuilder {
 /// The last checks of a paid request. On an error nothing may be sent, and the money goes back.
 /// It waits while a sound is being made, unless the person stops the call.
 pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
-    if reservation
-        .catalog_fetched_at
-        .is_some_and(|date| !Catalog::prices_are_fresh(date))
-    {
-        return Err(ApiError::PriceExpired);
-    }
     let is_stopped = |reservation: &Reservation| {
         let submission = reservation.submission.as_ref();
         submission.is_some_and(Submission::is_stopped)
@@ -231,6 +225,13 @@ pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), 
             checked => break checked,
         }
     };
+    // After the wait: the prices can expire during it.
+    if reservation
+        .catalog_fetched_at
+        .is_some_and(|date| !Catalog::prices_are_fresh(date))
+    {
+        return Err(ApiError::PriceExpired);
+    }
     let checked = checked.and_then(|()| reservation.prepare_receipt());
     if let Err(error) = checked {
         return Err(match error {
