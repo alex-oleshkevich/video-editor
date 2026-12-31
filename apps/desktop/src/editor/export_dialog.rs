@@ -16,10 +16,10 @@ use editor_media::{
     AudioCodec, Content, ExportSettings, VideoCodec, give_memory_back, is_software_av1,
 };
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity,
-    Window, div, img, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
+    WeakEntity, Window, div, img, prelude::*, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
@@ -405,6 +405,7 @@ impl ExportDialog {
 
         Some(
             div()
+                .flex_none()
                 .border_t_1()
                 .border_color(theme::line())
                 .pt(px(SECTION_GAP))
@@ -2026,7 +2027,11 @@ impl ExportDialog {
             .child(
                 export_details_button(show_details)
                     .self_start()
-                    .on_click(cx.listener(move |dialog, _, _, cx| {
+                    .on_click(cx.listener(move |dialog, event: &ClickEvent, window, cx| {
+                        // A click may remove the control that has the keys; the button keeps them.
+                        if !event.is_keyboard() {
+                            window.focus(&dialog.focus, cx);
+                        }
                         Settings::change(
                             |settings| settings.show_export_details = !show_details,
                             cx,
@@ -2214,10 +2219,10 @@ impl Render for ExportDialog {
             })
             .child(page)
             .when(self.cover_refused, |dialog| {
-                dialog.child(tr(
+                dialog.child(div().flex_none().child(tr(
                     "Could not open the image. Choose another one.",
                     "Не удалось открыть картинку. Выберите другую.",
-                ))
+                )))
             })
             .children(self.remark_list(cx))
             .child(self.footer(show_details, cx))

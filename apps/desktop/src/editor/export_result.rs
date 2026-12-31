@@ -38,6 +38,8 @@ const DIALOG_WIDTH: f32 = 560.0;
 const COVER_WIDTH: f32 = 216.0;
 const COVER_HEIGHT: f32 = 332.0;
 const SHOWN_TAG_CHARS: usize = 16;
+const FILE_ROW_HEIGHT: f32 = 28.0;
+const MAX_FILES_VISIBLE: f32 = 6.5;
 
 pub struct ExportResult {
     session: Entity<Session>,
@@ -540,7 +542,8 @@ impl ExportResult {
             .child(
                 div()
                     .id("result-files")
-                    .max_h(px(124.0))
+                    // Half a row shows that the list goes on.
+                    .max_h(px(FILE_ROW_HEIGHT * MAX_FILES_VISIBLE))
                     .overflow_y_scroll()
                     .children(self.files.iter().cloned().enumerate().map(|(index, path)| {
                         let name = path
@@ -550,6 +553,8 @@ impl ExportResult {
                             .into_owned();
                         div()
                             .flex()
+                            .flex_none()
+                            .h(px(FILE_ROW_HEIGHT))
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
@@ -690,7 +695,11 @@ impl Render for ExportResult {
                     .child(
                         export_details_button(self.show_details)
                             .self_start()
-                            .on_click(cx.listener(|result, _, _, cx| {
+                            .on_click(cx.listener(|result, event: &ClickEvent, window, cx| {
+                                // A click may remove the field that has the keys.
+                                if !event.is_keyboard() {
+                                    window.focus(&result.focus, cx);
+                                }
                                 result.show_details = !result.show_details;
                                 Settings::change(
                                     |settings| settings.show_export_details = result.show_details,

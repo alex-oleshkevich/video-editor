@@ -795,7 +795,7 @@ impl EditorView {
         );
     }
 
-    fn overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.overlay.as_ref()? {
             Overlay::Export(dialog) => Some(
                 crate::parts::dialog_shade(
@@ -1116,7 +1116,7 @@ impl Render for EditorView {
             let (content, since) = areas[index];
             veil((name, content.unwrap_or_default()), since?)
         });
-        let overlay = self.overlay(window, cx);
+        let overlay = self.overlay(cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
 
