@@ -551,6 +551,12 @@ impl TimelineView {
     /// The moment under the pointer keeps its place on the screen. The zoom is counted from the
     /// start of the gesture, so that fingers moved back return it even from past a limit.
     fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        // A drag holds the scale it started with, so it ends the gesture: what the fingers did
+        // during it must not arrive after it.
+        if self.drag.is_some() || cx.has_active_drag() {
+            self.pinch = None;
+            return;
+        }
         if event.phase == TouchPhase::Started {
             self.pinch = Some(Pinch {
                 zoom: self.zoom,
@@ -572,9 +578,8 @@ impl TimelineView {
             self.pinch = None;
         }
 
-        // A NaN would stay in the zoom for good. A drag holds the scale it started with.
-        let is_usable = scale.is_finite() && scale > 0.0;
-        if !is_usable || self.drag.is_some() || cx.has_active_drag() {
+        // A NaN would stay in the zoom for good.
+        if !scale.is_finite() || scale <= 0.0 {
             return;
         }
         let x = f32::from(event.position.x - self.origin.x).max(START);

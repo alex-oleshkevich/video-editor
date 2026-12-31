@@ -50,6 +50,8 @@ pub(super) struct ClipWaves {
     /// The scale of the latest finished tiles of each sound at each speed, shown while a new
     /// scale is drawn.
     drawn_scales: HashMap<(usize, u32), u64>,
+    /// The scale of each of them in this frame, or none when a clip still lacks a tile.
+    frame_scales: HashMap<(usize, u32), Option<u64>>,
     frame: u64,
     jobs: Vec<Job>,
     working: bool,
@@ -57,6 +59,11 @@ pub(super) struct ClipWaves {
 
 impl ClipWaves {
     pub fn begin_frame(&mut self, window: &mut Window) {
+        for (kind, scale) in self.frame_scales.drain() {
+            if let Some(scale) = scale {
+                self.drawn_scales.insert(kind, scale);
+            }
+        }
         if self.tiles.len() >= MAX_TILES && !self.working {
             // What the last frame showed stays: it stands in while a new scale is drawn.
             let last_frame = self.frame;
@@ -93,9 +100,14 @@ impl ClipWaves {
             index: 0,
         };
         let (pictures, missing) = self.drawn(current, &sampling, left, visible);
+        let frame_scale = self
+            .frame_scales
+            .entry((sound, speed))
+            .or_insert(Some(scale));
         if missing.is_empty() {
             return pictures;
         }
+        *frame_scale = None;
 
         for tile in missing {
             if !self.working && self.jobs.len() < MAX_BATCH && !self.tiles.contains_key(&tile) {
