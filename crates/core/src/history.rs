@@ -221,6 +221,20 @@ pub struct Editor {
     histories: Arc<HashMap<VideoId, History>>,
 }
 
+/// A drag of several items is a `Batch`, and so are some inserts.
+fn is_same_kind(open: &Operation, next: &Operation) -> bool {
+    match (open, next) {
+        (Operation::Batch { operations: open }, Operation::Batch { operations: next }) => {
+            open.len() == next.len()
+                && open
+                    .iter()
+                    .zip(next)
+                    .all(|(open, next)| is_same_kind(open, next))
+        }
+        _ => std::mem::discriminant(open) == std::mem::discriminant(next),
+    }
+}
+
 impl Editor {
     pub fn new(project: Project) -> Self {
         Self {
@@ -638,6 +652,12 @@ impl Editor {
         Ok(())
     }
 
+    /// Whether `replace_last` would go on with a step, and not begin one.
+    pub fn has_open_step(&self, video_id: VideoId) -> bool {
+        let history = self.histories.get(&video_id);
+        history.is_some_and(|history| history.has_open_step)
+    }
+
     /// One drag is one step in the history: each move replaces the step of the move before it.
     /// `false` when the move repeats the one before it, so nothing changed.
     pub fn replace_last(&mut self, operation: Operation) -> Result<bool, OperationError> {
@@ -649,7 +669,6 @@ impl Editor {
         let Some(entry) = open_step else {
             return self.apply(operation).map(|()| true);
         };
-        let entry = Arc::make_mut(entry);
         // A drag that made a layer goes on changing it, and its step stays the one that adds it.
         let operation = match (&entry.operation, operation) {
             (
@@ -660,6 +679,11 @@ impl Editor {
             }
             (_, operation) => operation,
         };
+        // A copy can end between two moves, and its step is not the drag's.
+        if !is_same_kind(&entry.operation, &operation) {
+            return self.apply(operation).map(|()| true);
+        }
+        let entry = Arc::make_mut(entry);
         if entry.operation == operation {
             return Ok(false);
         }

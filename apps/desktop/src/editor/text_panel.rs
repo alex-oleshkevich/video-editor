@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 
-use super::dragged::{DragGhost, DraggedTitle};
+use super::dragged::{DragGhost, Dragged};
 use super::panel::{labelled_slider, panel_header, slide};
 use super::track_heads::track_name;
 use super::{PANEL_RIGHT, RAIL_WIDTH};
@@ -369,12 +369,12 @@ impl TextPanel {
             .justify_center()
             .bg(theme::raised())
             .hover(|tile| tile.bg(theme::track()))
-            .on_drag(DraggedTitle(style), move |_, _, _, cx| {
-                cx.new(|_| DragGhost(name.text().into()))
+            .on_drag(Dragged::Title(style), move |_, grabbed, _, cx| {
+                cx.new(|_| DragGhost(name.text().into(), grabbed))
             })
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.session.update(cx, |session, cx| {
-                    session.add_title_to_type(style, None, TITLE_CENTER, window, cx);
+                    session.add_title_to_type(style, TITLE_CENTER, window, cx);
                 });
             }))
             .child(style_sample(style))
@@ -515,7 +515,7 @@ impl TextPanel {
                     .on_click(cx.listener(|panel, _, window, cx| {
                         panel.session.update(cx, |session, cx| {
                             let style = TitleStyle::Large;
-                            session.add_title_to_type(style, None, TITLE_CENTER, window, cx);
+                            session.add_title_to_type(style, TITLE_CENTER, window, cx);
                         });
                     }))
                     .child(icon("plus", px(16.0), theme::text()))

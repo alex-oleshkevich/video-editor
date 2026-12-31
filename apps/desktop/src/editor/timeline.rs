@@ -14,15 +14,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, Media, MediaKind, MusicId, Operation,
-    Overlay, Target, TimeBase, TrackKind, Video, VideoId,
+    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
+    Operation, Overlay, Project, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
-    App, Bounds, ContentMask, Context, Corners, CursorStyle, Div, DragMoveEvent, Entity,
-    ExternalPaths, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, point,
-    prelude::*, px, size,
+    App, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent,
+    Entity, ExternalPaths, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
+    RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -31,7 +31,8 @@ use gpui_component::menu::ContextMenuExt;
 
 use super::captions_panel::subtitle_file;
 use super::crop;
-use super::dragged::{DraggedCaptionStyle, DraggedFile, DraggedMedia, DraggedTitle};
+use super::dragged;
+use super::is_timeline_shown;
 use super::menus;
 use super::track_heads;
 use super::{ClearRange, DeleteClip, EditText, SplitClip};
@@ -161,6 +162,13 @@ struct Fitted {
     frames: i64,
 }
 
+/// A pinch in progress: the zoom it started at and how far the fingers have scaled since.
+#[derive(Clone, Copy)]
+struct Pinch {
+    zoom: f32,
+    scale: f32,
+}
+
 enum Drag {
     Playhead,
     Keyframe {
@@ -178,7 +186,8 @@ enum Drag {
         from_x: f32,
         /// Where the cut after the clip was when it was grabbed.
         cut: i64,
-        has_started: bool,
+        /// The project as the last step left it. `None`: no step yet.
+        base: Option<Arc<Project>>,
     },
     Clip {
         clip_id: ClipId,
@@ -250,6 +259,7 @@ pub struct TimelineView {
     playhead: Entity<PlayheadView>,
     play_controls: Entity<PlayControls>,
     zoom: f32,
+    pinch: Option<Pinch>,
     fitted: Fitted,
     /// The video the zoom and the scroll belong to.
     video_shown: Option<VideoId>,
@@ -317,6 +327,7 @@ impl TimelineView {
             _playhead_moved: playhead_moved,
             session,
             zoom: FIT_ZOOM,
+            pinch: None,
             fitted: Fitted::default(),
             video_shown: None,
             scroll: 0.0,
@@ -509,27 +520,75 @@ impl TimelineView {
             scroll: 0.0,
             ..self.scale(video)
         };
-        // What is held past the end can be scrolled to.
+        // A held clip makes the video longer. An edit since may have moved the end it was at.
         let held = self.dropping.as_ref().and_then(Dropping::landed);
-        let held_end = held.map_or(0, |landing| landing.start + landing.duration);
+        let held_end = held
+            .filter(|landing| matches!(landing.on, LandsOn::Track(TrackKind::Main, _)))
+            .map_or(0, |clip| clip.start.min(video.duration()) + clip.duration);
         (scale.x(shown_end(video).max(held_end)) + GUTTER - self.width).max(0.0)
     }
 
     pub fn zoom_by(&mut self, steps: i32, cx: &mut Context<Self>) {
-        self.set_zoom(self.zoom + steps as f32 * ZOOM_STEP, cx);
+        let zoom = self.zoom + steps as f32 * ZOOM_STEP;
+        self.set_zoom(zoom, self.playhead_micros(cx), cx);
     }
 
-    /// The playhead keeps its place on the screen.
-    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let micros = session.playback.read(cx).micros();
-        let video = session.video();
+    fn playhead_micros(&self, cx: &App) -> i64 {
+        self.session.read(cx).playback.read(cx).micros()
+    }
+
+    /// The moment `micros` keeps its place on the screen.
+    fn set_zoom(&mut self, zoom: f32, micros: i64, cx: &mut Context<Self>) {
+        let zoom = zoom.clamp(0.0, 1.0);
+        if zoom == self.zoom {
+            return;
+        }
+        let video = self.session.read(cx).video();
         let before = self.scale(video).x_of_micros(micros);
 
-        self.zoom = zoom.clamp(0.0, 1.0);
+        self.zoom = zoom;
         let moved = self.scale(video).x_of_micros(micros) - before;
         self.scroll = (self.scroll + moved).clamp(0.0, self.max_scroll(video));
         cx.notify();
+    }
+
+    /// The moment under the pointer keeps its place on the screen. The zoom is counted from the
+    /// start of the gesture, so that fingers moved back return it even from past a limit.
+    fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        // A drag holds the scale it started with, so it ends the gesture: what the fingers did
+        // during it must not arrive after it.
+        if self.drag.is_some() || cx.has_active_drag() {
+            self.pinch = None;
+            return;
+        }
+        if event.phase == TouchPhase::Started {
+            self.pinch = Some(Pinch {
+                zoom: self.zoom,
+                scale: 1.0,
+            });
+        }
+        let Some(pinch) = &mut self.pinch else {
+            return;
+        };
+        // Linux sends the change of a scale counted from the start of the gesture, macOS and
+        // Windows the change since the event before.
+        if cfg!(target_os = "linux") {
+            pinch.scale += event.delta;
+        } else {
+            pinch.scale *= 1.0 + event.delta;
+        }
+        let Pinch { zoom, scale } = *pinch;
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.pinch = None;
+        }
+
+        // A NaN would stay in the zoom for good.
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let x = f32::from(event.position.x - self.origin.x).max(START);
+        let micros = self.scale(self.session.read(cx).video()).micros(x);
+        self.set_zoom(zoom + scale.ln() / ZOOM_RANGE.ln(), micros, cx);
     }
 
     fn scroll_by(&mut self, distance: f32, cx: &mut Context<Self>) {
@@ -656,7 +715,7 @@ impl TimelineView {
                 edge,
                 from_x: x,
                 cut,
-                has_started: false,
+                base: None,
             });
             return;
         }
@@ -737,7 +796,7 @@ impl TimelineView {
         let by = if (x - from_x).abs() < DRAG_START {
             by
         } else {
-            self.snapped(edges, by, &[], video, &scale, cx)
+            self.snapped(edges, by, &[], video, &scale, false, cx)
         };
         let Some(media) = session.project().media(overlay.media_id) else {
             return;
@@ -825,12 +884,18 @@ impl TimelineView {
                 edge,
                 from_x,
                 cut,
-                has_started,
+                base,
             }) => {
                 let cut = *cut;
                 let (clip_id, edge, moved) = (*clip_id, *edge, new_x - *from_x);
-                let is_first = !*has_started;
+                let is_first = base.is_none();
                 let session = self.session.read(cx);
+                // A trim is measured from the press: over somebody's edit it would count twice.
+                if (base.as_ref()).is_some_and(|base| !session.is_drag_open(base)) {
+                    self.drag = None;
+                    cx.notify();
+                    return;
+                }
                 let scale = self.scale(session.video());
                 let by = scale.frames_in(moved);
                 // Snapping waits for a real move, or a click would nudge the cut.
@@ -851,15 +916,20 @@ impl TimelineView {
                     return;
                 }
 
-                self.session.update(cx, |session, cx| {
+                let left = self.session.update(cx, |session, cx| {
+                    let before = session.project().clone();
                     if is_first {
                         session.apply(operation, window, cx);
                     } else {
                         session.apply_drag(operation, window, cx);
                     }
+                    let project = session.project();
+                    // A refused first step leaves nothing to go on with.
+                    let has_step = !is_first || !Arc::ptr_eq(&before, project);
+                    has_step.then(|| project.clone())
                 });
-                if let Some(Drag::Trim { has_started, .. }) = &mut self.drag {
-                    *has_started = true;
+                if let Some(Drag::Trim { base, .. }) = &mut self.drag {
+                    *base = left;
                 }
             }
         }
@@ -1393,7 +1463,9 @@ impl TimelineView {
                 tr("Timeline zoom", "Масштаб таймлайна"),
                 self.zoom,
                 move |value, _, _, cx| {
-                    let _ = timeline.update(cx, |timeline, cx| timeline.set_zoom(value, cx));
+                    let _ = timeline.update(cx, |timeline, cx| {
+                        timeline.set_zoom(value, timeline.playhead_micros(cx), cx)
+                    });
                 },
             )))
             .child(zoom_in)
@@ -1485,6 +1557,7 @@ impl TimelineView {
                         source_start: media.time_base.ticks_to_micros(clip.source_start)
                             + (f64::from(inset) * micros_per_pixel) as i64,
                         micros_per_pixel,
+                        speed_percent: clip.speed_percent,
                         width: width - first_gap - last_gap - 2.0 * CLIP_BAR_INSET,
                     };
                     wave = clip_waves.pictures(
@@ -1633,7 +1706,7 @@ impl TimelineView {
         }
 
         if let Some((landing, media_id, source_start)) = self.held_sound()
-            && let Some(row) = rows.get(TrackKind::Music, landing.track)
+            && let Some(row) = rows.of_landing(&landing)
             && let Some(peaks) = session.peaks(media_id)
             && let Some(media) = session.project().media(media_id)
         {
@@ -2127,11 +2200,7 @@ fn dragged_overlay(
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.width = (window_room(window).width - chat_width(cx)).into();
-        if !cx.has_active_drag() {
-            self.forget_drop(window, cx);
-        }
         self.scroll_held(window, cx);
-        self.point_again(cx);
         let session = self.session.read(cx);
         let video = session.video();
         let (clips, frames) = (video.clips.len(), shown_end(video));
@@ -2150,24 +2219,23 @@ impl Render for TimelineView {
         }
         self.fitted.clips = self.fitted.clips.min(clips);
         self.scroll = self.scroll.min(self.max_scroll(video));
+        // After the zoom and the scroll: the release asks with those too.
+        self.point_again(window, cx);
+        let session = self.session.read(cx);
+        let video = session.video();
         let rows = self.rows_of(session);
         self.rows_scroll.content.set(rows.height);
         // Once when the project opens and again for a new track; in between the person scrolls.
         // A row that is there only while something is held does not count.
-        if self.height > 0.0 && !cx.has_active_drag() && rows.list.len() != self.rows_shown {
-            if rows.list.len() > self.rows_shown {
-                self.rows_scroll.offset.set(rows.main_top());
+        if self.height > 0.0 && !cx.has_active_drag() {
+            // A title held over the video stays a frame longer than the drag: only real rows count.
+            let is_held = self.room.is_some() || self.coming(session).is_some();
+            let without_it = is_held.then(|| Rows::of(video));
+            let real = without_it.as_ref().unwrap_or(&rows);
+            if real.list.len() > self.rows_shown {
+                self.rows_scroll.offset.set(real.main_top());
             }
-            self.rows_shown = rows.list.len();
-        }
-        if !cx.has_active_drag()
-            && let Some(below_main) = self.scroll_after_drag.take()
-        {
-            // The preview takes its held title away one frame later, so only the real rows count.
-            let main_top = Rows::of(video).main_top();
-            self.rows_scroll
-                .offset
-                .set((main_top + below_main).max(0.0));
+            self.rows_shown = real.list.len();
         }
         let new_row = rows.new_row;
         let mut scroll_y = self.rows_scroll.offset.get();
@@ -2270,6 +2338,7 @@ impl Render for TimelineView {
         let session = self.session.read(cx);
         let drop_block = self.drop_block(session, &scale, &rows, new_row);
         let drop_head = self.drop_head(new_row);
+        let lit_cuts = self.lit_cuts(session.video(), &scale, &rows);
         let drop_label = self.drop_label(session, &scale, &rows);
         let fade_dots: Vec<_> = self
             .fade_handles(session)
@@ -2341,28 +2410,11 @@ impl Render for TimelineView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::point_menu))
             .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedMedia>, window, cx| {
-                    let held = Held::media(event.drag(cx), timeline.session.read(cx));
-                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedFile>, window, cx| {
+                |timeline, event: &DragMoveEvent<dragged::Dragged>, window, cx| {
+                    let (position, bounds) = (event.event.position, event.bounds);
                     let rate = timeline.session.read(cx).video().frame_rate;
-                    let held = Held::file(event.drag(cx), rate);
-                    timeline.point_drop(event.event.position, event.bounds, held, window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedTitle>, window, cx| {
-                    let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::title(), window, cx);
-                },
-            ))
-            .on_drag_move(cx.listener(
-                |timeline, event: &DragMoveEvent<DraggedCaptionStyle>, window, cx| {
-                    let (position, bounds) = (event.event.position, event.bounds);
-                    timeline.point_drop(position, bounds, Held::CaptionStyle, window, cx);
+                    let held = Held::of(event.drag(cx), rate);
+                    timeline.point_drop(position, bounds, held, window, cx);
                 },
             ))
             .on_drag_move(cx.listener(
@@ -2375,17 +2427,9 @@ impl Render for TimelineView {
                     timeline.point_drop(position, bounds, held, window, cx);
                 },
             ))
-            .on_drop(cx.listener(Self::drop_media))
-            .on_drop(cx.listener(Self::drop_title))
-            .on_drop(cx.listener(Self::drop_caption_style))
-            .on_drop(cx.listener(Self::drop_library_file))
+            .on_drop(cx.listener(Self::drop_dragged))
             .on_drop(cx.listener(|timeline, paths: &ExternalPaths, window, cx| {
-                let files = paths
-                    .paths()
-                    .iter()
-                    .map(|path| (path.clone(), None))
-                    .collect();
-                timeline.drop_paths(files, window, cx);
+                timeline.drop_paths(paths.paths().to_vec(), window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2398,7 +2442,7 @@ impl Render for TimelineView {
                 canvas(
                     {
                         let timeline = timeline.clone();
-                        move |bounds, _, cx| {
+                        move |bounds, window, cx| {
                             rows_view.set(Bounds::from_corners(
                                 bounds.origin + point(px(0.0), px(ROWS_TOP)),
                                 bounds.bottom_right(),
@@ -2411,9 +2455,22 @@ impl Render for TimelineView {
                                     cx.notify();
                                 }
                             });
+
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
                         }
                     },
-                    move |bounds, (), window, _| {
+                    move |bounds, hitbox, window, _| {
+                        // Not `.on_pinch`: it ignores the gesture after a key press until the
+                        // mouse moves.
+                        let pinched = timeline.clone();
+                        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && hitbox.is_hovered_at(event.position, window)
+                            {
+                                let _ =
+                                    pinched.update(cx, |timeline, cx| timeline.pinch(event, cx));
+                            }
+                        });
                         let rows_area = Bounds::from_corners(
                             bounds.origin + point(px(0.0), px(ROWS_TOP - MARK_OVERHANG)),
                             bounds.bottom_right(),
@@ -2443,6 +2500,7 @@ impl Render for TimelineView {
                     .children(drop_block)
                     .children(fade_dots)
                     .children(marks)
+                    .children(lit_cuts)
                     .children(keyframe_marks)
                     // Over what is scrolled to the left, under nothing.
                     .child(
@@ -2801,7 +2859,7 @@ impl Render for PlayControls {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
 
-        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        let has_timeline = is_timeline_shown(cx);
         let time = div()
             .absolute()
             .left(px(16.0))

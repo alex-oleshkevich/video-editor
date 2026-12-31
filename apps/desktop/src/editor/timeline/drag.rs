@@ -271,6 +271,7 @@ impl TimelineView {
                 &moved,
                 video,
                 &scale,
+                false,
                 cx,
             )
         };

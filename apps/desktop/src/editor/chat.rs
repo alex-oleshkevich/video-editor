@@ -4,6 +4,7 @@ mod permission_card;
 mod review_panel;
 mod selection;
 mod shot_card;
+mod voice;
 mod work;
 
 pub(super) use create_form::Making;
@@ -26,7 +27,7 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Enter, Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -135,6 +136,7 @@ pub struct ChatView {
     chosen_result: Option<(String, MediaId)>,
     /// The count of key changes that the last look at the key saw.
     key_changes: Option<u64>,
+    dictation: voice::Dictation,
     _subscriptions: [Subscription; 8],
 }
 
@@ -265,6 +267,7 @@ impl ChatView {
             opened_steps: HashSet::new(),
             placeholder: "",
             seen_done,
+            dictation: voice::Dictation::Idle,
             _subscriptions: subscriptions,
         };
         chat.update_placeholder(window, cx);
@@ -368,6 +371,7 @@ impl ChatView {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A turn can have ended with its news not heard yet: what waited goes first.
         self.settle(window, cx);
+        self.drop_dictation(window, cx);
         let text = self.message.read(cx).value().trim().to_owned();
         let assistant = self.assistant.read(cx);
         let is_stopping = assistant
@@ -524,7 +528,7 @@ impl ChatView {
             self.message
                 .update(cx, |message, cx| message.focus(window, cx));
         // A card that asks is answered first.
-        } else if self.returning.take().is_some() {
+        } else if self.returning.take().is_some() || self.drop_dictation(window, cx) {
             cx.notify();
         } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
             self.stop(window, cx);
@@ -1465,14 +1469,28 @@ impl ChatView {
             .rounded(px(12.0))
             .bg(theme::raised())
             .children(self.selection_chip(cx))
+            .children(self.dictation_status(cx))
             .child(
-                div().min_w_0().py(px(5.0)).child(
-                    Textarea::new(&self.message)
-                        .appearance(false)
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
-                ),
+                div()
+                    .min_w_0()
+                    .py(px(5.0))
+                    // A readonly field handles no Enter, so it arrives here.
+                    .when(self.is_dictating(), |field| {
+                        field.on_action(cx.listener(|chat, enter: &Enter, window, cx| {
+                            if !enter.shift {
+                                chat.send(window, cx);
+                            }
+                        }))
+                    })
+                    .child(
+                        Textarea::new(&self.message)
+                            // What is heard is written here: an edit would be written over.
+                            .readonly(self.is_dictating())
+                            .appearance(false)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
+                    ),
             )
             .child(
                 div()
@@ -1487,6 +1505,7 @@ impl ChatView {
                         self.catalog.as_ref(),
                         cx,
                     )))
+                    .child(self.dictation_button(cx))
                     .child(action),
             )
             .relative()
