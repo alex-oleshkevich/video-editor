@@ -7,7 +7,7 @@ use editor_core::{
     Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Edge, Editor, FrameRate, Media,
     MediaId, MediaKind, Operation, OperationError, PlacedClip, Platform, PlatformTable, Project,
     ProjectHold, Rgb, SaveQueue, SpokenWord, Video, VideoFrame, VideoId, add_caption,
-    captions_from_speech, find_key_words, media_path, parts, replace_captions,
+    captions_from_speech, find_key_words, media_path, parts,
 };
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, Output, OverlayFrame, RenderedFrame, SceneFrames,
@@ -336,15 +336,16 @@ impl Session {
             return Ok(false);
         }
 
-        let operation = replace_captions(project, video.video_id, captions);
+        let operation = video.replace_captions(captions);
         self.apply(operation, false)?;
         Ok(true)
     }
 
     /// Adds a phrase written by hand. `None` when there is no room for it.
     pub fn add_caption(&mut self, frame: i64, text: &str) -> Result<Option<CaptionId>> {
-        let video = first_video(self.editor.project())?;
-        let Some((caption_id, operation)) = add_caption(video, frame, text) else {
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let Some((caption_id, operation)) = add_caption(project, video, frame, text) else {
             return Ok(None);
         };
 

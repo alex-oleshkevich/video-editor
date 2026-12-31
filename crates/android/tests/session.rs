@@ -152,13 +152,14 @@ fn project(dir: &Path) -> Project {
         look: None,
         style: Some(CaptionStyle::Plate),
         words: Vec::new(),
+        anchor_music_id: Some(MusicId::new()),
     }];
 
     project
 }
 
 // The phone draws what the desktop draws.
-// GIVEN a saved project with a transition, a green screen, overlays and captions
+// GIVEN a saved project with a transition, a green screen, overlays and a caption made for a sound
 // WHEN its frames are drawn from the pictures the session asks for
 // THEN each has the same bytes as the desktop preview
 // AND a picture that was given is not asked for again

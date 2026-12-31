@@ -47,10 +47,11 @@ pub fn ledger() -> Result<Ledger> {
 }
 
 pub fn flush_ledger() {
-    if let Some(ledger) = LEDGER.get()
-        && let Err(error) = ledger.flush()
-    {
-        tracing::warn!(%error, "cannot write the budget");
+    if let Some(ledger) = LEDGER.get() {
+        ledger.settle_open_dictation();
+        if let Err(error) = ledger.flush() {
+            tracing::warn!(%error, "cannot write the budget");
+        }
     }
 }
 

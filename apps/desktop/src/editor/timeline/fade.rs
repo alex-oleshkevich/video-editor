@@ -98,7 +98,7 @@ impl TimelineView {
         let Some((sound, fade_in, fade_out)) = sound_of(session, video, item) else {
             return Vec::new();
         };
-        let rows = super::rows::Rows::of(video);
+        let rows = self.rows_of(session);
         let (Some(row), Some((start, end))) = (rows.of_item(video, item), video.span(item)) else {
             return Vec::new();
         };

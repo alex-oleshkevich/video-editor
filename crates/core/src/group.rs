@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use crate::caption::clamp_words;
 use crate::operation::{Edge, Operation};
 use crate::project::{
     Caption, CaptionId, Clip, ClipId, EffectId, EffectLayer, MusicClip, MusicId, Overlay,
@@ -240,6 +243,10 @@ impl Video {
                 music.start += inserted;
             }
         }
+        let copied_sounds = copied.anchored.iter().chain(&copied.music);
+        let music_ids: HashMap<MusicId, MusicId> = copied_sounds
+            .map(|sound| (sound.music_id, MusicId::new()))
+            .collect();
         let mut sounds = Vec::new();
         let mut clip_start = at;
         for (offset, clip) in copied.clips.iter().enumerate() {
@@ -253,7 +260,7 @@ impl Video {
                 let track =
                     shifted.free_track(TrackKind::Music, sound.track, (start, duration), &[]);
                 let sound = MusicClip {
-                    music_id: MusicId::new(),
+                    music_id: music_ids[&sound.music_id],
                     start,
                     duration,
                     track,
@@ -311,10 +318,20 @@ impl Video {
         }
         for caption in &copied.captions {
             let (start, duration) = place(caption.start, caption.duration);
+            let mut words = caption.words.clone();
+            // A copy cut short by the end of the video keeps its text, as a trim does.
+            if duration < caption.duration {
+                clamp_words(&mut words, duration);
+            }
             let caption = Caption {
                 caption_id: CaptionId::new(),
                 start,
                 duration,
+                words,
+                // Copied without its sound it stays on the picture.
+                anchor_music_id: caption
+                    .anchor_music_id
+                    .and_then(|music_id| music_ids.get(&music_id).copied()),
                 ..caption.clone()
             };
             added.push(Item::Caption(caption.caption_id));
@@ -324,7 +341,7 @@ impl Video {
             let (start, duration) = place(music.start, music.duration);
             let track = shifted.free_track(TrackKind::Music, music.track, (start, duration), &[]);
             let music = MusicClip {
-                music_id: MusicId::new(),
+                music_id: music_ids[&music.music_id],
                 start,
                 duration,
                 track,

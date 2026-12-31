@@ -2,15 +2,16 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use editor_core::{
-    Background, CaptionStyle, Clip, ColorAdjustment, ColorInfo, Crop, Effect, EffectKind, Filter,
-    FilterKind, FrameRate, Framing, GreenScreen, Matrix, MediaId, Motion, Outline, Overlay,
-    OverlayId, PixelLayout, Placement, ProgressBar, Rotation, Shade, Sticker, StickerAppearance,
-    StickerKind, TextEffect, TextLook, TextPose, Title, TitleId, TitleStyle, Transfer,
-    TransitionKind, VideoFrame, apple_log_to_srgb, framed,
+    Background, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ColorAdjustment, ColorInfo,
+    Crop, Effect, EffectKind, Filter, FilterKind, FrameRate, Framing, GreenScreen, Matrix, MediaId,
+    Motion, Outline, Overlay, OverlayId, PixelLayout, Placement, ProgressBar, Project, Rotation,
+    Shade, Sticker, StickerAppearance, StickerKind, TextEffect, TextLook, TextPose, Title, TitleId,
+    TitleStyle, Transfer, TransitionKind, VideoFrame, apple_log_to_srgb, framed,
 };
 use editor_render::{
     Backdrop, CaptionLayer, ClipLayout, Compositor, FrameScene, Incoming, LayerLook, Output,
-    OverlayPicture, Picture, RenderedFrame, TitleRuler, clip_corners, screen_color, sticker_frame,
+    OverlayPicture, Picture, RenderedFrame, SaidWords, TitleRuler, caption_layer, clip_corners,
+    screen_color, sticker_frame,
 };
 
 const BARS: [[u8; 3]; 8] = [
@@ -1111,7 +1112,11 @@ fn emoji_keep_their_colors_and_appear_whole() {
         style: CaptionStyle::CurrentWord,
         look: Default::default(),
         progress_percent: 50,
-        words_said: Some(1),
+        words_said: Some(SaidWords {
+            count: 1,
+            current: Some(0),
+            is_last: false,
+        }),
         word_percent: 0,
         keys: Vec::new(),
         key_look: Default::default(),
@@ -1164,6 +1169,41 @@ fn emoji_keep_their_colors_and_appear_whole() {
     }
     assert_eq!(pixels_matching(&animated, &letters[3], is_black), 0);
     assert_eq!(pixels_matching(&animated, &letters[4], is_colorful), 0);
+}
+
+// A word with no frame is never the one being said.
+// GIVEN a phrase of three words where only the second has frames, from frame 5 to its end
+// WHEN it is shown at its start and at frame 5
+// THEN the second word is the current one both times
+// AND the trimmed words before it count as said once it sounds, the one after it never does
+#[test]
+fn a_word_with_no_frame_is_never_the_current_one() {
+    let word = |start, duration, text: &str| CaptionWord {
+        start,
+        duration,
+        text: text.into(),
+        is_key: false,
+    };
+    let mut video = Project::new("Кофе").videos.remove(0);
+    video.captions.push(Caption {
+        caption_id: CaptionId::new(),
+        start: 0,
+        duration: 30,
+        text: "раз два три".into(),
+        look: None,
+        style: None,
+        words: vec![word(0, 0, "раз"), word(5, 25, "два"), word(30, 0, "три")],
+        anchor_music_id: None,
+    });
+    let said = |frame| caption_layer(&video, frame).and_then(|layer| layer.words_said);
+    let expected = |count| SaidWords {
+        count,
+        current: Some(1),
+        is_last: count > 0,
+    };
+
+    assert_eq!(said(0), Some(expected(0)));
+    assert_eq!(said(5), Some(expected(2)));
 }
 
 // A caption style follows the voice, and the export shows what the preview shows.

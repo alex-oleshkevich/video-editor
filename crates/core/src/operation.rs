@@ -2,16 +2,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
-use crate::caption::{move_words, retimed_words};
+use crate::caption::{captions_on_sounds, clamp_words, move_words, retimed_words};
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, Clip, ClipId, ClipLayers, ColorAdjustment, Effect, EffectId,
-    EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip, MusicId, Overlay,
-    OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind, Transition, Video, VideoId,
+    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
+    Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip,
+    MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
+    Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
 use crate::storage::{MAX_FRAME_SIDE, MAX_FRAMES, MIN_FRAME_SIDE, validate};
@@ -363,10 +364,17 @@ pub enum OperationError {
     SourceTooShort,
     #[error("the media kind does not fit here")]
     WrongMediaKind,
+    #[error(
+        "the sound of this clip is detached and plays at normal speed only: delete that sound and \
+         turn the clip's own sound back on, then change the speed"
+    )]
+    DetachedSound,
     #[error("one batch can change only one video")]
     SeveralVideos,
     #[error("the {} track number {} is locked, and only the person can unlock it", .0.name(), .1 + 1)]
     LockedTrack(TrackKind, u32),
+    #[error("too many returns in this reply: stop and tell the person what you tried")]
+    TooManyReturns,
 }
 
 impl Operation {
@@ -555,6 +563,11 @@ impl Operation {
     }
 
     pub(crate) fn apply_checked(&self, project: &mut Project) -> Result<(), OperationError> {
+        self.apply_unvalidated(project)?;
+        validated(project)
+    }
+
+    fn apply_unvalidated(&self, project: &mut Project) -> Result<(), OperationError> {
         let before = self
             .video_id()?
             .and_then(|video_id| project.video(video_id));
@@ -564,7 +577,7 @@ impl Operation {
             return Err(OperationError::LockedTrack(kind, index));
         }
         let before = before
-            .filter(|video| {
+            .filter(|_| {
                 matches!(
                     self,
                     Self::CutRanges { .. }
@@ -573,15 +586,8 @@ impl Operation {
                         | Self::DeleteClip { .. }
                         | Self::TrimClip { .. }
                         | Self::SetClipSpeed { .. }
-                ) && [
-                    &video.tracks.captions,
-                    &video.tracks.overlays,
-                    &video.tracks.effects,
-                ]
-                .into_iter()
-                .chain(&video.tracks.text)
-                .chain(&video.tracks.music)
-                .any(|track| track.is_locked)
+                        | Self::UpdateMusic { .. }
+                )
             })
             .cloned();
 
@@ -608,12 +614,15 @@ impl Operation {
             end_with_video(project, video_id, end, &ending_ids)?;
         }
         if let Some(before) = before {
+            let captions = captions_on_sounds(project, &before, video(project, before.video_id)?);
+            video_mut(project, before.video_id)?.captions = captions;
             let after = video(project, before.video_id)?;
             if let Some((kind, index)) = changed_locked_track(&before, after) {
                 return Err(OperationError::LockedTrack(kind, index));
             }
         }
-        validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
+
+        Ok(())
     }
 
     fn apply_edit(&self, project: &mut Project) -> Result<(), OperationError> {
@@ -685,7 +694,22 @@ impl Operation {
                         if track.is_locked
                             && (track != video.tracks.get(kind, index)
                                 || current.frame_rate != video.frame_rate
-                                || kind == TrackKind::Main && current.clips != video.clips)
+                                || kind == TrackKind::Main
+                                    && (current.clips != video.clips
+                                        || current.width != video.width
+                                        || current.height != video.height
+                                        || current.platform != video.platform
+                                        || current.style != video.style
+                                        || current.style_overrides != video.style_overrides)
+                                || kind == TrackKind::Captions
+                                    && (current.caption_style != video.caption_style
+                                        || current.caption_look != video.caption_look
+                                        || current.words_per_line != video.words_per_line
+                                        || current.caption_center_y != video.caption_center_y
+                                        || current.caption_key_look != video.caption_key_look)
+                                || kind == TrackKind::Text
+                                    && index == 0
+                                    && current.progress_bar != video.progress_bar)
                         {
                             return Err(OperationError::LockedTrack(kind, index));
                         }
@@ -920,10 +944,8 @@ impl Operation {
                 remove_first(music, "music", |music| music.music_id == *music_id)?;
             }
             Self::AddCaption { video_id, caption } => {
-                checked_text(&caption.text)?;
-                caption.look.as_ref().map_or(Ok(()), checked_look)?;
                 let video = video_mut(project, *video_id)?;
-                checked_span(video, caption.start, caption.duration)?;
+                video.check_caption(caption)?;
 
                 let index = video
                     .captions
@@ -953,10 +975,15 @@ impl Operation {
                     } else {
                         current.words.clone()
                     };
-                    // A start moved alone leaves the sound where it was.
-                    let end = |caption: &Caption| caption.start + caption.duration;
-                    if end(current) == end(caption) {
-                        move_words(&mut words, 1, 1, caption.start - current.start);
+                    // Words that came back with the old times are not new ones: they follow the
+                    // phrase. A caller's own times stand.
+                    let timing = |word: &CaptionWord| (word.start, word.duration);
+                    if words
+                        .iter()
+                        .map(timing)
+                        .eq(current.words.iter().map(timing))
+                    {
+                        current.follow_span(&mut words, caption.start, caption.duration);
                     }
                     words
                 } else if is_of_text {
@@ -1118,7 +1145,13 @@ impl Operation {
                 {
                     checked_overlay_source(video, media, overlay)?;
                 }
-                video_mut(project, *video_id)?.overlays[index] = overlay.clone();
+                let mut overlay = overlay.clone();
+                fit_fades(
+                    overlay.duration,
+                    &mut overlay.fade_in,
+                    &mut overlay.fade_out,
+                );
+                video_mut(project, *video_id)?.overlays[index] = overlay;
             }
             Self::DeleteOverlay {
                 video_id,
@@ -1259,14 +1292,32 @@ impl Operation {
                 *video_mut(project, *video_id)? = changed;
             }
             Self::Batch { operations } => {
+                // These check their own input and read nothing another one leaves unchecked, so
+                // their batch is validated once: a check per operation is quadratic.
+                let is_captions_only = operations.iter().all(|operation| {
+                    matches!(
+                        operation,
+                        Self::AddCaption { .. }
+                            | Self::DeleteCaption { .. }
+                            | Self::SetCaptionSettings { .. }
+                    )
+                });
                 for operation in operations {
-                    operation.apply_checked(project)?;
+                    if is_captions_only {
+                        operation.apply_unvalidated(project)?;
+                    } else {
+                        operation.apply_checked(project)?;
+                    }
                 }
             }
         }
 
         Ok(())
     }
+}
+
+fn validated(project: &Project) -> Result<(), OperationError> {
+    validate(project).map_err(|error| OperationError::InvalidProject(error.to_string()))
 }
 
 fn changed_locked_track(before: &Video, after: &Video) -> Option<(TrackKind, u32)> {
@@ -1356,12 +1407,7 @@ fn insert_clip(
     checked_clip(project, video, clip)?;
 
     let media = media(project, clip.media_id)?;
-    let is_first_video = media.kind == MediaKind::Video
-        && video.has_default_frame()
-        // A platform is a format somebody chose.
-        && video.platform.is_none()
-        && project.source_frame(video).is_none();
-    let frame = is_first_video.then(|| media.frame());
+    let frame = project.first_video_frame(video, media.kind, (media.width, media.height));
 
     let video = video_mut(project, video_id)?;
     if let Some((width, height)) = frame {
@@ -1565,6 +1611,14 @@ fn set_clip_speed(
     if media(project, clip.media_id)?.kind == MediaKind::Image {
         return Err(OperationError::WrongMediaKind);
     }
+    // A detached sound plays at 100 percent, so the clip stays in step with it only there.
+    let has_detached_sound = video(project, video_id)?.music.iter().any(|music| {
+        let sound = project.media(music.media_id);
+        sound.is_some_and(|sound| is_own_sound(&clip, music, sound))
+    });
+    if has_detached_sound && speed_percent != 100 && speed_percent != clip.speed_percent {
+        return Err(OperationError::DetachedSound);
+    }
 
     let duration = clip.duration * i64::from(clip.speed_percent) / i64::from(speed_percent);
     let video = video_mut(project, video_id)?;
@@ -1709,6 +1763,11 @@ fn update_music(
         .find(|old| old.music_id == music.music_id)
         .ok_or(OperationError::NotFound("the music"))?;
     *changed = music.clone();
+    fit_fades(
+        changed.duration,
+        &mut changed.fade_in,
+        &mut changed.fade_out,
+    );
 
     Ok(())
 }
@@ -1718,7 +1777,7 @@ fn edit_clips(video: &mut Video, edit: impl FnOnce(&mut Vec<Clip>)) {
 }
 
 /// Captions, titles, overlays and effects stay on the picture they were put on: they move with their
-/// clip and go away with it.
+/// clip and go away with it. Captions made for a sound are put back on it after.
 fn edit_clips_with_head_trim(
     video: &mut Video,
     head_trim: Option<(ClipId, i64)>,
@@ -1726,6 +1785,9 @@ fn edit_clips_with_head_trim(
 ) {
     let before = clip_spans(video);
     edit(&mut video.clips);
+    for clip in &mut video.clips {
+        fit_fades(clip.duration, &mut clip.fade_in, &mut clip.fade_out);
+    }
     let after = clip_spans(video);
 
     let moved = |start: i64, duration: i64| -> Option<Moved> {
@@ -1761,12 +1823,17 @@ fn edit_clips_with_head_trim(
 
     let end = video.duration();
     video.captions.retain_mut(|caption| {
+        let length = caption.duration;
         let Some((numerator, denominator, cut)) =
             move_span(moved, end, &mut caption.start, &mut caption.duration)
         else {
             return false;
         };
         move_words(&mut caption.words, numerator, denominator, cut);
+        // A caption this edit left as long keeps its words as they were.
+        if caption.duration != length {
+            clamp_words(&mut caption.words, caption.duration);
+        }
         true
     });
     video.captions.sort_by_key(|caption| caption.start);
@@ -1780,6 +1847,11 @@ fn edit_clips_with_head_trim(
             return false;
         };
         move_keyframes(&mut overlay.keyframes, (numerator, denominator), cut);
+        fit_fades(
+            overlay.duration,
+            &mut overlay.fade_in,
+            &mut overlay.fade_out,
+        );
         true
     });
     move_effects(video, &before, &after, head_trim);
@@ -1887,6 +1959,7 @@ fn move_anchored(
         }
         music.start = start;
         music.duration = music.duration.min(end - start);
+        fit_fades(music.duration, &mut music.fade_in, &mut music.fade_out);
         music.duration > 0
     });
 
@@ -2239,14 +2312,14 @@ pub(crate) fn checked_text(text: &str) -> Result<String, OperationError> {
     Ok(text.to_owned())
 }
 
-fn checked_look(look: &TextLook) -> Result<(), OperationError> {
+pub(crate) fn checked_look(look: &TextLook) -> Result<(), OperationError> {
     match look.bad_value() {
         Some(name) => Err(OperationError::OutOfRange(name)),
         None => Ok(()),
     }
 }
 
-fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
+pub(crate) fn checked_span(video: &Video, start: i64, duration: i64) -> Result<(), OperationError> {
     if start < 0 || duration < 1 || start.saturating_add(duration) > video.duration() {
         return Err(OperationError::OutOfRange("position"));
     }
@@ -2463,8 +2536,7 @@ fn keep_music_in_video(
             let music = &mut video.music[index];
             music.start = start;
             music.duration = length.min(to - start);
-            music.fade_in = music.fade_in.min(music.duration);
-            music.fade_out = music.fade_out.min(music.duration);
+            fit_fades(music.duration, &mut music.fade_in, &mut music.fade_out);
         }
     }
 
@@ -2510,12 +2582,17 @@ fn end_with_video(
         let length = lengths.iter().find(|(id, _)| *id == music.music_id);
         if let Some(&(_, length)) = length.filter(|(_, length)| *length > 0) {
             music.duration = length;
-            music.fade_in = music.fade_in.min(length);
-            music.fade_out = music.fade_out.min(length);
+            fit_fades(length, &mut music.fade_in, &mut music.fade_out);
         }
     }
 
     Ok(())
+}
+
+/// A fade is never longer than what it fades.
+pub(crate) fn fit_fades(duration: i64, fade_in: &mut i64, fade_out: &mut i64) {
+    *fade_in = (*fade_in).min(duration);
+    *fade_out = (*fade_out).min(duration);
 }
 
 fn checked_fades((fade_in, fade_out): (i64, i64), duration: i64) -> Result<(), OperationError> {

@@ -31,11 +31,13 @@ struct ShowsInterface(bool);
 
 impl Global for ShowsInterface {}
 
-/// What the preview draws over the picture, when the person asked for it.
-pub fn shown_rules(platform: Option<Platform>, cx: &App) -> Option<PlatformRules> {
-    let is_shown = cx
-        .try_global::<ShowsInterface>()
-        .is_some_and(|shows| shows.0);
+/// What the preview draws over the picture, when the person asked for it or holds something for the
+/// frame over it.
+pub fn shown_rules(platform: Option<Platform>, is_held: bool, cx: &App) -> Option<PlatformRules> {
+    let is_shown = is_held
+        || cx
+            .try_global::<ShowsInterface>()
+            .is_some_and(|shows| shows.0);
     let platform = platform.filter(|_| is_shown)?;
     Some(cx.global::<Settings>().platforms.rules(platform))
 }

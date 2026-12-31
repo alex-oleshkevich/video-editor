@@ -16,6 +16,7 @@ const MAX_BATCH: usize = 128;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Tile {
     peaks: usize,
+    speed_percent: u32,
     micros_per_pixel_bits: u64,
     index: i64,
 }
@@ -23,6 +24,7 @@ struct Tile {
 pub(super) struct Sampling {
     pub source_start: i64,
     pub micros_per_pixel: f64,
+    pub speed_percent: u32,
     pub width: f32,
 }
 
@@ -30,6 +32,7 @@ struct Cached {
     // Keep the address unique for the lifetime of the tile key.
     _peaks: Option<Weak<Vec<u8>>>,
     image: Option<Arc<RenderImage>>,
+    shown_in: u64,
 }
 
 type Job = (Tile, Option<Arc<Vec<u8>>>);
@@ -44,17 +47,37 @@ pub(super) struct Picture {
 #[derive(Default)]
 pub(super) struct ClipWaves {
     tiles: HashMap<Tile, Cached>,
+    /// The scale of the latest finished tiles of each sound at each speed, shown while a new
+    /// scale is drawn.
+    drawn_scales: HashMap<(usize, u32), u64>,
+    /// The scale of each of them in this frame, or none when a clip still lacks a tile.
+    frame_scales: HashMap<(usize, u32), Option<u64>>,
+    frame: u64,
     jobs: Vec<Job>,
+    /// A tile did not fit the jobs, so they do not cover the frame.
+    is_batch_cut: bool,
     working: bool,
 }
 
 impl ClipWaves {
     pub fn begin_frame(&mut self, window: &mut Window) {
-        if self.tiles.len() >= MAX_TILES && !self.working {
-            for image in self.tiles.drain().filter_map(|(_, cached)| cached.image) {
-                let _ = window.drop_image(image);
+        for (kind, scale) in self.frame_scales.drain() {
+            if let Some(scale) = scale {
+                self.drawn_scales.insert(kind, scale);
             }
         }
+        if self.tiles.len() >= MAX_TILES && !self.working {
+            // What the last frame showed stays: it stands in while a new scale is drawn.
+            let last_frame = self.frame;
+            self.tiles.retain(|_, cached| {
+                let is_kept = cached.shown_in == last_frame;
+                if !is_kept && let Some(image) = cached.image.take() {
+                    let _ = window.drop_image(image);
+                }
+                is_kept
+            });
+        }
+        self.frame += 1;
     }
 
     pub fn pictures(
@@ -69,41 +92,101 @@ impl ClipWaves {
             return Vec::new();
         }
 
-        let source_pixel = peaks.map_or(0.0, |_| {
-            sampling.source_start as f64 / sampling.micros_per_pixel
-        });
-        let tile_width = f64::from(TILE_WIDTH);
+        let sound = peaks.map_or(0, |peaks| Arc::as_ptr(peaks) as usize);
+        let speed = peaks.map_or(0, |_| sampling.speed_percent);
+        let scale = peaks.map_or(0, |_| sampling.micros_per_pixel.to_bits());
+        let current = Tile {
+            peaks: sound,
+            speed_percent: speed,
+            micros_per_pixel_bits: scale,
+            index: 0,
+        };
+        let (pictures, missing) = self.drawn(current, &sampling, left, visible);
+        let frame_scale = self
+            .frame_scales
+            .entry((sound, speed))
+            .or_insert(Some(scale));
+        if missing.is_empty() {
+            return pictures;
+        }
+        *frame_scale = None;
+
+        for tile in missing {
+            if self.working || self.tiles.contains_key(&tile) {
+                continue;
+            }
+            if self.jobs.len() >= MAX_BATCH {
+                self.is_batch_cut = true;
+                break;
+            }
+            self.tiles.insert(
+                tile,
+                Cached {
+                    _peaks: peaks.map(Arc::downgrade),
+                    image: None,
+                    shown_in: self.frame,
+                },
+            );
+            self.jobs.push((tile, peaks.cloned()));
+        }
+        match self.drawn_scales.get(&(sound, speed)) {
+            Some(&old) if old != scale => {
+                let stale = Tile {
+                    micros_per_pixel_bits: old,
+                    ..current
+                };
+                self.drawn(stale, &sampling, left, visible).0
+            }
+            _ => pictures,
+        }
+    }
+
+    /// The tiles of one scale, stretched to the scale on screen, and those not drawn yet.
+    fn drawn(
+        &mut self,
+        of_scale: Tile,
+        sampling: &Sampling,
+        left: f32,
+        visible: (f32, f32),
+    ) -> (Vec<Picture>, Vec<Tile>) {
+        // Silence has no scale and no place in a source: one tile repeats.
+        let is_silent = of_scale.peaks == 0;
+        let (source_pixel, stretch) = if is_silent {
+            (0.0, 1.0)
+        } else {
+            (
+                sampling.source_start as f64 / sampling.micros_per_pixel,
+                f64::from_bits(of_scale.micros_per_pixel_bits) / sampling.micros_per_pixel,
+            )
+        };
+        let tile_width = f64::from(TILE_WIDTH) * stretch;
         let at = |screen: f32| source_pixel + f64::from(screen - left);
         let first = (at(visible.0) / tile_width).floor() as i64;
         let end = (at(visible.1) / tile_width).ceil() as i64;
-        (first..end)
-            .filter_map(|index| {
-                let tile = Tile {
-                    peaks: peaks.map_or(0, |peaks| Arc::as_ptr(peaks) as usize),
-                    micros_per_pixel_bits: peaks.map_or(0, |_| sampling.micros_per_pixel.to_bits()),
-                    index: peaks.map_or(0, |_| index),
-                };
-                if let Some(cached) = self.tiles.get(&tile) {
-                    return cached.image.as_ref().map(|image| Picture {
-                        left: left + (index as f64 * tile_width - source_pixel) as f32,
-                        width: TILE_WIDTH,
-                        visible,
-                        image: image.clone(),
-                    });
-                }
-                if !self.working && self.jobs.len() < MAX_BATCH {
-                    self.tiles.insert(
-                        tile,
-                        Cached {
-                            _peaks: peaks.map(Arc::downgrade),
-                            image: None,
-                        },
-                    );
-                    self.jobs.push((tile, peaks.cloned()));
-                }
-                None
-            })
-            .collect()
+
+        let mut pictures = Vec::new();
+        let mut missing = Vec::new();
+        for index in first..end {
+            let tile = Tile {
+                index: if is_silent { 0 } else { index },
+                ..of_scale
+            };
+            let cached = self.tiles.get_mut(&tile);
+            let image = cached.and_then(|cached| {
+                cached.shown_in = self.frame;
+                cached.image.as_ref()
+            });
+            match image {
+                Some(image) => pictures.push(Picture {
+                    left: left + (index as f64 * tile_width - source_pixel) as f32,
+                    width: tile_width as f32,
+                    visible,
+                    image: image.clone(),
+                }),
+                None => missing.push(tile),
+            }
+        }
+        (pictures, missing)
     }
 
     pub fn prepare(&mut self, cx: &mut Context<TimelineView>) {
@@ -112,6 +195,7 @@ impl ClipWaves {
         }
         self.working = true;
         let jobs = std::mem::take(&mut self.jobs);
+        let is_whole = !std::mem::take(&mut self.is_batch_cut);
         let work = cx.background_spawn(async move {
             jobs.into_iter()
                 .map(|(tile, peaks)| (tile, raster(tile, peaks.as_deref().map(Vec::as_slice))))
@@ -124,6 +208,13 @@ impl ClipWaves {
                 for (tile, image) in images {
                     if let Some(cached) = waves.tiles.get_mut(&tile) {
                         cached.image = image;
+                        // New tiles outlive the next eviction, which may come before they show.
+                        cached.shown_in = waves.frame;
+                        // A part of a scale cannot stand in for the next one.
+                        if is_whole {
+                            let kind = (tile.peaks, tile.speed_percent);
+                            waves.drawn_scales.insert(kind, tile.micros_per_pixel_bits);
+                        }
                     }
                 }
                 waves.working = false;

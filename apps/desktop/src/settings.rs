@@ -53,8 +53,10 @@ pub struct Settings {
     pub language: Language,
     pub agent: AgentChoice,
     pub export: ExportChoice,
+    pub show_export_details: bool,
     /// The platforms the person ticked at the last export of a project.
     pub export_platforms: BTreeMap<ProjectId, Vec<Platform>>,
+    pub export_folders: BTreeMap<ProjectId, PathBuf>,
     /// Safe zones and length limits, editable here because platforms change them.
     pub platforms: PlatformTable,
     /// Projects opened from outside the usual folder, the newest first.
@@ -85,6 +87,17 @@ impl Settings {
         // Ids grow with time, so the first one is the oldest project.
         while self.export_platforms.len() > MAX_REMEMBERED_PROJECTS {
             self.export_platforms.pop_first();
+        }
+    }
+
+    pub fn remember_export_folder(&mut self, project_id: ProjectId, folder: Option<PathBuf>) {
+        if let Some(folder) = folder {
+            self.export_folders.insert(project_id, folder);
+            while self.export_folders.len() > MAX_REMEMBERED_PROJECTS {
+                self.export_folders.pop_first();
+            }
+        } else {
+            self.export_folders.remove(&project_id);
         }
     }
 }

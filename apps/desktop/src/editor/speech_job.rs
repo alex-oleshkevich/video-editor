@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use anyhow::{Result, anyhow};
-use editor_core::{Media, MediaId, Project, SpokenWord, VideoId};
+use editor_core::{Media, MediaId, Project, SpokenWord, VideoId, media_path};
 use editor_media::{
     Analysis, LOCAL_MODELS, Model, SpeechOptions, Word, analyze, download, lower_priority,
 };
@@ -138,19 +138,21 @@ pub fn fetch_model(model: &'static Model) -> Job<PathBuf> {
 
 /// The media on the timeline that can be heard, each once.
 pub fn audible(project: &Project, video_id: VideoId) -> Vec<&Media> {
+    let Some(video) = project.video(video_id) else {
+        return Vec::new();
+    };
+    let clips = video
+        .clips
+        .iter()
+        .filter(|clip| video.is_clip_audible(clip))
+        .map(|clip| clip.media_id);
+    let voices = video.heard_voices().map(|music| music.media_id);
     let mut seen = HashSet::new();
 
-    project
-        .video(video_id)
-        .into_iter()
-        .flat_map(|video| {
-            video
-                .clips
-                .iter()
-                .filter(|clip| video.is_clip_audible(clip))
-        })
-        .filter(|clip| seen.insert(clip.media_id))
-        .filter_map(|clip| project.media(clip.media_id))
+    clips
+        .chain(voices)
+        .filter(|&media_id| seen.insert(media_id))
+        .filter_map(|media_id| project.media(media_id))
         .filter(|media| media.has_audio)
         .collect()
 }
@@ -163,18 +165,47 @@ pub fn recognise(
     language: Option<&'static str>,
 ) -> Job<Heard> {
     recognise_with(project, sources, model, language, |analysis, _| {
-        let micros = |tick| analysis.time_base.ticks_to_micros(tick);
-        analysis
-            .transcript
-            .iter()
-            .flat_map(|transcript| &transcript.words)
-            .map(|word| SpokenWord {
-                start: micros(word.start),
-                end: micros(word.end),
-                text: word.text.clone(),
-            })
-            .collect()
+        spoken_words(analysis)
     })
+}
+
+/// The words of the voice sounds that were recognised before; nothing is recognised now.
+pub fn stored_voice_words(folder: &Path, project: &Project, video_id: VideoId) -> Heard {
+    let mut heard = Heard::new();
+    let Some(video) = project.video(video_id) else {
+        return heard;
+    };
+    if video.captions.is_empty() {
+        return heard;
+    }
+    for music in video.heard_voices() {
+        if heard.contains_key(&music.media_id) {
+            continue;
+        }
+        let analysis = project.media(music.media_id).and_then(|media| {
+            let source = media_path(folder, &media.file)?;
+            Analysis::load_for_source(folder, media.media_id, &source)
+        });
+        if let Some(analysis) = analysis {
+            heard.insert(music.media_id, spoken_words(&analysis));
+        }
+    }
+
+    heard
+}
+
+fn spoken_words(analysis: &Analysis) -> Vec<SpokenWord> {
+    let micros = |tick| analysis.time_base.ticks_to_micros(tick);
+    analysis
+        .transcript
+        .iter()
+        .flat_map(|transcript| &transcript.words)
+        .map(|word| SpokenWord {
+            start: micros(word.start),
+            end: micros(word.end),
+            text: word.text.clone(),
+        })
+        .collect()
 }
 
 pub fn recognise_with<T: Send + 'static>(

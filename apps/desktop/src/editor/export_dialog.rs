@@ -1,8 +1,8 @@
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use editor_core::{
@@ -16,21 +16,22 @@ use editor_media::{
     AudioCodec, Content, ExportSettings, VideoCodec, give_memory_back, is_software_av1,
 };
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity, Window, div,
-    img, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
+    WeakEntity, Window, div, img, prelude::*, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
     Disableable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    tooltip::Tooltip,
 };
 
 use super::export_choice::{
-    AUDIO_KILOBITS, ExportChoice, FRAME_RATES, SHORT_SIDES, VIDEO_MEGABITS, YOUTUBE,
-    default_folder, name_problem, size,
+    AUDIO_KILOBITS, ExportChoice, FRAME_RATES, SHORT_SIDES, VIDEO_MEGABITS, YOUTUBE, name_problem,
+    size,
 };
 use super::export_fields::{
     CONTROL_WIDTH, Choice, ChoiceField, ITEM_HEIGHT, LIST_WIDTH, OpenList, row,
@@ -42,54 +43,38 @@ use super::{
 use crate::files::{self, render_image};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
-    Slider, clock_text, icon, icon_button, plain_button, popover_surface, quiet_button,
-    raised_button, switch,
+    Slider, clock_text, icon, icon_button, popover_surface, quiet_button, raised_button, switch,
+    window_room,
 };
 use crate::projects::plural;
 use crate::review::{self, Remark};
-use crate::session::{ExportState, Session, lost_source};
+use crate::session::{ExportFiles, ExportState, Session, lost_source};
 use crate::settings::Settings;
 use crate::theme;
 
-const DIALOG_WIDTH: f32 = 800.0;
-pub(super) const DIALOG_HEIGHT: f32 = 576.0;
-const PLATFORM_WIDTH: f32 = 560.0;
-const PLATFORM_CONTENT_WIDTH: f32 = 512.0;
+const DIALOG_WIDTH: f32 = 560.0;
+const WINDOW_MARGIN: f32 = 80.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const REMARK_HEIGHT: f32 = 32.0;
-// With more, the open list would push the export button below the smallest window.
 const MAX_REMARKS_VISIBLE: f32 = 3.5;
 const SMALL_BUTTON_HEIGHT: f32 = 26.0;
 const SECTION_GAP: f32 = 8.0;
-const COVER_BUTTON_TOP: f32 = 24.0;
 const MAX_REMARKS_SHOWN: usize = 3;
-// Positions are measured inside the one pixel border.
 const EDGE: f32 = 23.0;
-const CONTENT_WIDTH: f32 = 752.0;
-const TABS_TOP: f32 = 76.0;
-const COLUMNS_TOP: f32 = 126.0;
-const COLUMN_WIDTH: f32 = 352.0;
-const DIVIDER_TOP: f32 = 488.0;
-const FOOTER_TOP: f32 = 508.0;
 const BUTTON_HEIGHT: f32 = 40.0;
 const FIELD_WIDTH: f32 = 232.0;
-const PLATFORM_ROW_HEIGHT: f32 = 52.0;
-/// Room for the parts of a long video and the button under them, which come and go.
-const STORIES_PARTS_ROW_HEIGHT: f32 = 78.0;
-const PLATFORM_DETAIL_WIDTH: f32 = 290.0;
+const PLATFORM_ROW_HEIGHT: f32 = 36.0;
 const PLATFORM_LABEL_INSET: f32 = 24.0;
 const SECONDS_PER_MINUTE: u32 = 60;
 const MICROS_PER_MILLISECOND: i64 = 1_000;
 const COVER_WIDTH: f32 = 52.0;
 const COVER_HEIGHT: f32 = 56.0;
-const COVER_TOP: f32 = 12.0;
-const COVER_RIGHT: f32 = 56.0;
 const COVER_GAP: f32 = 8.0;
 const QUEUE_WIDTH: f32 = 316.0;
 const BYTES_PER_MEGABYTE: u64 = 1_000_000;
 // A dragged slider asks for a new sample at every step.
 const SAMPLE_DELAY: Duration = Duration::from_millis(300);
-const WRITE_PROBE: &str = ".video-editor-write-test";
+static WRITE_PROBE: AtomicUsize = AtomicUsize::new(0);
 
 const CONTENTS: [(Content, Label); 5] = [
     (
@@ -173,8 +158,9 @@ pub struct ExportDialog {
     open: Option<(Field, OpenList)>,
     /// The other field the dialog changed to keep the pair possible.
     correction: Option<Label>,
-    /// Why the last try to write into the folder failed.
-    is_folder_refused: bool,
+    target: Option<PathBuf>,
+    is_folder_writable: Option<bool>,
+    folder_check: Option<Task<()>>,
     cover: Option<Arc<RenderImage>>,
     cover_job: Option<Task<()>>,
     size_sample: Option<SizeSample>,
@@ -229,6 +215,13 @@ impl ExportDialog {
         let analysis_revision = session.read(cx).analysis_revision;
         let is_chosen = first_chosen(session.read(cx), cx);
         let checked = session.read(cx).project().clone();
+        let target = cx
+            .global::<Settings>()
+            .export_folders
+            .get(&checked.project_id);
+        let target = target
+            .filter(|target| **target != session.read(cx).folder().join(files::RENDERS))
+            .cloned();
 
         let mut dialog = Self {
             session,
@@ -241,7 +234,9 @@ impl ExportDialog {
             fields: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             open: None,
             correction: None,
-            is_folder_refused: false,
+            target,
+            is_folder_writable: None,
+            folder_check: None,
             cover: None,
             cover_job: None,
             size_sample: None,
@@ -261,7 +256,7 @@ impl ExportDialog {
         editor_media::forget_failed_trials();
         dialog.try_encoders(cx);
         dialog.load_cover(cx);
-        dialog.check_folder(cx);
+        dialog.check_folder(false, window, cx);
         dialog.find_stories_parts(cx);
         dialog.check(cx);
         dialog
@@ -293,11 +288,8 @@ impl ExportDialog {
         }));
     }
 
-    /// The remarks that concern a ticked platform and that the export does not solve by itself.
+    /// General remarks and platform warnings for the selected presets.
     fn shown_remarks(&self, cx: &App) -> Vec<&Remark> {
-        if self.is_custom {
-            return Vec::new();
-        }
         let chosen: Vec<_> = self.selected_platforms(cx).collect();
         self.remarks
             .iter()
@@ -306,7 +298,7 @@ impl ExportDialog {
                 | Problem::CaptionsCovered { platforms, .. }
                 | Problem::StickerPlaceTaken { platforms, .. } => platforms
                     .iter()
-                    .any(|(platform, _)| chosen.contains(platform)),
+                    .any(|(platform, _)| !self.is_custom && chosen.contains(platform)),
                 // The export evens the loudness, and a row already says a video is too long.
                 Problem::Quiet { .. } | Problem::Loud { .. } | Problem::TooLong { .. } => false,
                 _ => true,
@@ -413,6 +405,7 @@ impl ExportDialog {
 
         Some(
             div()
+                .flex_none()
                 .border_t_1()
                 .border_color(theme::line())
                 .pt(px(SECTION_GAP))
@@ -549,9 +542,6 @@ impl ExportDialog {
             .map(|media| (media.media_id, media.name.clone()))
             .collect();
         popover_surface()
-            .absolute()
-            .top(px(COVER_TOP + COVER_HEIGHT))
-            .right(px(COVER_RIGHT))
             .w(px(LIST_WIDTH))
             .max_h(px(240.0))
             .id("cover-picker")
@@ -589,12 +579,6 @@ impl ExportDialog {
                     )
                 },
             )
-            .when(self.cover_refused, |list| {
-                list.child(tr(
-                    "Could not open the image. Choose another one.",
-                    "Не удалось открыть картинку. Выберите другую.",
-                ))
-            })
             .children(
                 media
                     .into_iter()
@@ -939,20 +923,49 @@ impl ExportDialog {
         .detach();
     }
 
-    fn check_folder(&mut self, cx: &mut Context<Self>) {
-        let folder = self.choice.folder();
-        cx.spawn(async move |dialog, cx| {
-            let is_writable = cx
-                .background_spawn(async move { is_writable(&folder) })
+    fn check_folder(&mut self, is_starting: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let project_folder = session.folder().to_owned();
+        let video_id = session.video_id();
+        let target = self.target.clone();
+        let renders = project_folder.join(files::RENDERS);
+        let is_custom = self.is_custom;
+        self.is_folder_writable = None;
+        self.folder_check = Some(cx.spawn_in(window, async move |dialog, cx| {
+            let (is_writable, is_renders) = cx
+                .background_spawn(async move {
+                    // The same folder reached through a link is not a second destination.
+                    let is_renders = target.as_ref().is_some_and(|target| {
+                        matches!(
+                            (target.canonicalize(), renders.canonicalize()),
+                            (Ok(target), Ok(renders)) if target == renders
+                        )
+                    });
+                    let folder = target.map_or_else(|| files::renders_folder(&project_folder), Ok);
+                    (folder.is_ok_and(|folder| is_writable(&folder)), is_renders)
+                })
                 .await;
-            let _ = dialog.update(cx, |dialog, cx| {
-                if dialog.is_folder_refused == is_writable {
-                    dialog.is_folder_refused = !is_writable;
-                    cx.notify();
+            let _ = dialog.update_in(cx, |dialog, window, cx| {
+                if is_renders {
+                    let project_id = dialog.session.read(cx).project().project_id;
+                    dialog.target = None;
+                    Settings::change(
+                        |settings| settings.remember_export_folder(project_id, None),
+                        cx,
+                    );
                 }
+                dialog.is_folder_writable = Some(is_writable);
+                if is_starting
+                    && dialog.is_custom == is_custom
+                    && dialog.session.read(cx).video_id() == video_id
+                    && dialog.can_start(cx)
+                {
+                    dialog.finish(window, cx);
+                }
+                cx.notify();
             });
-        })
-        .detach();
+        }));
+        cx.notify();
     }
 
     fn change(&mut self, change: impl FnOnce(&mut ExportChoice), cx: &mut Context<Self>) {
@@ -1064,7 +1077,7 @@ impl ExportDialog {
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self.choice.folder();
+        let folder = self.destination(cx);
         cx.spawn_in(window, async move |dialog, cx| {
             let Some(chosen) = rfd::AsyncFileDialog::new()
                 .set_title(tr("Folder for the export", "Папка для экспорта"))
@@ -1075,12 +1088,30 @@ impl ExportDialog {
                 return;
             };
             let chosen = chosen.path().to_owned();
-            let _ = dialog.update(cx, |dialog, cx| {
-                dialog.change(|choice| choice.folder = Some(chosen), cx);
-                dialog.check_folder(cx);
+            let _ = dialog.update_in(cx, |dialog, window, cx| {
+                dialog.set_folder(Some(chosen), window, cx);
             });
         })
         .detach();
+    }
+
+    fn set_folder(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let renders = session.folder().join(files::RENDERS);
+        let project_id = session.project().project_id;
+        self.target = target.filter(|target| *target != renders);
+        let target = self.target.clone();
+        Settings::change(
+            |settings| settings.remember_export_folder(project_id, target),
+            cx,
+        );
+        self.check_folder(false, window, cx);
+    }
+
+    fn destination(&self, cx: &App) -> PathBuf {
+        self.target
+            .clone()
+            .unwrap_or_else(|| self.session.read(cx).folder().join(files::RENDERS))
     }
 
     /// Why the export cannot start.
@@ -1116,7 +1147,7 @@ impl ExportDialog {
 
     fn can_start(&self, cx: &App) -> bool {
         let is_ready = if self.is_custom {
-            name_problem(&self.name.read(cx).value()).is_none() && !self.is_folder_refused
+            name_problem(&self.name.read(cx).value()).is_none()
         } else if self.session.read(cx).video().is_wide() {
             true
         } else {
@@ -1126,7 +1157,7 @@ impl ExportDialog {
                     || !selected.any(|platform| platform == Platform::Stories))
         };
 
-        is_ready && self.blocker(cx).is_none()
+        is_ready && self.is_folder_writable == Some(true) && self.blocker(cx).is_none()
     }
 
     fn selected_platforms(&self, cx: &App) -> impl Iterator<Item = Platform> {
@@ -1158,12 +1189,16 @@ impl ExportDialog {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_start(cx) {
-            return;
+        if self.can_start(cx) {
+            self.check_folder(true, window, cx);
         }
+    }
 
+    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.settings(cx);
-        if !self.is_custom {
+        let (files, held_stories) = if self.is_custom {
+            (ExportFiles::Custom(self.name.read(cx).value()), None)
+        } else {
             if !self.session.read(cx).video().is_wide() {
                 let project_id = self.session.read(cx).project().project_id;
                 let ticked = Platform::ALL
@@ -1181,44 +1216,15 @@ impl ExportDialog {
                 .as_ref()
                 .filter(|_| self.waits_for_sound(cx))
                 .map(|parts| (stories_seconds(cx), parts.unheard.clone()));
-            self.finish(&self.platform_files(cx), None, held, &settings, window, cx);
-            return;
-        }
-
-        let name: SharedString = self.name.read(cx).value().trim().to_owned().into();
-        let folder = self.choice.folder();
-        cx.spawn_in(window, async move |dialog, cx| {
-            let checked = folder.clone();
-            let is_writable = cx
-                .background_spawn(async move { is_writable(&checked) })
-                .await;
-            let _ = dialog.update_in(cx, |dialog, window, cx| {
-                dialog.is_folder_refused = !is_writable;
-                if is_writable {
-                    dialog.finish(&[(name, None)], Some(folder), None, &settings, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn finish(
-        &mut self,
-        names: &[(SharedString, Option<Range<i64>>)],
-        folder: Option<PathBuf>,
-        held_stories: Option<(u32, Vec<MediaId>)>,
-        settings: &ExportSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+            (ExportFiles::Platforms(self.platform_files(cx)), held)
+        };
         self.session.update(cx, |session, cx| {
             let project = session.project().clone();
             session.start_exports(
                 (&project, session.video_id()),
-                names,
-                folder,
-                settings,
+                files,
+                self.target.clone(),
+                &settings,
                 None,
                 cx,
             );
@@ -1295,12 +1301,11 @@ impl ExportDialog {
         )
     }
 
-    fn video_column(&self, cx: &mut Context<Self>) -> Div {
-        let choice = self.choice.clone();
+    fn basic_fields(&self, cx: &mut Context<Self>) -> Div {
+        let choice = &self.choice;
         let settings = self.settings(cx);
         let content = choice.content;
         let video = self.session.read(cx).video();
-        let project_rate = video.frame_rate.numerator / video.frame_rate.denominator.max(1);
         let sizes = SHORT_SIDES.map(|short_side| size(video, short_side));
         let has_video = content.has_video();
         let is_picture = content != Content::SoundOnly;
@@ -1325,6 +1330,43 @@ impl ExportDialog {
                 ..Default::default()
             })
             .collect();
+        let (width, height) = (settings.width, settings.height);
+
+        div()
+            .flex()
+            .flex_col()
+            .child(row(
+                tr("What to save", "Что сохранить"),
+                true,
+                self.field(
+                    Field::Content,
+                    tr("What to save", "Что сохранить"),
+                    content_name.into(),
+                    contents,
+                    true,
+                    cx,
+                ),
+            ))
+            .child(row(
+                tr("Resolution", "Разрешение"),
+                is_picture,
+                self.field(
+                    Field::Size,
+                    tr("Resolution", "Разрешение"),
+                    format!("{width} × {height}").into(),
+                    size_choices,
+                    is_picture,
+                    cx,
+                ),
+            ))
+    }
+
+    fn video_options(&self, cx: &mut Context<Self>) -> Div {
+        let choice = &self.choice;
+        let settings = self.settings(cx);
+        let has_video = choice.content.has_video();
+        let rate = self.session.read(cx).video().frame_rate;
+        let project_rate = rate.numerator / rate.denominator.max(1);
         let rates = FRAME_RATES
             .into_iter()
             .map(|rate| {
@@ -1379,34 +1421,11 @@ impl ExportDialog {
             .map(|megabits| plain(bit_rate_text(megabits), megabits == choice.video_megabits))
             .into();
 
-        let (width, height) = (settings.width, settings.height);
         let rate = choice.frames_per_second.unwrap_or(project_rate);
 
-        let mut column = column(tr("Video", "Видео"))
-            .child(row(
-                tr("What to save", "Что сохранить"),
-                true,
-                self.field(
-                    Field::Content,
-                    tr("What to save", "Что сохранить"),
-                    content_name.into(),
-                    contents,
-                    true,
-                    cx,
-                ),
-            ))
-            .child(row(
-                tr("Resolution", "Разрешение"),
-                is_picture,
-                self.field(
-                    Field::Size,
-                    tr("Resolution", "Разрешение"),
-                    format!("{width} × {height}").into(),
-                    size_choices,
-                    is_picture,
-                    cx,
-                ),
-            ))
+        let mut column = div()
+            .flex()
+            .flex_col()
             .child(row(
                 tr("Frames per second", "Кадров в секунду"),
                 has_video,
@@ -1420,11 +1439,11 @@ impl ExportDialog {
                 ),
             ))
             .child(row(
-                tr("Codec", "Кодек"),
+                tr("Video codec", "Кодек видео"),
                 has_video,
                 self.field(
                     Field::Codec,
-                    tr("Codec", "Кодек"),
+                    tr("Video codec", "Кодек видео"),
                     (*codec_name).into(),
                     codecs,
                     has_video,
@@ -1432,16 +1451,16 @@ impl ExportDialog {
                 ),
             ))
             .child(row(
-                tr("Quality", "Качество"),
+                tr("Video quality", "Качество видео"),
                 has_video,
                 self.quality(has_video, cx),
             ))
             .child(row(
-                tr("Bitrate", "Битрейт"),
+                tr("Video bitrate", "Битрейт видео"),
                 has_video,
                 self.field(
                     Field::BitRate,
-                    tr("Bitrate", "Битрейт"),
+                    tr("Video bitrate", "Битрейт видео"),
                     bit_rate_text(choice.video_megabits),
                     bit_rates,
                     has_video,
@@ -1450,7 +1469,8 @@ impl ExportDialog {
             ));
 
         if self.can_export_hdr(cx) {
-            let toggle = switch("hdr", "HDR", settings.is_hdr);
+            let hdr = tr("HDR", "HDR");
+            let toggle = switch("hdr", hdr, settings.is_hdr);
             let toggle = if has_video {
                 toggle.on_click(
                     cx.listener(|dialog, _, _, cx| dialog.set_hdr(!dialog.choice.is_hdr, cx)),
@@ -1458,13 +1478,7 @@ impl ExportDialog {
             } else {
                 toggle.tab_stop(false)
             };
-            column = column.child(row("HDR", has_video, toggle));
-        } else if self.has_hdr_source(cx) {
-            let note = div().text_color(theme::muted()).child(tr(
-                "This computer cannot encode 10-bit HDR",
-                "Этот компьютер не кодирует HDR (10 бит)",
-            ));
-            column = column.child(row("HDR", has_video, note));
+            column = column.child(row(hdr, has_video, toggle));
         }
 
         column
@@ -1544,9 +1558,11 @@ impl ExportDialog {
             even.tab_stop(false)
         };
 
-        column(tr("Sound", "Звук"))
+        div()
+            .flex()
+            .flex_col()
             .child(row(
-                tr("Codec", "Кодек"),
+                tr("Sound codec", "Кодек звука"),
                 has_sound,
                 self.field(
                     Field::AudioCodec,
@@ -1558,7 +1574,7 @@ impl ExportDialog {
                 ),
             ))
             .child(row(
-                tr("Quality", "Качество"),
+                tr("Sound quality", "Качество звука"),
                 has_sound,
                 self.field(
                     Field::AudioBitRate,
@@ -1576,33 +1592,18 @@ impl ExportDialog {
             ))
     }
 
-    fn file_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let folder = self.choice.folder();
-        let folder_name: SharedString = if folder == default_folder() {
-            tr("Videos", "Видео").into()
-        } else {
-            folder
-                .file_name()
-                .unwrap_or(folder.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-                .into()
-        };
-        let box_of = || {
-            div()
-                .w(px(FIELD_WIDTH))
-                .h(px(28.0))
-                .rounded(px(8.0))
-                .bg(theme::raised())
-        };
-
+    fn name_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let is_typing = self.name.focus_handle(cx).is_focused(window);
         let ring = if is_typing {
             theme::accent()
         } else {
             theme::raised()
         };
-        let name = box_of()
+        let name = div()
+            .w(px(FIELD_WIDTH))
+            .h(px(28.0))
+            .rounded(px(8.0))
+            .bg(theme::raised())
             .border_1()
             .border_color(ring)
             .flex()
@@ -1615,20 +1616,6 @@ impl ExportDialog {
                     .text_size(px(12.0))
                     .aria_label(tr("File name", "Имя файла")),
             );
-        let folder = plain_button(
-            "export-folder",
-            format!("{}: {folder_name}", tr("Folder", "Папка")),
-        )
-        .w(px(FIELD_WIDTH))
-        .h(px(28.0))
-        .px(px(12.0))
-        .gap(px(8.0))
-        .bg(theme::raised())
-        .hover(|style| style.bg(theme::track()))
-        .on_click(cx.listener(|dialog, _, window, cx| dialog.choose_folder(window, cx)))
-        .child(icon("folder", px(14.0), theme::muted()))
-        .child(div().min_w_0().truncate().child(folder_name));
-
         let error = |text: &'static str| {
             div()
                 .flex()
@@ -1638,80 +1625,114 @@ impl ExportDialog {
                 .text_size(px(11.0))
                 .child(icon("warning", px(14.0), theme::text()))
                 .child(text)
-                .into_any_element()
         };
         let problem = name_problem(&self.name.read(cx).value());
 
-        let mut rows = vec![
-            div()
-                .h(px(44.0))
-                .pt(px(16.0))
-                .text_color(theme::muted())
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(tr("File", "Файл"))
-                .into_any_element(),
-            row(tr("Name", "Имя"), true, name).into_any_element(),
-        ];
-        rows.extend(problem.map(|(english, russian)| error(tr(english, russian))));
-        rows.push(row(tr("Folder", "Папка"), true, folder).into_any_element());
-        if self.is_folder_refused {
-            rows.push(error(tr(
-                "Choose a folder you can write to",
-                "Выберите папку с правом на запись",
-            )));
-        }
-
-        rows
-    }
-
-    fn custom_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let at = |left: f32| {
-            div()
-                .absolute()
-                .top(px(COLUMNS_TOP))
-                .left(px(left))
-                .w(px(COLUMN_WIDTH))
-        };
-
         div()
-            .child(at(EDGE).child(self.video_column(cx)))
-            .child(
-                at(EDGE + CONTENT_WIDTH - COLUMN_WIDTH)
-                    .child(self.sound_column(cx).children(self.file_rows(window, cx))),
-            )
-            .into_any_element()
+            .child(row(tr("Name", "Имя"), true, name))
+            .children(problem.map(|(english, russian)| error(tr(english, russian))))
     }
 
-    fn platform_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn destination_row(&self, cx: &mut Context<Self>) -> Div {
+        let folder = self.destination(cx);
+        let short = short_path(&folder);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icon("folder", px(14.0), theme::muted())),
+                    )
+                    .child(path_label("export-destination", short, &folder).flex_1())
+                    .child(
+                        raised_button("export-folder", tr("Change…", "Изменить…")).on_click(
+                            cx.listener(|dialog, _, window, cx| dialog.choose_folder(window, cx)),
+                        ),
+                    ),
+            )
+            .when(self.target.is_some(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().text_sm().text_color(theme::muted()).child(tr(
+                            "A copy stays in the project",
+                            "Копия останется в проекте",
+                        )))
+                        .child(
+                            quiet_button(
+                                "export-project-folder",
+                                tr("Back to project", "Вернуть в проект"),
+                            )
+                            .on_click(cx.listener(
+                                |dialog, _, window, cx| dialog.set_folder(None, window, cx),
+                            )),
+                        ),
+                )
+            })
+            .when(self.is_folder_writable == Some(false), |row| {
+                row.child(div().text_sm().child(tr(
+                    "Choose a folder you can write to",
+                    "Выберите папку с правом на запись",
+                )))
+            })
+    }
+
+    fn custom_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .child(self.basic_fields(cx))
+            .child(self.name_field(window, cx))
+            .child(self.destination_row(cx))
+            .children(self.length_warning(cx))
+            .when(
+                self.has_hdr_source(cx) && !self.can_export_hdr(cx),
+                |page| {
+                    page.child(tr(
+                        "This computer cannot encode 10-bit HDR",
+                        "Этот компьютер не кодирует HDR (10 бит)",
+                    ))
+                },
+            )
+    }
+
+    fn platform_page(&self, show_details: bool, cx: &mut Context<Self>) -> Div {
         let stories = self.stories_detail(cx);
         let mut by_time = self.by_time_button(cx);
-        let takes_parts = self.takes_parts(cx);
-        let settings = self.settings(cx);
         let video = self.session.read(cx).video();
         let limits = &cx.global::<Settings>().platforms;
-        let micros = video.frame_rate.frames_to_micros(video.duration());
-        let duration = clock_text(micros / MICROS_PER_SECOND);
-        let resolution = format!("{} × {}", settings.width, settings.height);
-        let frames = settings.frame_rate.micros_to_frames(micros);
-        let megabytes = if self.is_measuring(&settings, cx) {
-            "…".to_owned()
-        } else {
-            let bytes = self.estimated_bytes(&settings, frames);
-            bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
-        };
-        let size = format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"));
+        let figures = show_details.then(|| {
+            let settings = self.settings(cx);
+            let micros = video.frame_rate.frames_to_micros(video.duration());
+            let frames = settings.frame_rate.micros_to_frames(micros);
+            let megabytes = if self.is_measuring(&settings, cx) {
+                "…".to_owned()
+            } else {
+                let bytes = self.estimated_bytes(&settings, frames);
+                bytes.div_ceil(BYTES_PER_MEGABYTE).to_string()
+            };
+            format!("{} {megabytes} {}", tr("about", "около"), tr("MB", "МБ"))
+        });
         let refusals = Platform::ALL.map(|platform| limits.exceeded_export_limit(platform, video));
         let is_wide = video.is_wide();
-        let figures = |size: Option<String>| {
-            div()
-                .w(px(PLATFORM_DETAIL_WIDTH))
-                .flex()
-                .gap(px(12.0))
-                .text_sm()
-                .text_color(theme::muted())
-                .child(resolution.clone())
-                .child(duration.clone())
-                .children(size)
+        let size = || {
+            figures.as_ref().map(|text| {
+                div()
+                    .text_sm()
+                    .text_color(theme::muted())
+                    .child(text.clone())
+            })
         };
         let youtube = is_wide.then(|| {
             div()
@@ -1719,8 +1740,8 @@ impl ExportDialog {
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(div().flex_1().child("YouTube"))
-                .child(figures(Some(size.clone())))
+                .child(div().flex_1().child(tr("YouTube", "YouTube")))
+                .children(size())
         });
         let rows = Platform::ALL
             .into_iter()
@@ -1751,13 +1772,8 @@ impl ExportDialog {
                     .as_ref()
                     .map_or_else(|| name.to_owned(), |detail| format!("{name}, {detail}"));
                 let dialog = cx.weak_entity();
-                let height = if platform == Platform::Stories && takes_parts {
-                    STORIES_PARTS_ROW_HEIGHT
-                } else {
-                    PLATFORM_ROW_HEIGHT
-                };
                 div()
-                    .min_h(px(height))
+                    .min_h(px(PLATFORM_ROW_HEIGHT))
                     .py(px(4.0))
                     .flex()
                     .items_center()
@@ -1795,29 +1811,14 @@ impl ExportDialog {
                                     }),
                             ),
                     )
-                    .child(figures(enabled.then(|| size.clone())))
+                    .when(enabled, |row| row.children(size()))
             });
 
-        let custom = tr("Custom settings", "Свои настройки");
         div()
-            .mx(px(EDGE))
-            .w(px(PLATFORM_CONTENT_WIDTH))
+            .flex_none()
             .children(rows)
             .children(youtube)
-            .child(
-                div().flex().py(px(SECTION_GAP)).child(
-                    raised_button("export-custom", custom)
-                        .gap(px(6.0))
-                        .child(icon("chevron-right", px(14.0), theme::muted()))
-                        .on_click(cx.listener(|dialog, _, window, cx| {
-                            dialog.is_custom = true;
-                            window.focus(&dialog.focus, cx);
-                            dialog.try_encoders(cx);
-                            cx.notify();
-                        })),
-                ),
-            )
-            .into_any_element()
+            .child(self.destination_row(cx))
     }
 
     /// Length, expected size and where the format fits.
@@ -1869,7 +1870,10 @@ impl ExportDialog {
                 let good = tr("Good for YouTube", "Подходит для YouTube");
                 return format!("{length}, {size}. {good}");
             }
-            (_, _, VideoCodec::H264) => tr("Fits every platform", "Подходит для всех площадок"),
+            (_, _, VideoCodec::H264) => tr(
+                "Format accepted by every platform",
+                "Формат подходит для всех площадок",
+            ),
             (_, _, VideoCodec::Hevc) => tr(
                 "Good for Reels, TikTok and YouTube",
                 "Подходит для Reels, TikTok и YouTube",
@@ -1880,24 +1884,94 @@ impl ExportDialog {
             ),
         };
 
+        format!("{length}, {size}. {fits}")
+    }
+
+    fn length_warning(&self, cx: &App) -> Option<String> {
+        let video = self.session.read(cx).video();
+        if video.is_wide() || !self.choice.content.has_video() {
+            return None;
+        }
+
+        let micros = video.frame_rate.frames_to_micros(video.duration());
         // This file is the whole video, Stories too, so each platform's limit counts.
         let limits = &cx.global::<Settings>().platforms;
         let too_long: Vec<_> = Platform::ALL
             .into_iter()
             .filter(|&platform| {
                 let longest = i64::from(limits.rules(platform).max_seconds) * MICROS_PER_SECOND;
-                !video.is_wide() && micros > longest
+                micros > longest
             })
             .map(|platform| platform.name())
             .collect();
-        if too_long.is_empty() {
-            return format!("{length}, {size}. {fits}");
-        }
         let refused = tr("Too long for", "Слишком длинное для");
-        format!("{length}, {size}. {refused}: {}", too_long.join(", "))
+        (!too_long.is_empty()).then(|| format!("{refused}: {}", too_long.join(", ")))
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> Div {
+    fn details(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme::line())
+            .pt(px(SECTION_GAP))
+            .gap(px(SECTION_GAP))
+            .when(self.is_custom, |details| {
+                details
+                    .child(self.video_options(cx))
+                    .child(self.sound_column(cx))
+                    .child(div().text_color(theme::muted()).child(self.summary(cx)))
+            })
+            .when(!self.is_custom, |details| {
+                let settings = self.settings(cx);
+                let video = self.session.read(cx).video();
+                let micros = video.frame_rate.frames_to_micros(video.duration());
+                let duration = clock_text(micros / MICROS_PER_SECOND);
+                details.child(div().text_color(theme::muted()).child(format!(
+                    "{} × {}, {duration}",
+                    settings.width, settings.height
+                )))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(COVER_GAP))
+                    .children(self.cover.as_ref().map(|cover| {
+                        img(cover.clone())
+                            .w(px(COVER_WIDTH))
+                            .h(px(COVER_HEIGHT))
+                            .object_fit(ObjectFit::Contain)
+                    }))
+                    .child(
+                        raised_button("choose-cover", tr("Cover image", "Картинка обложки"))
+                            .on_click(cx.listener(|dialog, _, _, cx| {
+                                dialog.choosing_cover = !dialog.choosing_cover;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.choosing_cover, |details| {
+                details.child(self.cover_picker(cx))
+            })
+            .when(!self.is_custom, |details| {
+                details.child(
+                    raised_button("export-custom", tr("Custom settings", "Свои настройки"))
+                        .self_start()
+                        .gap(px(6.0))
+                        .child(icon("chevron-right", px(14.0), theme::muted()))
+                        .on_click(cx.listener(|dialog, _, window, cx| {
+                            dialog.is_custom = true;
+                            window.focus(&dialog.focus, cx);
+                            dialog.try_encoders(cx);
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn footer(&self, show_details: bool, cx: &mut Context<Self>) -> Div {
         // How many files Stories become is not known while its pauses are not.
         let count = if self.waits_for_sound(cx) {
             0
@@ -1913,48 +1987,33 @@ impl ExportDialog {
         };
         let can_start = self.can_start(cx);
         let blocker = self.blocker(cx);
-        let is_blocked = blocker.is_some();
-        let warning = blocker.or_else(|| self.correction.map(|text| text.text().into()));
-        let row = div()
-            .w_full()
-            .h(px(BUTTON_HEIGHT))
+        let show = self.lost.as_ref().map(|&(frame, _)| {
+            raised_button("show-lost", tr("Show", "Показать"))
+                .h(px(SMALL_BUTTON_HEIGHT))
+                .on_click(cx.listener(move |dialog, _, window, cx| dialog.show(frame, window, cx)))
+        });
+
+        div()
+            .flex_none()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .child(
+            .flex_col()
+            .items_end()
+            .border_t_1()
+            .border_color(theme::line())
+            .pt(px(SECTION_GAP))
+            .children(blocker.map(|warning| {
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .line_height(px(18.0))
-                    .children(warning.map(|warning| {
-                        let show = self.lost.as_ref().map(|&(frame, _)| {
-                            raised_button("show-lost", tr("Show", "Показать"))
-                                .h(px(SMALL_BUTTON_HEIGHT))
-                                .on_click(cx.listener(move |dialog, _, window, cx| {
-                                    dialog.show(frame, window, cx);
-                                }))
-                        });
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon("warning", px(14.0), theme::text()))
-                            .child(div().min_w_0().line_clamp(2).text_ellipsis().child(warning))
-                            .children(show)
-                    }))
-                    // A blocker may take both lines, and there is nothing to say about the file.
-                    .children((!is_blocked).then(|| {
-                        div().text_color(theme::muted()).child(if self.is_custom {
-                            self.summary(cx)
-                        } else {
-                            tr(
-                                "In the project’s “renders” folder",
-                                "В папку «renders» проекта",
-                            )
-                            .to_owned()
-                        })
-                    })),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon("warning", px(14.0), theme::text()))
+                    .child(div().min_w_0().line_clamp(2).text_ellipsis().child(warning))
+                    .children(show)
+            }))
+            .children(
+                self.correction
+                    .map(|text| div().w_full().child(text.text())),
             )
             .child(
                 Button::new("start-export")
@@ -1964,43 +2023,30 @@ impl ExportDialog {
                     .px(px(36.0))
                     .disabled(!can_start)
                     .on_click(cx.listener(|dialog, _, window, cx| dialog.start(window, cx))),
-            );
-
-        if self.is_custom {
-            div()
-                .absolute()
-                .left(px(EDGE))
-                .top(px(DIVIDER_TOP))
-                .w(px(CONTENT_WIDTH))
-                .h(px(1.0))
-                .bg(theme::line())
-                .child(row.absolute().top(px(FOOTER_TOP - DIVIDER_TOP)))
-        } else {
-            div()
-                .mx(px(EDGE))
-                .border_t_1()
-                .border_color(theme::line())
-                .py(px(EDGE - SECTION_GAP / 2.0))
-                .child(row)
-        }
+            )
+            .child(
+                export_details_button(show_details)
+                    .self_start()
+                    .on_click(cx.listener(move |dialog, event: &ClickEvent, window, cx| {
+                        // A click may remove the control that has the keys; the button keeps them.
+                        if !event.is_keyboard() {
+                            window.focus(&dialog.focus, cx);
+                        }
+                        Settings::change(
+                            |settings| settings.show_export_details = !show_details,
+                            cx,
+                        );
+                        dialog.open = None;
+                        dialog.choosing_cover = false;
+                        cx.notify();
+                    })),
+            )
     }
 }
 
 /// A chosen bit rate says the size by itself, and a sample in SVT-AV1 takes gigabytes.
 fn is_sampled(settings: &ExportSettings) -> bool {
     settings.video_bit_rate.is_none() && !is_software_av1(settings)
-}
-
-fn column(title: &'static str) -> Div {
-    div().flex().flex_col().child(
-        div()
-            .h(px(31.0))
-            .flex_none()
-            .pt(px(6.0))
-            .text_color(theme::muted())
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(title),
-    )
 }
 
 fn plain(label: impl Into<SharedString>, is_selected: bool) -> Choice {
@@ -2028,31 +2074,82 @@ fn cannot_write(settings: &ExportSettings) -> SharedString {
     .into()
 }
 
-/// Whether a file can be made here. The folder is created when it is missing.
-fn is_writable(folder: &std::path::Path) -> bool {
-    if std::fs::create_dir_all(folder).is_err() {
+fn is_writable(folder: &Path) -> bool {
+    let number = WRITE_PROBE.fetch_add(1, Ordering::Relaxed);
+    let probe = folder.join(format!(
+        ".video-editor-write-test-{}-{number}",
+        std::process::id()
+    ));
+    let Ok(file) = std::fs::File::create_new(&probe) else {
         return false;
-    }
-    let probe = folder.join(format!("{WRITE_PROBE}-{}", std::process::id()));
-    let is_made = std::fs::File::create_new(&probe).is_ok();
-    if is_made {
-        // Nothing to do when something else took it away.
-        let _ = std::fs::remove_file(&probe);
-    }
-    is_made
+    };
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    true
+}
+
+/// The last two folders: the end of a path is what tells one place from another.
+pub(super) fn short_path(folder: &Path) -> String {
+    folder
+        .parent()
+        .and_then(Path::file_name)
+        .zip(folder.file_name())
+        .map_or_else(
+            || folder.display().to_string(),
+            |(parent, last)| format!("…/{}/{}", parent.to_string_lossy(), last.to_string_lossy()),
+        )
+}
+
+pub(super) fn path_label(id: impl Into<ElementId>, label: String, path: &Path) -> Stateful<Div> {
+    let full = path.display().to_string();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .text_sm()
+        .text_color(theme::muted())
+        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+        .child(label)
+}
+
+pub(super) fn export_details_button(is_open: bool) -> Stateful<Div> {
+    let label = if is_open {
+        tr("Show less", "Свернуть")
+    } else {
+        tr("Show more", "Показать больше")
+    };
+
+    quiet_button("export-details", label)
+        .aria_expanded(is_open)
+        .gap(px(6.0))
+        .text_color(theme::muted())
+        .child(icon("chevron-down", px(14.0), theme::muted()))
 }
 
 impl Render for ExportDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sample_size(cx);
+        let show_details = cx.global::<Settings>().show_export_details;
+        if show_details {
+            self.sample_size(cx);
+        }
         let page = if self.is_custom {
             self.custom_page(window, cx)
         } else {
-            self.platform_page(cx)
+            self.platform_page(show_details, cx)
         };
-        let remarks = (!self.is_custom).then(|| self.remark_list(cx)).flatten();
+        let room = window_room(window);
+        let title = if self.is_custom {
+            tr("Custom settings", "Свои настройки")
+        } else {
+            tr("Export", "Экспорт")
+        };
 
         popover_surface()
+            .id(if self.is_custom {
+                "custom-export"
+            } else {
+                "platform-export"
+            })
             .track_focus(&self.focus)
             .key_context(DIALOG_KEY_CONTEXT)
             .on_action(cx.listener(|dialog, _: &NextControl, window, cx| {
@@ -2069,60 +2166,44 @@ impl Render for ExportDialog {
                     cx.propagate();
                 }
             }))
-            .relative()
-            .w(px(if self.is_custom {
-                DIALOG_WIDTH
-            } else {
-                PLATFORM_WIDTH
-            }))
-            // The platform page is as tall as what it shows; the header lies over its top.
-            .map(|dialog| match self.is_custom {
-                true => dialog.h(px(DIALOG_HEIGHT)),
-                false => dialog.child(div().h(px(TABS_TOP))),
-            })
+            .w(px(DIALOG_WIDTH).min(room.width - px(EDGE * 2.0)))
+            .max_h(room.height - px(WINDOW_MARGIN))
+            .overflow_y_scroll()
+            .px(px(EDGE))
+            .py(px(SECTION_GAP * 2.0))
+            .flex()
+            .flex_col()
+            .gap(px(SECTION_GAP))
             .child(
                 div()
-                    .absolute()
-                    .left(px(EDGE))
-                    .top(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .text_size(px(14.0))
-                    .line_height(px(32.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("Export", "Экспорт")),
-            )
-            .children(self.cover.as_ref().map(|cover| {
-                img(cover.clone())
-                    .absolute()
-                    .right(px(COVER_RIGHT))
-                    .top(px(COVER_TOP))
-                    .w(px(COVER_WIDTH))
-                    .h(px(COVER_HEIGHT))
-                    .object_fit(ObjectFit::Contain)
-            }))
-            .child(
-                icon_button(
-                    "close-export",
-                    "close",
-                    tr("Close", "Закрыть"),
-                    theme::muted(),
-                )
-                .absolute()
-                .right(px(19.0))
-                .top(px(24.0))
-                .on_click(cx.listener(|dialog, _, window, cx| {
-                    let editor = dialog.editor.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = editor.update(cx, |editor, cx| editor.close_overlay(window, cx));
-                    });
-                })),
+                    .child(title)
+                    .child(
+                        icon_button(
+                            "close-export",
+                            "close",
+                            tr("Close", "Закрыть"),
+                            theme::muted(),
+                        )
+                        .on_click(cx.listener(|dialog, _, window, cx| {
+                            let editor = dialog.editor.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = editor
+                                    .update(cx, |editor, cx| editor.close_overlay(window, cx));
+                            });
+                        })),
+                    ),
             )
             .when(self.is_custom, |dialog| {
                 let platforms = tr("Platforms", "Площадки");
                 dialog.child(
                     raised_button("export-platforms", platforms)
-                        .absolute()
-                        .left(px(EDGE))
-                        .top(px(TABS_TOP))
+                        .self_start()
                         .flex_row_reverse()
                         .gap(px(6.0))
                         .child(icon("back", px(14.0), theme::muted()))
@@ -2137,24 +2218,15 @@ impl Render for ExportDialog {
                 )
             })
             .child(page)
-            .child(self.footer(cx))
-            // Below the button, so that what the check finds never moves it.
-            .children(
-                remarks.map(|remarks| div().mx(px(EDGE)).pb(px(SECTION_GAP * 2.0)).child(remarks)),
-            )
-            .child(
-                raised_button("choose-cover", tr("Cover image", "Картинка обложки"))
-                    .absolute()
-                    .top(px(COVER_BUTTON_TOP))
-                    .right(px(COVER_RIGHT + COVER_WIDTH + COVER_GAP))
-                    .on_click(cx.listener(|dialog, _, _, cx| {
-                        dialog.choosing_cover = !dialog.choosing_cover;
-                        cx.notify();
-                    })),
-            )
-            .when(self.choosing_cover, |dialog| {
-                dialog.child(self.cover_picker(cx))
+            .when(self.cover_refused, |dialog| {
+                dialog.child(div().flex_none().child(tr(
+                    "Could not open the image. Choose another one.",
+                    "Не удалось открыть картинку. Выберите другую.",
+                )))
             })
+            .children(self.remark_list(cx))
+            .child(self.footer(show_details, cx))
+            .when(show_details, |dialog| dialog.child(self.details(cx)))
     }
 }
 
@@ -2200,7 +2272,7 @@ enum QueueRow {
     Running(u32),
     Done(PathBuf, Arc<Project>),
     Failed(SharedString),
-    CopyFailed(SharedString),
+    CopyFailed(SharedString, PathBuf),
 }
 
 impl Render for ExportQueue {
@@ -2219,8 +2291,8 @@ impl Render for ExportQueue {
                         _ => QueueRow::Running(100),
                     },
                     ExportState::Copying { .. } => QueueRow::Running(100),
-                    ExportState::CopyFailed { reason, .. } => {
-                        QueueRow::CopyFailed(copy_failed_text(*reason))
+                    ExportState::CopyFailed { reason, rendered } => {
+                        QueueRow::CopyFailed(copy_failed_text(*reason), rendered.clone())
                     }
                     ExportState::Done(path) => QueueRow::Done(path.clone(), export.edit().clone()),
                     ExportState::Failed {
@@ -2273,6 +2345,15 @@ impl ExportQueue {
     ) -> AnyElement {
         // One failure can stop several files: their names wrap, so none is cut off.
         let is_failed = matches!(state, QueueRow::Failed(_));
+        let name = match &state {
+            QueueRow::CopyFailed(_, path) => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+            _ => name,
+        };
         let line = div()
             .relative()
             .min_h(px(48.0))
@@ -2287,8 +2368,34 @@ impl ExportQueue {
                     .child(name),
             );
         let status = |text: SharedString| div().ml_auto().text_color(theme::muted()).child(text);
+        let session = self.session.read(cx);
+        let renders = session.folder().join(files::RENDERS);
+        let (folder, caption) = match &state {
+            QueueRow::Done(path, _) | QueueRow::CopyFailed(_, path) => {
+                (path.parent(), tr("Saved to", "Сохранено в"))
+            }
+            QueueRow::Failed(_) => (None, ""),
+            _ => (
+                session.exports[index].target.as_deref().or(Some(&renders)),
+                tr("Saving to", "Сохраняется в"),
+            ),
+        };
+        let destination = folder.map(|folder| {
+            path_label(
+                ("queued-destination", index),
+                format!("{caption} {}", short_path(folder)),
+                folder,
+            )
+        });
+        let show = |path: PathBuf| {
+            quiet_button(
+                ("show-export", index),
+                tr("Show in folder", "Показать в папке"),
+            )
+            .on_click(move |_, _, cx| cx.reveal_path(&path))
+        };
 
-        match state {
+        let line = match state {
             QueueRow::WaitingForSound => line
                 .child(status(
                     tr("Waits for the sound", "Ждёт разбора звука").into(),
@@ -2321,15 +2428,10 @@ impl ExportQueue {
                 return div()
                     .pb(px(8.0))
                     .child(
-                        line.child(icon("check", px(16.0), theme::text())).child(
-                            quiet_button(
-                                ("show-export", index),
-                                tr("Show in folder", "Показать в папке"),
-                            )
-                            .ml_auto()
-                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                        ),
+                        line.child(icon("check", px(16.0), theme::text()))
+                            .child(show(path).ml_auto()),
                     )
+                    .children(destination)
                     .child(
                         quiet_button(
                             ("open-export", index),
@@ -2359,16 +2461,17 @@ impl ExportQueue {
                     .child(div().text_color(theme::muted()).child(text))
                     .into_any_element();
             }
-            QueueRow::CopyFailed(text) => {
+            QueueRow::CopyFailed(text, rendered) => {
                 return div()
                     .pb(px(8.0))
                     .child(
                         line.child(icon("warning", px(16.0), theme::text()))
                             .child(div().ml_auto().child(self.cancel_button(index, cx))),
                     )
+                    .children(destination)
                     .child(div().text_color(theme::muted()).child(text))
                     .child(
-                        div().flex().justify_end().child(
+                        div().flex().justify_between().child(show(rendered)).child(
                             raised_button(
                                 ("retry-copy", index),
                                 tr("Try copy again", "Скопировать ещё раз"),
@@ -2384,8 +2487,12 @@ impl ExportQueue {
                     )
                     .into_any_element();
             }
-        }
-        .into_any_element()
+        };
+        div()
+            .child(line)
+            .children(destination)
+            .pb(px(8.0))
+            .into_any_element()
     }
 }
 

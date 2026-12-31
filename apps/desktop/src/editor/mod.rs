@@ -1,10 +1,9 @@
 mod captions_panel;
-mod chat;
+pub(crate) mod chat;
 mod clip_properties;
 mod color_panel;
 mod commands;
 mod compare;
-mod create_tab;
 mod created;
 mod crop;
 mod dragged;
@@ -46,35 +45,37 @@ mod transition_properties;
 mod transitions_panel;
 mod video_list;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use editor_core::{Edge, Split, VideoId};
 
 use gpui::profiler::{FrameDurationSnapshot, InputLatencySnapshot};
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString,
-    StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div, prelude::*, px,
+    AnyElement, App, AppContext, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable, Global, InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Point,
+    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, actions, div,
+    prelude::*, px,
 };
 use gpui::{
-    ClickEvent, CursorStyle, DragMoveEvent, Empty, ScrollHandle, StatefulInteractiveElement, Task,
+    ClickEvent, CursorStyle, DragMoveEvent, Empty, MouseDownEvent, ScrollHandle,
+    StatefulInteractiveElement, Task,
 };
 
 use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
-use crate::parts::{BUTTON_SIZE, icon, icon_button, quiet_button};
-use crate::session::{AddTo, ExportSummary, LeftArea, Panel, Session};
-use crate::settings::{Page, Settings};
+use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
+use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session};
+use crate::settings::Settings;
 use crate::theme;
 use gpui_component::window_paddings;
 
-use captions_panel::CaptionsPanel;
-use chat::ChatView;
+use captions_panel::{CaptionsPanel, import_subtitle_file, subtitle_file};
+use chat::{ChatView, Making};
 use color_panel::ColorPanel;
 use commands::Run;
 pub use crop::is_cropping;
-pub use dragged::{DragGhost, DraggedFile};
+pub use dragged::{DragGhost, Dragged, LibraryFile};
 use effects_panel::EffectsPanel;
 pub use export_choice::ExportChoice;
 pub(crate) use export_choice::{YOUTUBE, platform_files};
@@ -109,6 +110,8 @@ const SEEK_HEIGHT: f32 = 22.0;
 const LOWEST_CENTER: f32 = 254.0 + PLAYBACK_HEIGHT;
 const PALETTE_TOP: f32 = 64.0;
 const RECENT_COMMANDS: usize = 5;
+/// How close to the bottom of the editor something held opens a hidden timeline.
+const TIMELINE_OPENS_WITHIN: f32 = 40.0;
 const RESIZE_REACH: Pixels = px(6.0);
 pub const RAIL_WIDTH: Pixels = px(72.0);
 pub const PANEL_RIGHT: Pixels = px(372.0);
@@ -119,6 +122,8 @@ const LEAP_FRAMES: i64 = 10;
 
 const KEY_CONTEXT: &str = "Editor";
 const EDITING_KEYS: &str = "Editor && !Input && !Dialog && !ColorPick";
+/// The agent's panel: with the focus there, letters are the start of a message.
+const CHAT_CONTEXT: &str = "Chat";
 const STEP_KEYS: &str = "Editor && !Input && !Dialog && !Slider && !ColorPick";
 const DIALOG_KEY_CONTEXT: &str = "Dialog";
 
@@ -268,6 +273,8 @@ pub struct EditorView {
     workspace: WeakEntity<Workspace>,
     session: Entity<Session>,
     focus: FocusHandle,
+    /// The agent's panel itself, for a press there that no text field takes.
+    chat_focus: FocusHandle,
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
     title_bar: Entity<TitleBarView>,
@@ -291,6 +298,8 @@ pub struct EditorView {
     /// The row the keys come back to after a rename or a question.
     listed_row: Option<(VideoId, FocusHandle)>,
     videos_scroll: ScrollHandle,
+    /// What the rail, the left panel, the agent and the timeline show, and since when.
+    areas: Option<[(Option<usize>, Option<Instant>); 4]>,
     /// Run from the palette in this session, the last one first.
     recent_commands: Vec<String>,
     /// Shown instead of the editor, which stays as it was.
@@ -299,6 +308,7 @@ pub struct EditorView {
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
     _focus_lost: Subscription,
+    _focus_moved: Subscription,
     _window_back: Subscription,
 }
 
@@ -330,13 +340,39 @@ pub fn toggle_playback(session: &Entity<Session>, window: &mut Window, cx: &mut 
 /// Marks the drag of the timeline's top edge.
 struct ResizeTimeline;
 
+/// A hidden timeline that a drag opened. The setting stays as the person left it.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum OpenedForDrag {
+    #[default]
+    No,
+    Held,
+    Kept,
+}
+
+impl Global for OpenedForDrag {}
+
+fn opened_for_drag(cx: &App) -> OpenedForDrag {
+    cx.try_global().copied().unwrap_or_default()
+}
+
+pub fn is_timeline_shown(cx: &App) -> bool {
+    !cx.global::<Settings>().is_timeline_hidden || opened_for_drag(cx) != OpenedForDrag::No
+}
+
+/// A drop on a timeline that the drag opened leaves it open.
+fn keep_opened_timeline(cx: &mut App) {
+    if opened_for_drag(cx) == OpenedForDrag::Held {
+        cx.set_global(OpenedForDrag::Kept);
+    }
+}
+
 /// The height of the timeline as the person left it, kept where the window has room for it, and
 /// none while it is hidden.
 pub fn timeline_height(window: &Window, cx: &App) -> f32 {
-    let settings = cx.global::<Settings>();
-    if settings.is_timeline_hidden {
+    if !is_timeline_shown(cx) {
         return 0.0;
     }
+    let settings = cx.global::<Settings>();
     let wanted = settings.timeline_height.unwrap_or(TIMELINE_HEIGHT);
     let room = window_room(window).height - TITLE_HEIGHT - STATUS_HEIGHT;
     let most = f32::from(room) - LOWEST_CENTER;
@@ -392,11 +428,12 @@ impl EditorView {
 
         let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
-        let assistant = chat.read(cx).assistant().clone();
+        let status_bar = cx.new(|cx| StatusBar::new(session.clone(), chat.clone(), cx));
 
         Self {
             workspace: workspace.clone(),
             focus,
+            chat_focus: cx.focus_handle(),
             clicked_focus: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
@@ -405,7 +442,7 @@ impl EditorView {
             timeline: cx.new(|cx| TimelineView::new(session.clone(), cx)),
             chat,
             properties_panel: cx.new(|cx| PropertiesPanel::new(session.clone(), window, cx)),
-            status_bar: cx.new(|cx| StatusBar::new(session.clone(), assistant, cx)),
+            status_bar,
             media_panel: cx.new(|cx| MediaPanel::new(session.clone(), editor.clone(), window, cx)),
             text_panel: cx.new(|cx| TextPanel::new(session.clone(), window, cx)),
             captions_panel: cx
@@ -418,6 +455,7 @@ impl EditorView {
             renaming_video: None,
             listed_row: None,
             videos_scroll: ScrollHandle::new(),
+            areas: None,
             recent_commands: Vec::new(),
             files: None,
             full_screen: None,
@@ -434,7 +472,15 @@ impl EditorView {
             // A deleted thing takes the focus with it, and the shortcuts would stop.
             _focus_lost: cx.on_focus_lost(window, |editor, window, cx| {
                 if editor.files.is_none() {
-                    window.focus(&editor.focus, cx);
+                    let in_chat = window
+                        .focus_lost_restore_target(cx)
+                        .filter(|target| *target == editor.chat_focus);
+                    window.focus(in_chat.as_ref().unwrap_or(&editor.focus), cx);
+                }
+            }),
+            _focus_moved: cx.observe_keystrokes(|editor, event, _, _| {
+                if event.keystroke.key == "tab" {
+                    editor.clicked_focus = None;
                 }
             }),
             session,
@@ -443,6 +489,10 @@ impl EditorView {
 
     pub fn session(&self) -> &Entity<Session> {
         &self.session
+    }
+
+    pub fn take_first_request(&self, cx: &mut App) -> Option<String> {
+        self.chat.update(cx, |chat, _| chat.take_first())
     }
 
     pub fn show_projects(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -454,6 +504,13 @@ impl EditorView {
 
     pub fn came_back_from_settings(&self, cx: &mut App) {
         self.chat.update(cx, |_, cx| ChatView::read_catalog(cx));
+    }
+
+    /// The microphone must not stay on while its button is out of sight.
+    pub fn drop_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| {
+            chat.drop_dictation(window, cx);
+        });
     }
 
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -553,13 +610,11 @@ impl EditorView {
         cx.notify();
     }
 
-    pub fn show_settings_page(&self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.show_settings_page(page, window, cx);
-            });
-        });
+    /// Shows the agent and turns its input into the form.
+    fn create(&mut self, making: Making, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_areas(|settings| settings.is_agent_hidden = false, cx);
+        self.chat
+            .update(cx, |chat, cx| chat.open_form(making, window, cx));
     }
 
     pub fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -581,6 +636,7 @@ impl EditorView {
                     window.toggle_fullscreen();
                 }
                 self.overlay = None;
+                self.drop_dictation(window, cx);
                 self.full_screen = Some(FullScreen {
                     has_taken_the_window,
                     close_shown: None,
@@ -670,12 +726,22 @@ impl EditorView {
     }
 
     fn close_top(&mut self, _: &CloseTop, window: &mut Window, cx: &mut Context<Self>) {
+        // Something held is let go first, and what is open stays.
+        if cx.stop_active_drag(window) {
+            return;
+        }
         if self.full_screen.is_some() {
             self.toggle_full_screen(window, cx);
             return;
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
+            return;
+        }
+        if self
+            .chat
+            .update(cx, |chat, cx| chat.take_back_first(window, cx))
+        {
             return;
         }
         if self.session.read(cx).screen_pick.is_some() {
@@ -766,25 +832,19 @@ impl EditorView {
         );
     }
 
-    fn overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.overlay.as_ref()? {
-            Overlay::Export(dialog) => {
-                // The top stays where it is while the check and the sizes make the dialog grow.
-                let room = window_room(window).height - TITLE_HEIGHT;
-                let top = ((room - px(export_dialog::DIALOG_HEIGHT)) / 2.0).max(px(0.0));
-
-                Some(
-                    crate::parts::dialog_shade(
-                        cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                        dialog.clone().into_any_element(),
-                    )
-                    .items_start()
-                    .pt(top)
-                    .into_any_element(),
+            Overlay::Export(dialog) => Some(
+                crate::parts::dialog_shade(
+                    "export-in",
+                    cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
+                    dialog.clone().into_any_element(),
                 )
-            }
+                .into_any_element(),
+            ),
             Overlay::Result(dialog) => Some(
                 crate::parts::dialog_shade(
+                    "result-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     dialog.clone().into_any_element(),
                 )
@@ -793,6 +853,7 @@ impl EditorView {
             Overlay::Videos(focus) => Some(self.video_list(focus, cx)),
             Overlay::Palette { palette, .. } => Some(
                 crate::parts::dialog_shade(
+                    "palette-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     palette.clone().into_any_element(),
                 )
@@ -804,21 +865,32 @@ impl EditorView {
             ),
             Overlay::Shortcuts(focus) => Some(
                 crate::parts::dialog_shade(
+                    "shortcuts-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
                     shortcuts::list(focus, cx),
                 )
                 .into_any_element(),
             ),
             Overlay::Queue(queue) => Some(
-                div()
-                    .absolute()
-                    .top(TITLE_HEIGHT)
-                    .right(px(24.0))
-                    .on_mouse_down_out(
-                        cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
-                    )
-                    .child(queue.clone())
-                    .into_any_element(),
+                crate::parts::drop_in(
+                    "queue-in",
+                    TITLE_HEIGHT,
+                    div()
+                        .absolute()
+                        .right(px(24.0))
+                        // The pressed thing decides where the focus goes.
+                        .on_mouse_down_out(cx.listener(|editor, event: &MouseDownEvent, _, cx| {
+                            // Closed here, the queue would open again from the click.
+                            let button = &editor.title_bar.read(cx).export_status_place;
+                            if button.get().contains(&event.position) {
+                                return;
+                            }
+                            editor.overlay = None;
+                            cx.notify();
+                        }))
+                        .child(queue.clone()),
+                )
+                .into_any_element(),
             ),
         }
     }
@@ -831,12 +903,43 @@ impl EditorView {
 
     fn change_areas(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         Settings::change(change, cx);
-        // Drawn from its cache, and its room depends on the timeline.
+        self.redraw_areas(cx);
+    }
+
+    fn redraw_areas(&mut self, cx: &mut Context<Self>) {
+        // Drawn from their caches, and their room depends on the timeline.
         self.rail.update(cx, |_, cx| cx.notify());
+        self.status_bar.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
+    fn set_opened_for_drag(&mut self, opened: OpenedForDrag, cx: &mut Context<Self>) {
+        if opened_for_drag(cx) != opened {
+            cx.set_global(opened);
+            self.redraw_areas(cx);
+        }
+    }
+
+    fn open_timeline_for_drag(
+        &mut self,
+        is_at_once: bool,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        // No timeline is drawn in full screen.
+        if self.full_screen.is_some() || is_timeline_shown(cx) {
+            return;
+        }
+        let is_at_bottom =
+            bounds.contains(&position) && bounds.bottom() - position.y <= px(TIMELINE_OPENS_WITHIN);
+        if is_at_once || is_at_bottom {
+            self.set_opened_for_drag(OpenedForDrag::Held, cx);
+        }
+    }
+
     fn show_timeline(&mut self, cx: &mut Context<Self>) {
+        self.set_opened_for_drag(OpenedForDrag::No, cx);
         self.change_areas(|settings| settings.is_timeline_hidden = false, cx);
     }
 
@@ -854,7 +957,7 @@ impl EditorView {
         let copying = session
             .importing()
             .filter(|_| !session.video().clips.is_empty())
-            .map(|(name, percent)| copying_notice(name.clone(), *percent));
+            .map(|(name, percent)| fade_in("copying-in", copying_notice(name.clone(), *percent)));
         // A change that is not on the disk matters more than any other news, and stays until it is.
         let is_unsaved = session.is_unsaved();
         let message = if is_unsaved {
@@ -893,7 +996,7 @@ impl EditorView {
                 ))
             };
 
-            crate::parts::popover_surface()
+            let notice = crate::parts::popover_surface()
                 .pl(px(16.0))
                 .pr(px(8.0))
                 .min_h(px(48.0))
@@ -902,8 +1005,14 @@ impl EditorView {
                 .items_center()
                 .gap(px(12.0))
                 .child(icon(mark, px(20.0), theme::text()))
-                .child(div().w(px(360.0)).whitespace_normal().child(message))
-                .child(button.mx_0().px(px(8.0)))
+                // Not the whole notice: under a new id the button would lose the focus.
+                .child(fade_in(
+                    message.clone(),
+                    div().w(px(360.0)).whitespace_normal().child(message),
+                ))
+                .child(button.mx_0().px(px(8.0)));
+
+            fade_in("message-in", notice)
         });
 
         (copying.is_some() || message.is_some()).then(|| {
@@ -1034,7 +1143,19 @@ impl Render for EditorView {
                 .into_any_element(),
         });
         let panel = properties.or(panel);
-        let has_timeline = !cx.global::<Settings>().is_timeline_hidden;
+        // Here, because a hidden view does not render and the root does.
+        if !cx.has_active_drag() {
+            self.timeline
+                .update(cx, |timeline, cx| timeline.let_go(window, cx));
+            self.preview
+                .update(cx, |preview, cx| preview.let_go(window, cx));
+            // No drop on it took what opened it.
+            if opened_for_drag(cx) == OpenedForDrag::Held {
+                cx.set_global(OpenedForDrag::No);
+                cx.defer_in(window, |editor, _, cx| editor.redraw_areas(cx));
+            }
+        }
+        let has_timeline = is_timeline_shown(cx);
         let has_agent = !cx.global::<Settings>().is_agent_hidden;
         let chat_width = chat_width(cx);
         let playback_height = if has_timeline {
@@ -1045,7 +1166,37 @@ impl Render for EditorView {
         let timeline_height = px(timeline_height(window, cx));
         // Where the areas over the status bar end.
         let areas_bottom = STATUS_HEIGHT + timeline_height;
-        let overlay = self.overlay(window, cx);
+        // What the selected item is may change under the properties without a new veil.
+        let left_content = if left.has_properties() {
+            Some(0)
+        } else {
+            left.panel().map(|panel| panel as usize + 1)
+        };
+        let shown = [
+            left.is_shown().then_some(0),
+            left_content,
+            has_agent.then_some(0),
+            has_timeline.then_some(0),
+        ];
+        let areas = self
+            .areas
+            .get_or_insert_with(|| shown.map(|content| (content, None)));
+        for (area, content) in areas.iter_mut().zip(shown) {
+            if area.0 != content {
+                *area = (content, Some(Instant::now()));
+            }
+        }
+        let [rail_veil, left_veil, agent_veil, timeline_veil] = [
+            ("rail-veil", 0),
+            ("left-veil", 1),
+            ("agent-veil", 2),
+            ("timeline-veil", 3),
+        ]
+        .map(|(name, index)| {
+            let (content, since) = areas[index];
+            veil((name, content.unwrap_or_default()), since?)
+        });
+        let overlay = self.overlay(cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
 
@@ -1064,7 +1215,9 @@ impl Render for EditorView {
             // keyboard is on takes Space itself; a mouse press alone does not give it the key.
             .on_action(cx.listener(|editor, _: &TogglePlayback, window, cx| {
                 let is_on_a_control = window.focused(cx).is_some_and(|focused| {
-                    focused != editor.focus && editor.clicked_focus.as_ref() != Some(&focused)
+                    focused != editor.focus
+                        && focused != editor.chat_focus
+                        && editor.clicked_focus.as_ref() != Some(&focused)
                 });
                 if is_on_a_control {
                     cx.propagate();
@@ -1118,8 +1271,18 @@ impl Render for EditorView {
             .on_action(cx.listener(|editor, _: &ToggleProperties, _, cx| {
                 editor.toggle_left(LeftArea::toggled_properties, cx);
             }))
-            .on_action(cx.listener(|editor, _: &ToggleTimeline, _, cx| {
-                editor.change_areas(|settings| settings.is_timeline_hidden ^= true, cx);
+            .on_action(cx.listener(|editor, _: &ToggleTimeline, window, cx| {
+                // It is not drawn while hidden, so a held target would wait in it.
+                editor
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.forget_drop(window, cx));
+                let was_shown = is_timeline_shown(cx);
+                // What opened it would open it again.
+                if was_shown {
+                    cx.stop_active_drag(window);
+                }
+                editor.set_opened_for_drag(OpenedForDrag::No, cx);
+                editor.change_areas(|settings| settings.is_timeline_hidden = was_shown, cx);
             }))
             .on_action(cx.listener(|editor, _: &ToggleAgent, _, cx| {
                 editor.change_areas(|settings| settings.is_agent_hidden ^= true, cx);
@@ -1277,6 +1440,19 @@ impl Render for EditorView {
             .on_action(cx.listener(|editor, _: &ShowShortcuts, window, cx| {
                 editor.show_shortcuts(window, cx);
             }))
+            .on_drag_move(
+                cx.listener(|editor, event: &DragMoveEvent<Dragged>, _, cx| {
+                    let is_at_once = event.drag(cx).is_timeline_only();
+                    let position = event.event.position;
+                    editor.open_timeline_for_drag(is_at_once, position, event.bounds, cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|editor, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let position = event.event.position;
+                    editor.open_timeline_for_drag(false, position, event.bounds, cx);
+                }),
+            )
             .on_drag_move(cx.listener(
                 |editor, event: &DragMoveEvent<ResizeTimeline>, window, cx| {
                     let bottom = window_room(window).height + window_paddings(window).top;
@@ -1303,8 +1479,24 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::log_frame_times))
             .on_drop(cx.listener(|editor, paths: &ExternalPaths, window, cx| {
                 let paths = paths.paths().to_vec();
-                editor.session.update(cx, |session, cx| {
-                    session.import(paths, AddTo::Media, window, cx)
+                let position = window.mouse_position();
+                let preview = editor.preview.read(cx);
+                let pointed = preview.pointed_at(position, cx);
+                if let Some(path) =
+                    subtitle_file(&paths).filter(|_| preview.is_over_picture(position))
+                {
+                    if pointed.is_some() {
+                        let session = editor.session.clone();
+                        import_subtitle_file(session, path.clone(), window, cx);
+                    }
+                    return;
+                }
+                editor.session.update(cx, |session, cx| match pointed {
+                    Some(place) => {
+                        let files = paths.into_iter().map(FileDropped::outside).collect();
+                        session.drop_files(files, place, window, cx);
+                    }
+                    None => session.import(paths, AddTo::Media, window, cx),
                 });
             }))
             .map(|root| {
@@ -1346,6 +1538,7 @@ impl Render for EditorView {
                         .left_0()
                         .w(RAIL_WIDTH)
                         .child(self.rail.clone().cached(fill.clone()))
+                        .children(rail_veil)
                 }))
                 .children(panel.map(|panel| {
                     div()
@@ -1357,6 +1550,7 @@ impl Render for EditorView {
                         .border_r_1()
                         .border_color(theme::line())
                         .child(panel)
+                        .children(left_veil)
                 }))
                 .child(
                     div()
@@ -1385,6 +1579,7 @@ impl Render for EditorView {
                         ),
                 )
                 .children(has_agent.then(|| {
+                    let chat = self.chat.clone();
                     let label = tr("Close the panel", "Закрыть панель");
                     let close = icon_button("close-agent", "close", label, theme::muted())
                         .on_click(|_, window, cx| {
@@ -1392,6 +1587,17 @@ impl Render for EditorView {
                         });
 
                     div()
+                        .key_context(CHAT_CONTEXT)
+                        .track_focus(&self.chat_focus)
+                        // A pressed button takes no focus, and a menu gives it back where it was.
+                        .capture_any_mouse_down(cx.listener(|editor, _, window, cx| {
+                            if !editor.chat_focus.contains_focused(window, cx) {
+                                window.focus(&editor.chat_focus, cx);
+                            }
+                        }))
+                        .on_action(move |_: &CloseTop, window, cx| {
+                            chat.update(cx, |chat, cx| chat.escape(window, cx));
+                        })
                         .absolute()
                         .top(TITLE_HEIGHT)
                         .bottom(STATUS_HEIGHT)
@@ -1408,6 +1614,7 @@ impl Render for EditorView {
                                 .min_h_0()
                                 .child(self.chat.clone().cached(fill.clone())),
                         )
+                        .children(agent_veil)
                 }))
                 .children(has_timeline.then(|| {
                     div()
@@ -1420,6 +1627,7 @@ impl Render for EditorView {
                         .border_color(theme::line())
                         .child(self.timeline.clone().cached(fill.clone()))
                         .child(moving_parts)
+                        .children(timeline_veil)
                 }))
                 .children(has_timeline.then(|| {
                     div()

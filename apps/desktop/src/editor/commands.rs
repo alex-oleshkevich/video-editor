@@ -11,14 +11,14 @@ use super::clip_properties::{keyframe_at_playhead, point_at_playhead};
 use super::timeline::{CutBy, toggled_fade, track_list};
 use super::track_heads::{add_track, set_track, track_name};
 use super::{
-    ClearRange, CopyItems, CopySettings, CutItems, DeleteClip, DuplicateItems, EDITING_KEYS,
-    EditTextByEnter, EditorView, FitTimeline, FreezeFrame, GoToEnd, GoToStart, ImportFiles,
-    JoinPhrases, KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport, PasteItems,
-    Pause, PlaceOverVideo, Play, PlayBack, PreviousCut, RangeEnd, RangeStart, Redo, ReplaceSource,
-    STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext, SelectPrevious, ShowPalette,
-    ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack, StepForward, ToggleAgent,
-    ToggleFullScreen, ToggleMarker, ToggleMaterials, TogglePlayback, ToggleProperties, ToggleRange,
-    ToggleSnapping, ToggleTimeline, TrimEnd, TrimStart, Undo, ZoomIn, ZoomOut, crop,
+    CHAT_CONTEXT, ClearRange, CopyItems, CopySettings, CutItems, DeleteClip, DuplicateItems,
+    EDITING_KEYS, EditTextByEnter, EditorView, FitTimeline, FreezeFrame, GoToEnd, GoToStart,
+    ImportFiles, JoinPhrases, KEY_CONTEXT, LeapBack, LeapForward, MuteItems, NextCut, OpenExport,
+    PasteItems, Pause, PlaceOverVideo, Play, PlayBack, PreviousCut, RangeEnd, RangeStart, Redo,
+    ReplaceSource, STEP_KEYS, SelectAbove, SelectAll, SelectBelow, SelectNext, SelectPrevious,
+    ShowPalette, ShowShortcuts, SplitClip, SplitSideBySide, SplitStacked, StepBack, StepForward,
+    ToggleAgent, ToggleFullScreen, ToggleMarker, ToggleMaterials, TogglePlayback, ToggleProperties,
+    ToggleRange, ToggleSnapping, ToggleTimeline, TrimEnd, TrimStart, Undo, ZoomIn, ZoomOut, crop,
     toggle_playback,
 };
 use crate::language::tr;
@@ -267,17 +267,25 @@ pub fn of_tracks(session: &Session) -> Vec<Command> {
 }
 
 pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
+    let os = cx.platform_info().os;
     let mut bindings = Vec::new();
 
     for command in table() {
         let Run::Action(action) = command.run else {
             continue;
         };
-        let context = KeyBindingContextPredicate::parse(command.context).ok();
-        let context = context.map(std::rc::Rc::new);
         bindings.extend(command.keys.iter().filter_map(|keys| {
-            let action = action.boxed_clone();
-            KeyBinding::load(keys, action, context.clone(), false, None, cx).ok()
+            let modifiers = Keystroke::parse_with_os(keys, os).ok()?.modifiers;
+            // Space goes to the button or to the player by itself, see `TogglePlayback`.
+            let is_typed = !modifiers.secondary(cx) && !modifiers.alt && *keys != "space";
+            let context = if is_typed && command.context == EDITING_KEYS {
+                format!("{EDITING_KEYS} && !{CHAT_CONTEXT}")
+            } else {
+                command.context.to_owned()
+            };
+            let context = KeyBindingContextPredicate::parse(&context).ok()?;
+            let context = Some(std::rc::Rc::new(context));
+            KeyBinding::load(keys, action.boxed_clone(), context, false, None, cx).ok()
         }));
     }
 
@@ -426,6 +434,16 @@ impl Command {
                 ),
                 Some(phrase) if session.video().captions.last() == Some(phrase) => {
                     tr("Choose an earlier phrase", "Выберите фразу раньше")
+                }
+                Some(phrase)
+                    if session
+                        .phrase_after(phrase)
+                        .is_some_and(|next| next.anchor_music_id != phrase.anchor_music_id) =>
+                {
+                    tr(
+                        "The next phrase belongs to another sound",
+                        "Следующая фраза относится к другому звуку",
+                    )
                 }
                 Some(_) => tr("Shorten a phrase first", "Сначала сократите фразу"),
             },

@@ -1,15 +1,16 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::cut::word_id;
 use crate::edit::checked_micros;
 use anyhow::{Context, Result, ensure};
 use editor_core::{
-    ColorAdjustment, Item, Keyframe, MediaId, Motion, PlatformTable, Project, TextLook, Track,
-    TrackKind, Video, VideoId,
+    ColorAdjustment, Item, Keyframe, MediaId, Motion, PlatformTable, Project, SpokenWord, TextLook,
+    Track, TrackKind, Video, VideoId, captions_off_voice,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const MICROS_PER_MS: i64 = 1000;
 const MAX_LISTED_STARTS: usize = 50;
@@ -18,6 +19,13 @@ const MAX_LISTED_WORDS: usize = 3000;
 // The view goes with every message, so what it names and quotes is capped.
 const MAX_DESCRIBED_ITEMS: usize = 10;
 const MAX_QUOTED_CHARS: usize = 80;
+// About 150 new captions, a few minutes of speech; `get_project` lists the rest.
+const MAX_CHANGES_BYTES: usize = 32_000;
+const MAX_LISTED_OFF_VOICE: usize = 50;
+const OFF_VOICE_WARNING: &str = "These captions showed the words of the voiceover as it said them, \
+     and after this edit they do not. Do not say they are in sync. Make them from the voice again: \
+     make_captions with the media_ids of all speech sources (it replaces all captions), or \
+     replace_captions with the new times. Until then tell the person they are out of sync.";
 
 /// What the person has on the screen when they send a message.
 #[derive(Clone)]
@@ -132,8 +140,154 @@ fn item_id(item: Item) -> String {
 
 /// The answer to `get_project`.
 pub fn describe_project(project: &Project, video_id: VideoId) -> String {
+    let mut described = project_value(project, video_id);
+    // Word times of a very long video are cut off, as the words of a transcript are.
+    let mut words_left = MAX_LISTED_WORDS;
+    let captions = described.get_mut("captions").and_then(Value::as_array_mut);
+    for caption in captions
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        let count = caption
+            .get("word_times_ms")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        match words_left.checked_sub(count) {
+            Some(left) => words_left = left,
+            None => {
+                words_left = 0;
+                caption.remove("word_times_ms");
+            }
+        }
+    }
+
+    described.to_string()
+}
+
+/// What an edit did, in the fields of `get_project`: a new item whole, a changed one by its id and
+/// new values, a deleted one by its id. A value that is gone is null. `speech` holds the words of
+/// the voice sounds, to say which captions the edit took off them.
+pub fn describe_changes(
+    before: &Project,
+    after: &Project,
+    video_id: VideoId,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> String {
+    let off_voice = match (before.video(video_id), after.video(video_id)) {
+        (Some(old), Some(new)) => captions_off_voice(after, old, new, speech),
+        _ => Vec::new(),
+    };
+    let before = project_value(before, video_id);
+    let after = project_value(after, video_id);
+    let mut changes = changed_fields(&before, &after);
+
+    for (list, id) in [
+        ("media", "media_id"),
+        ("clips", "clip_id"),
+        ("overlays", "overlay_id"),
+        ("titles", "title_id"),
+        ("captions", "caption_id"),
+        ("music", "music_id"),
+        ("effects", "effect_id"),
+    ] {
+        if changes.remove(list).is_none() {
+            continue;
+        }
+        let old_items = before[list].as_array().map_or(&[][..], Vec::as_slice);
+        let new_items = after[list].as_array().map_or(&[][..], Vec::as_slice);
+        let (old_by_id, new_by_id) = (by_id(old_items, id), by_id(new_items, id));
+        let (mut added, mut changed, mut moved_captions) = (Vec::new(), Vec::new(), 0);
+        for item in new_items {
+            let Some(old) = item[id].as_str().and_then(|item_id| old_by_id.get(item_id)) else {
+                added.push(item.clone());
+                continue;
+            };
+            let mut fields = changed_fields(old, item);
+            // A cut moves every later caption with its speech: their number says enough.
+            if list == "captions" && fields.keys().eq(["start_ms"]) {
+                moved_captions += 1;
+            } else if !fields.is_empty() {
+                fields.insert(id.to_owned(), item[id].clone());
+                changed.push(fields.into());
+            }
+        }
+        let deleted = old_items
+            .iter()
+            .map(|old| old[id].clone())
+            .filter(|old_id| {
+                old_id
+                    .as_str()
+                    .is_some_and(|id| !new_by_id.contains_key(id))
+            })
+            .collect();
+
+        for (what, items) in [("new", added), ("changed", changed), ("deleted", deleted)] {
+            if !items.is_empty() {
+                changes.insert(format!("{what}_{list}"), items.into());
+            }
+        }
+        if moved_captions > 0 {
+            changes.insert("moved_captions_count".to_owned(), json!(moved_captions));
+        }
+    }
+
+    let (mut room, mut is_cut_off) = (MAX_CHANGES_BYTES, false);
+    let mut fits = |value: &Value| {
+        let left = room.checked_sub(value.to_string().len());
+        is_cut_off |= left.is_none();
+        room = left.unwrap_or(room);
+        left.is_some()
+    };
+    changes.retain(|_, value| match value {
+        Value::Array(items) => {
+            items.retain(&mut fits);
+            !items.is_empty()
+        }
+        value => fits(value),
+    });
+    if is_cut_off {
+        let note = "Too many changes to list: get_project shows them all.";
+        changes.insert("note".to_owned(), json!(note));
+    }
+    // Added after the cut-off, which must never drop it.
+    if !off_voice.is_empty() {
+        let listed = &off_voice[..off_voice.len().min(MAX_LISTED_OFF_VOICE)];
+        let warning = json!({
+            "count": off_voice.len(),
+            "caption_ids": listed,
+            "warning": OFF_VOICE_WARNING,
+        });
+        changes.insert("captions_off_voice".to_owned(), warning);
+    }
+
+    Value::from(changes).to_string()
+}
+
+fn by_id<'a>(items: &'a [Value], id: &str) -> HashMap<&'a str, &'a Value> {
+    let named = items
+        .iter()
+        .filter_map(|item| Some((item[id].as_str()?, item)));
+    named.collect()
+}
+
+fn changed_fields(before: &Value, after: &Value) -> Map<String, Value> {
+    let empty = Map::new();
+    let before = before.as_object().unwrap_or(&empty);
+    let after = after.as_object().unwrap_or(&empty);
+    let gone = before.keys().filter(|name| !after.contains_key(*name));
+
+    after
+        .iter()
+        .filter(|(name, value)| before.get(*name) != Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .chain(gone.map(|name| (name.clone(), Value::Null)))
+        .collect()
+}
+
+fn project_value(project: &Project, video_id: VideoId) -> Value {
     let Some(video) = project.video(video_id) else {
-        return "{}".to_owned();
+        return json!({});
     };
     let ms = |frames| millis(video, frames);
 
@@ -280,6 +434,13 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
             if !keys.is_empty() {
                 value["key_word_indices"] = json!(keys);
             }
+            if !caption.words.is_empty() {
+                // From the start of the caption, so a caption that only moved keeps them.
+                let times = caption.words.iter();
+                value["word_times_ms"] = times
+                    .map(|word| json!([ms(word.start), ms(word.start + word.duration)]))
+                    .collect();
+            }
             value
         })
         .collect();
@@ -288,11 +449,15 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
         .music
         .iter()
         .map(|music| {
+            let source_from = project.media(music.media_id).map_or(0, |media| {
+                media.time_base.ticks_to_micros(music.source_start) / MICROS_PER_MS
+            });
             let mut value = json!({
                 "music_id": music.music_id,
                 "media_id": music.media_id,
                 "start_ms": ms(music.start),
                 "length_ms": ms(music.duration),
+                "source_from_ms": source_from,
                 "volume_percent": music.volume_percent,
                 "track": music.track,
             });
@@ -400,7 +565,7 @@ pub fn describe_project(project: &Project, video_id: VideoId) -> String {
             effect
         }).collect::<Vec<_>>());
     }
-    described.to_string()
+    described
 }
 
 /// Each track with only what differs from a new one.

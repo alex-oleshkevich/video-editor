@@ -75,6 +75,13 @@ Draw for a window of **1440 × 850**: a 13-inch MacBook with its Dock. Then chec
 - **Scroll**: the scrollbar is thin, sits on the edge of the area and shows only while needed. The
   main button of a form is visible without scrolling at 1440 × 850.
 
+## Motion
+
+- What appears takes 150 ms (`parts.rs`): a dialog rises, a popup comes down, a control slides.
+- Never make input wait. No motion on close, on hover, on a list item or on a size change.
+- Do not fade or move a `.cached()` panel: put `veil` over it.
+- A new control stands in its place. An open popup does not play again when its content changes.
+
 ## Agent
 
 Each question stops the person's work. `docs/agents.md` and the Safety rules say what needs a yes;
@@ -94,7 +101,8 @@ within them:
 
 - A button is a verb with its object. A state says what is true now. No "please", no "successfully".
 - Russian text is about a third longer than English: draw with the Russian text, check both.
-- What the agent did is said without "I": "Паузы вырезаны".
+- A step or a status says what was done without "I": "Паузы вырезаны". In its chat text the agent
+  speaks for itself (`docs/agents.md`).
 
 ## Mockups
 

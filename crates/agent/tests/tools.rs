@@ -6,17 +6,19 @@ use editor_agent::{
     AddClip, AddMeme, AddSound, AddSticker, AddText, AlreadyOnBeat, Animate, CUT_MARGIN_MICROS,
     CatalogKind, CutRequest, CutSilence, CutToBeat, DeleteCaptions, DeleteClips, DeleteOverlay,
     DeleteSound, DeleteText, EditRequest, FreezeFrame, Heard, InsertRequest, MoveClip, OpenSkill,
-    SceneNote, Screen, Selected, SetAudio, SetBackground, SetCaption, SetCaptions, SetColor,
-    SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed, SetText, SetTransition, Show,
-    SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note, cut_said, cut_waste,
-    describe_catalog, describe_project, describe_view, load_notes, said_words, same_media,
-    save_notes, silence_cut, sounded, waste, word_cut, word_id,
+    ReplaceCaptions, ReturnToStep, SceneNote, Screen, Selected, SetAudio, SetBackground,
+    SetCaption, SetCaptions, SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed,
+    SetText, SetTransition, Show, SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note,
+    cut_said, cut_waste, describe_catalog, describe_changes, describe_project, describe_view,
+    load_notes, removes_material, said_words, same_media, save_notes, silence_cut, sounded, waste,
+    word_cut, word_id,
 };
 use editor_core::{
-    Camera, CameraKind, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
-    ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
-    MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
+    Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
+    ClipId, ColorAdjustment, Edge, Editor, Effect, EffectKind, Item, Keyframe, Media, MediaId,
+    MediaKind, MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property,
+    SpokenWord, TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId,
+    VideoStyle, captions_from_speech,
 };
 use serde_json::json;
 
@@ -201,6 +203,7 @@ fn sample() -> Sample {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     });
     let title_id = TitleId::new();
     video.titles.push(Title {
@@ -236,8 +239,134 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
     Ok(project.videos.remove(0))
 }
 
+// A cheaper model may not take away what is in the video, but may work on it.
+// GIVEN a clip with an effect, a clip at ten times the speed, a sound, a caption and a title
+// WHEN an edit deletes one of them, takes the effect off, trims the first clip by one frame, or
+// brings back an older video where that clip shows another range of the same length or is two
+// frames of the source short at double speed
+// THEN it removes material
+// AND a split, a move, a new speed and an added clip do not
+#[test]
+fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
+    let mut sample = sample();
+    let (video_id, clip_id) = (sample.project.videos[0].video_id, sample.first);
+    let mut older = sample.project.videos[0].clone();
+    older.clips[0].source_start = 5_000_000;
+    let clips = &mut sample.project.videos[0].clips;
+    clips[0].effect = Some(Effect {
+        kind: EffectKind::Film,
+        strength_percent: 50,
+    });
+    older.clips[0].effect = clips[0].effect;
+    (clips[1].speed_percent, clips[1].duration) = (1000, 9);
+    older.clips[1] = clips[1].clone();
+    let mut faster = older.clone();
+    faster.clips[0] = Clip {
+        duration: 44,
+        speed_percent: 200,
+        ..clips[0].clone()
+    };
+    let removes = |operation: Operation| {
+        let mut project = sample.project.clone();
+        operation.apply(&mut project).unwrap();
+        removes_material(&sample.project, &project, video_id)
+    };
+    let (music_id, caption_id, title_id) = (sample.music_id, sample.caption_id, sample.title_id);
+
+    for operation in [
+        Operation::DeleteClip { video_id, clip_id },
+        Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::End,
+            by: -1,
+        },
+        Operation::RestoreVideo {
+            video: Box::new(older),
+        },
+        Operation::RestoreVideo {
+            video: Box::new(faster),
+        },
+        Operation::SetClipEffect {
+            video_id,
+            clip_id,
+            effect: None,
+        },
+        Operation::DeleteMusic { video_id, music_id },
+        Operation::DeleteCaption {
+            video_id,
+            caption_id,
+        },
+        Operation::DeleteTitle { video_id, title_id },
+    ] {
+        assert!(removes(operation.clone()), "{operation:?}");
+    }
+
+    for operation in [
+        Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        },
+        Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 1,
+        },
+        Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 70,
+        },
+        Operation::InsertClip {
+            video_id,
+            index: 0,
+            clip: Clip::new(sample.media_id, 0, 30),
+        },
+    ] {
+        assert!(!removes(operation.clone()), "{operation:?}");
+    }
+}
+
+// One piece of footage does not stand in for two.
+// GIVEN two clips that show the same 90 frames
+// WHEN each is split at 45 frames, and then one of the two second halves is gone
+// THEN the split removes nothing
+// AND the video with one second half lacks material
+#[test]
+fn a_piece_of_a_split_counts_for_one_clip() {
+    let mut project = sample().project;
+    let video_id = project.videos[0].video_id;
+    project.videos[0].clips[1].source_start = 0;
+    let mut split = project.clone();
+    for clip in &project.videos[0].clips {
+        let cut = Operation::SplitClip {
+            video_id,
+            clip_id: clip.clip_id,
+            at: 45,
+        };
+        cut.apply(&mut split).unwrap();
+    }
+    assert!(!removes_material(&project, &split, video_id));
+
+    split.videos[0].clips.remove(1);
+    assert!(removes_material(&project, &split, video_id));
+}
+
 fn durations(video: &Video) -> Vec<i64> {
     video.clips.iter().map(|clip| clip.duration).collect()
+}
+
+// A return takes a numeric step ID or start.
+// GIVEN the step IDs "123", "start" and "step 3"
+// WHEN the tool checks each ID
+// THEN it accepts the first two and refuses the third
+#[test]
+fn a_return_accepts_only_step_ids_and_start() {
+    for (step_id, is_valid) in [("123", true), ("start", true), ("step 3", false)] {
+        let request: ReturnToStep = serde_json::from_value(json!({ "step_id": step_id })).unwrap();
+        assert_eq!(request.check().is_ok(), is_valid);
+    }
 }
 
 // Format and fit are one edit and a locked main track refuses it.
@@ -558,6 +687,46 @@ fn an_unclear_or_unknown_target_is_refused() {
     assert!(nothing.unwrap_err().to_string().contains("at least one"));
 }
 
+// The agent cannot lay one phrase over another.
+// GIVEN a phrase from 1000 to 2000 ms and a phrase from 2000 to 3000 ms
+// WHEN set_caption gives the first to_ms 2500
+// THEN it is refused with a reason
+#[test]
+fn a_changed_phrase_overlaps_nothing() {
+    let mut sample = sample();
+    let captions = &mut sample.project.videos[0].captions;
+    let next = Caption {
+        caption_id: CaptionId::new(),
+        start: 60,
+        ..captions[0].clone()
+    };
+    captions.push(next);
+    let change = json!({"caption_id": sample.caption_id.to_string(), "to_ms": 2500});
+
+    let over = edited(&sample, EditRequest::SetCaption(arguments(change)));
+
+    assert!(over.unwrap_err().to_string().contains("at that time"));
+}
+
+// A volume that points override is refused, not reported as done.
+// GIVEN music with a volume point
+// WHEN set_audio gives volume_percent 0
+// THEN it is refused with a reason that names the points
+#[test]
+fn a_volume_that_points_override_is_refused() {
+    let mut sample = sample();
+    sample.project.videos[0].music[0].keyframes = vec![Keyframe {
+        at: 0,
+        property: Property::VolumePercent,
+        value: 80,
+    }];
+    let change = json!({"music_id": sample.music_id.to_string(), "volume_percent": 0});
+
+    let silenced = edited(&sample, EditRequest::SetAudio(arguments(change)));
+
+    assert!(silenced.unwrap_err().to_string().contains("volume points"));
+}
+
 // The agent sets how text looks with plain parameters of the text tools.
 // GIVEN a video with a title
 // WHEN set_text arrives with "font": "Lora" and "is_italic": true
@@ -608,6 +777,185 @@ fn the_size_read_back_changes_nothing() {
     assert_eq!(set_size(46), sample.project.videos[0].titles[0]);
     let resized = set_size(60);
     assert_eq!((resized.look.size, resized.scale_percent), (Some(60), 100));
+}
+
+// The reply to an edit names what the next edit needs, so the project is not read again.
+// GIVEN two clips of 3000 ms
+// WHEN the first is split at 1000 ms, and then its first part is deleted
+// THEN the split names the new clip whole, with its ID and start, and only the new length of the old
+// AND the delete names the ID that is gone and the new starts of the clips after it
+#[test]
+fn an_edit_says_what_it_changed() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let (first, second) = (sample.first, sample.second);
+    let mut changes = |request: EditRequest| -> serde_json::Value {
+        let before = sample.project.clone();
+        let operation = request.operation(&before, video_id).unwrap();
+        operation.apply(&mut sample.project).unwrap();
+        serde_json::from_str(&describe_changes(
+            &before,
+            &sample.project,
+            video_id,
+            &HashMap::new(),
+        ))
+        .unwrap()
+    };
+
+    let split = changes(EditRequest::SplitClip(arguments(
+        json!({ "clip_id": first, "at_ms": 1000 }),
+    )));
+    let added = &split["new_clips"][0];
+    assert_eq!(
+        (&added["start_ms"], &added["length_ms"]),
+        (&json!(1000), &json!(2000))
+    );
+    assert!(added["media_id"].is_string());
+    assert_eq!(
+        split["changed_clips"],
+        json!([{ "clip_id": first, "length_ms": 1000 }])
+    );
+    assert!(split.get("deleted_clips").is_none());
+
+    let deleted = changes(EditRequest::DeleteClips(arguments(
+        json!({ "clip_ids": [first] }),
+    )));
+    assert_eq!(deleted["deleted_clips"], json!([first]));
+    assert_eq!(
+        deleted["changed_clips"],
+        json!([
+            { "clip_id": added["clip_id"], "start_ms": 0 },
+            { "clip_id": second, "start_ms": 2000 },
+        ])
+    );
+    assert_eq!(deleted["length_ms"], 5000);
+}
+
+// The list of changes stays short for the model, however much an edit changes.
+// GIVEN a video that gets 1000 markers and 1000 captions in one edit
+// WHEN the changes are described
+// THEN they take less than 40,000 bytes, some captions are there and a note names get_project
+#[test]
+fn a_long_list_of_changes_is_cut_off() {
+    let before = sample().project;
+    let mut after = before.clone();
+    let video = &mut after.videos[0];
+    video.markers = (0..1000).collect();
+    let caption = video.captions[0].clone();
+    video.captions.extend((0..1000).map(|_| Caption {
+        caption_id: CaptionId::new(),
+        ..caption.clone()
+    }));
+
+    let text = describe_changes(&before, &after, before.videos[0].video_id, &HashMap::new());
+
+    assert!(text.len() < 40_000);
+    let changes: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(changes["new_captions"][0]["caption_id"].is_string());
+    assert!(changes["note"].as_str().unwrap().contains("get_project"));
+}
+
+/// The sample with a voiceover from the start and one more source for its sound.
+fn narrated() -> (Project, MediaId) {
+    let mut project = sample().project;
+    let media_id = MediaId::new();
+    let voice = Media {
+        media_id,
+        name: "voice.wav".into(),
+        file: "sources/voice.wav".into(),
+        ..project.media[0].clone()
+    };
+    project.media.push(voice);
+    let video = &mut project.videos[0];
+    video.music = vec![MusicClip {
+        media_id,
+        is_voice: true,
+        anchor_clip_id: None,
+        start: 0,
+        source_start: 0,
+        duration: video.duration(),
+        ..video.music[0].clone()
+    }];
+
+    (project, media_id)
+}
+
+fn spoken(words: &[(i64, &str)]) -> Vec<SpokenWord> {
+    words
+        .iter()
+        .map(|&(start_ms, text)| SpokenWord {
+            start: start_ms * 1000,
+            end: start_ms * 1000 + 300_000,
+            text: text.into(),
+        })
+        .collect()
+}
+
+/// The reply to a copy of the first clip put at the start.
+fn copy_first_clip_to_start(
+    before: &Project,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> serde_json::Value {
+    let video_id = before.videos[0].video_id;
+    let mut after = before.clone();
+    let clip = Clip {
+        clip_id: ClipId::new(),
+        ..before.videos[0].clips[0].clone()
+    };
+    Operation::InsertClip {
+        video_id,
+        index: 0,
+        clip,
+    }
+    .apply(&mut after)
+    .unwrap();
+
+    serde_json::from_str(&describe_changes(before, &after, video_id, speech)).unwrap()
+}
+
+// The reply to an edit names the captions it took off the voiceover.
+// GIVEN a voiceover that says "fresh coffee" at 0.5 s and captions of it from an older project,
+// which do not name their sound
+// WHEN a copy of the first clip is put at the start
+// THEN the reply names that caption as off the voice
+// AND tells the agent to make it from the voice again
+#[test]
+fn an_edit_names_the_captions_it_took_off_the_voiceover() {
+    let (mut project, voice_id) = narrated();
+    let speech = HashMap::from([(voice_id, spoken(&[(500, "fresh"), (900, "coffee")]))]);
+    let made = captions_from_speech(&project, &project.videos[0], &speech);
+    project.videos[0].captions = made;
+    project.videos[0].captions[0].anchor_music_id = None;
+    let caption_id = project.videos[0].captions[0].caption_id;
+
+    let changes = copy_first_clip_to_start(&project, &speech);
+
+    let off_voice = &changes["captions_off_voice"];
+    assert_eq!(off_voice["caption_ids"], json!([caption_id]));
+    assert!(
+        off_voice["warning"]
+            .as_str()
+            .unwrap()
+            .contains("make_captions")
+    );
+}
+
+// Captions of a talking clip move with it under a background voice, and that is right.
+// GIVEN a caption "go go now" on the clip and a voice that says "go" once at that time
+// WHEN a copy of the first clip is put at the start
+// THEN the reply names no caption as off the voice
+#[test]
+fn a_talking_clip_caption_under_another_voice_is_not_reported() {
+    let (mut project, voice_id) = narrated();
+    let speech = HashMap::from([(voice_id, spoken(&[(700, "go")]))]);
+    let caption = &mut project.videos[0].captions[0];
+    (caption.start, caption.duration) = (15, 45);
+    caption.text = "go go now".into();
+    caption.words = Vec::new();
+
+    let changes = copy_first_clip_to_start(&project, &speech);
+
+    assert!(changes.get("captions_off_voice").is_none());
 }
 
 /// The arguments of a tool call as the agent sends them.
@@ -1343,6 +1691,31 @@ fn the_project_names_mute_tracks_markers_cover_and_post() {
     );
 }
 
+// The agent can check captions against a voiceover.
+// GIVEN a sound that plays its file from 2 s, and a caption at 1 s with a word heard 0.5 s into it
+// WHEN get_project is read
+// THEN the sound has source_from_ms 2000
+// AND the caption has the word from 500 to 900 ms of its own start
+#[test]
+fn a_project_reads_back_word_times_and_the_start_of_a_sound() {
+    let mut sample = sample();
+    let video = &mut sample.project.videos[0];
+    video.music[0].source_start = 2_000_000;
+    video.captions[0].words = vec![CaptionWord {
+        start: 15,
+        duration: 12,
+        text: "Grind".into(),
+        is_key: false,
+    }];
+    let video_id = video.video_id;
+
+    let reply: serde_json::Value =
+        serde_json::from_str(&describe_project(&sample.project, video_id)).unwrap();
+
+    assert_eq!(reply["music"][0]["source_from_ms"], json!(2000));
+    assert_eq!(reply["captions"][0]["word_times_ms"], json!([[500, 900]]));
+}
+
 // "Move the music" and "cut it" keep what the person set on it, and a trim keeps it in step.
 // GIVEN music of 3000 ms at 0 ms with a fade out and a volume point at 1000 ms
 // WHEN set_audio gives from_ms 1000 alone
@@ -1438,6 +1811,39 @@ fn a_clip_is_muted_and_framed_and_a_phrase_is_added() {
     assert!(place(json!({"overlay_id": OverlayId::new(), "is_fitted": true})).is_err());
     assert!(place(json!({"clip_id": first, "is_fitted": true, "scale_percent": 50})).is_err());
     assert!(phrase(1500, 2500).is_err());
+}
+
+// A rewrite of the captions never leaves the video without them.
+// GIVEN a video with a phrase
+// WHEN replace_captions gets two new phrases, and then a list whose second phrase overlaps the first
+// THEN one operation puts the two in place of the old one, and one undo brings that one back
+// AND the bad list is refused by the number of its item, and the old phrase stays
+#[test]
+fn captions_are_replaced_as_a_whole() {
+    let sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    let replace = |second_from_ms: i64| {
+        let change = json!({"captions": [
+            {"text": "Grind", "from_ms": 0, "to_ms": 1000},
+            {"text": "Pour", "from_ms": second_from_ms, "to_ms": 3000},
+        ]});
+        EditRequest::ReplaceCaptions(arguments::<ReplaceCaptions>(change))
+    };
+
+    let mut editor = Editor::new(sample.project.clone());
+    let operation = replace(1000).operation(&sample.project, video_id).unwrap();
+    editor.apply(operation).unwrap();
+    let texts: Vec<&str> = editor.project().videos[0]
+        .captions
+        .iter()
+        .map(|caption| caption.text.as_str())
+        .collect();
+    assert_eq!(texts, ["Grind", "Pour"]);
+    editor.undo(video_id);
+    assert_eq!(editor.project().as_ref(), &sample.project);
+
+    let refused = replace(500).operation(&sample.project, video_id);
+    assert!(format!("{:#}", refused.unwrap_err()).contains("captions[1]"));
 }
 
 // A sound is split by a trim and an add, and a video of the library goes on the main track.

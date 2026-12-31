@@ -7,14 +7,14 @@ use editor_core::{Media, MediaKind, Operation, can_replace_source};
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, KeyboardButton, ObjectFit, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Task,
-    WeakEntity, Window, div, img, prelude::*, px, uniform_list,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText,
+    Subscription, Task, WeakEntity, Window, div, img, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
-use super::create_tab::{CreateTab, Section};
-use super::dragged::{DragGhost, DraggedMedia};
+use super::chat::Making;
+use super::dragged::{DragGhost, Dragged};
 use super::media_match::{self, Moment};
 use super::panel::panel_header;
 use super::scene_dialog;
@@ -23,20 +23,19 @@ use crate::language::tr;
 use crate::library::LibraryView;
 use crate::parts::{
     Segmented, TILE_HEIGHT, TILE_WIDTH, button, clock_text, icon, media_tile_content, plain_button,
-    search_field,
+    search_field, wide_button,
 };
 use crate::session::Session;
 use crate::theme;
 
 const PROJECT_TAB: usize = 0;
 const LIBRARY_TAB: usize = 1;
-const CREATE_TAB: usize = 2;
 const SEARCH_WIDTH: f32 = 260.0;
 const RESULT_HEIGHT: f32 = 44.0;
 const RESULT_PICTURE_WIDTH: f32 = 48.0;
 const RESULT_PICTURE_HEIGHT: f32 = 28.0;
 const RESULT_ADD_WIDTH: f32 = 28.0;
-const PREVIEW_HEIGHT: u32 = 540;
+pub(super) const PREVIEW_HEIGHT: u32 = 540;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const SEARCH_DELAY: Duration = Duration::from_millis(100);
 const MAX_QUERY_CHARS: usize = 200;
@@ -46,7 +45,6 @@ pub struct MediaPanel {
     editor: WeakEntity<EditorView>,
     library: Option<Entity<LibraryView>>,
     shown: usize,
-    create: Option<Entity<CreateTab>>,
     search: Entity<InputState>,
     hits: Arc<Vec<Moment>>,
     query: Option<Task<()>>,
@@ -93,7 +91,6 @@ impl MediaPanel {
             editor,
             library: None,
             shown: PROJECT_TAB,
-            create: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -152,7 +149,12 @@ impl MediaPanel {
             .cloned();
         let media_id = hit.media_id;
         let range = hit.start..hit.end;
-        let dragged = DraggedMedia(media.clone(), Some(range.clone()));
+        let dragged = Dragged::Media {
+            media: media.clone(),
+            range: Some(range.clone()),
+            thumbnail: picture.clone(),
+        };
+        let name = SharedString::from(media.name.clone());
         let seconds = hit.start / MICROS_PER_SECOND;
         let highlight = HighlightStyle {
             font_weight: Some(FontWeight::SEMIBOLD),
@@ -179,8 +181,8 @@ impl MediaPanel {
                     }))
                     .child(clock_text(seconds))
                     .child(div().min_w_0().truncate().child(text))
-                    .on_drag(dragged, |dragged, _, _, cx| {
-                        cx.new(|_| DragGhost(dragged.0.name.clone().into()))
+                    .on_drag(dragged, move |_, grabbed, _, cx| {
+                        cx.new(|_| DragGhost(name.clone(), grabbed))
                     })
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.session.update(cx, |session, cx| {
@@ -257,17 +259,6 @@ impl MediaPanel {
 
     fn show_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = tab;
-        if tab == CREATE_TAB {
-            let create = self.create.get_or_insert_with(|| {
-                let (session, editor) = (self.session.clone(), self.editor.clone());
-                let create =
-                    cx.new(|cx| CreateTab::new(Section::Media, session, editor, window, cx));
-                // The panel is drawn from its cache, so a change in the tab has to reach it.
-                cx.observe(&create, |_, _, cx| cx.notify()).detach();
-                create
-            });
-            create.update(cx, |create, cx| create.shown(cx));
-        }
         if tab == LIBRARY_TAB {
             let library = self.library.get_or_insert_with(|| {
                 let session = self.session.clone();
@@ -312,7 +303,12 @@ impl MediaPanel {
         let media_id = media.media_id;
         let is_selected = session.chosen_media_id == Some(media_id);
         let (clicked, added, inserted) = (media.clone(), media.clone(), media.clone());
-        let dragged = DraggedMedia(media.clone(), None);
+        let dragged = Dragged::Media {
+            media: media.clone(),
+            range: None,
+            thumbnail: picture.clone(),
+        };
+        let name = SharedString::from(media.name.clone());
         let panel = cx.weak_entity();
         let saved = media.clone();
         let is_saved = session.library_saves.contains_key(&media.media_id);
@@ -353,8 +349,8 @@ impl MediaPanel {
                     panel.insert(&clicked, window, cx);
                 }
             }))
-            .on_drag(dragged, |dragged, _, _, cx| {
-                cx.new(|_| DragGhost(dragged.0.name.clone().into()))
+            .on_drag(dragged, move |_, grabbed, _, cx| {
+                cx.new(|_| DragGhost(name.clone(), grabbed))
             })
             .children(media_tile_content(media, picture))
             .when(is_selected, |tile| {
@@ -543,6 +539,16 @@ impl MediaPanel {
             .child(icon("plus", px(20.0), theme::text()))
             .child(tr("Add files", "Добавить файлы"));
 
+        let label = tr("Create video or picture", "Создать видео или картинку");
+        let create = wide_button("create-picture", label)
+            .on_click(cx.listener(|panel, _, window, cx| {
+                let _ = panel
+                    .editor
+                    .update(cx, |editor, cx| editor.create(Making::Video, window, cx));
+            }))
+            .child(icon("plus", px(16.0), theme::text()))
+            .child(label);
+
         div()
             .id("project-media")
             .size_full()
@@ -556,7 +562,8 @@ impl MediaPanel {
                     .flex_wrap()
                     .gap(px(8.0))
                     .children(tiles)
-                    .child(add_files),
+                    .child(add_files)
+                    .child(create),
             )
             .into_any_element()
     }
@@ -567,19 +574,14 @@ impl Render for MediaPanel {
         let panel = cx.weak_entity();
         let tabs = Segmented::new(
             "media-tabs",
-            [
-                tr("Project", "Проект"),
-                tr("Library", "Библиотека"),
-                tr("Create", "Создать"),
-            ],
+            [tr("Project", "Проект"), tr("Library", "Библиотека")],
             self.shown,
             move |index, window, cx| {
                 let _ = panel.update(cx, |panel, cx| panel.show_tab(index, window, cx));
             },
         );
-        let content = match (&self.library, &self.create) {
-            (Some(library), _) if self.shown == LIBRARY_TAB => library.clone().into_any_element(),
-            (_, Some(create)) if self.shown == CREATE_TAB => create.clone().into_any_element(),
+        let content = match &self.library {
+            Some(library) if self.shown == LIBRARY_TAB => library.clone().into_any_element(),
             _ if !self.search.read(cx).value().trim().is_empty() => self.results(cx),
             _ => self.project_tab(cx),
         };

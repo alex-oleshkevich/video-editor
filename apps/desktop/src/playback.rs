@@ -100,6 +100,19 @@ impl Playback {
         self.seek(self.frame(), window, cx);
     }
 
+    /// Draws what is only held over the video. Unlike `set_project`, a playing video goes on.
+    pub fn draw_project(
+        &mut self,
+        project: Arc<Project>,
+        video_id: VideoId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.player.set_project(project, video_id);
+        self.start_ticking(window, cx);
+        cx.notify();
+    }
+
     /// Goes to a frame and stops there.
     pub fn seek(&mut self, frame: i64, window: &mut Window, cx: &mut Context<Self>) {
         let frame = frame.clamp(0, (self.duration - 1).max(0));

@@ -16,23 +16,27 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{Level, Span, instrument};
 use ulid::Ulid;
 
+use crate::Shortfall;
 use crate::key::ApiKey;
-use crate::ledger::{LedgerError, Reservation, UnfinishedVideo};
+use crate::ledger::{LedgerError, PRICE_POLL, Reservation, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
-    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
+    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, Submission,
+    VideoRequest,
 };
 use crate::tools::base64;
 
 const API_BASE: &str = "https://openrouter.ai/api/v1/";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+// Keep-alive lines reset the idle timeout, so a chat also waits no longer than this for data.
+const DATA_TIMEOUT: Duration = Duration::from_secs(180);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_JOB_WAIT: Duration = Duration::from_secs(1800);
 const FIRST_POLL_DELAY: Duration = Duration::from_secs(1);
@@ -40,6 +44,12 @@ const MAX_POLL_DELAY: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: u32 = 3;
+// Each wait is twice the one before: together about eight minutes.
+const FIRST_PRICE_DELAY: Duration = Duration::from_secs(1);
+const PRICE_ATTEMPTS: u32 = 9;
+// Other purchases wait for all the questions together, and "Count estimate" for a single one.
+const PRICE_DEADLINE: Duration = Duration::from_secs(9 * 60);
+const PRICE_QUESTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: u32 = 3;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -48,7 +58,6 @@ const MAX_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
 const PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION: f64 = 1_000_000.0;
-const MAX_CODE_BYTES: usize = 40;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -76,6 +85,12 @@ pub enum ApiError {
     JobFailed,
     #[error("the network failed")]
     Network,
+    #[error("the live session broke off")]
+    Disconnected,
+    #[error("the key has no access to live speech")]
+    NoLiveAccess,
+    #[error("the answer broke off before its end")]
+    BrokenStream,
     #[error("the answer took too long")]
     Timeout,
     #[error("the answer is larger than the app takes")]
@@ -99,6 +114,12 @@ impl From<reqwest::Error> for ApiError {
             Self::Network
         }
     }
+}
+
+// An error goes to the log with its code, and a provider can put any number there: 0 is any other.
+fn http_code(code: u64) -> u16 {
+    let code = u16::try_from(code).ok();
+    code.filter(|code| (300..600).contains(code)).unwrap_or(0)
 }
 
 fn status_error(code: u16, is_key_limit: bool) -> ApiError {
@@ -172,15 +193,82 @@ pub struct ToolUse {
 pub struct Reply {
     pub text: String,
     pub tool_uses: Vec<ToolUse>,
+    /// Sent back unchanged with the results of the tools, or the model loses its train of thought.
+    pub reasoning_details: Vec<Value>,
+    /// Set when the provider says the answer is not a whole one.
+    pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
     pub cost_micro_dollars: Option<i64>,
+    /// Of the request, as the provider counted them.
+    pub prompt_tokens: Option<u64>,
+}
+
+/// Every connection that carries the key is made with these.
+pub(crate) fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(IDLE_TIMEOUT)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        // A proxy from the environment would see the key and skip the address check.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+}
+
+/// The last checks of a paid request. On an error nothing may be sent, and the money goes back.
+/// It waits while a sound is being made or a price is asked for, unless the person stops the call.
+pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
+    let is_stopped = |reservation: &Reservation| {
+        let submission = reservation.submission.as_ref();
+        submission.is_some_and(Submission::is_stopped)
+    };
+    let checked = loop {
+        match reservation.check_before_sending() {
+            Err(error) if error.is_price_pending() && !is_stopped(reservation) => {
+                sleep(PRICE_POLL).await;
+            }
+            checked => break checked,
+        }
+    };
+    // After the wait: the prices can expire during it.
+    if reservation
+        .catalog_fetched_at
+        .is_some_and(|date| !Catalog::prices_are_fresh(date))
+    {
+        return Err(ApiError::PriceExpired);
+    }
+    let checked = checked.and_then(|()| reservation.prepare_receipt());
+    if let Err(error) = checked {
+        return Err(match error {
+            LedgerError::CostIncreased { .. }
+            | LedgerError::OverLimit { .. }
+            | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
+            error if error.is_price_pending() => ApiError::Stopped,
+            _ => ApiError::Receipt,
+        });
+    }
+    if reservation
+        .is_allowed
+        .as_ref()
+        .is_some_and(|is_allowed| !is_allowed())
+    {
+        return Err(ApiError::Barred);
+    }
+    if reservation
+        .submission
+        .as_ref()
+        .is_some_and(|submission| !submission.start())
+    {
+        return Err(ApiError::Stopped);
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    base: Url,
-    key: Option<ApiKey>,
+    pub(crate) base: Url,
+    pub(crate) key: Option<ApiKey>,
     is_local: bool,
     request_timeout: Duration,
 }
@@ -212,15 +300,7 @@ impl Client {
         is_local: bool,
         request_timeout: Duration,
     ) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(IDLE_TIMEOUT)
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            // A proxy from the environment would see the key and skip the address check.
-            .no_proxy()
-            .dns_resolver(Arc::new(PublicOnly))
-            .build()?;
+        let http = http_builder().build()?;
         let base = Url::parse(base).map_err(|_| ApiError::UnsafeAddress)?;
 
         Ok(Self {
@@ -314,7 +394,7 @@ impl Client {
         &self,
         path: &str,
         body: &Value,
-        timeout: Duration,
+        deadline: Option<Duration>,
         mut reservation: Reservation,
     ) -> Result<(Response, Reservation), ApiError> {
         let url = match self.url(path) {
@@ -327,45 +407,16 @@ impl Client {
         let body = body.to_string();
         let mut attempt = 1;
         loop {
-            if reservation
-                .catalog_fetched_at
-                .is_some_and(|date| !Catalog::prices_are_fresh(date))
-            {
-                reservation.release();
-                return Err(ApiError::PriceExpired);
-            }
-            let request = self
+            let mut request = self
                 .request(Method::POST, url.clone())
                 .header(CONTENT_TYPE, "application/json")
-                .body(body.clone())
-                .timeout(timeout);
-            let checked = reservation
-                .check_before_sending()
-                .and_then(|()| reservation.prepare_receipt());
-            if let Err(error) = checked {
-                reservation.release();
-                return Err(match error {
-                    LedgerError::CostIncreased { .. }
-                    | LedgerError::OverLimit { .. }
-                    | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
-                    _ => ApiError::Receipt,
-                });
+                .body(body.clone());
+            if let Some(deadline) = deadline {
+                request = request.timeout(deadline);
             }
-            if reservation
-                .is_allowed
-                .as_ref()
-                .is_some_and(|is_allowed| !is_allowed())
-            {
+            if let Err(error) = before_sending(&mut reservation).await {
                 reservation.release();
-                return Err(ApiError::Barred);
-            }
-            if reservation
-                .submission
-                .as_ref()
-                .is_some_and(|submission| !submission.start())
-            {
-                reservation.release();
-                return Err(ApiError::Stopped);
+                return Err(error);
             }
             let sent = request.send().await;
             let (error, is_free, wait) = match sent {
@@ -378,7 +429,7 @@ impl Client {
                 Ok(response) => {
                     let status = response.status();
                     let wait = retry_after(&response);
-                    Span::current().record("http_status", status.as_u16());
+                    Span::current().record("http_status", http_code(status.as_u16().into()));
                     // https://openrouter.ai/docs/api_reference/errors-and-debugging
                     let (error, generation_id, is_unrouted) = refusal(response).await;
                     let is_free = is_unrouted
@@ -417,8 +468,10 @@ impl Client {
         checked: Checked<ChatRequest<'_>>,
         on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
+        // Watching has no one to stop it; a chat answer lasts as long as it sends data.
+        let deadline = checked.0.request.is_watching.then_some(STREAM_TIMEOUT);
         let (body, reservation) = Self::chat_body(checked);
-        self.chat_paid(body, reservation, on_text).await
+        self.chat_paid(body, reservation, deadline, on_text).await
     }
 
     pub(crate) fn chat_body(checked: Checked<ChatRequest<'_>>) -> (Value, Reservation) {
@@ -450,9 +503,12 @@ impl Client {
             }
         }
         // Reasoning tokens count against max_tokens: much of it leaves no answer, still billed.
-        if request.is_watching {
-            body["reasoning"] = json!({ "effort": "minimal" });
-        }
+        let effort = if request.is_watching {
+            "minimal"
+        } else {
+            "low"
+        };
+        body["reasoning"] = json!({ "effort": effort });
         // OpenRouter routes to any provider, also to one far above the listed price.
         if let Some((input, output)) = reservation.token_prices {
             let per_million = |pico: u64| pico as f64 / PICO_PER_TOKEN_IN_A_DOLLAR_PER_MILLION;
@@ -473,10 +529,12 @@ impl Client {
         &self,
         body: Value,
         reservation: Reservation,
+        deadline: Option<Duration>,
         mut on_text: impl FnMut(&str),
     ) -> Result<Reply, ApiError> {
+        let started = Instant::now();
         let (response, reservation) = self
-            .submit("chat/completions", &body, STREAM_TIMEOUT, reservation)
+            .submit("chat/completions", &body, deadline, reservation)
             .await?;
         let mut reply = Streamed::default();
         read_stream(
@@ -484,15 +542,32 @@ impl Client {
             MAX_CHAT_BYTES,
             &reservation,
             true,
+            DATA_TIMEOUT.min(self.request_timeout),
             &mut reply,
             &mut on_text,
         )
         .await?;
+        tracing::info!(
+            model = body["model"].as_str(),
+            finish_reason = reply.finish_reason,
+            prompt_tokens = reply.prompt_tokens,
+            cached_tokens = reply.cached_tokens,
+            completion_tokens = reply.completion_tokens,
+            text_bytes = reply.text.len(),
+            tool_call_count = reply.tool_uses.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
+            "chat answered"
+        );
 
         Ok(Reply {
             text: reply.text,
             tool_uses: reply.tool_uses.into_values().filter(is_call).collect(),
+            reasoning_details: reply.reasoning_details,
+            shortfall: reply.shortfall,
             cost_micro_dollars: reply.cost,
+            prompt_tokens: reply
+                .prompt_tokens
+                .and_then(|tokens| u64::try_from(tokens).ok()),
         })
     }
 
@@ -519,7 +594,7 @@ impl Client {
             .submit(
                 "chat/completions",
                 &body,
-                STREAM_TIMEOUT,
+                Some(STREAM_TIMEOUT),
                 reserved.reservation,
             )
             .await?;
@@ -529,6 +604,7 @@ impl Client {
             MAX_MEDIA_BYTES,
             &reservation,
             false,
+            STREAM_TIMEOUT,
             &mut reply,
             &mut |_| {},
         )
@@ -545,7 +621,8 @@ impl Client {
         saved
     }
 
-    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
+    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read,
+    /// which goes on after the answer while OpenRouter does not have it yet.
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
@@ -567,7 +644,7 @@ impl Client {
             .submit(
                 "audio/speech",
                 &body,
-                self.request_timeout,
+                Some(self.request_timeout),
                 reserved.reservation,
             )
             .await?;
@@ -576,11 +653,44 @@ impl Client {
             Ok(audio) => save(destination, &audio).await,
             Err(error) => Err(error),
         };
-        if let Some(cost) = self.generation_cost(generation_id.as_deref()).await {
-            let _ = reservation.settle(cost, None);
+        match self.generation_cost(generation_id.as_deref()).await {
+            Some(cost) => {
+                let _ = reservation.settle(cost, None);
+            }
+            None if generation_id.is_some() => self.ask_price_later(reservation),
+            None => {}
         }
 
         saved
+    }
+
+    // Other purchases wait as long as this asks: the API names no longest clip, so nothing proves
+    // that speech costs at most its estimate.
+    fn ask_price_later(&self, reservation: Reservation) {
+        let client = self.clone();
+        let ledger = reservation.ledger.clone();
+        let call_id = reservation.call_id().to_owned();
+        // Taken before the call ends: in between, its price would read as one that nobody asks for.
+        let asking = ledger.claim_price(&call_id);
+        drop(reservation);
+        tokio::spawn(async move {
+            let questions = async {
+                let mut delay = FIRST_PRICE_DELAY;
+                for _ in 0..PRICE_ATTEMPTS {
+                    sleep(delay).await;
+                    delay *= 2;
+                    // It fails while another one asks; the person can also count the estimate.
+                    let question = ledger.recover_payment(&client, &call_id);
+                    let _ = timeout(PRICE_QUESTION_TIMEOUT, question).await;
+                    if matches!(ledger.was_settled(&call_id), Ok(true)) {
+                        break;
+                    }
+                }
+            };
+            let _ = timeout(PRICE_DEADLINE, questions).await;
+            drop(asking);
+            ledger.price_asked.notify_one();
+        });
     }
 
     /// A picture, saved to `destination`.
@@ -613,7 +723,7 @@ impl Client {
             body["aspect_ratio"] = json!(aspect_ratio);
         }
         let (response, reservation) = self
-            .submit("images", &body, self.request_timeout, reservation)
+            .submit("images", &body, Some(self.request_timeout), reservation)
             .await?;
 
         let answer: ImageAnswer = json_body(response, MAX_MEDIA_BYTES).await?;
@@ -646,13 +756,13 @@ impl Client {
     ) -> Result<(), ApiError> {
         let Checked(reserved) = checked;
         let body = video_body(reserved.reservation.model(), &reserved.request);
-        let mut reservation = reserved.reservation;
-        if !reservation.claim() {
-            reservation.release();
-            return Err(ApiError::Receipt);
-        }
         let (response, reservation) = self
-            .submit("videos", &body, self.request_timeout, reservation)
+            .submit(
+                "videos",
+                &body,
+                Some(self.request_timeout),
+                reserved.reservation,
+            )
             .await?;
         let job: Job = json_body(response, MAX_JSON_BYTES).await?;
         job.save_generation(&reservation);
@@ -819,12 +929,18 @@ impl Client {
 struct Streamed {
     text: String,
     tool_uses: BTreeMap<usize, ToolUse>,
+    reasoning_details: Vec<Value>,
     audio: Vec<u8>,
     cost: Option<i64>,
     generation_saved: bool,
+    shortfall: Option<Shortfall>,
+    finish_reason: Option<&'static str>,
+    prompt_tokens: Option<i64>,
+    cached_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
 }
 
-fn generation_header(response: &Response) -> Option<&str> {
+pub(crate) fn generation_header(response: &Response) -> Option<&str> {
     response.headers().get("x-generation-id")?.to_str().ok()
 }
 
@@ -833,9 +949,44 @@ fn is_call(tool_use: &ToolUse) -> bool {
     !tool_use.name.is_empty()
 }
 
-fn is_code_word(text: &str) -> bool {
-    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-    !text.is_empty() && text.len() <= MAX_CODE_BYTES && text.bytes().all(is_part)
+// The index and the id of a block are optional. Without them a signature ends the block.
+fn is_same_thought(last: &Value, piece: &Value) -> bool {
+    let is_same = |name: &str| last[name] == piece[name];
+    let has_other_id = !last["id"].is_null() && !piece["id"].is_null() && !is_same("id");
+    if piece["type"] == "reasoning.encrypted"
+        || !is_same("type")
+        || !is_same("index")
+        || has_other_id
+    {
+        return false;
+    }
+
+    let is_named = !piece["index"].is_null() || (!piece["id"].is_null() && is_same("id"));
+    is_named || last["signature"].as_str().is_none_or(str::is_empty)
+}
+
+// A stream brings one block of thought in pieces.
+fn add_reasoning(details: &mut Vec<Value>, piece: Value) {
+    let last = details
+        .last_mut()
+        .filter(|last| is_same_thought(last, &piece));
+    let (Some(Value::Object(last)), Value::Object(fields)) = (last, &piece) else {
+        details.push(piece);
+        return;
+    };
+    for (name, value) in fields {
+        match (last.get_mut(name), value) {
+            (_, Value::Null) => {}
+            (Some(Value::String(text)), Value::String(more))
+                if matches!(name.as_str(), "text" | "summary") =>
+            {
+                text.push_str(more);
+            }
+            _ => {
+                last.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -851,12 +1002,15 @@ struct Chunk {
 struct Choice {
     #[serde(default)]
     delta: Delta,
+    finish_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 struct Delta {
     content: Option<String>,
+    refusal: Option<String>,
     tool_calls: Option<Vec<ToolDelta>>,
+    reasoning_details: Option<Vec<Value>>,
     audio: Option<AudioDelta>,
 }
 
@@ -882,6 +1036,14 @@ struct AudioDelta {
 struct UsageBlock {
     cost: Option<Box<RawValue>>,
     total_tokens: Option<i64>,
+    prompt_tokens: Option<i64>,
+    prompt_tokens_details: Option<PromptTokens>,
+    completion_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokens {
+    cached_tokens: Option<i64>,
 }
 
 impl UsageBlock {
@@ -904,27 +1066,46 @@ impl Streamed {
             self.generation_saved = reservation.save_generation(id).is_ok();
         }
         // Written at once: whatever happens to the stream later, the price is known.
-        if let Some(usage) = chunk.usage
-            && let Some(cost) = usage.cost()
-        {
-            self.cost = Some(cost);
-            if cost > 0 && record_cost {
-                reservation
-                    .record(cost, usage.total_tokens)
-                    .map_err(|_| ApiError::Receipt)?;
+        if let Some(usage) = chunk.usage {
+            self.prompt_tokens = usage.prompt_tokens;
+            self.completion_tokens = usage.completion_tokens;
+            let details = usage.prompt_tokens_details.as_ref();
+            self.cached_tokens = details.and_then(|details| details.cached_tokens);
+            if let Some(cost) = usage.cost() {
+                self.cost = Some(cost);
+                if cost > 0 && record_cost {
+                    reservation
+                        .record(cost, usage.total_tokens)
+                        .map_err(|_| ApiError::Receipt)?;
+                }
             }
         }
         if let Some(error) = chunk.error {
-            let named = error.get("code").and_then(Value::as_str);
-            let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
-            // A number or a short code word only: the provider's words can quote the prompt.
-            match named.filter(|named| is_code_word(named)) {
-                Some(named) => Span::current().record("stream_code", named),
-                None => Span::current().record("stream_code", code),
-            };
-            return Err(status_error(code.try_into().unwrap_or(0), false));
+            let code = http_code(error.get("code").and_then(Value::as_u64).unwrap_or(0));
+            Span::current().record("stream_code", code);
+            return Err(status_error(code, false));
         }
-        for Choice { delta } in chunk.choices {
+        for Choice {
+            delta,
+            finish_reason,
+        } in chunk.choices
+        {
+            if delta.refusal.is_some_and(|refusal| !refusal.is_empty()) {
+                self.shortfall = Some(Shortfall::Refused);
+            }
+            if let Some(reason) = finish_reason {
+                // The name goes to the log, so it is one of ours and not the provider's text.
+                let (reason, shortfall) = match reason.as_str() {
+                    "stop" => ("stop", None),
+                    "tool_calls" => ("tool_calls", None),
+                    "length" => ("length", Some(Shortfall::CutOff)),
+                    "content_filter" => ("content_filter", Some(Shortfall::Filtered)),
+                    "error" => ("error", Some(Shortfall::Failed)),
+                    _ => ("other", None),
+                };
+                self.shortfall = self.shortfall.or(shortfall);
+                self.finish_reason = Some(reason);
+            }
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 on_text(&text);
                 self.text.push_str(&text);
@@ -933,6 +1114,9 @@ impl Streamed {
             if let Some(data) = delta.audio.and_then(|audio| audio.data) {
                 self.audio
                     .extend(unbase64(&data).ok_or(ApiError::Unreadable)?);
+            }
+            for piece in delta.reasoning_details.into_iter().flatten() {
+                add_reasoning(&mut self.reasoning_details, piece);
             }
             for call in delta.tool_calls.into_iter().flatten() {
                 if call.index >= MAX_TOOL_CALLS {
@@ -963,12 +1147,18 @@ async fn read_stream(
     max_bytes: usize,
     reservation: &Reservation,
     record_cost: bool,
+    data_timeout: Duration,
     streamed: &mut Streamed,
     on_text: &mut impl FnMut(&str),
 ) -> Result<(), ApiError> {
     let mut waiting = Vec::new();
     let mut size = 0;
-    while let Some(piece) = response.chunk().await? {
+    let mut heard = Instant::now();
+    while let Some(piece) = timeout_at(heard + data_timeout, response.chunk())
+        .await
+        .map_err(|_| ApiError::Timeout)?
+        .map_err(broken_stream)?
+    {
         size += piece.len();
         if size > max_bytes {
             return Err(ApiError::TooLarge);
@@ -992,10 +1182,18 @@ async fn read_stream(
             }
             let chunk = serde_json::from_slice(data).map_err(|_| ApiError::Unreadable)?;
             streamed.take(chunk, reservation, record_cost, on_text)?;
+            heard = Instant::now();
         }
     }
 
-    Err(ApiError::Network)
+    Err(ApiError::BrokenStream)
+}
+
+fn broken_stream(error: reqwest::Error) -> ApiError {
+    match ApiError::from(error) {
+        ApiError::Network => ApiError::BrokenStream,
+        other => other,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1110,8 +1308,8 @@ fn retry_after(response: &Response) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
-    let code = response.status().as_u16();
+pub(crate) async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
+    let code = http_code(response.status().as_u16().into());
     let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();

@@ -8,6 +8,7 @@ mod edit;
 mod insert;
 mod key;
 mod ledger;
+mod live;
 mod login_path;
 mod models;
 mod openrouter;
@@ -33,14 +34,16 @@ pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
     shake_times, silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
+pub use describe::{
+    Screen, Selected, Show, describe_changes, describe_project, describe_transcript, describe_view,
+};
 pub use edit::{
     AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
-    FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
-    SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
-    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice, ToolKeyframe,
-    TrimClip, freeze_frame,
+    FrameFormat, FreezeFrame, MatchColor, MoveClip, ReplaceCaptions, SetAudio, SetBackground,
+    SetCaption, SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay,
+    SetPlacement, SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice,
+    ToolKeyframe, TrimClip, freeze_frame,
 };
 pub use edit::{
     AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
@@ -54,6 +57,9 @@ pub use ledger::{
     AllowanceOffer, Charge, Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Reservation,
     Scope, Total, UnfinishedVideo, off_runtime,
 };
+pub use live::{
+    AudioReceiver, CancelReceiver, CancelSender, Dictated, audio_channel, cancel_channel,
+};
 pub use login_path::login_path;
 pub use models::{Catalog, Model, Price, Thoroughness, Usage, Work, dollars, reads_higher};
 pub use openrouter::{ApiError, Client, Reply, ToolUse, in_background};
@@ -61,10 +67,10 @@ pub use permission::{
     FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, Naming, PermissionFile, PermissionKind,
     PermissionRequest, Refused,
 };
-pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
+pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, removes_material, saved_steps};
 pub use requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
-    SourceVideo, Submission, VideoRequest,
+    SourceVideo, Submission, TranscribeRequest, VideoRequest,
 };
 pub use review::describe_review;
 pub use see::{
@@ -73,7 +79,7 @@ pub use see::{
 };
 pub use skills::OpenSkill;
 pub use tools::CREATION_TIMEOUT;
-pub use tools::{Shot, SpeechLanguage, Suggestion};
+pub use tools::{ReturnToStep, Shot, SpeechLanguage, Suggestion};
 pub use tools::{TOOLS_ARGUMENT, run_tools_bridge};
 pub use transcript::{
     SaidWord, Spoken, Waste, cut_said, cut_waste, merged, phrase_starts, said_words, waste,
@@ -132,6 +138,8 @@ pub enum AgentEvent {
     /// The agent began a call of one of its tools.
     ToolStarted,
     Tool(Box<ToolCall>),
+    /// A call of an editor tool came to nothing.
+    ToolFailed,
     /// The agent wants to use a tool of its own.
     Permission(PermissionRequest),
     /// What the agent says it spent since it started.
@@ -148,11 +156,23 @@ pub enum AgentEvent {
     OnSubscription,
     /// The models the agent lets the person choose from; empty when it offers none.
     Models(Vec<AgentModel>),
-    /// The built-in agent says why it stops, right before `TurnEnded(Failed)`.
+    /// The agent says why it stops, right before `TurnEnded(Failed)`.
     Halted(Halt),
     TurnEnded(TurnEnd),
     /// The process is gone. The app starts a new one for the next message.
     Stopped(AgentFailure),
+}
+
+/// Why a turn that ended has no whole answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortfall {
+    /// It has no words. The chat may still show what it did.
+    Silent,
+    /// It reached the length limit.
+    CutOff,
+    Filtered,
+    Refused,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +191,10 @@ pub enum AgentFailure {
     SlowConfiguration,
     /// It is not in the mode in which it asks before it acts, or left it.
     NotAsking,
+    /// It did not answer while its session was set up.
+    SlowStart,
+    /// It sent nothing for too long during a turn or a model change.
+    Quiet,
     Crashed,
 }
 
@@ -276,6 +300,8 @@ pub enum ToolAction {
     },
     MatchColor(MatchColor),
     Undo,
+    GetHistory,
+    ReturnToStep(ReturnToStep),
     Create {
         what: Creation,
         request: CreateRequest,
@@ -300,11 +326,13 @@ impl ToolAction {
             | Self::CancelCreation { .. }
             | Self::SaveToLibrary { .. }
             | Self::MatchColor(_)
-            | Self::Undo => true,
+            | Self::Undo
+            | Self::ReturnToStep(_) => true,
             Self::Create { is_estimate, .. } => !is_estimate,
             Self::GetScenes { .. }
             | Self::ListCatalog { .. }
             | Self::GetProject
+            | Self::GetHistory
             | Self::GetView
             | Self::ListVideos
             | Self::SelectVideo { .. }
@@ -329,6 +357,11 @@ pub enum ToolReply {
     Done {
         text: String,
         frames_png: Vec<Vec<u8>>,
+    },
+    /// An edit is made, and `video_id` is the video the agent works on after it.
+    Changed {
+        text: String,
+        video_id: VideoId,
     },
     Refused(String),
 }

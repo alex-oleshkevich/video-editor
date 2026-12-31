@@ -7,14 +7,17 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Message, Naming,
-    PermissionKind, Refused, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, Message, Naming,
+    PermissionKind, Refused, Shortfall, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd,
+    run_tools_bridge,
 };
 use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_NAMES: [&str; 84] = [
+/// The calls of `work` that the tools turn down: frames, finishing tools, a media id and exports.
+const REFUSED_CALLS: usize = 1 + 8 + 1 + 4;
+const TOOL_NAMES: [&str; 87] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -69,6 +72,7 @@ const TOOL_NAMES: [&str; 84] = [
     "set_progress_bar",
     "set_captions",
     "add_caption",
+    "replace_captions",
     "set_caption",
     "delete_captions",
     "set_audio",
@@ -99,6 +103,8 @@ const TOOL_NAMES: [&str; 84] = [
     "propose_plan",
     "open_skill",
     "undo",
+    "get_history",
+    "return_to_step",
 ];
 
 fn main() {
@@ -162,6 +168,7 @@ fn main() {
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
             the_line_about_the_frame_goes_only_with_the_picture();
+            an_outside_turn_without_an_answer_says_why();
             a_question_about_an_edit_names_its_files_and_their_change();
             a_question_names_every_file_and_one_with_too_many_is_refused();
             a_question_shows_all_that_the_call_would_do();
@@ -288,6 +295,7 @@ fn next_text(events: &Receiver<AgentEvent>) -> String {
 // AND it finds the editor tools, and only a bridge with the right token gets an answer
 // AND get_project reaches the app, 9 frames are refused without reaching it
 // AND wrong finishing-tool arguments are refused before reaching the app
+// AND each refused call tells the app that it failed
 // AND cancel ends the next turn as cancelled
 // AND an exit in the middle of a turn ends with "crashed"
 fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
@@ -313,6 +321,9 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
     };
     assert!(call.reply.send(done).is_ok());
 
+    for _ in 0..REFUSED_CALLS {
+        assert!(matches!(next(&events), AgentEvent::ToolFailed));
+    }
     let report: Value = serde_json::from_str(&next_text(&events)).unwrap();
     assert_eq!(report["tools"], json!(TOOL_NAMES.as_slice()));
     assert_eq!(report["answer"][0]["text"], "the project");
@@ -383,6 +394,32 @@ fn a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes() {
         }
     };
     assert_eq!(stopped, AgentFailure::Crashed);
+}
+
+// An outside agent that ends a turn without an answer does not end it silently.
+// GIVEN an agent that ends with no words, at its token limit, with a refusal or with an error
+// WHEN a message is sent for each
+// THEN each turn fails and says which of these it was
+fn an_outside_turn_without_an_answer_says_why() {
+    let (agent, events) = start(std::env::current_exe().unwrap(), &[FAKE_AGENT]);
+
+    for (text, expected) in [
+        ("silent", Shortfall::Silent),
+        ("long", Shortfall::CutOff),
+        ("no", Shortfall::Refused),
+        ("fail", Shortfall::Failed),
+    ] {
+        agent.send(message(text));
+
+        let AgentEvent::Halted(Halt::Unfinished(shortfall)) = next(&events) else {
+            panic!("expected why the turn failed");
+        };
+        assert_eq!(shortfall, expected);
+        assert!(matches!(
+            next(&events),
+            AgentEvent::TurnEnded(TurnEnd::Failed)
+        ));
+    }
 }
 
 // An agent is not told of a picture it did not get.
@@ -1187,6 +1224,14 @@ fn fake_agent(mode: Option<&str>) {
                     "crash" => {
                         say("Looking.");
                         std::process::exit(3);
+                    }
+                    "silent" => "end_turn",
+                    "long" => "max_tokens",
+                    "no" => "refusal",
+                    "fail" => {
+                        let error = json!({ "code": -32603, "message": "Internal error" });
+                        write(&mut output, json!({ "id": id, "error": error }));
+                        continue;
                     }
                     _ => {
                         work(&mut input, &client, &session);

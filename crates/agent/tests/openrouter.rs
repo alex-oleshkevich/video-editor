@@ -3,19 +3,25 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
     AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
-    ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
-    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Submission,
-    ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
+    ChatRequest, Checked, Client, Confirmation, Dictated, EditRequest, Grouping, Halt,
+    ImageRequest, Ledger, LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable,
+    Shortfall, SoundRequest, Submission, ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage,
+    VideoRequest, Work, audio_channel, cancel_channel, in_background, search,
 };
-use editor_core::MediaId;
+use editor_core::{MediaId, VideoId};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use support::{Answer, DOLLAR, Folder, KEY, Server, charge, limits, set_limits};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use ulid::Ulid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -40,6 +46,20 @@ fn chat_model() -> Model {
         tasks: Vec::new(),
         required_inputs: Vec::new(),
         frame_images: Vec::new(),
+    }
+}
+
+fn cheap_model() -> Model {
+    Model {
+        model_id: "cheap/model".into(),
+        price: Price::Tokens {
+            input: 1_000,
+            output: 1_000,
+            request: 0,
+            long: Vec::new(),
+            cache_writes: Vec::new(),
+        },
+        ..chat_model()
     }
 }
 
@@ -93,6 +113,18 @@ fn reserved_video(ledger: &Ledger) -> Reserved<VideoRequest<'static>> {
         last_frame_png: None,
         source: None,
     };
+    ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap()
+}
+
+// Held at $0.90.
+fn reserved_sound(ledger: &Ledger) -> Reserved<SoundRequest<'static>> {
+    let mut asking = ledger.limits().unwrap();
+    asking.confirm_above = None;
+    set_limits(ledger, asking).unwrap();
+    let model = media_model(Price::AudioSecond(2_500_000_000));
+    let request = SoundRequest { prompt: "a line" };
     ledger
         .reserve_for("task", "project", &model, request, None)
         .unwrap()
@@ -200,7 +232,8 @@ fn a_tool_call_ends_in_an_edit_and_a_settled_cost() {
     let messages = second["messages"].as_array().unwrap();
     assert_eq!(&messages[..first.len()], first);
     let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
-    assert_eq!(result["content"], "1 clip removed");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.starts_with("1 clip removed"));
     let totals = folder.ledger().totals(Grouping::Work, None).unwrap();
     assert_eq!(totals[0].micro_dollars, 2_001);
 }
@@ -296,6 +329,265 @@ async fn a_paid_submit_is_not_repeated_after_a_timeout() {
         ),
         Err(LedgerError::UnconfirmedPayment)
     ));
+}
+
+// A price that OpenRouter does not have yet pauses spending, and is asked again until it comes.
+// GIVEN a task limit of $1.00 and a sound held at $0.90 whose price is not there at first
+// WHEN the sound is made
+// THEN a purchase of $0.10 is refused, as speech may cost more than its estimate
+// AND once the price of $0.0572 has come, it replaces the estimate and spending goes on
+#[tokio::test]
+async fn a_late_sound_price_pauses_spending_until_it_comes() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Json(json!({ "data": { "total_cost": 0.0572 } }).to_string())
+        }
+    });
+
+    let model = media_model(Price::AudioSecond(2_500_000_000));
+    let request = SoundRequest { prompt: "a line" };
+    let reserved = ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap();
+    let call_id = reserved.call_id().to_owned();
+    let destination = folder.0.join("line.mp3");
+    server
+        .client()
+        .sound(checked(reserved), &destination)
+        .await
+        .unwrap();
+
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), None);
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::PaymentLookup)
+    ));
+    tokio::time::timeout(WAIT, ledger.price_asked())
+        .await
+        .unwrap();
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), Some(57_200));
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 57_200);
+    ledger
+        .reserve(charge("a/picture", 100_000), None)
+        .unwrap()
+        .release();
+}
+
+// Nothing is bought beside a sound that has no price yet, as it may cost more than its hold.
+// GIVEN a task limit of $1.00, a picture held at $0.10 and a sound held at $0.90
+// WHEN both are sent, and another picture is asked for while the sound is being made
+// THEN the other picture is refused, and the held one waits
+// AND once the sound has cost $1.00, the held one is refused too and never sent
+// AND the task has spent no more than its limit
+#[tokio::test]
+async fn nothing_is_bought_beside_a_sound_without_a_price() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let beside = folder.ledger();
+    let (sender, bought) = channel();
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            sender
+                .send(beside.reserve(charge("a/picture", 100_000), None))
+                .unwrap();
+            Answer::Speech(vec![1, 2, 3])
+        } else {
+            Answer::Json(json!({ "data": { "total_cost": 1.0 } }).to_string())
+        }
+    });
+    let client = server.client_waiting(WAIT);
+
+    let picture_model = media_model(Price::Image {
+        each: 100_000_000_000,
+        input_each: None,
+        prompt: 0,
+    });
+    let picture = ImageRequest {
+        prompt: "a cup",
+        references_png: &[],
+        aspect_ratio: None,
+    };
+    let picture = ledger
+        .reserve_for("task", "project", &picture_model, picture, None)
+        .unwrap();
+    let sound = reserved_sound(&ledger);
+
+    let (picture_file, sound_file) = (folder.0.join("picture.png"), folder.0.join("line.mp3"));
+    let (picture_sent, sound_made) = tokio::join!(
+        client.image(checked(picture), &picture_file),
+        client.sound(checked(sound), &sound_file)
+    );
+
+    sound_made.unwrap();
+    assert!(matches!(
+        bought.recv().unwrap(),
+        Err(LedgerError::UnpricedSound)
+    ));
+    assert!(matches!(picture_sent, Err(ApiError::Budget(_))));
+    let requests = server.requests();
+    assert!(requests.iter().all(|sent| !sent.line.contains("/images")));
+    assert_eq!(ledger.spent_on_task("task").unwrap(), DOLLAR);
+}
+
+// A sound that ends without a price during a check of payments still stops the purchase.
+// GIVEN a sound that failed with no price
+// AND a check that read the sent calls before it ended, so it does not know of this one
+// WHEN a picture is reserved
+// THEN it is refused
+#[tokio::test]
+async fn a_sound_that_ends_during_a_check_still_stops_a_purchase() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let server = Server::start(|_, _| Answer::Status(500));
+    let sound = checked(reserved_sound(&ledger));
+    let failed = server
+        .client()
+        .sound(sound, &folder.0.join("line.mp3"))
+        .await;
+    assert!(matches!(failed, Err(ApiError::Server(500))));
+
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    receipts.execute("DELETE FROM submitted", []).unwrap();
+
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::UnpricedSound)
+    ));
+}
+
+// The agent takes its next step after a sound has its price, and a stop ends the wait.
+// GIVEN a sound that is being made
+// WHEN the person sends a message
+// THEN nothing is sent and nothing fails, and a stop ends the turn as cancelled
+// AND the next message is answered once the sound has its price
+#[test]
+fn the_agent_waits_for_a_sound_and_can_be_stopped() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let sound = reserved_sound(&ledger);
+    let server = Server::start(|_, _| {
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": { "content": "Done." } }] }),
+            json!({ "choices": [], "usage": { "cost": 0.002 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    agent.send(message("go on"));
+    assert!(events.recv_timeout(Duration::from_millis(500)).is_err());
+    agent.cancel();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Cancelled)
+    ));
+
+    agent.send(message("go on now"));
+    assert!(events.recv_timeout(Duration::from_millis(500)).is_err());
+    assert!(server.requests().is_empty());
+    sound.release();
+    let end = loop {
+        if let AgentEvent::TurnEnded(end) = events.recv_timeout(WAIT).unwrap() {
+            break end;
+        }
+    };
+    assert!(matches!(end, TurnEnd::Done));
+    assert_eq!(server.requests().len(), 1);
+}
+
+// The agent goes on after a sound whose price comes late.
+// GIVEN a sound that is made, and OpenRouter has no price for it at the first question
+// WHEN the agent takes its next step
+// THEN the turn does not fail, and the step is sent after the price of $0.0268 has come
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_goes_on_once_a_late_sound_price_comes() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if request.line.contains("/chat/completions") {
+            Answer::Events(vec![
+                json!({ "choices": [{ "delta": { "content": "Done." } }] }),
+                json!({ "choices": [], "usage": { "cost": 0.002 } }),
+            ])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Json(json!({ "data": { "total_cost": 0.0268 } }).to_string())
+        }
+    });
+    let sound = reserved_sound(&ledger);
+    let call_id = sound.call_id().to_owned();
+    server
+        .client_waiting(WAIT)
+        .sound(checked(sound), &folder.0.join("line.mp3"))
+        .await
+        .unwrap();
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), None);
+
+    let (agent, events) = start(&server, &folder);
+    agent.send(message("add the captions"));
+    let end = loop {
+        if let AgentEvent::TurnEnded(end) = events.recv_timeout(WAIT).unwrap() {
+            break end;
+        }
+    };
+
+    assert!(matches!(end, TurnEnd::Done));
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), Some(26_800));
+    let requests = server.requests();
+    let is_step = |sent: &support::Request| sent.line.contains("/chat/completions");
+    assert_eq!(requests.iter().position(is_step), Some(3));
+}
+
+// A provider that stalls does not keep other purchases waiting for long.
+// GIVEN a sound held at $0.90, and an OpenRouter that never answers what it cost
+// WHEN the app has asked for 9 minutes
+// THEN it stops asking, and a purchase is refused as an unconfirmed payment
+// AND the $0.90 stay counted
+#[tokio::test]
+async fn a_stalled_price_question_ends_at_its_deadline() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Never
+        }
+    });
+    let sound = reserved_sound(&ledger);
+    server
+        .client_waiting(Duration::from_secs(300))
+        .sound(checked(sound), &folder.0.join("line.mp3"))
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    ledger.price_asked().await;
+
+    assert!(started.elapsed() <= Duration::from_secs(9 * 60 + 1));
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
@@ -471,6 +763,7 @@ async fn a_known_cost_survives_a_broken_stream() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -498,6 +791,7 @@ async fn zero_cost_in_a_broken_stream_is_not_a_refusal() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -531,6 +825,7 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let slow_call = slow_folder
         .ledger()
@@ -560,7 +855,7 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
 }
 
 // An overrun found right before sending is told as an overrun.
-// GIVEN two reserved chats
+// GIVEN two reserved watching requests
 // WHEN the first is charged $0.50 and then the second is sent
 // THEN the second fails with that overrun, its cost and its estimate
 // AND it is not sent and its money is given back
@@ -572,7 +867,8 @@ async fn an_overrun_before_sending_keeps_the_next_request_home() {
         messages: &[],
         tools: &[],
         max_output_tokens: 1000,
-        is_watching: false,
+        is_watching: true,
+        counted: None,
     };
     let first = ledger
         .reserve_for("first", "project", &chat_model(), request(), None)
@@ -695,6 +991,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: true,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
@@ -720,7 +1017,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
 // WHEN each gets the same chat request
 // THEN only the request to anthropic/chat asks for caching
 // AND a million input tokens are listed at $2.50 for it and at $2 for b/chat
-// AND twice that is held for each
+// AND twice that is the most each can cost
 #[tokio::test]
 async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
     let server = Server::start(|request, _| {
@@ -768,6 +1065,7 @@ async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         let reserved = ledger
             .reserve_for("task", "project", model, request, None)
@@ -847,7 +1145,7 @@ fn the_tools_and_instructions_stay_cached_across_turns() {
 
 // The money held covers the most that the sent price cap allows.
 // GIVEN a model listed far under $0.30 / $1.20 a million tokens
-// WHEN a chat of at most 1000 output tokens is sent
+// WHEN a watching request of at most 1000 output tokens is sent
 // THEN the price is capped at $0.30 / $1.20
 // AND the estimate is the whole request at that price
 #[tokio::test]
@@ -867,7 +1165,8 @@ async fn the_reservation_covers_the_price_cap() {
         messages: &messages,
         tools: &[],
         max_output_tokens: 1000,
-        is_watching: false,
+        is_watching: true,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
@@ -889,21 +1188,22 @@ async fn the_reservation_covers_the_price_cap() {
     assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
 }
 
-// A chat is asked about by its listed price and limited by the most it can cost.
-// GIVEN a chat listed at about $0.01 that can cost about $0.02, and a question above $0.015
-// WHEN it is reserved
+// Watching is limited by the most it can cost, and a step of the agent by its listed price.
+// GIVEN calls listed at about $0.01 that can cost about $0.02, and a question above $0.015
+// WHEN watching is reserved
 // THEN no question is asked
-// AND with a task limit of $0.015 it is refused
+// AND with a task limit of $0.015 it is refused, while a step of the agent is held
 #[test]
-fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
+fn watching_is_limited_at_the_ceiling_and_a_step_at_the_listed_price() {
     let folder = Folder::new();
     let ledger = folder.ledger();
     let messages = [json!({ "role": "user", "content": "what is here" })];
-    let request = || ChatRequest {
+    let request = |is_watching| ChatRequest {
         messages: &messages,
         tools: &[],
         max_output_tokens: 1000,
-        is_watching: false,
+        is_watching,
+        counted: None,
     };
     let model = chat_model();
     let mut asking = limits(DOLLAR);
@@ -911,16 +1211,76 @@ fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
     set_limits(&ledger, asking).unwrap();
 
     let reserved = ledger
-        .reserve_for("task", "project", &model, request(), None)
+        .reserve_for("task", "project", &model, request(true), None)
         .unwrap();
     assert!(reserved.estimate_micro_dollars() > 15_000);
     reserved.release();
 
     set_limits(&ledger, limits(15_000)).unwrap();
     assert!(matches!(
-        ledger.reserve_for("task", "project", &model, request(), None),
+        ledger.reserve_for("task", "project", &model, request(true), None),
         Err(LedgerError::OverLimit { .. })
     ));
+    let step = ledger
+        .reserve_for("task", "project", &model, request(false), None)
+        .unwrap();
+    assert!((10_000..15_000).contains(&step.estimate_micro_dollars()));
+}
+
+// A step is held at the tokens the provider counts, not at those the app guesses.
+// GIVEN a model at $2 / $10 a million tokens, with answers of at most 1000 tokens
+// AND a first step whose input the provider counts as half as much again as the app guessed
+// WHEN that step leaves a tenth of its hold, too little for the next one
+// THEN the next step is held at half as much again for its input, and the same $0.01 for its answer
+#[test]
+fn the_next_step_is_held_at_what_the_provider_counted() {
+    const ANSWER_COST: i64 = 10_000;
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |_, _| {
+        let estimate = estimate.load(Ordering::SeqCst);
+        let guessed_tokens = (estimate - ANSWER_COST) / 2;
+        let cost = estimate / 10 * 9;
+        Answer::Events(vec![json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
+                "function": { "name": "no_such_tool", "arguments": "{}" } }] } }],
+            "usage": { "cost": cost as f64 / DOLLAR as f64,
+                "prompt_tokens": guessed_tokens / 2 * 3 },
+        })])
+    });
+    let (agent, events) = start(&server, &folder);
+    let refused_estimate = || {
+        loop {
+            if let AgentEvent::Halted(Halt::Budget(
+                LedgerError::OverLimit {
+                    estimate_micro_dollars,
+                    ..
+                },
+                _,
+            )) = events.recv_timeout(WAIT).unwrap()
+            {
+                events.recv_timeout(WAIT).unwrap();
+                break estimate_micro_dollars;
+            }
+        }
+    };
+
+    agent.send(message("cut the start"));
+    let first = refused_estimate();
+    first_estimate.store(first, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(first)).unwrap();
+    agent.resume(None);
+    let next = refused_estimate();
+
+    assert_eq!(server.requests().len(), 1);
+    let expected = (first - ANSWER_COST) / 2 * 3 + ANSWER_COST;
+    // The next step also holds the call of the tool and its result.
+    assert!(
+        (expected - 10..expected + expected / 10).contains(&next),
+        "{next} after {first}"
+    );
 }
 
 #[tokio::test]
@@ -933,6 +1293,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let model = chat_model();
     let reserved = ledger
@@ -978,7 +1339,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
             .unwrap();
         assert!(matches!(
             reopened.reserve_for("task", "project", &model, request(), None),
-            Err(LedgerError::UnconfirmedPayment)
+            Err(LedgerError::PaymentLookup)
         ));
         reopened.count_unanswered_at_estimate(&call_id)
     },);
@@ -1009,8 +1370,17 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         Err(LedgerError::UnconfirmedPayment)
     ));
     lookup.unlock().unwrap();
+    // The held call is under way again: another step waits for its price, other work does not.
+    assert!(matches!(
+        reopened.reserve_for("task", "project", &model, request(), None),
+        Err(LedgerError::UnsettledStep)
+    ));
+    let watching = ChatRequest {
+        is_watching: true,
+        ..request()
+    };
     reopened
-        .reserve_for("task", "project", &model, request(), None)
+        .reserve_for("task", "project", &model, watching, None)
         .unwrap()
         .release();
     drop(active);
@@ -1022,6 +1392,8 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
     assert_eq!(reopened.unanswered_payment().unwrap(), None);
     assert!(reopened.was_settled(&call_id).unwrap());
     assert_eq!(reopened.spent_on_task("task").unwrap(), estimate);
+    assert!(reopened.totals(Grouping::Task, None).unwrap()[0].is_estimate);
+    assert_eq!(reopened.confirmed_cost_of(&call_id).unwrap(), None);
     lookup.try_lock().unwrap();
     assert!(matches!(
         reopened.reserve_for("task", "project", &model, request(), None),
@@ -1130,6 +1502,57 @@ fn stopping_chat_keeps_the_receipt_and_allows_the_next_turn() {
     assert_eq!(ledger.spent_on_task("first").unwrap(), 1);
     assert_eq!(ledger.spent_on_task("second").unwrap(), 1);
     assert_eq!(server.requests().len(), 2);
+}
+
+// A stopped step is paid for before the next one starts, so a limit is passed by one step at most.
+// GIVEN a task limit of $1.00, and a step that costs $1.20 and is stopped before its price comes
+// WHEN the person goes on with the same task, and the holds of both steps fit
+// THEN the next step waits for the price of the first one, and is then refused
+// AND the server got one request, and the task has spent $1.20
+#[test]
+fn the_next_step_waits_for_the_price_of_a_stopped_one() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(DOLLAR)).unwrap();
+    let server = Server::start(|_, _| {
+        let text = json!({ "choices": [{ "delta": { "content": "first part" } }] });
+        let usage = json!({ "usage": { "cost": 1.2 } });
+        let gap = " ".repeat(128);
+        Answer::Halves(format!("data: {text}\n:{gap}\ndata: {usage}\ndata: [DONE]\n").into_bytes())
+    });
+    let (agent, events) = start(&server, &folder);
+    agent.send(message("cut the start"));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::Text(_)
+    ));
+    agent.cancel();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Cancelled)
+    ));
+
+    agent.send(message("cut the start"));
+    let halt = loop {
+        if let AgentEvent::Halted(halt) = events.recv_timeout(WAIT).unwrap() {
+            break halt;
+        }
+    };
+
+    assert!(matches!(
+        halt,
+        Halt::Budget(
+            LedgerError::CostIncreased {
+                cost: 1_200_000,
+                ..
+            },
+            _
+        )
+    ));
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        folder.ledger().spent_on_task("cut the start").unwrap(),
+        1_200_000
+    );
 }
 
 // Stop releases a video reservation before the purchase.
@@ -1264,30 +1687,19 @@ async fn an_unfinished_video_is_resumed_after_a_restart() {
 #[test]
 fn a_stopped_task_goes_on_with_the_cheaper_model() {
     let folder = Folder::new();
-    set_limits(&folder.ledger(), limits(DOLLAR / 20)).unwrap();
+    set_limits(&folder.ledger(), limits(DOLLAR / 100)).unwrap();
     let server = Server::start(|_, _| {
         Answer::Events(vec![json!({
             "choices": [{ "delta": { "content": "Done." } }],
             "usage": { "cost": 0.0001 },
         })])
     });
-    let cheaper = Model {
-        model_id: "cheap/model".into(),
-        price: Price::Tokens {
-            input: 1_000,
-            output: 1_000,
-            request: 0,
-            long: Vec::new(),
-            cache_writes: Vec::new(),
-        },
-        ..chat_model()
-    };
     let (agent, events) = BuiltinAgent::start(BuiltinSettings {
         catalog_fetched_at: now(),
         client: server.client(),
         ledger: folder.ledger(),
         model: chat_model(),
-        cheaper: Some(cheaper),
+        cheaper: Some(cheap_model()),
         project_id: "project".into(),
     })
     .unwrap();
@@ -1314,6 +1726,93 @@ fn a_stopped_task_goes_on_with_the_cheaper_model() {
             .to_string()
             .contains("cut the start")
     );
+}
+
+// The price of the cheaper model is the price of what it gets.
+// GIVEN a limit a little over the first step, which costs most of it and brings a long thought
+// WHEN the next step is over the limit, and the thought alone costs the cheaper model more than
+// what is left
+// THEN the cheaper model is offered, and it gets the turn without the thought
+#[test]
+fn the_cheaper_model_is_priced_without_the_thought() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |request, _| {
+        let estimate = estimate.load(Ordering::SeqCst);
+        let (delta, cost) = if request.body["model"] == "cheap/model" {
+            (json!({ "content": "Done." }), 0)
+        } else {
+            let thought = "a".repeat(estimate as usize);
+            let delta = json!({
+                "reasoning_details": [{ "type": "reasoning.text", "text": thought }],
+                "tool_calls": [{ "index": 0, "id": "call_0",
+                    "function": { "name": "no_such_tool", "arguments": "{}" } }],
+            });
+            (delta, estimate / 100 * 95)
+        };
+        let usage = json!({ "cost": cost as f64 / DOLLAR as f64 });
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": usage }),
+        ])
+    });
+    // A tenth of the price of the other model: the request without the thought just fits.
+    let cheaper = Model {
+        price: Price::Tokens {
+            input: 200_000,
+            output: 1_000,
+            request: 0,
+            long: Vec::new(),
+            cache_writes: Vec::new(),
+        },
+        ..cheap_model()
+    };
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: chat_model(),
+        cheaper: Some(cheaper),
+        project_id: "project".into(),
+    })
+    .unwrap();
+    let halted = || {
+        loop {
+            if let AgentEvent::Halted(halt) = events.recv_timeout(WAIT).unwrap() {
+                events.recv_timeout(WAIT).unwrap();
+                break halt;
+            }
+        }
+    };
+
+    agent.send(message("cut the start"));
+    let Halt::Budget(
+        LedgerError::OverLimit {
+            estimate_micro_dollars: estimate,
+            ..
+        },
+        None,
+    ) = halted()
+    else {
+        panic!("the first step fits under the limit");
+    };
+    first_estimate.store(estimate, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(estimate / 100 * 105)).unwrap();
+    agent.resume(None);
+
+    assert!(matches!(
+        halted(),
+        Halt::Budget(LedgerError::OverLimit { .. }, Some(_))
+    ));
+    agent.resume_cheaper(None);
+    while !matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Done)
+    ) {}
+    let sent = &server.requests()[1].body;
+    assert_eq!(sent["model"], "cheap/model");
+    assert!(!sent.to_string().contains("reasoning_details"));
 }
 
 // Cancel forgets a stopped task, so a late yes cannot pay for it.
@@ -1657,6 +2156,192 @@ async fn a_turn_out_of_steps_goes_on_as_the_same_task() {
     assert_eq!((tasks.len(), tasks[0].calls), (1, 41));
 }
 
+// An agent that goes in circles is stopped, and its last try stays in the video.
+// GIVEN a model that never stops: it makes one edit and undoes it, or makes one edit again and
+// again with its arguments and files in another order, so that the repeat comes at step 40
+// WHEN the person sends a message
+// THEN the editor gets three edits and at most two undos, and not the next one
+// AND the model gets one more step in which it may call no tool
+// AND the turn is done only when that step has words
+#[test]
+fn an_agent_that_repeats_itself_is_stopped() {
+    let (one, two) = (Ulid::generate(), Ulid::generate());
+    let look = ("get_project", "{}".to_owned());
+    let undo = ("undo", "{}".to_owned());
+    let edit = |arguments: String| ("make_captions", arguments);
+    let first = edit(format!(
+        r#"{{"media_ids":["{one}","{two}"],"language":"en"}}"#
+    ));
+    let same = edit(format!(
+        r#"{{"language":"en","media_ids":["{two}","{one}"]}}"#
+    ));
+    for (look_count, steps, made, last_words, expected) in [
+        (
+            0,
+            [first.clone(), undo],
+            5,
+            "Two clips are left.",
+            TurnEnd::Done,
+        ),
+        (36, [first, same], 3, "", TurnEnd::Failed),
+    ] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let look = look.clone();
+        let server = Server::start(move |request, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (name, arguments) = if call < look_count {
+                &look
+            } else {
+                &steps[call % 2]
+            };
+            let is_last = request.body["tool_choice"] == "none";
+            let words = if is_last { last_words } else { "Working." };
+            let delta = json!({ "content": words, "tool_calls": [{
+                "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments },
+            }] });
+            Answer::Events(vec![
+                json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+            ])
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut it"));
+
+        let (changes, end) = edits_until_the_end(&events);
+        assert_eq!((changes, end), (made, expected));
+        let requests = server.requests();
+        assert_eq!(requests.len(), look_count + made + 2);
+        let last = &requests.last().unwrap().body;
+        assert_eq!(last["tool_choice"], "none");
+        let messages = last["messages"].as_array().unwrap();
+        let result = messages.iter().rfind(|one| one["role"] == "tool").unwrap();
+        assert!(result["content"].as_str().unwrap().starts_with("Refused: "));
+    }
+}
+
+/// Answers each call as the app does and counts the edits.
+fn edits_until_the_end(events: &Receiver<AgentEvent>) -> (usize, TurnEnd) {
+    let (mut video_id, mut changes) = (VideoId::new(), 0);
+    loop {
+        // No deadline: each call waits for the disk, and a dead agent closes the channel.
+        match events.recv().unwrap() {
+            AgentEvent::Tool(call) => {
+                let text = "Done".to_owned();
+                if let ToolAction::SelectVideo { video_id: chosen } = call.action {
+                    video_id = chosen;
+                }
+                let done = if call.action.changes_something() {
+                    changes += 1;
+                    ToolReply::Changed { text, video_id }
+                } else {
+                    let frames_png = Vec::new();
+                    ToolReply::Done { text, frames_png }
+                };
+                call.reply.send(done).unwrap();
+            }
+            AgentEvent::TurnEnded(end) => return (changes, end),
+            _ => {}
+        }
+    }
+}
+
+// The model goes on with its own thought after a tool, and hears of the budget there.
+// GIVEN a model whose thought comes in two pieces, an encrypted block and two signed blocks with
+// no index, with a tool call
+// WHEN the result goes back, and later the person sends another message
+// THEN the thought goes back whole and unchanged, and little reasoning is asked for
+// AND the budget is told in the result, with no message in the name of the person
+// AND the next turn sends the thought no more
+#[test]
+fn a_thought_goes_back_with_the_result_of_its_tool() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Answer::Events(vec![
+                json!({ "choices": [{ "delta": { "content": "Done." } }], "usage": { "cost": 0.0 } }),
+            ]);
+        }
+        let thought =
+            |detail| json!({ "choices": [{ "delta": { "reasoning_details": [detail] } }] });
+        Answer::Events(vec![
+            thought(
+                json!({ "type": "reasoning.text", "index": 0, "text": "Look ", "signature": null }),
+            ),
+            thought(
+                json!({ "type": "reasoning.text", "index": 0, "text": "first.", "signature": "s" }),
+            ),
+            thought(json!({ "type": "reasoning.encrypted", "index": 1, "data": "e" })),
+            thought(
+                json!({ "type": "reasoning.text", "id": "a", "text": "Cut.", "signature": "t" }),
+            ),
+            thought(json!({ "type": "reasoning.text", "text": "Check.", "signature": "u" })),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
+                "function": { "name": "get_project", "arguments": "{}" } }] } }],
+                "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    for text in ["cut it", "one more"] {
+        agent.send(message(text));
+        assert_eq!(edits_until_the_end(&events), (0, TurnEnd::Done));
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests[1].body["reasoning"], json!({ "effort": "low" }));
+    let sent = requests[1].body["messages"].as_array().unwrap();
+    let [.., answer, result] = sent.as_slice() else {
+        panic!("the result did not go back");
+    };
+    assert_eq!(
+        answer["reasoning_details"],
+        json!([
+            { "type": "reasoning.text", "index": 0, "text": "Look first.", "signature": "s" },
+            { "type": "reasoning.encrypted", "index": 1, "data": "e" },
+            { "type": "reasoning.text", "id": "a", "text": "Cut.", "signature": "t" },
+            { "type": "reasoning.text", "text": "Check.", "signature": "u" },
+        ])
+    );
+    assert_eq!(result["role"], "tool");
+    assert!(result["content"].as_str().unwrap().contains("budget left"));
+    assert!(!requests[2].body.to_string().contains("reasoning_details"));
+}
+
+// The same setting in several videos is no loop.
+// GIVEN a model that opens four videos in turn and turns the progress bar on in each
+// WHEN the person asks for it
+// THEN all four edits reach the editor and the turn is done
+#[test]
+fn one_edit_in_four_videos_is_no_loop() {
+    let folder = Folder::new();
+    let calls = AtomicUsize::new(0);
+    let server = Server::start(move |_, _| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let (name, arguments) = if call.is_multiple_of(2) {
+            ("select_video", json!({ "video_id": VideoId::new() }))
+        } else {
+            ("set_progress_bar", json!({ "is_enabled": true }))
+        };
+        let delta = if call < 8 {
+            json!({ "tool_calls": [{ "index": 0, "id": format!("call_{call}"),
+                "function": { "name": name, "arguments": arguments.to_string() } }] })
+        } else {
+            json!({ "content": "Done." })
+        };
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": delta }], "usage": { "cost": 0.0 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    agent.send(message("a progress bar in every video"));
+
+    assert_eq!(edits_until_the_end(&events), (4, TurnEnd::Done));
+}
+
 // One request of the person has one budget, whatever it pays for.
 // GIVEN a task limit of $1, and $0.999999 of it already spent under the id of a message
 // WHEN the built-in agent gets that message
@@ -1718,6 +2403,7 @@ async fn a_held_call_asks_when_questions_are_back_on() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let held = ledger
         .reserve_for("task", "project", &chat_model(), request, Some(&mut yes))
@@ -1775,7 +2461,8 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
             messages: &[],
             tools: &[],
             max_output_tokens: 1000,
-            is_watching: false,
+            is_watching: true,
+            counted: None,
         };
         ledger
             .reserve_for("task", "project", &model, request, Some(&mut unasked()))
@@ -1870,7 +2557,8 @@ fn an_opened_guide_leaves_the_history_after_its_turn() {
 
     let history = sent(3, "tool");
     assert_eq!(history.len(), 3);
-    assert_eq!(history[1]["content"], "three clips");
+    let looked = history[1]["content"].as_str().unwrap();
+    assert!(looked.starts_with("three clips"));
     for (result, call_id) in history.iter().zip(["call_0", "call_0", "call_1"]) {
         assert_eq!(result["tool_call_id"], call_id);
         assert!(
@@ -1904,6 +2592,7 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -1923,4 +2612,318 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
     );
     assert!(ledger.was_free(&call_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+fn speech_model() -> Model {
+    Model {
+        model_id: "elevenlabs/scribe-v3-live".into(),
+        ..media_model(Price::AudioSecond(50_000_000))
+    }
+}
+
+fn reserved_speech(ledger: &Ledger) -> Reserved<TranscribeRequest> {
+    let request = TranscribeRequest { seconds: 300 };
+    ledger
+        .reserve_for("task", "project", &speech_model(), request, None)
+        .unwrap()
+}
+
+// Words arrive while the person speaks, and the session is paid for the time it was open.
+// GIVEN a speech model at $0.00005 a second and a hold for 300 seconds, $0.015
+// WHEN a piece of sound is sent and the sound then ends
+// THEN the guess arrives first and the final words replace it
+// AND the sound goes with the key, and the last chunk asks to commit
+// AND the seconds the session was open replace the hold
+#[tokio::test]
+async fn dictated_words_arrive_and_the_open_seconds_are_paid() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut key = None;
+        let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
+            key = request.headers().get("authorization").cloned();
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        let said = |kind: &str, text: &str| {
+            Frame::text(json!({ "message_type": kind, "text": text }).to_string())
+        };
+        let first = socket.next().await.unwrap().unwrap();
+        socket
+            .send(said("partial_transcript", "hel"))
+            .await
+            .unwrap();
+        let last = socket.next().await.unwrap().unwrap();
+        let words = said("committed_transcript", " hello ");
+        socket.send(words).await.unwrap();
+        socket.close(None).await.unwrap();
+        while socket.next().await.is_some() {}
+        let chunk = |frame: Frame| -> serde_json::Value {
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        };
+        (key, chunk(first), chunk(last))
+    });
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    assert_eq!(reserved.estimate_micro_dollars(), 15_000);
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    drop(sender);
+    let mut heard = Vec::new();
+    let (_cancel, cancelled) = cancel_channel();
+
+    client
+        .dictate(checked(reserved), audio, cancelled, |new| {
+            heard.push(new.clone());
+        })
+        .await
+        .unwrap();
+
+    let version = |committed: &str, partial: &str| Dictated {
+        committed: committed.into(),
+        partial: partial.into(),
+    };
+    assert_eq!(heard, [version("", "hel"), version("hello", "")]);
+    let (key, first, last) = server.await.unwrap();
+    assert_eq!(key.unwrap(), format!("Bearer {KEY}").as_str());
+    assert_eq!(
+        first,
+        json!({ "message_type": "input_audio_chunk", "audio_base_64": "AQI=",
+            "commit": false, "sample_rate": 16000 })
+    );
+    assert_eq!(last["commit"], true);
+    let cost = ledger.cost_of(&call_id).unwrap();
+    assert!((50..15_000).contains(&cost), "{cost}");
+}
+
+// A session that is refused costs nothing.
+// GIVEN a key without access to live speech, which is answered with 403
+// WHEN the person dictates
+// THEN the reply says that the key has no access
+// AND the money held for the session is given back
+#[tokio::test]
+async fn a_refused_live_session_gives_the_money_back() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Status(403));
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (_cancel, cancelled) = cancel_channel();
+
+    let result = server
+        .client()
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::NoLiveAccess)), "{result:?}");
+    assert!(ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// A dictation that was cancelled opens no paid session.
+// GIVEN a hold for a session, sound that waits to be sent, and a dictation that was cancelled
+// WHEN the session would open
+// THEN no request reaches the server
+// AND the money held for the session is given back
+#[tokio::test]
+async fn a_cancelled_dictation_opens_no_session() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Status(403));
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (cancel, cancelled) = cancel_channel();
+    drop(cancel);
+
+    let result = server
+        .client()
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::Stopped)), "{result:?}");
+    assert!(server.requests().is_empty());
+    assert!(ledger.was_free(&call_id).unwrap());
+}
+
+// A quit pays for the open session, and pays once.
+// GIVEN an open live session
+// WHEN the app quits
+// THEN the session is paid before it has ended
+// AND its later end does not change what was paid
+#[tokio::test]
+async fn a_quit_pays_for_the_open_session() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (quitting, paid_call) = (ledger.clone(), call_id.clone());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let accept = |_: &Request, response: Response| Ok(response);
+        let mut socket = accept_hdr_async(stream, accept).await.unwrap();
+        socket.next().await.unwrap().unwrap();
+        quitting.settle_open_dictation();
+        assert!(quitting.was_settled(&paid_call).unwrap());
+        let paid = quitting.cost_of(&paid_call).unwrap();
+        socket.close(None).await.unwrap();
+        while socket.next().await.is_some() {}
+        paid
+    });
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (_cancel, cancelled) = cancel_channel();
+
+    let result = client
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::Disconnected)), "{result:?}");
+    let paid = server.await.unwrap();
+    assert_eq!(ledger.cost_of(&call_id).unwrap(), paid);
+}
+
+// The built-in agent says why a turn has no whole answer, and runs nothing of a cut one.
+// GIVEN answers that are empty, cut at the length limit with half a tool call, filtered or refused
+// WHEN the person sends a message
+// THEN the turn fails and says which of these it was
+// AND no edit reaches the app
+#[test]
+fn an_answer_that_is_not_whole_says_why() {
+    let cut_call = json!({ "index": 0, "id": "call_1",
+        "function": { "name": "delete_clips", "arguments": "{\"clip" } });
+    for (choice, expected) in [
+        (
+            json!({ "delta": {}, "finish_reason": "stop" }),
+            Shortfall::Silent,
+        ),
+        (
+            json!({ "delta": { "content": "I will", "tool_calls": [cut_call] },
+                "finish_reason": "length" }),
+            Shortfall::CutOff,
+        ),
+        (
+            json!({ "delta": {}, "finish_reason": "content_filter" }),
+            Shortfall::Filtered,
+        ),
+        (
+            json!({ "delta": { "refusal": "No." }, "finish_reason": "stop" }),
+            Shortfall::Refused,
+        ),
+    ] {
+        let folder = Folder::new();
+        let chunk = json!({ "choices": [choice] });
+        let server = Server::start(move |_, _| Answer::Events(vec![chunk.clone()]));
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("cut the start"));
+
+        let mut said = None;
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Halted(Halt::Unfinished(shortfall)) => said = Some(shortfall),
+                AgentEvent::Tool(_) => panic!("a call of a cut answer ran"),
+                AgentEvent::TurnEnded(end) => {
+                    assert_eq!(end, TurnEnd::Failed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(said, Some(expected));
+    }
+}
+
+// A turn is silent when none of its steps had words: the app then looks at what the chat shows.
+// GIVEN a model that calls a tool and then answers nothing, once with words before and once without
+// WHEN the person sends a message
+// THEN the first turn ends well
+// AND the second fails as silent
+#[test]
+fn words_of_an_earlier_step_answer_a_turn() {
+    for (words, expected) in [("Done.", None), ("", Some(Shortfall::Silent))] {
+        let folder = Folder::new();
+        let calls = AtomicUsize::new(0);
+        let call = json!({ "choices": [{ "delta": { "content": words, "tool_calls": [
+            { "index": 0, "id": "call_1",
+              "function": { "name": "suggest", "arguments": "{\"suggestions\":[]}" } }
+        ] } }], "usage": { "cost": 0.0 } });
+        let server = Server::start(move |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Answer::Events(vec![call.clone()])
+            } else {
+                Answer::Events(vec![json!({ "choices": [], "usage": { "cost": 0.0 } })])
+            }
+        });
+        let (agent, events) = start(&server, &folder);
+
+        agent.send(message("what else"));
+        let mut said = None;
+
+        loop {
+            match events.recv_timeout(WAIT).unwrap() {
+                AgentEvent::Tool(call) => {
+                    let done = ToolReply::Done {
+                        text: "shown".into(),
+                        frames_png: Vec::new(),
+                    };
+                    call.reply.send(done).unwrap();
+                }
+                AgentEvent::Halted(Halt::Unfinished(shortfall)) => said = Some(shortfall),
+                AgentEvent::Halted(halt) => panic!("{halt:?}"),
+                AgentEvent::TurnEnded(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(said, expected, "{words}");
+    }
+}
+
+// A stream that brings no answer ends in words, not in a long wait.
+// GIVEN a server that sends only keep-alive lines, and one whose stream ends early
+// WHEN each gets a chat call with a wait of 500 ms
+// THEN the first fails as taking too long
+// AND the second fails as broken off, not as no connection
+#[tokio::test]
+async fn a_stream_without_an_answer_fails() {
+    let early = b"data: {\"choices\":[]}\n\n".to_vec();
+    for (answer, is_expected) in [
+        (
+            None,
+            (|error| matches!(error, ApiError::Timeout)) as fn(&ApiError) -> bool,
+        ),
+        (Some(early), |error| matches!(error, ApiError::BrokenStream)),
+    ] {
+        let folder = Folder::new();
+        let server =
+            Server::start(move |_, _| answer.clone().map_or(Answer::KeepAlive, Answer::Bytes));
+        let request = ChatRequest {
+            messages: &[],
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+            counted: None,
+        };
+        let reserved = folder
+            .ledger()
+            .reserve_for("task", "project", &chat_model(), request, None)
+            .unwrap();
+
+        let client = server.client();
+        let failed = tokio::time::timeout(WAIT, client.chat(checked(reserved), |_| {})).await;
+
+        let error = failed.expect("the call ends").unwrap_err();
+        assert!(is_expected(&error), "{error:?}");
+    }
 }

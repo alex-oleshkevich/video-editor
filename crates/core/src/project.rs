@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ulid::Ulid;
@@ -7,7 +8,7 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
-use crate::operation::Operation;
+use crate::operation::{Operation, OperationError, checked_look, checked_span, checked_text};
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
 use crate::sticker::Sticker;
@@ -20,6 +21,7 @@ use crate::{DEFAULT_GREEN_STRENGTH, DEFAULT_OVERLAY_SCALE_PERCENT, DEFAULT_OVERL
 /// How many tracks of music or of text a video can have.
 pub const MAX_TRACKS: u32 = 32;
 pub const MAX_ACTIVE_EFFECT_LAYERS: usize = 8;
+const MAX_EFFECT_LAYERS: usize = 1000;
 
 /// Draft: version 0 can change without a migration until the owner approves the format.
 pub const SCHEMA_VERSION: u32 = 0;
@@ -739,6 +741,14 @@ pub struct MusicClip {
 }
 
 impl MusicClip {
+    /// Whether its volume is zero all through these frames of the video.
+    pub fn is_silent_over(&self, frames: Range<i64>) -> bool {
+        let still = self.volume_percent as f32;
+        let mut frames = frames.map(|frame| frame - self.start);
+
+        frames.all(|at| value_at(&self.keyframes, Property::VolumePercent, at, still) == 0.0)
+    }
+
     /// The volume points after the head moved by `head` frames: they stay on the same moments of
     /// the sound.
     pub fn keyframes_from(&self, head: i64) -> Vec<Keyframe> {
@@ -782,6 +792,10 @@ pub struct Caption {
     /// When each word of `text` is heard. Empty for a caption written by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<CaptionWord>,
+    /// The sound it was made for: it stays with that sound. Without one, also when that sound was
+    /// deleted, it stays on the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_music_id: Option<MusicId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -893,6 +907,25 @@ pub struct PlacedClip<'a> {
     pub clip: &'a Clip,
 }
 
+/// `spans` are the start and end of every effect layer of a video, by start.
+pub(crate) fn check_layer_count(
+    spans: impl Iterator<Item = (i64, i64)>,
+) -> Result<(), &'static str> {
+    let mut active = Vec::new();
+    for (index, (start, end)) in spans.enumerate() {
+        if index >= MAX_EFFECT_LAYERS {
+            return Err("effect layer");
+        }
+        active.retain(|end| *end > start);
+        active.push(end);
+        if active.len() > MAX_ACTIVE_EFFECT_LAYERS {
+            return Err("too many overlapping effect layers");
+        }
+    }
+
+    Ok(())
+}
+
 /// A transition with its derived position. Short clips make it shorter than it was set.
 #[derive(Clone, Copy, Debug)]
 pub struct PlacedTransition<'a> {
@@ -927,36 +960,48 @@ fn is_zero(frames: &i64) -> bool {
 impl Media {
     /// An animation that starts over when it ends.
     pub fn is_loop(&self) -> bool {
-        self.file
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+        is_loop_file(&self.file)
     }
 
     /// Whether it was filmed, and so may cover a jump. A sticker or an animated meme was not: a
     /// photo counts only in a format a camera writes, which has nothing to see through.
     pub fn is_footage(&self) -> bool {
-        match self.kind {
-            MediaKind::Video => !self.is_loop(),
-            MediaKind::Image => self.file.extension().is_some_and(|extension| {
-                ["jpg", "jpeg", "heic", "heif"]
-                    .iter()
-                    .any(|photo| extension.eq_ignore_ascii_case(photo))
-            }),
-            MediaKind::Audio => false,
-        }
+        is_footage_file(self.kind, &self.file)
+    }
+}
+
+pub(crate) fn is_loop_file(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+}
+
+pub(crate) fn is_footage_file(kind: MediaKind, file: &Path) -> bool {
+    match kind {
+        MediaKind::Video => !is_loop_file(file),
+        MediaKind::Image => file.extension().is_some_and(|extension| {
+            ["jpg", "jpeg", "heic", "heif"]
+                .iter()
+                .any(|photo| extension.eq_ignore_ascii_case(photo))
+        }),
+        MediaKind::Audio => false,
     }
 }
 
 impl Media {
     pub(crate) fn frame(&self) -> (u32, u32) {
-        let longer = self.width.max(self.height).max(1);
-        let capped = longer.min(MAX_FRAME_SIDE);
-        let fit = |side: u32| {
-            let scaled = u64::from(side) * u64::from(capped) / u64::from(longer);
-            (scaled as u32 & !1).max(MIN_FRAME_SIDE)
-        };
-        (fit(self.width), fit(self.height))
+        frame_of((self.width, self.height))
     }
+}
+
+/// The frame of a video made from a source of this size.
+fn frame_of((width, height): (u32, u32)) -> (u32, u32) {
+    let longer = width.max(height).max(1);
+    let capped = longer.min(MAX_FRAME_SIDE);
+    let fit = |side: u32| {
+        let scaled = u64::from(side) * u64::from(capped) / u64::from(longer);
+        (scaled as u32 & !1).max(MIN_FRAME_SIDE)
+    };
+    (fit(width), fit(height))
 }
 
 impl Overlay {
@@ -997,6 +1042,22 @@ impl Project {
             })
             .map(|(_, after)| after.start)
             .collect()
+    }
+
+    /// `None`: `video` keeps its frame when a source of this kind and size joins it.
+    pub fn first_video_frame(
+        &self,
+        video: &Video,
+        kind: MediaKind,
+        size: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let is_first_video = kind == MediaKind::Video
+            && video.has_default_frame()
+            // A platform is a format somebody chose.
+            && video.platform.is_none()
+            && self.source_frame(video).is_none();
+
+        is_first_video.then(|| frame_of(size))
     }
 
     pub fn source_frame(&self, video: &Video) -> Option<(u32, u32)> {
@@ -1109,37 +1170,48 @@ impl Video {
             .max(1)
     }
 
-    /// The `wanted` track when it is unlocked and empty in these frames, else the lowest one that
-    /// is, else a new one on top. The items of `except` do not count: they are the ones moved.
+    /// Whether the track is unlocked and empty in these frames. The items of `except` do not
+    /// count: they are the ones moved.
+    pub fn is_free_track(
+        &self,
+        kind: TrackKind,
+        track: u32,
+        (start, duration): (i64, i64),
+        except: &[Item],
+    ) -> bool {
+        let overlaps = |from: i64, length: i64| {
+            from < start.saturating_add(duration) && start < from.saturating_add(length)
+        };
+
+        !self.tracks.get(kind, track).is_locked
+            && match kind {
+                TrackKind::Music => !self.music.iter().any(|music| {
+                    music.track == track
+                        && !except.contains(&Item::Music(music.music_id))
+                        && overlaps(music.start, music.duration)
+                }),
+                TrackKind::Text => !self.titles.iter().any(|title| {
+                    title.track == track
+                        && !except.contains(&Item::Title(title.title_id))
+                        && overlaps(title.start, title.duration)
+                }),
+                TrackKind::Main
+                | TrackKind::Overlays
+                | TrackKind::Captions
+                | TrackKind::Effects => true,
+            }
+    }
+
+    /// The `wanted` track when it is free in these frames, else the lowest one that is, else a
+    /// new one on top.
     pub fn free_track(
         &self,
         kind: TrackKind,
         wanted: u32,
-        (start, duration): (i64, i64),
+        span: (i64, i64),
         except: &[Item],
     ) -> u32 {
-        let overlaps = |from: i64, length: i64| {
-            from < start.saturating_add(duration) && start < from.saturating_add(length)
-        };
-        let is_free = |track: &u32| {
-            !self.tracks.get(kind, *track).is_locked
-                && match kind {
-                    TrackKind::Music => !self.music.iter().any(|music| {
-                        music.track == *track
-                            && !except.contains(&Item::Music(music.music_id))
-                            && overlaps(music.start, music.duration)
-                    }),
-                    TrackKind::Text => !self.titles.iter().any(|title| {
-                        title.track == *track
-                            && !except.contains(&Item::Title(title.title_id))
-                            && overlaps(title.start, title.duration)
-                    }),
-                    TrackKind::Main
-                    | TrackKind::Overlays
-                    | TrackKind::Captions
-                    | TrackKind::Effects => true,
-                }
-        };
+        let is_free = |track: &u32| self.is_free_track(kind, *track, span, except);
         let count = self.track_count(kind);
         if wanted < MAX_TRACKS && is_free(&wanted) {
             return wanted;
@@ -1156,6 +1228,13 @@ impl Video {
         titles.sort_by_key(|title| title.track);
 
         titles
+    }
+
+    /// The place in the main track of the cut nearest to `frame`.
+    pub fn cut_near(&self, frame: i64) -> usize {
+        self.placed_clips()
+            .take_while(|placed| placed.start + placed.clip.duration / 2 < frame)
+            .count()
     }
 
     /// Where new music of `length` frames goes from `from`: its start, its length cut to the
@@ -1274,10 +1353,12 @@ impl Video {
             }
         }
         for caption in &mut self.captions {
+            let old_start = caption.start;
             move_span(&mut caption.start, &mut caption.duration);
+            // Each edge is rounded as a frame of the video, as the end of the caption is.
             for word in &mut caption.words {
-                let end = convert(word.start + word.duration);
-                word.start = convert(word.start);
+                let end = convert(old_start + word.start + word.duration) - caption.start;
+                word.start = convert(old_start + word.start) - caption.start;
                 word.duration = end - word.start;
             }
         }
@@ -1324,6 +1405,24 @@ impl Video {
                     .any(|key| key.property == Property::VolumePercent))
     }
 
+    /// The sounds marked as a voice that are heard within the video.
+    pub fn heard_voices(&self) -> impl Iterator<Item = &MusicClip> {
+        let end = self.duration();
+
+        self.music.iter().filter(move |music| {
+            let track = self.tracks.get(TrackKind::Music, music.track);
+            music.is_voice
+                && music.start < end
+                && !track.is_silent()
+                && track.volume_percent > 0
+                && (music.volume_percent > 0
+                    || music
+                        .keyframes
+                        .iter()
+                        .any(|key| key.property == Property::VolumePercent))
+        })
+    }
+
     pub fn placed_clips(&self) -> impl Iterator<Item = PlacedClip<'_>> {
         self.clips
             .iter()
@@ -1356,6 +1455,25 @@ impl Video {
             })
     }
 
+    pub(crate) fn has_room_for_layer(&self, start: i64, duration: i64) -> bool {
+        let span = |layer: &EffectLayer| (layer.start, layer.end());
+        let (before, after) = self
+            .effects
+            .split_at(self.effects.partition_point(|layer| layer.start <= start));
+        let spans = (before.iter().map(span))
+            .chain([(start, start + duration)])
+            .chain(after.iter().map(span));
+
+        check_layer_count(spans).is_ok()
+    }
+
+    /// The two clips at the cut that is closest to `frame`. Of two as close, the earlier one.
+    pub fn nearest_cut(&self, frame: i64) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
+        self.placed_clips()
+            .zip(self.placed_clips().skip(1))
+            .min_by_key(|(_, to)| (to.start - frame).abs())
+    }
+
     pub fn clip_at(&self, frame: i64) -> Option<PlacedClip<'_>> {
         self.placed_clips()
             .find(|placed| (placed.start..placed.end()).contains(&frame))
@@ -1371,10 +1489,11 @@ impl Video {
 
         ClipLayers {
             start,
-            captions: (self.captions.iter())
+            // One made for a sound is not on the picture: a swap leaves it with its sound.
+            captions: (self.captions_without_lost_sounds())
+                .filter(|item| item.anchor_music_id.is_none())
                 .filter(|item| is_on(item.start, item.duration))
                 .take(MAX_SAVED_LAYERS)
-                .cloned()
                 .collect(),
             titles: (self.titles.iter())
                 .filter(|item| is_on(item.start, item.duration))
@@ -1467,6 +1586,40 @@ impl Video {
         }
     }
 
+    /// New captions in place of the old ones, as one step of the history.
+    pub fn replace_captions(&self, captions: Vec<Caption>) -> Operation {
+        let video_id = self.video_id;
+        let deleted = self
+            .captions
+            .iter()
+            .map(|caption| Operation::DeleteCaption {
+                video_id,
+                caption_id: caption.caption_id,
+            });
+        let added = captions
+            .into_iter()
+            .map(|caption| Operation::AddCaption { video_id, caption });
+        let placed =
+            self.default_caption_center_y()
+                .map(|center_y| Operation::SetCaptionSettings {
+                    video_id,
+                    words_per_line: self.words_per_line,
+                    center_y: Some(center_y),
+                    key_look: self.caption_key_look.clone(),
+                });
+
+        Operation::Batch {
+            operations: deleted.chain(added).chain(placed).collect(),
+        }
+    }
+
+    /// Whether the video can take this phrase: its words, its look and its time.
+    pub fn check_caption(&self, caption: &Caption) -> Result<(), OperationError> {
+        checked_text(&caption.text)?;
+        caption.look.as_ref().map_or(Ok(()), checked_look)?;
+        checked_span(self, caption.start, caption.duration)
+    }
+
     pub fn shown_key_look(&self) -> TextLook {
         if self.caption_key_look.is_empty() {
             self.caption_style.key_look()
@@ -1484,10 +1637,33 @@ impl Video {
         }
     }
 
+    /// The phrase shown at `frame`. Where a clip brought its speech under a voiceover, the one of
+    /// the voiceover, as `captions_from_speech` has it.
     pub fn caption_at(&self, frame: i64) -> Option<&Caption> {
-        self.captions
-            .iter()
-            .find(|caption| (caption.start..caption.start + caption.duration).contains(&frame))
+        let is_shown =
+            |caption: &&Caption| (caption.start..caption.start + caption.duration).contains(&frame);
+        let mut shown = self.captions.iter().filter(is_shown);
+
+        shown
+            .find(|caption| self.is_on_sound(caption))
+            .or_else(|| self.captions.iter().find(is_shown))
+    }
+
+    /// The captions, where one whose sound was deleted names none.
+    pub(crate) fn captions_without_lost_sounds(&self) -> impl Iterator<Item = Caption> {
+        self.captions.iter().map(|caption| Caption {
+            anchor_music_id: caption
+                .anchor_music_id
+                .filter(|_| self.is_on_sound(caption)),
+            ..caption.clone()
+        })
+    }
+
+    /// Whether the sound the caption was made for is still in the video.
+    pub(crate) fn is_on_sound(&self, caption: &Caption) -> bool {
+        caption
+            .anchor_music_id
+            .is_some_and(|id| self.music.iter().any(|music| music.music_id == id))
     }
 }
 

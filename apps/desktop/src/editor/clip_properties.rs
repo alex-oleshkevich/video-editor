@@ -1821,7 +1821,7 @@ impl ClipProperties {
                                     }
                                 }
                             }
-                            session.compare = Some(before.into());
+                            session.set_compare(Some(before.into()), cx);
                         }
                     }
                     cx.notify();

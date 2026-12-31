@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor, Effect, EffectId,
-    EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media, MediaId,
-    MediaKind, Operation, Overlay, Placement, Project, SaveQueue, StorageError, TextLook, TimeBase,
-    Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside, load_project, media_path,
-    save_project,
+    Author, Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor, Effect,
+    EffectId, EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media,
+    MediaId, MediaKind, MusicId, Operation, Overlay, Placement, Project, SaveQueue, StorageError,
+    TextLook, TimeBase, Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside,
+    load_project, media_path, save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -262,9 +262,10 @@ fn project_with_a_clip_look() -> Project {
 }
 
 // A moved project keeps its redo steps, even if a save was interrupted.
-// GIVEN two saved edits and a return to the first
+// GIVEN two edits, a return to the first, and the cursor at the first edit
 // WHEN the project folder moves with a pending history file
 // THEN the second edit can still be redone
+// AND replaying the return gives the same step numbers and status as before saving
 // AND a damaged history leaves the saved project readable
 #[test]
 fn history_moves_with_the_project_and_keeps_newer_steps() {
@@ -282,6 +283,15 @@ fn history_moves_with_the_project_and_keeps_newer_steps() {
             })
             .unwrap();
     }
+    editor.return_to(Author::Person, video_id, 1).unwrap();
+    let numbers: Vec<_> = editor
+        .entries(video_id)
+        .iter()
+        .map(|entry| entry.step_id)
+        .collect();
+    let status: Vec<_> = (0..3)
+        .map(|index| editor.is_in_effect(video_id, index))
+        .collect();
     editor.go_to(video_id, 1);
     let saves = SaveQueue::new();
     saves.put_editor(folder.clone(), editor);
@@ -294,13 +304,23 @@ fn history_moves_with_the_project_and_keeps_newer_steps() {
     fs::rename(&history, &pending).unwrap();
     let mut opened = SaveQueue::new().open(&moved).unwrap();
     assert_eq!(opened.project.videos[0].name, "First");
-    assert_eq!(opened.editor.entries(video_id).len(), 2);
-    let first = opened.project.videos[0].clone();
+    assert!(
+        opened
+            .editor
+            .entries(video_id)
+            .iter()
+            .map(|entry| entry.step_id)
+            .eq(numbers)
+    );
     opened.editor.redo(video_id);
     assert_eq!(opened.editor.project().videos[0].name, "Second");
-    opened.editor.restore_video(first).unwrap();
+    opened.editor.redo(video_id);
     assert_eq!(opened.editor.project().videos[0].name, "First");
-    assert_eq!(opened.editor.entries(video_id).len(), 3);
+    assert!(
+        (0..3)
+            .map(|index| opened.editor.is_in_effect(video_id, index))
+            .eq(status)
+    );
     opened.editor.undo(video_id);
     assert_eq!(opened.editor.project().videos[0].name, "Second");
     drop(opened);
@@ -333,6 +353,7 @@ fn editor_with_a_large_history() -> Editor {
         look: None,
         style: None,
         words: vec![word; 500],
+        anchor_music_id: None,
     });
     let video_id = video.video_id;
     let mut editor = Editor::new(project);
@@ -356,19 +377,114 @@ fn saved_and_opened(folder: &std::path::Path, editor: Editor) -> Editor {
     SaveQueue::new().open(folder).unwrap().editor
 }
 
+// A paid file that arrives later costs no undone step.
+// GIVEN a closed project with two undone steps
+// WHEN a paid result adds a variant through the save queue
+// THEN both newer steps survive reopening and undo restores the previously open video
+#[test]
+fn a_paid_arrival_keeps_the_undone_steps_of_a_closed_project() {
+    let folder = temporary_folder("closed-arrival");
+    let project = project_with_a_clip_look();
+    let project_id = project.project_id.to_string();
+    let before = project.videos[0].clone();
+    let video_id = before.video_id;
+    let mut media = project.media[0].clone();
+    media.media_id = MediaId::new();
+    media.file = "generated.mp4".into();
+    media.is_generated = true;
+    let variant = GeneratedVariant {
+        media_id: media.media_id,
+        original: before.clips[0].clone(),
+        is_extension: false,
+        layers: ClipLayers::default(),
+    };
+    let mut editor = Editor::new(project);
+    for name in ["First", "Second"] {
+        editor
+            .apply(Operation::RenameVideo {
+                video_id,
+                name: name.into(),
+            })
+            .unwrap();
+    }
+    editor.undo(video_id);
+    editor.undo(video_id);
+    let saves = SaveQueue::new();
+    saves.put_editor(folder.clone(), editor);
+    assert!(saves.write().is_empty());
+
+    saves
+        .change_editor(&folder, &project_id, |editor| {
+            editor
+                .apply_arrival(
+                    Author::Person,
+                    Operation::Batch {
+                        operations: vec![
+                            Operation::AddMedia { media },
+                            Operation::RememberVariant {
+                                video_id,
+                                variant: Box::new(variant.clone()),
+                            },
+                        ],
+                    },
+                )
+                .map_err(|error| StorageError::Damaged(error.to_string()))
+        })
+        .unwrap();
+
+    let mut editor = saves.open(&folder).unwrap().editor;
+    assert_eq!(editor.project().videos[0].generated_variants, [variant]);
+    assert_eq!(editor.video_at_step(video_id, 1).unwrap().name, "First");
+    assert_eq!(editor.video_at_step(video_id, 2).unwrap().name, "Second");
+    editor.undo(video_id);
+    assert_eq!(editor.project().videos[0], before);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A damaged counter does not stop the edits.
+// GIVEN a saved video with a history counter at the integer limit
+// WHEN the project opens and the person makes an edit
+// THEN the saved video is available and the edit starts a new history
+#[test]
+fn a_history_counter_needs_room_for_new_edits() {
+    let folder = temporary_folder("history-counter");
+    let project = Project::new("Coffee");
+    let video_id = project.videos[0].video_id;
+    let mut editor = Editor::new(project);
+    let rename = |name: &str| Operation::RenameVideo {
+        video_id,
+        name: name.into(),
+    };
+    editor.apply(rename("First")).unwrap();
+    saved_and_opened(&folder, editor);
+    let path = folder.join("history").join(format!("{video_id}.json"));
+    let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["history"]["last_step_id"] = u64::MAX.into();
+    fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let mut editor = SaveQueue::new().open(&folder).unwrap().editor;
+    assert_eq!(editor.project().videos[0].name, "First");
+    assert!(editor.entries(video_id).is_empty());
+    editor.apply(rename("Second")).unwrap();
+    assert_eq!(editor.entries(video_id)[0].step_id, 1);
+    assert_eq!(editor.project().videos[0].name, "Second");
+    fs::remove_dir_all(folder).unwrap();
+}
+
 // A history too large for its file keeps the newest steps.
 // GIVEN 40 edits of a video whose history is over 16 MiB
 // WHEN the project is saved and opened again
 // THEN the project is the current one and the newest steps can be undone
 // AND the oldest steps are gone
+// AND a return to the first step still opens after that step is left out
 #[test]
 fn a_large_history_keeps_the_newest_steps() {
     let folder = temporary_folder("large-history");
-    let editor = editor_with_a_large_history();
+    let mut editor = editor_with_a_large_history();
     let current = editor.project().clone();
     let video_id = current.videos[0].video_id;
 
-    let mut opened = saved_and_opened(&folder, editor);
+    let mut opened = saved_and_opened(&folder, editor.clone());
 
     assert_eq!(opened.project(), &current);
     let kept = opened.entries(video_id).len();
@@ -379,6 +495,15 @@ fn a_large_history_keeps_the_newest_steps() {
     opened.go_to(video_id, 0);
     let oldest = format!("Step {}", LARGE_HISTORY_STEPS - kept);
     assert_eq!(opened.project().videos[0].name, oldest);
+
+    let first = editor.entries(video_id)[0].step_id;
+    editor.return_to(Author::Person, video_id, first).unwrap();
+    let reopened = saved_and_opened(&folder, editor);
+    assert_eq!(reopened.project().videos[0].name, "Step 1");
+    assert!(reopened.video_at_step(video_id, first).is_none());
+    let last = reopened.entries(video_id).len() - 1;
+    assert!(reopened.is_in_effect(video_id, last));
+    assert!(!reopened.is_in_effect(video_id, 0));
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -387,12 +512,14 @@ fn a_large_history_keeps_the_newest_steps() {
 // WHEN the project is saved and opened again
 // THEN it opens at the same step and the next edit can be redone
 // AND with all of them undone the nearest edits are kept and the farthest are gone
+// AND a new edit gets a number higher than every step issued before the save
 #[test]
 fn a_large_history_keeps_its_position_after_undos() {
     let folder = temporary_folder("large-redo-history");
     for position in [20, 0] {
         let mut editor = editor_with_a_large_history();
         let video_id = editor.project().videos[0].video_id;
+        let last_step_id = editor.entries(video_id).last().unwrap().step_id;
         editor.go_to(video_id, position);
         let current = editor.project().clone();
 
@@ -412,6 +539,16 @@ fn a_large_history_keeps_its_position_after_undos() {
             LARGE_HISTORY_STEPS
         };
         assert_eq!(opened.project().videos[0].name, format!("Step {last}"));
+        opened
+            .apply(Operation::RenameVideo {
+                video_id,
+                name: "New step".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            opened.entries(video_id).last().unwrap().step_id,
+            last_step_id + 1
+        );
     }
     fs::remove_dir_all(folder).unwrap();
 }
@@ -935,6 +1072,7 @@ fn project_with_text() -> Project {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     });
     project
 }
@@ -959,6 +1097,25 @@ fn a_project_without_text_looks_keeps_its_form() {
     let saved = fs::read_to_string(folder.join("project.json")).unwrap();
     assert!(!saved.contains("look"));
     assert!(!saved.contains("words"));
+    assert!(!saved.contains("anchor_music_id"));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// A project file keeps the sound a caption was made for, also one that was deleted since.
+// GIVEN a caption that names a sound that is not there
+// WHEN the project is saved and loaded
+// THEN the caption still names it in the field `anchor_music_id`
+#[test]
+fn the_sound_of_a_caption_is_saved() {
+    let mut project = project_with_text();
+    project.videos[0].captions[0].anchor_music_id = Some(MusicId::new());
+    let folder = temporary_folder("caption-sound");
+
+    save_project(&folder, &project).unwrap();
+
+    let saved = fs::read_to_string(folder.join("project.json")).unwrap();
+    assert!(saved.contains("anchor_music_id"));
+    assert_eq!(load_project(&folder).unwrap(), project);
     fs::remove_dir_all(folder).unwrap();
 }
 

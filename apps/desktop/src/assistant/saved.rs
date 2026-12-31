@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use editor_agent::{ChangesByVideo, Screen, Selected, Thoroughness, saved_steps};
 use editor_core::{ChatMessage, ChatPlan, ChatPlanState, ChatTurn, MessageId, write_chat};
@@ -36,8 +37,16 @@ impl Exchange {
             agent,
             question: saved.question.into(),
             unseen: None,
+            request: String::new(),
+            thoroughness: None,
+            started_at: Instant::now(),
+            worked_seconds: 0,
+            pause: None,
+            is_stale: false,
+            run: 0,
             reply: saved.reply,
             steps: Vec::new(),
+            shown_failures: 0,
             permissions: Vec::new(),
             refused: None,
             skips_questions: None,
@@ -53,19 +62,22 @@ impl Exchange {
             spent_read: None,
             cost_before: 0,
             edited: Vec::new(),
+            has_undone: false,
             is_writing: false,
             is_slow: false,
             watching: None,
+            watch_reply_len: 0,
             plan,
             suggestions: Vec::new(),
             shots: Vec::new(),
             export_notices: Vec::new(),
             review: None,
-            changes: ChangesByVideo::new([]),
+            changes: ChangesByVideo::default(),
             plan_waits: false,
             is_agreed: false,
             is_restored: true,
             yes: None,
+            is_on_cheaper_model: false,
             screen: Screen {
                 selected: Selected::Items(Vec::new()),
                 playhead: 0,
