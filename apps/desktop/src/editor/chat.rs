@@ -1792,8 +1792,8 @@ fn problem_text(problem: &Problem) -> String {
             "Ответ остановил фильтр содержимого. Попробуйте другими словами",
         ),
         Problem::Unfinished(Shortfall::Refused) => tr(
-            "The model refused to answer. Try other words or another model",
-            "Модель отказалась отвечать. Попробуйте другими словами или другую модель",
+            "The model refused to answer. Choose another model. Or try other words",
+            "Модель отказалась отвечать. Выберите другую модель. Или попробуйте другими словами",
         ),
         Problem::Unfinished(Shortfall::Failed) => tr(
             "The answer stopped with an error. Send again",
@@ -1808,8 +1808,8 @@ fn problem_text(problem: &Problem) -> String {
             "Модель не приняла запрос. Выберите другую модель. Или отправьте ещё раз",
         ),
         Problem::Blocked => tr(
-            "OpenRouter blocked the request. Try other words or another model",
-            "OpenRouter заблокировал запрос. Попробуйте другими словами или другую модель",
+            "OpenRouter blocked the request. Choose another model. Or try other words",
+            "OpenRouter заблокировал запрос. Выберите другую модель. Или попробуйте другими словами",
         ),
         Problem::TooLarge => tr(
             "The request is too large for the model. Select less. Then send again",
