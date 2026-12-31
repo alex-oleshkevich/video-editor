@@ -77,6 +77,15 @@ impl Making {
         }
     }
 
+    /// What the chat calls what an order makes.
+    pub fn name_of(order: &Order) -> &'static str {
+        if order.is_voiceover() {
+            tr("Voiceover", "Озвучка")
+        } else {
+            Self::of(order).label()
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Video => tr("Video", "Видео"),
@@ -110,7 +119,11 @@ impl Making {
         match self {
             Self::Change => tr("What to change?", "Что изменить?"),
             Self::Video | Self::Image => tr("What should it show?", "Что должно быть в кадре?"),
-            Self::Music | Self::Effect => tr("How should it sound?", "Как это должно звучать?"),
+            Self::Music => tr("How should it sound?", "Как это должно звучать?"),
+            Self::Effect => tr(
+                "How should it sound? Put words to say in quotes",
+                "Как это должно звучать? Слова для озвучки — в кавычках",
+            ),
         }
     }
 }

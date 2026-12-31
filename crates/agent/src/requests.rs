@@ -7,7 +7,10 @@ use crate::ledger::Reservation;
 use crate::models::{Model, Usage, Work};
 
 // The longest clip a sound model returns; the API names no length to ask for.
-const MAX_SOUND_SECONDS: u32 = 360;
+pub const MAX_SOUND_SECONDS: u32 = 360;
+// What a voiceover is held at: half the usual pace of speech, and some room for pauses.
+const SLOW_CHARS_PER_SECOND: usize = 8;
+const SPARE_SECONDS: u32 = 10;
 // A guess on the high side: the model list names no price of one picture.
 const IMAGE_TOKENS: u64 = 3_000;
 // What a step of the agent is held at. Text and JSON take 3 to 4 bytes a token, a frame of 512
@@ -225,6 +228,35 @@ pub struct MusicRequest<'a> {
 #[derive(Clone, Copy)]
 pub struct SoundRequest<'a> {
     pub prompt: &'a str,
+    /// The length the request states, if it does.
+    pub seconds: Option<u32>,
+}
+
+impl SoundRequest<'_> {
+    /// A voiceover quotes the words to say. One quoted word is mostly the name of a noise.
+    pub fn is_voiceover(&self) -> bool {
+        self.prompt
+            .split(['"', '“', '”', '„', '«', '»'])
+            .skip(1)
+            .step_by(2)
+            .any(|quoted| quoted.split_whitespace().nth(1).is_some())
+    }
+
+    // The model chooses the length: this is a likely most, not a ceiling.
+    fn held_seconds(&self) -> u32 {
+        // All of the prompt is counted, not only the quoted words: a part of the margin.
+        let spoken = self.is_voiceover().then(|| {
+            let seconds = self.prompt.chars().count().div_ceil(SLOW_CHARS_PER_SECOND);
+            u32::try_from(seconds).unwrap_or(MAX_SOUND_SECONDS)
+        });
+        let stated = self
+            .seconds
+            .map(|seconds| seconds.saturating_add(seconds / 2));
+
+        spoken.max(stated).map_or(MAX_SOUND_SECONDS, |seconds| {
+            seconds.saturating_add(SPARE_SECONDS).min(MAX_SOUND_SECONDS)
+        })
+    }
 }
 
 /// The speech of the person, and nothing else.
@@ -320,7 +352,7 @@ impl PaidRequest for SoundRequest<'_> {
 
     fn usage(&self) -> Usage<'_> {
         Usage::Sound {
-            seconds: MAX_SOUND_SECONDS,
+            seconds: self.held_seconds(),
         }
     }
 }

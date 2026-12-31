@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result, bail};
 use editor_agent::{
     AllowanceOffer, ApiError, Catalog, Checked, Client, Confirmation, CreateRequest, Creation,
-    Hold, ImageRequest, Ledger, LedgerError, Model, MusicRequest, PaidRequest, Reserved, Scope,
-    SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes, dollars,
-    in_background, off_runtime, read_key, reads_higher,
+    Hold, ImageRequest, Ledger, LedgerError, MAX_SOUND_SECONDS, Model, MusicRequest, PaidRequest,
+    Reserved, Scope, SoundRequest, SourceVideo, Submission, Thoroughness, VideoRequest, Work, Yes,
+    dollars, in_background, off_runtime, read_key, reads_higher,
 };
 use editor_core::{
     Clip, GeneratedVariant, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId, Operation,
@@ -91,7 +91,7 @@ impl Kind {
 pub struct Order {
     pub kind: Kind,
     pub prompt: String,
-    /// The length of a video; other kinds do not ask for one.
+    /// The length of a video, or the stated length of a sound effect; 0 when none is stated.
     pub seconds: u32,
     pub aspect_ratio: String,
     #[serde(skip)]
@@ -258,6 +258,17 @@ impl Order {
         }
     }
 
+    fn sound_request(&self) -> SoundRequest<'_> {
+        SoundRequest {
+            prompt: &self.prompt,
+            seconds: (self.seconds > 0).then_some(self.seconds),
+        }
+    }
+
+    pub fn is_voiceover(&self) -> bool {
+        self.kind == Kind::Effect && self.sound_request().is_voiceover()
+    }
+
     fn image_reference(&self) -> Option<&[u8]> {
         self.first_frame.as_deref().map(Vec::as_slice)
     }
@@ -280,7 +291,7 @@ impl Order {
                     .usage(),
             ),
             Kind::Music => model.estimate(MusicRequest { prompt }.usage()),
-            Kind::Effect => model.estimate(SoundRequest { prompt }.usage()),
+            Kind::Effect => model.estimate(self.sound_request().usage()),
         }
     }
 
@@ -871,6 +882,9 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
             order.prompt,
             seconds_of(duration_ms)
         );
+        if kind == Kind::Effect {
+            order.seconds = seconds_of(duration_ms).min(MAX_SOUND_SECONDS);
+        }
     }
 
     let catalog = prepare_catalog().map_err(|problem| problem.told())?;
@@ -2504,7 +2518,7 @@ impl Call {
                 client.music(reserved, &download).await
             }
             Kind::Effect => {
-                let request = SoundRequest { prompt };
+                let request = self.order.sound_request();
                 let reserved = ledger
                     .after_sounds(|| {
                         let yes = confirmation.as_deref_mut();
