@@ -13,13 +13,17 @@ use crate::theme;
 
 /// Edits this soon after the first one of a show belong to it.
 const MERGE_WINDOW: Duration = Duration::from_millis(300);
-const COME_IN: Duration = Duration::from_millis(150);
+pub const COME_IN: Duration = Duration::from_millis(150);
 const HOLD: Duration = Duration::from_millis(900);
 const FADE: Duration = Duration::from_millis(300);
 /// How far apart the first and the last outline of one show start.
 pub const STAGGER: Duration = Duration::from_millis(300);
 /// How long a moved clip flies and a trimmed edge runs.
 pub const TRAVEL: Duration = Duration::from_millis(450);
+/// The shortest a look at frames is shown.
+const LOOK_SHOWS: Duration = Duration::from_millis(900);
+/// Once the turn is over, changes out of view are offered this long.
+const PILL_STAYS: Duration = Duration::from_secs(4);
 const LABEL_TEXT_CHARS: usize = 24;
 const CURSOR_SIZE: f32 = 22.0;
 /// The tip of the arrow inside its icon.
@@ -40,6 +44,14 @@ pub struct Show {
     edits: usize,
     pub since: Instant,
     pub label: SharedString,
+    /// Changes out of view are still offered.
+    pub has_pill: bool,
+}
+
+/// The frames the agent looks at.
+pub struct Look {
+    pub frames: Vec<i64>,
+    pub since: Instant,
 }
 
 impl Show {
@@ -63,6 +75,7 @@ impl Show {
             edits,
             since,
             label,
+            has_pill: true,
         })
     }
 
@@ -101,7 +114,10 @@ pub enum Turn {
 pub struct AgentLayer {
     pub show: Option<Show>,
     pub turn: Turn,
-    expiry: Option<Task<()>>,
+    pub look: Option<Look>,
+    show_end: Option<Task<()>>,
+    look_end: Option<Task<()>>,
+    pill_end: Option<Task<()>>,
 }
 
 impl AgentLayer {
@@ -135,26 +151,71 @@ impl AgentLayer {
         let length = show.length();
         self.show = Some(show);
         // A view that does not animate learns the end from this.
-        self.expiry = Some(cx.spawn(async move |layer, cx| {
-            cx.background_executor().timer(length).await;
-            let _ = layer.update(cx, |_, cx| cx.notify());
-        }));
+        self.show_end = Some(after(length, |_, _| {}, cx));
+        self.end_pill_later(cx);
         cx.notify();
     }
 
     pub fn set_turn(&mut self, turn: Turn, cx: &mut Context<Self>) {
         if self.turn != turn {
             self.turn = turn;
+            self.end_pill_later(cx);
             cx.notify();
         }
     }
 
-    /// The person took over, or what was shown is gone from the screen.
-    pub fn hide(&mut self, cx: &mut Context<Self>) {
-        if self.show.take().is_some() {
+    fn end_pill_later(&mut self, cx: &mut Context<Self>) {
+        let is_over = self.turn == Turn::Over && self.show.is_some();
+        self.pill_end = is_over.then(|| after(PILL_STAYS, Self::close_pill, cx));
+    }
+
+    pub fn close_pill(&mut self, cx: &mut Context<Self>) {
+        if let Some(show) = &mut self.show {
+            show.has_pill = false;
             cx.notify();
         }
     }
+
+    pub fn look(&mut self, frames: Vec<i64>, cx: &mut Context<Self>) {
+        self.look = Some(Look {
+            frames,
+            since: Instant::now(),
+        });
+        self.look_end = None;
+        cx.notify();
+    }
+
+    /// The frames are with the agent: the marks on them go.
+    pub fn looked(&mut self, cx: &mut Context<Self>) {
+        let Some(look) = &self.look else {
+            return;
+        };
+        let left = LOOK_SHOWS.saturating_sub(look.since.elapsed());
+        self.look_end = Some(after(left, |layer, _| layer.look = None, cx));
+    }
+
+    /// The person took over, or what was shown is gone from the screen.
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        let had_look = self.look.take().is_some();
+        if self.show.take().is_some() || had_look {
+            cx.notify();
+        }
+    }
+}
+
+/// Changes the layer and draws it again when `wait` is over, unless the task is dropped first.
+fn after(
+    wait: Duration,
+    change: impl FnOnce(&mut AgentLayer, &mut Context<AgentLayer>) + 'static,
+    cx: &mut Context<AgentLayer>,
+) -> Task<()> {
+    cx.spawn(async move |layer, cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = layer.update(cx, |layer, cx| {
+            change(layer, cx);
+            cx.notify();
+        });
+    })
 }
 
 /// The arrow of the agent with what it does. `is_flipped` puts the label on the left of the arrow.

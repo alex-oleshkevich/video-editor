@@ -25,6 +25,7 @@ icons!(
     "chat",
     "check",
     "chevron-down",
+    "chevron-left",
     "chevron-right",
     "close",
     "color",

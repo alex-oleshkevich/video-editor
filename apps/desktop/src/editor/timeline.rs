@@ -24,7 +24,7 @@ use gpui::{
     Entity, ExternalPaths, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
     RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px, size,
+    Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px, relative, size,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -62,6 +62,9 @@ use rows::{FILM_HEIGHT, Rows, RowsScroll};
 pub use rows::{Row, Toward};
 
 const GUTTER: f32 = 24.0;
+/// The mark of the agent's changes over the seek line, from the top of that line.
+const CHANGED_PART_TOP: f32 = 2.0;
+const CHANGED_PART_HEIGHT: f32 = 3.0;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const TOOLS_LEFT: f32 = 14.0;
 /// A tool button without its label (paddings, icon, the gap to the next one) and the room one
@@ -469,21 +472,26 @@ impl TimelineView {
             return;
         };
 
-        let scale = self.scale(video);
         if let Some((start, _)) = video.span(item) {
-            let x = scale.x(start);
-            if !(START..self.width - GUTTER).contains(&x) {
-                self.scroll = (self.scroll + x - START).clamp(0.0, self.max_scroll(video));
-            }
+            self.reveal(item, start, cx);
         }
-        if let Some(row) = rows.of_item(video, item) {
+        self.session
+            .update(cx, |session, cx| session.select_item(item, cx));
+        cx.notify();
+    }
+
+    /// Scrolls so that the row of `item` and the frame it starts at are in view.
+    fn reveal(&mut self, item: Item, start: i64, cx: &mut Context<Self>) {
+        let video = self.session.read(cx).video();
+        let x = self.scale(video).x(start);
+        if !(START..self.width - GUTTER).contains(&x) {
+            self.scroll = (self.scroll + x - START).clamp(0.0, self.max_scroll(video));
+        }
+        if let Some(row) = self.rows(cx).of_item(video, item) {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
             let offset = self.rows_scroll.offset.get();
             self.rows_scroll.offset.set(offset.min(row.top).max(lowest));
         }
-
-        self.session
-            .update(cx, |session, cx| session.select_item(item, cx));
         cx.notify();
     }
 
@@ -2839,13 +2847,16 @@ fn paint_playhead(bounds: Bounds<Pixels>, x: f32, head_top: f32, window: &mut Wi
 struct PlayControls {
     session: Entity<Session>,
     playback: Entity<Playback>,
-    _changed: [Subscription; 2],
+    _changed: [Subscription; 3],
 }
 
 impl PlayControls {
     fn new(session: Entity<Session>, playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
+        let layer = session.read(cx).agent_layer.clone();
+
         Self {
             _changed: [
+                cx.observe(&layer, |_, _, cx| cx.notify()),
                 cx.observe(&playback, |_, _, cx| cx.notify()),
                 // The seek line comes and goes with the timeline.
                 cx.observe_global::<Settings>(|_, cx| cx.notify()),
@@ -2875,6 +2886,31 @@ impl PlayControls {
             },
         )
         .seek_line(cuts, second / last)
+    }
+
+    /// Where the agent changed something, as parts of the seek line.
+    fn changed_parts(&self, cx: &App) -> Vec<Div> {
+        let session = self.session.read(cx);
+        let last = session.video().duration().max(1) as f32;
+        let layer = session.agent_layer.read(cx);
+        let show = layer.show.as_ref().filter(|show| !show.is_over());
+
+        show.map(|show| show.changes.iter())
+            .into_iter()
+            .flatten()
+            .map(|change| {
+                let (start, end) = change.span;
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(start as f32 / last))
+                    .w(relative((end - start) as f32 / last))
+                    .min_w(px(CHANGED_PART_HEIGHT))
+                    .rounded(px(2.0))
+                    .bg(theme::agent())
+            })
+            .collect()
     }
 }
 
@@ -2973,7 +3009,21 @@ impl Render for PlayControls {
             .flex_col()
             .text_size(px(11.0))
             .when(!has_timeline, |lines| {
-                lines.child(div().flex_none().px(px(16.0)).child(self.seek_line(cx)))
+                let changed = div()
+                    .absolute()
+                    .top(px(CHANGED_PART_TOP))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .h(px(CHANGED_PART_HEIGHT))
+                    .children(self.changed_parts(cx));
+                lines.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .px(px(16.0))
+                        .child(self.seek_line(cx))
+                        .child(changed),
+                )
             })
             .child(controls)
     }

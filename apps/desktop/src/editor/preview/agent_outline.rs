@@ -1,0 +1,149 @@
+use editor_core::ItemChange;
+use gpui::{
+    Context, Entity, IntoElement, ParentElement, PathBuilder, Pixels, Point, Render, Styled,
+    Subscription, Window, canvas, div, px,
+};
+
+use super::{FRAME_PADDING, Item, PreviewView, corners};
+use crate::agent_layer::{AgentLayer, Turn, brightness, cursor, is_label_flipped};
+use crate::editor::is_timeline_shown;
+use crate::settings::Settings;
+use crate::theme;
+
+const OUTLINE_WIDTH: Pixels = px(2.0);
+const RESTING_OPACITY: f32 = 0.6;
+
+impl PreviewView {
+    /// Where the changed things are on the picture now.
+    fn changed_frames(
+        &mut self,
+        changes: &[ItemChange],
+        cx: &Context<Self>,
+    ) -> Vec<[Point<Pixels>; 4]> {
+        if self.is_covered(cx) {
+            return Vec::new();
+        }
+        let is_changed = |item| changes.iter().any(|change| change.item == item);
+        let mut frames: Vec<_> = self
+            .items_on_screen(cx)
+            .iter()
+            .filter(|item| {
+                is_changed(match item {
+                    Item::Clip(clip, ..) => editor_core::Item::Clip(clip.clip_id),
+                    Item::Title(title) => editor_core::Item::Title(title.title_id),
+                    Item::Overlay(overlay, ..) => editor_core::Item::Overlay(overlay.overlay_id),
+                })
+            })
+            .map(|item| self.item_corners(item))
+            .collect();
+        let caption = self.caption_box(cx);
+        if let Some((_, bounds)) =
+            caption.filter(|(caption_id, _)| is_changed(editor_core::Item::Caption(*caption_id)))
+        {
+            frames.push(corners(bounds.dilate(FRAME_PADDING)));
+        }
+
+        frames
+    }
+}
+
+/// What the agent changes, marked over the picture and never in it. It is a view of its own: an
+/// animation leaves the preview as it was.
+pub struct AgentOutline {
+    layer: Entity<AgentLayer>,
+    preview: Entity<PreviewView>,
+    /// Where the cursor was drawn last.
+    cursor: Option<Point<Pixels>>,
+    _changed: [Subscription; 3],
+}
+
+impl AgentOutline {
+    pub fn new(
+        layer: Entity<AgentLayer>,
+        preview: Entity<PreviewView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            _changed: [
+                cx.observe(&layer, |_, _, cx| cx.notify()),
+                cx.observe(&preview, |_, _, cx| cx.notify()),
+                cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            ],
+            layer,
+            preview,
+            cursor: None,
+        }
+    }
+}
+
+impl Render for AgentOutline {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let marks = div().size_full().relative();
+        let layer = self.layer.read(cx);
+        let Some(show) = &layer.show else {
+            self.cursor = None;
+            return marks;
+        };
+        let (changes, since, label) = (show.changes.clone(), show.since, show.label.clone());
+        let (is_over, turn) = (show.is_over(), layer.turn);
+        let is_still = cx.reduce_motion();
+        if !is_over && !is_still {
+            window.request_animation_frame();
+        }
+        let opacity = if is_still {
+            1.0
+        } else {
+            brightness(since.elapsed())
+        };
+        let frames = if is_over {
+            Vec::new()
+        } else {
+            self.preview
+                .update(cx, |preview, cx| preview.changed_frames(&changes, cx))
+        };
+
+        // With the timeline shown the cursor is there.
+        if turn == Turn::Halted || is_timeline_shown(cx) {
+            self.cursor = None;
+        } else if let Some(frame) = frames.first() {
+            self.cursor = Some(frame[2]);
+        }
+        let is_resting = is_over && turn == Turn::Working;
+        let preview = self.preview.read(cx);
+        let pointer = self
+            .cursor
+            .filter(|_| is_resting || !frames.is_empty())
+            .map(|corner| {
+                let at = corner - preview.origin;
+                let at = (f32::from(at.x), f32::from(at.y));
+                if is_resting {
+                    return cursor(at, None, false, RESTING_OPACITY);
+                }
+                let width = f32::from(preview.area_size.width);
+                let is_flipped = is_label_flipped(&label, at.0, width);
+                cursor(at, Some(label.clone()), is_flipped, 1.0)
+            });
+        let outlines = canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                for frame in &frames {
+                    let mut path = PathBuilder::stroke(OUTLINE_WIDTH);
+                    path.move_to(frame[0]);
+                    for corner in &frame[1..] {
+                        path.line_to(*corner);
+                    }
+                    path.line_to(frame[0]);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, theme::agent().opacity(opacity));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        marks.child(outlines).children(pointer)
+    }
+}
