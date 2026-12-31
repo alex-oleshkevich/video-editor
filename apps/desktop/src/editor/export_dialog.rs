@@ -1,8 +1,8 @@
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use editor_core::{
@@ -16,21 +16,22 @@ use editor_media::{
     AudioCodec, Content, ExportSettings, VideoCodec, give_memory_back, is_software_av1,
 };
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity, Window, div,
-    img, prelude::*, px, relative,
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity,
+    Window, div, img, prelude::*, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
     Disableable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    tooltip::Tooltip,
 };
 
 use super::export_choice::{
-    AUDIO_KILOBITS, ExportChoice, FRAME_RATES, SHORT_SIDES, VIDEO_MEGABITS, YOUTUBE,
-    default_folder, name_problem, size,
+    AUDIO_KILOBITS, ExportChoice, FRAME_RATES, SHORT_SIDES, VIDEO_MEGABITS, YOUTUBE, name_problem,
+    size,
 };
 use super::export_fields::{
     CONTROL_WIDTH, Choice, ChoiceField, ITEM_HEIGHT, LIST_WIDTH, OpenList, row,
@@ -42,12 +43,11 @@ use super::{
 use crate::files::{self, render_image};
 use crate::language::{Label, Language, tr};
 use crate::parts::{
-    Slider, clock_text, icon, icon_button, plain_button, popover_surface, quiet_button,
-    raised_button, switch,
+    Slider, clock_text, icon, icon_button, popover_surface, quiet_button, raised_button, switch,
 };
 use crate::projects::plural;
 use crate::review::{self, Remark};
-use crate::session::{ExportState, Session, lost_source};
+use crate::session::{ExportFiles, ExportState, Session, lost_source};
 use crate::settings::Settings;
 use crate::theme;
 
@@ -89,7 +89,7 @@ const QUEUE_WIDTH: f32 = 316.0;
 const BYTES_PER_MEGABYTE: u64 = 1_000_000;
 // A dragged slider asks for a new sample at every step.
 const SAMPLE_DELAY: Duration = Duration::from_millis(300);
-const WRITE_PROBE: &str = ".video-editor-write-test";
+static WRITE_PROBE: AtomicUsize = AtomicUsize::new(0);
 
 const CONTENTS: [(Content, Label); 5] = [
     (
@@ -173,8 +173,9 @@ pub struct ExportDialog {
     open: Option<(Field, OpenList)>,
     /// The other field the dialog changed to keep the pair possible.
     correction: Option<Label>,
-    /// Why the last try to write into the folder failed.
-    is_folder_refused: bool,
+    target: Option<PathBuf>,
+    is_folder_writable: Option<bool>,
+    folder_check: Option<Task<()>>,
     cover: Option<Arc<RenderImage>>,
     cover_job: Option<Task<()>>,
     size_sample: Option<SizeSample>,
@@ -229,6 +230,13 @@ impl ExportDialog {
         let analysis_revision = session.read(cx).analysis_revision;
         let is_chosen = first_chosen(session.read(cx), cx);
         let checked = session.read(cx).project().clone();
+        let target = cx
+            .global::<Settings>()
+            .export_folders
+            .get(&checked.project_id);
+        let target = target
+            .filter(|target| **target != session.read(cx).folder().join(files::RENDERS))
+            .cloned();
 
         let mut dialog = Self {
             session,
@@ -241,7 +249,9 @@ impl ExportDialog {
             fields: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             open: None,
             correction: None,
-            is_folder_refused: false,
+            target,
+            is_folder_writable: None,
+            folder_check: None,
             cover: None,
             cover_job: None,
             size_sample: None,
@@ -261,7 +271,7 @@ impl ExportDialog {
         editor_media::forget_failed_trials();
         dialog.try_encoders(cx);
         dialog.load_cover(cx);
-        dialog.check_folder(cx);
+        dialog.check_folder(false, window, cx);
         dialog.find_stories_parts(cx);
         dialog.check(cx);
         dialog
@@ -939,20 +949,49 @@ impl ExportDialog {
         .detach();
     }
 
-    fn check_folder(&mut self, cx: &mut Context<Self>) {
-        let folder = self.choice.folder();
-        cx.spawn(async move |dialog, cx| {
-            let is_writable = cx
-                .background_spawn(async move { is_writable(&folder) })
+    fn check_folder(&mut self, is_starting: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let project_folder = session.folder().to_owned();
+        let video_id = session.video_id();
+        let target = self.target.clone();
+        let renders = project_folder.join(files::RENDERS);
+        let is_custom = self.is_custom;
+        self.is_folder_writable = None;
+        self.folder_check = Some(cx.spawn_in(window, async move |dialog, cx| {
+            let (is_writable, is_renders) = cx
+                .background_spawn(async move {
+                    // The same folder reached through a link is not a second destination.
+                    let is_renders = target.as_ref().is_some_and(|target| {
+                        matches!(
+                            (target.canonicalize(), renders.canonicalize()),
+                            (Ok(target), Ok(renders)) if target == renders
+                        )
+                    });
+                    let folder = target.map_or_else(|| files::renders_folder(&project_folder), Ok);
+                    (folder.is_ok_and(|folder| is_writable(&folder)), is_renders)
+                })
                 .await;
-            let _ = dialog.update(cx, |dialog, cx| {
-                if dialog.is_folder_refused == is_writable {
-                    dialog.is_folder_refused = !is_writable;
-                    cx.notify();
+            let _ = dialog.update_in(cx, |dialog, window, cx| {
+                if is_renders {
+                    let project_id = dialog.session.read(cx).project().project_id;
+                    dialog.target = None;
+                    Settings::change(
+                        |settings| settings.remember_export_folder(project_id, None),
+                        cx,
+                    );
                 }
+                dialog.is_folder_writable = Some(is_writable);
+                if is_starting
+                    && dialog.is_custom == is_custom
+                    && dialog.session.read(cx).video_id() == video_id
+                    && dialog.can_start(cx)
+                {
+                    dialog.finish(window, cx);
+                }
+                cx.notify();
             });
-        })
-        .detach();
+        }));
+        cx.notify();
     }
 
     fn change(&mut self, change: impl FnOnce(&mut ExportChoice), cx: &mut Context<Self>) {
@@ -1064,7 +1103,7 @@ impl ExportDialog {
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self.choice.folder();
+        let folder = self.destination(cx);
         cx.spawn_in(window, async move |dialog, cx| {
             let Some(chosen) = rfd::AsyncFileDialog::new()
                 .set_title(tr("Folder for the export", "Папка для экспорта"))
@@ -1075,12 +1114,30 @@ impl ExportDialog {
                 return;
             };
             let chosen = chosen.path().to_owned();
-            let _ = dialog.update(cx, |dialog, cx| {
-                dialog.change(|choice| choice.folder = Some(chosen), cx);
-                dialog.check_folder(cx);
+            let _ = dialog.update_in(cx, |dialog, window, cx| {
+                dialog.set_folder(Some(chosen), window, cx);
             });
         })
         .detach();
+    }
+
+    fn set_folder(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let renders = session.folder().join(files::RENDERS);
+        let project_id = session.project().project_id;
+        self.target = target.filter(|target| *target != renders);
+        let target = self.target.clone();
+        Settings::change(
+            |settings| settings.remember_export_folder(project_id, target),
+            cx,
+        );
+        self.check_folder(false, window, cx);
+    }
+
+    fn destination(&self, cx: &App) -> PathBuf {
+        self.target
+            .clone()
+            .unwrap_or_else(|| self.session.read(cx).folder().join(files::RENDERS))
     }
 
     /// Why the export cannot start.
@@ -1116,7 +1173,7 @@ impl ExportDialog {
 
     fn can_start(&self, cx: &App) -> bool {
         let is_ready = if self.is_custom {
-            name_problem(&self.name.read(cx).value()).is_none() && !self.is_folder_refused
+            name_problem(&self.name.read(cx).value()).is_none()
         } else if self.session.read(cx).video().is_wide() {
             true
         } else {
@@ -1126,7 +1183,7 @@ impl ExportDialog {
                     || !selected.any(|platform| platform == Platform::Stories))
         };
 
-        is_ready && self.blocker(cx).is_none()
+        is_ready && self.is_folder_writable == Some(true) && self.blocker(cx).is_none()
     }
 
     fn selected_platforms(&self, cx: &App) -> impl Iterator<Item = Platform> {
@@ -1158,12 +1215,16 @@ impl ExportDialog {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_start(cx) {
-            return;
+        if self.can_start(cx) {
+            self.check_folder(true, window, cx);
         }
+    }
 
+    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.settings(cx);
-        if !self.is_custom {
+        let (files, held_stories) = if self.is_custom {
+            (ExportFiles::Custom(self.name.read(cx).value()), None)
+        } else {
             if !self.session.read(cx).video().is_wide() {
                 let project_id = self.session.read(cx).project().project_id;
                 let ticked = Platform::ALL
@@ -1181,44 +1242,15 @@ impl ExportDialog {
                 .as_ref()
                 .filter(|_| self.waits_for_sound(cx))
                 .map(|parts| (stories_seconds(cx), parts.unheard.clone()));
-            self.finish(&self.platform_files(cx), None, held, &settings, window, cx);
-            return;
-        }
-
-        let name: SharedString = self.name.read(cx).value().trim().to_owned().into();
-        let folder = self.choice.folder();
-        cx.spawn_in(window, async move |dialog, cx| {
-            let checked = folder.clone();
-            let is_writable = cx
-                .background_spawn(async move { is_writable(&checked) })
-                .await;
-            let _ = dialog.update_in(cx, |dialog, window, cx| {
-                dialog.is_folder_refused = !is_writable;
-                if is_writable {
-                    dialog.finish(&[(name, None)], Some(folder), None, &settings, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn finish(
-        &mut self,
-        names: &[(SharedString, Option<Range<i64>>)],
-        folder: Option<PathBuf>,
-        held_stories: Option<(u32, Vec<MediaId>)>,
-        settings: &ExportSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+            (ExportFiles::Platforms(self.platform_files(cx)), held)
+        };
         self.session.update(cx, |session, cx| {
             let project = session.project().clone();
             session.start_exports(
                 (&project, session.video_id()),
-                names,
-                folder,
-                settings,
+                files,
+                self.target.clone(),
+                &settings,
                 None,
                 cx,
             );
@@ -1577,32 +1609,17 @@ impl ExportDialog {
     }
 
     fn file_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let folder = self.choice.folder();
-        let folder_name: SharedString = if folder == default_folder() {
-            tr("Videos", "Видео").into()
-        } else {
-            folder
-                .file_name()
-                .unwrap_or(folder.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-                .into()
-        };
-        let box_of = || {
-            div()
-                .w(px(FIELD_WIDTH))
-                .h(px(28.0))
-                .rounded(px(8.0))
-                .bg(theme::raised())
-        };
-
         let is_typing = self.name.focus_handle(cx).is_focused(window);
         let ring = if is_typing {
             theme::accent()
         } else {
             theme::raised()
         };
-        let name = box_of()
+        let name = div()
+            .w(px(FIELD_WIDTH))
+            .h(px(28.0))
+            .rounded(px(8.0))
+            .bg(theme::raised())
             .border_1()
             .border_color(ring)
             .flex()
@@ -1615,20 +1632,6 @@ impl ExportDialog {
                     .text_size(px(12.0))
                     .aria_label(tr("File name", "Имя файла")),
             );
-        let folder = plain_button(
-            "export-folder",
-            format!("{}: {folder_name}", tr("Folder", "Папка")),
-        )
-        .w(px(FIELD_WIDTH))
-        .h(px(28.0))
-        .px(px(12.0))
-        .gap(px(8.0))
-        .bg(theme::raised())
-        .hover(|style| style.bg(theme::track()))
-        .on_click(cx.listener(|dialog, _, window, cx| dialog.choose_folder(window, cx)))
-        .child(icon("folder", px(14.0), theme::muted()))
-        .child(div().min_w_0().truncate().child(folder_name));
-
         let error = |text: &'static str| {
             div()
                 .flex()
@@ -1653,15 +1656,62 @@ impl ExportDialog {
             row(tr("Name", "Имя"), true, name).into_any_element(),
         ];
         rows.extend(problem.map(|(english, russian)| error(tr(english, russian))));
-        rows.push(row(tr("Folder", "Папка"), true, folder).into_any_element());
-        if self.is_folder_refused {
-            rows.push(error(tr(
-                "Choose a folder you can write to",
-                "Выберите папку с правом на запись",
-            )));
-        }
 
         rows
+    }
+
+    fn destination_row(&self, cx: &mut Context<Self>) -> Div {
+        let folder = self.destination(cx);
+        let short = short_path(&folder);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icon("folder", px(14.0), theme::muted())),
+                    )
+                    .child(path_label("export-destination", short, &folder).flex_1())
+                    .child(
+                        raised_button("export-folder", tr("Change…", "Изменить…")).on_click(
+                            cx.listener(|dialog, _, window, cx| dialog.choose_folder(window, cx)),
+                        ),
+                    ),
+            )
+            .when(self.target.is_some(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().text_sm().text_color(theme::muted()).child(tr(
+                            "A copy stays in the project",
+                            "Копия останется в проекте",
+                        )))
+                        .child(
+                            quiet_button(
+                                "export-project-folder",
+                                tr("Back to project", "Вернуть в проект"),
+                            )
+                            .on_click(cx.listener(
+                                |dialog, _, window, cx| dialog.set_folder(None, window, cx),
+                            )),
+                        ),
+                )
+            })
+            .when(self.is_folder_writable == Some(false), |row| {
+                row.child(div().text_sm().child(tr(
+                    "Choose a folder you can write to",
+                    "Выберите папку с правом на запись",
+                )))
+            })
     }
 
     fn custom_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1676,8 +1726,11 @@ impl ExportDialog {
         div()
             .child(at(EDGE).child(self.video_column(cx)))
             .child(
-                at(EDGE + CONTENT_WIDTH - COLUMN_WIDTH)
-                    .child(self.sound_column(cx).children(self.file_rows(window, cx))),
+                at(EDGE + CONTENT_WIDTH - COLUMN_WIDTH).child(
+                    self.sound_column(cx)
+                        .children(self.file_rows(window, cx))
+                        .child(self.destination_row(cx)),
+                ),
             )
             .into_any_element()
     }
@@ -1817,6 +1870,7 @@ impl ExportDialog {
                         })),
                 ),
             )
+            .child(div().pb(px(SECTION_GAP)).child(self.destination_row(cx)))
             .into_any_element()
     }
 
@@ -1944,17 +1998,10 @@ impl ExportDialog {
                             .children(show)
                     }))
                     // A blocker may take both lines, and there is nothing to say about the file.
-                    .children((!is_blocked).then(|| {
-                        div().text_color(theme::muted()).child(if self.is_custom {
-                            self.summary(cx)
-                        } else {
-                            tr(
-                                "In the project’s “renders” folder",
-                                "В папку «renders» проекта",
-                            )
-                            .to_owned()
-                        })
-                    })),
+                    .children(
+                        (!is_blocked && self.is_custom)
+                            .then(|| div().text_color(theme::muted()).child(self.summary(cx))),
+                    ),
             )
             .child(
                 Button::new("start-export")
@@ -2028,18 +2075,42 @@ fn cannot_write(settings: &ExportSettings) -> SharedString {
     .into()
 }
 
-/// Whether a file can be made here. The folder is created when it is missing.
-fn is_writable(folder: &std::path::Path) -> bool {
-    if std::fs::create_dir_all(folder).is_err() {
+fn is_writable(folder: &Path) -> bool {
+    let number = WRITE_PROBE.fetch_add(1, Ordering::Relaxed);
+    let probe = folder.join(format!(
+        ".video-editor-write-test-{}-{number}",
+        std::process::id()
+    ));
+    let Ok(file) = std::fs::File::create_new(&probe) else {
         return false;
-    }
-    let probe = folder.join(format!("{WRITE_PROBE}-{}", std::process::id()));
-    let is_made = std::fs::File::create_new(&probe).is_ok();
-    if is_made {
-        // Nothing to do when something else took it away.
-        let _ = std::fs::remove_file(&probe);
-    }
-    is_made
+    };
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    true
+}
+
+/// The last two folders: the end of a path is what tells one place from another.
+pub(super) fn short_path(folder: &Path) -> String {
+    folder
+        .parent()
+        .and_then(Path::file_name)
+        .zip(folder.file_name())
+        .map_or_else(
+            || folder.display().to_string(),
+            |(parent, last)| format!("…/{}/{}", parent.to_string_lossy(), last.to_string_lossy()),
+        )
+}
+
+pub(super) fn path_label(id: impl Into<ElementId>, label: String, path: &Path) -> Stateful<Div> {
+    let full = path.display().to_string();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .text_sm()
+        .text_color(theme::muted())
+        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+        .child(label)
 }
 
 impl Render for ExportDialog {
@@ -2200,7 +2271,7 @@ enum QueueRow {
     Running(u32),
     Done(PathBuf, Arc<Project>),
     Failed(SharedString),
-    CopyFailed(SharedString),
+    CopyFailed(SharedString, PathBuf),
 }
 
 impl Render for ExportQueue {
@@ -2219,8 +2290,8 @@ impl Render for ExportQueue {
                         _ => QueueRow::Running(100),
                     },
                     ExportState::Copying { .. } => QueueRow::Running(100),
-                    ExportState::CopyFailed { reason, .. } => {
-                        QueueRow::CopyFailed(copy_failed_text(*reason))
+                    ExportState::CopyFailed { reason, rendered } => {
+                        QueueRow::CopyFailed(copy_failed_text(*reason), rendered.clone())
                     }
                     ExportState::Done(path) => QueueRow::Done(path.clone(), export.edit().clone()),
                     ExportState::Failed {
@@ -2273,6 +2344,15 @@ impl ExportQueue {
     ) -> AnyElement {
         // One failure can stop several files: their names wrap, so none is cut off.
         let is_failed = matches!(state, QueueRow::Failed(_));
+        let name = match &state {
+            QueueRow::CopyFailed(_, path) => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+            _ => name,
+        };
         let line = div()
             .relative()
             .min_h(px(48.0))
@@ -2287,8 +2367,34 @@ impl ExportQueue {
                     .child(name),
             );
         let status = |text: SharedString| div().ml_auto().text_color(theme::muted()).child(text);
+        let session = self.session.read(cx);
+        let renders = session.folder().join(files::RENDERS);
+        let (folder, caption) = match &state {
+            QueueRow::Done(path, _) | QueueRow::CopyFailed(_, path) => {
+                (path.parent(), tr("Saved to", "Сохранено в"))
+            }
+            QueueRow::Failed(_) => (None, ""),
+            _ => (
+                session.exports[index].target.as_deref().or(Some(&renders)),
+                tr("Saving to", "Сохраняется в"),
+            ),
+        };
+        let destination = folder.map(|folder| {
+            path_label(
+                ("queued-destination", index),
+                format!("{caption} {}", short_path(folder)),
+                folder,
+            )
+        });
+        let show = |path: PathBuf| {
+            quiet_button(
+                ("show-export", index),
+                tr("Show in folder", "Показать в папке"),
+            )
+            .on_click(move |_, _, cx| cx.reveal_path(&path))
+        };
 
-        match state {
+        let line = match state {
             QueueRow::WaitingForSound => line
                 .child(status(
                     tr("Waits for the sound", "Ждёт разбора звука").into(),
@@ -2321,15 +2427,10 @@ impl ExportQueue {
                 return div()
                     .pb(px(8.0))
                     .child(
-                        line.child(icon("check", px(16.0), theme::text())).child(
-                            quiet_button(
-                                ("show-export", index),
-                                tr("Show in folder", "Показать в папке"),
-                            )
-                            .ml_auto()
-                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                        ),
+                        line.child(icon("check", px(16.0), theme::text()))
+                            .child(show(path).ml_auto()),
                     )
+                    .children(destination)
                     .child(
                         quiet_button(
                             ("open-export", index),
@@ -2359,16 +2460,17 @@ impl ExportQueue {
                     .child(div().text_color(theme::muted()).child(text))
                     .into_any_element();
             }
-            QueueRow::CopyFailed(text) => {
+            QueueRow::CopyFailed(text, rendered) => {
                 return div()
                     .pb(px(8.0))
                     .child(
                         line.child(icon("warning", px(16.0), theme::text()))
                             .child(div().ml_auto().child(self.cancel_button(index, cx))),
                     )
+                    .children(destination)
                     .child(div().text_color(theme::muted()).child(text))
                     .child(
-                        div().flex().justify_end().child(
+                        div().flex().justify_between().child(show(rendered)).child(
                             raised_button(
                                 ("retry-copy", index),
                                 tr("Try copy again", "Скопировать ещё раз"),
@@ -2384,8 +2486,12 @@ impl ExportQueue {
                     )
                     .into_any_element();
             }
-        }
-        .into_any_element()
+        };
+        div()
+            .child(line)
+            .children(destination)
+            .pb(px(8.0))
+            .into_any_element()
     }
 }
 

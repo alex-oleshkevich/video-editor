@@ -33,14 +33,16 @@ pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
     shake_times, silence_cut, sounded, word_cut, word_id,
 };
-pub use describe::{Screen, Selected, Show, describe_project, describe_transcript, describe_view};
+pub use describe::{
+    Screen, Selected, Show, describe_changes, describe_project, describe_transcript, describe_view,
+};
 pub use edit::{
     AddCaption, AddClip, AddEffectLayer, AddText, Animate, DeleteCaptions, DeleteClips,
     DeleteEffectLayer, DeleteOverlay, DeleteSound, DeleteText, DetachAudio, EditRequest, FormatFit,
-    FrameFormat, FreezeFrame, MatchColor, MoveClip, SetAudio, SetBackground, SetCaption,
-    SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay, SetPlacement,
-    SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice, ToolKeyframe,
-    TrimClip, freeze_frame,
+    FrameFormat, FreezeFrame, MatchColor, MoveClip, ReplaceCaptions, SetAudio, SetBackground,
+    SetCaption, SetCaptions, SetColor, SetEffect, SetEffectLayer, SetFormat, SetLook, SetOverlay,
+    SetPlacement, SetProgressBar, SetSpeed, SetText, SetTransition, SplitClip, StyleChoice,
+    ToolKeyframe, TrimClip, freeze_frame,
 };
 pub use edit::{
     AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
@@ -132,6 +134,8 @@ pub enum AgentEvent {
     /// The agent began a call of one of its tools.
     ToolStarted,
     Tool(Box<ToolCall>),
+    /// A call of an editor tool came to nothing.
+    ToolFailed,
     /// The agent wants to use a tool of its own.
     Permission(PermissionRequest),
     /// What the agent says it spent since it started.
@@ -148,11 +152,23 @@ pub enum AgentEvent {
     OnSubscription,
     /// The models the agent lets the person choose from; empty when it offers none.
     Models(Vec<AgentModel>),
-    /// The built-in agent says why it stops, right before `TurnEnded(Failed)`.
+    /// The agent says why it stops, right before `TurnEnded(Failed)`.
     Halted(Halt),
     TurnEnded(TurnEnd),
     /// The process is gone. The app starts a new one for the next message.
     Stopped(AgentFailure),
+}
+
+/// Why a turn that ended has no whole answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortfall {
+    /// It has no words. The chat may still show what it did.
+    Silent,
+    /// It reached the length limit.
+    CutOff,
+    Filtered,
+    Refused,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +187,10 @@ pub enum AgentFailure {
     SlowConfiguration,
     /// It is not in the mode in which it asks before it acts, or left it.
     NotAsking,
+    /// It did not answer while its session was set up.
+    SlowStart,
+    /// It sent nothing for too long during a turn or a model change.
+    Quiet,
     Crashed,
 }
 
@@ -333,6 +353,11 @@ pub enum ToolReply {
     Done {
         text: String,
         frames_png: Vec<Vec<u8>>,
+    },
+    /// An edit is made, and `video_id` is the video the agent works on after it.
+    Changed {
+        text: String,
+        video_id: VideoId,
     },
     Refused(String),
 }

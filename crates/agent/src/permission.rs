@@ -58,15 +58,25 @@ pub struct PermissionRequest {
 impl PermissionRequest {
     /// The question the app itself asks before it gives a message to an agent that never asks.
     pub(crate) fn not_asking(reply: Sender<bool>) -> Self {
+        Self::by_the_app(PermissionKind::StartWithoutAsking, Vec::new(), reply)
+    }
+
+    /// The question the app itself asks before it queues an export for an agent. `details` are
+    /// read from the project by the app.
+    pub fn export(details: Vec<String>, reply: Sender<bool>) -> Self {
+        Self::by_the_app(PermissionKind::Export, details, reply)
+    }
+
+    fn by_the_app(kind: PermissionKind, details: Vec<String>, reply: Sender<bool>) -> Self {
         Self {
             request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
-            kind: PermissionKind::StartWithoutAsking,
+            kind,
             title: Vec::new(),
             files: Vec::new(),
             other_files: Vec::new(),
             reach: Vec::new(),
             command: Vec::new(),
-            details: Vec::new(),
+            details,
             reply,
             is_editor_tool: false,
         }
@@ -156,6 +166,7 @@ pub enum PermissionKind {
     Fetch,
     Other,
     StartWithoutAsking,
+    Export,
 }
 
 /// Why the app said no to a question of the agent by itself.

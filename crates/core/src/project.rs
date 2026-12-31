@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -7,7 +8,7 @@ use ulid::Ulid;
 use crate::animation::{Camera, Keyframe, Property, value_at};
 use crate::group::Item;
 use crate::look::TextLook;
-use crate::operation::Operation;
+use crate::operation::{Operation, OperationError, checked_look, checked_span, checked_text};
 use crate::placement::{ClipBackground, GreenScreen, MAX_SCALE_PERCENT, Placement};
 use crate::platform::{Platform, PlatformTable};
 use crate::sticker::Sticker;
@@ -739,6 +740,14 @@ pub struct MusicClip {
 }
 
 impl MusicClip {
+    /// Whether its volume is zero all through these frames of the video.
+    pub fn is_silent_over(&self, frames: Range<i64>) -> bool {
+        let still = self.volume_percent as f32;
+        let mut frames = frames.map(|frame| frame - self.start);
+
+        frames.all(|at| value_at(&self.keyframes, Property::VolumePercent, at, still) == 0.0)
+    }
+
     /// The volume points after the head moved by `head` frames: they stay on the same moments of
     /// the sound.
     pub fn keyframes_from(&self, head: i64) -> Vec<Keyframe> {
@@ -1299,10 +1308,12 @@ impl Video {
             }
         }
         for caption in &mut self.captions {
+            let old_start = caption.start;
             move_span(&mut caption.start, &mut caption.duration);
+            // Each edge is rounded as a frame of the video, as the end of the caption is.
             for word in &mut caption.words {
-                let end = convert(word.start + word.duration);
-                word.start = convert(word.start);
+                let end = convert(old_start + word.start + word.duration) - caption.start;
+                word.start = convert(old_start + word.start) - caption.start;
                 word.duration = end - word.start;
             }
         }
@@ -1347,6 +1358,24 @@ impl Video {
                     .keyframes
                     .iter()
                     .any(|key| key.property == Property::VolumePercent))
+    }
+
+    /// The sounds marked as a voice that are heard within the video.
+    pub fn heard_voices(&self) -> impl Iterator<Item = &MusicClip> {
+        let end = self.duration();
+
+        self.music.iter().filter(move |music| {
+            let track = self.tracks.get(TrackKind::Music, music.track);
+            music.is_voice
+                && music.start < end
+                && !track.is_silent()
+                && track.volume_percent > 0
+                && (music.volume_percent > 0
+                    || music
+                        .keyframes
+                        .iter()
+                        .any(|key| key.property == Property::VolumePercent))
+        })
     }
 
     pub fn placed_clips(&self) -> impl Iterator<Item = PlacedClip<'_>> {
@@ -1490,6 +1519,40 @@ impl Video {
             },
             _ => added,
         }
+    }
+
+    /// New captions in place of the old ones, as one step of the history.
+    pub fn replace_captions(&self, captions: Vec<Caption>) -> Operation {
+        let video_id = self.video_id;
+        let deleted = self
+            .captions
+            .iter()
+            .map(|caption| Operation::DeleteCaption {
+                video_id,
+                caption_id: caption.caption_id,
+            });
+        let added = captions
+            .into_iter()
+            .map(|caption| Operation::AddCaption { video_id, caption });
+        let placed =
+            self.default_caption_center_y()
+                .map(|center_y| Operation::SetCaptionSettings {
+                    video_id,
+                    words_per_line: self.words_per_line,
+                    center_y: Some(center_y),
+                    key_look: self.caption_key_look.clone(),
+                });
+
+        Operation::Batch {
+            operations: deleted.chain(added).chain(placed).collect(),
+        }
+    }
+
+    /// Whether the video can take this phrase: its words, its look and its time.
+    pub fn check_caption(&self, caption: &Caption) -> Result<(), OperationError> {
+        checked_text(&caption.text)?;
+        caption.look.as_ref().map_or(Ok(()), checked_look)?;
+        checked_span(self, caption.start, caption.duration)
     }
 
     pub fn shown_key_look(&self) -> TextLook {
