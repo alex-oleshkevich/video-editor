@@ -1670,8 +1670,11 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
             | Problem::Timeout
             | Problem::RateLimit
             | Problem::NoModels
-            | Problem::Unfinished(Shortfall::Silent | Shortfall::Failed)
+            | Problem::Unfinished(_)
             | Problem::BrokenStream
+            | Problem::BadRequest
+            | Problem::Blocked
+            | Problem::TooLarge
             | Problem::ServerError
     );
     if asks_to_send
