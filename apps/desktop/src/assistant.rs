@@ -65,9 +65,11 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            way. Name each edit, its time and the reason, and offer it with \
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
-                           with suggest, with its time and the reason.";
+                           with suggest, with its time and the reason. A press there agrees to \
+                           edits, so ask a question in plain text, without suggest.";
 const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: apply the edits, and call propose_plan \
-                                 only if the person asks for a plan.";
+                                 only if the person asks for a plan. A question you must ask about \
+                                 a vague request still comes first.";
 const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
                                    creation only when they asked in this request to create \
                                    something. Put your own idea in suggest, with its price in \
@@ -337,6 +339,8 @@ pub struct Exchange {
     pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
     yes: Option<Yes>,
+    /// The press may only answer a question of the agent: no yes to removals.
+    is_answer: bool,
     /// The person took the cheaper model in the middle: a yes to its price, not to removals.
     is_on_cheaper_model: bool,
     screen: Screen,
@@ -452,6 +456,8 @@ impl Change {
 enum Consent {
     Unasked,
     Suggestion,
+    /// A suggestion under a reply that asked something: a press, but no yes to removals.
+    Answer,
     Plan(Thoroughness),
     /// "Repeat with questions": no consent, and this message asks whatever the switch says.
     AsksQuestions,
@@ -662,7 +668,7 @@ impl Assistant {
         self.send_as(question, text, Consent::Unasked, None, window, cx);
     }
 
-    /// Only the press on a suggestion gets here.
+    /// Only the press on a suggestion or on "Fix" gets here.
     pub fn apply_suggestion(
         &mut self,
         question: String,
@@ -670,7 +676,17 @@ impl Assistant {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.send_as(question, text, Consent::Suggestion, None, window, cx);
+        // shortcut: a question is known by its mark; the suggest tool would have to say it to be sure.
+        let is_answer = self.exchanges.last().is_some_and(|asked| {
+            asked.reply.contains(['?', '？', '؟'])
+                && asked.suggestions.iter().any(|offered| offered.text == text)
+        });
+        let consent = if is_answer {
+            Consent::Answer
+        } else {
+            Consent::Suggestion
+        };
+        self.send_as(question, text, consent, None, window, cx);
     }
 
     fn is_advice_only(&self) -> bool {
@@ -704,9 +720,9 @@ impl Assistant {
 
     /// Whether the cheaper model works on without a yes of the person to what it removes.
     fn keeps_material(&self) -> bool {
-        self.exchanges
-            .last()
-            .is_some_and(|exchange| exchange.is_on_cheaper_model && exchange.yes.is_none())
+        self.exchanges.last().is_some_and(|exchange| {
+            exchange.is_on_cheaper_model && (exchange.is_answer || exchange.yes.is_none())
+        })
     }
 
     fn removes_unasked(&self, project: &Project, video_id: VideoId, operation: &Operation) -> bool {
@@ -888,7 +904,9 @@ impl Assistant {
         self.handle_events(window, cx);
         let agreed = match consent {
             Consent::Plan(thoroughness) => Some(thoroughness),
-            Consent::Unasked | Consent::Suggestion | Consent::AsksQuestions => None,
+            Consent::Unasked | Consent::Suggestion | Consent::Answer | Consent::AsksQuestions => {
+                None
+            }
         };
 
         // Only words of the person go back: not a suggestion, a plan or a repeat.
@@ -982,8 +1000,12 @@ impl Assistant {
             plan_waits: false,
             is_agreed: agreed.is_some(),
             is_restored: false,
-            yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
-                .then(|| settings::advice().yes()),
+            yes: matches!(
+                consent,
+                Consent::Suggestion | Consent::Answer | Consent::Plan(_)
+            )
+            .then(|| settings::advice().yes()),
+            is_answer: matches!(consent, Consent::Answer),
             is_on_cheaper_model: false,
             screen,
         });

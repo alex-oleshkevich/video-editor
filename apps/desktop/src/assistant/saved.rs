@@ -77,6 +77,7 @@ impl Exchange {
             is_agreed: false,
             is_restored: true,
             yes: None,
+            is_answer: false,
             is_on_cheaper_model: false,
             screen: Screen {
                 selected: Selected::Items(Vec::new()),
