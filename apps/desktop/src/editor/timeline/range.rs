@@ -89,7 +89,7 @@ impl TimelineView {
         let video = self.session.read(cx).video();
         let frame = scale.frame(x).clamp(0, video.duration());
 
-        frame + self.snapped(&[frame], 0, &[], video, scale, cx)
+        frame + self.snapped(&[frame], 0, &[], video, scale, false, cx)
     }
 
     /// Only the view over the timeline draws this: the session hears of the range on release.

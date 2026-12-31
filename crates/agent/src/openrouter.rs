@@ -30,7 +30,7 @@ use crate::requests::{
 use crate::tools::base64;
 
 const API_BASE: &str = "https://openrouter.ai/api/v1/";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
@@ -43,6 +43,9 @@ const MAX_POLL_DELAY: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: u32 = 3;
+// Each wait is twice the one before: together about eight minutes.
+const FIRST_PRICE_DELAY: Duration = Duration::from_secs(1);
+const PRICE_ATTEMPTS: u32 = 9;
 const MAX_REDIRECTS: u32 = 3;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -78,6 +81,10 @@ pub enum ApiError {
     JobFailed,
     #[error("the network failed")]
     Network,
+    #[error("the live session broke off")]
+    Disconnected,
+    #[error("the key has no access to live speech")]
+    NoLiveAccess,
     #[error("the answer broke off before its end")]
     BrokenStream,
     #[error("the answer took too long")]
@@ -190,11 +197,59 @@ pub struct Reply {
     pub cost_micro_dollars: Option<i64>,
 }
 
+/// Every connection that carries the key is made with these.
+pub(crate) fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(IDLE_TIMEOUT)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        // A proxy from the environment would see the key and skip the address check.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+}
+
+/// The last checks of a paid request. On an error nothing may be sent, and the money goes back.
+pub(crate) fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
+    if reservation
+        .catalog_fetched_at
+        .is_some_and(|date| !Catalog::prices_are_fresh(date))
+    {
+        return Err(ApiError::PriceExpired);
+    }
+    let checked = reservation
+        .check_before_sending()
+        .and_then(|()| reservation.prepare_receipt());
+    if let Err(error) = checked {
+        return Err(match error {
+            LedgerError::CostIncreased { .. }
+            | LedgerError::OverLimit { .. }
+            | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
+            _ => ApiError::Receipt,
+        });
+    }
+    if reservation
+        .is_allowed
+        .as_ref()
+        .is_some_and(|is_allowed| !is_allowed())
+    {
+        return Err(ApiError::Barred);
+    }
+    if reservation
+        .submission
+        .as_ref()
+        .is_some_and(|submission| !submission.start())
+    {
+        return Err(ApiError::Stopped);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    base: Url,
-    key: Option<ApiKey>,
+    pub(crate) base: Url,
+    pub(crate) key: Option<ApiKey>,
     is_local: bool,
     request_timeout: Duration,
 }
@@ -226,15 +281,7 @@ impl Client {
         is_local: bool,
         request_timeout: Duration,
     ) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(IDLE_TIMEOUT)
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            // A proxy from the environment would see the key and skip the address check.
-            .no_proxy()
-            .dns_resolver(Arc::new(PublicOnly))
-            .build()?;
+        let http = http_builder().build()?;
         let base = Url::parse(base).map_err(|_| ApiError::UnsafeAddress)?;
 
         Ok(Self {
@@ -341,13 +388,6 @@ impl Client {
         let body = body.to_string();
         let mut attempt = 1;
         loop {
-            if reservation
-                .catalog_fetched_at
-                .is_some_and(|date| !Catalog::prices_are_fresh(date))
-            {
-                reservation.release();
-                return Err(ApiError::PriceExpired);
-            }
             let mut request = self
                 .request(Method::POST, url.clone())
                 .header(CONTENT_TYPE, "application/json")
@@ -355,33 +395,9 @@ impl Client {
             if let Some(deadline) = deadline {
                 request = request.timeout(deadline);
             }
-            let checked = reservation
-                .check_before_sending()
-                .and_then(|()| reservation.prepare_receipt());
-            if let Err(error) = checked {
+            if let Err(error) = before_sending(&mut reservation) {
                 reservation.release();
-                return Err(match error {
-                    LedgerError::CostIncreased { .. }
-                    | LedgerError::OverLimit { .. }
-                    | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
-                    _ => ApiError::Receipt,
-                });
-            }
-            if reservation
-                .is_allowed
-                .as_ref()
-                .is_some_and(|is_allowed| !is_allowed())
-            {
-                reservation.release();
-                return Err(ApiError::Barred);
-            }
-            if reservation
-                .submission
-                .as_ref()
-                .is_some_and(|submission| !submission.start())
-            {
-                reservation.release();
-                return Err(ApiError::Stopped);
+                return Err(error);
             }
             let sent = request.send().await;
             let (error, is_free, wait) = match sent {
@@ -583,7 +599,8 @@ impl Client {
         saved
     }
 
-    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
+    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read,
+    /// which goes on after the answer while OpenRouter does not have it yet.
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
@@ -614,11 +631,37 @@ impl Client {
             Ok(audio) => save(destination, &audio).await,
             Err(error) => Err(error),
         };
-        if let Some(cost) = self.generation_cost(generation_id.as_deref()).await {
-            let _ = reservation.settle(cost, None);
+        match self.generation_cost(generation_id.as_deref()).await {
+            Some(cost) => {
+                let _ = reservation.settle(cost, None);
+            }
+            None if generation_id.is_some() => self.ask_price_later(reservation),
+            None => {}
         }
 
         saved
+    }
+
+    // The claim ends first, so spending stays paused while the price is pending: the API names no
+    // longest clip, so nothing proves that speech costs at most its estimate.
+    fn ask_price_later(&self, reservation: Reservation) {
+        let client = self.clone();
+        let ledger = reservation.ledger.clone();
+        let call_id = reservation.call_id().to_owned();
+        drop(reservation);
+        tokio::spawn(async move {
+            let mut delay = FIRST_PRICE_DELAY;
+            for _ in 0..PRICE_ATTEMPTS {
+                sleep(delay).await;
+                delay *= 2;
+                // It fails while another one asks; the person can also count the estimate.
+                let _ = ledger.recover_payment(&client, &call_id).await;
+                if matches!(ledger.was_settled(&call_id), Ok(true)) {
+                    break;
+                }
+            }
+            ledger.price_asked.notify_one();
+        });
     }
 
     /// A picture, saved to `destination`.
@@ -868,7 +911,7 @@ struct Streamed {
     completion_tokens: Option<i64>,
 }
 
-fn generation_header(response: &Response) -> Option<&str> {
+pub(crate) fn generation_header(response: &Response) -> Option<&str> {
     response.headers().get("x-generation-id")?.to_str().ok()
 }
 
@@ -1236,7 +1279,7 @@ fn retry_after(response: &Response) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
+pub(crate) async fn refusal(response: Response) -> (ApiError, Option<String>, bool) {
     let code = http_code(response.status().as_u16().into());
     let generation_id = generation_header(&response).map(str::to_owned);
     let body = bytes(response, MAX_ERROR_BYTES).await.unwrap_or_default();

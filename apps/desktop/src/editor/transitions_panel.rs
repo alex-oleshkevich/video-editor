@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use editor_core::{ClipId, Operation, PlacedClip, TimeBase, Transition, TransitionKind};
+use editor_core::{PlacedClip, TimeBase, TransitionKind};
 use editor_engine::{ClipPicture, PreviewFrame, transition_samples};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, ParentElement, Render,
@@ -13,6 +13,7 @@ use image::{Delay, Frame, RgbaImage};
 use super::effects_panel::{clip_picture, resolved};
 use super::panel::{panel_header, panel_shell, sample_tile, scrolled};
 use super::transition_properties::TransitionProperties;
+use crate::editor::{DragGhost, Dragged};
 use crate::files::render_image;
 use crate::language::{Label, tr};
 use crate::parts::revealed;
@@ -33,7 +34,6 @@ const FLASH_STILL_PROGRESS: f32 = 0.355;
 const ANIMATION_STEPS: u16 = 16;
 const STEP_MILLIS: u32 = 40;
 const HOLD_MILLIS: u32 = 400;
-const DEFAULT_TRANSITION_MILLIS: i64 = 400;
 
 pub const TRANSITIONS: [(TransitionKind, Label); 15] = [
     (TransitionKind::Dissolve, Label("Dissolve", "Растворение")),
@@ -205,54 +205,17 @@ impl TransitionsPanel {
         sample_tile(name.text(), shown, is_current, TILE_WIDTH, TILE_HEIGHT)
             .text_size(px(NAME_SIZE))
     }
-
-    fn choose(
-        &self,
-        clip_id: ClipId,
-        kind: TransitionKind,
-        cut: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let playback = self.session.read(cx).playback.clone();
-
-        self.session.update(cx, |session, cx| {
-            let video = session.video();
-            let Some(placed) = video.placed_clip(clip_id) else {
-                return;
-            };
-            let transition = match placed.clip.transition {
-                Some(transition) => Transition { kind, ..transition },
-                None => Transition {
-                    kind,
-                    duration: video
-                        .frame_rate
-                        .nearest_frame(DEFAULT_TRANSITION_MILLIS * 1000)
-                        .max(1),
-                    sound: None,
-                },
-            };
-            let operation = Operation::SetClipTransition {
-                video_id: session.video_id(),
-                clip_id,
-                transition: Some(transition),
-            };
-            session.apply(operation, window, cx);
-            cx.notify();
-        });
-        playback.update(cx, |playback, cx| playback.seek(cut, window, cx));
-    }
 }
 
 impl Render for TransitionsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.make_samples(cx);
 
-        let cut = self.session.read(cx).nearest_cut(cx).map(|(from, to)| {
+        let cut = self.session.read(cx).nearest_cut(cx).map(|(from, _)| {
             let kind = from.clip.transition.map(|transition| transition.kind);
-            (from.clip.clip_id, kind, to.start)
+            (from.clip.clip_id, kind)
         });
-        let Some((clip_id, current, cut)) = cut else {
+        let Some((clip_id, current)) = cut else {
             return panel_shell(
                 tr("Transitions", "Переходы"),
                 &self.session,
@@ -271,28 +234,30 @@ impl Render for TransitionsPanel {
             .position(|focus| focus.is_focused(window))
             .filter(|_| window.last_input_was_keyboard());
         let moving = self.hovered.or(focused);
-        let tiles =
-            TRANSITIONS
-                .iter()
-                .zip(&self.focus)
-                .enumerate()
-                .map(|(index, (&(kind, _), focus))| {
-                    let tile = self
-                        .tile(index, current == Some(kind), moving == Some(index))
-                        .track_focus(focus)
-                        .on_hover(cx.listener(move |panel, is_hovered: &bool, _, cx| {
-                            if *is_hovered {
-                                panel.hovered = Some(index);
-                            } else if panel.hovered == Some(index) {
-                                panel.hovered = None;
-                            }
-                            cx.notify();
-                        }))
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.choose(clip_id, kind, cut, window, cx);
-                        }));
-                    revealed(("reveal-transition", index), &self.scroll, tile)
-                });
+        let tiles = TRANSITIONS.iter().zip(&self.focus).enumerate().map(
+            |(index, (&(kind, name), focus))| {
+                let tile = self
+                    .tile(index, current == Some(kind), moving == Some(index))
+                    .track_focus(focus)
+                    .on_hover(cx.listener(move |panel, is_hovered: &bool, _, cx| {
+                        if *is_hovered {
+                            panel.hovered = Some(index);
+                        } else if panel.hovered == Some(index) {
+                            panel.hovered = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_drag(Dragged::Transition(kind), move |_, grabbed, _, cx| {
+                        cx.new(|_| DragGhost(name.text().into(), grabbed))
+                    })
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.session.update(cx, |session, cx| {
+                            session.set_transition(clip_id, kind, window, cx);
+                        });
+                    }));
+                revealed(("reveal-transition", index), &self.scroll, tile)
+            },
+        );
 
         let tiles = div()
             .px(px(16.0))

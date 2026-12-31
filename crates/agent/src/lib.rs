@@ -8,6 +8,7 @@ mod edit;
 mod insert;
 mod key;
 mod ledger;
+mod live;
 mod login_path;
 mod models;
 mod openrouter;
@@ -56,6 +57,9 @@ pub use ledger::{
     AllowanceOffer, Charge, Confirmation, Grouping, Hold, Ledger, LedgerError, Limits, Reservation,
     Scope, Total, UnfinishedVideo, off_runtime,
 };
+pub use live::{
+    AudioReceiver, CancelReceiver, CancelSender, Dictated, audio_channel, cancel_channel,
+};
 pub use login_path::login_path;
 pub use models::{Catalog, Model, Price, Thoroughness, Usage, Work, dollars, reads_higher};
 pub use openrouter::{ApiError, Client, Reply, ToolUse, in_background};
@@ -63,10 +67,10 @@ pub use permission::{
     FOLDED_LINES, FilePlace, MAX_REQUEST_FILES, Naming, PermissionFile, PermissionKind,
     PermissionRequest, Refused,
 };
-pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, saved_steps};
+pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, removes_material, saved_steps};
 pub use requests::{
     ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
-    SourceVideo, Submission, VideoRequest,
+    SourceVideo, Submission, TranscribeRequest, VideoRequest,
 };
 pub use review::describe_review;
 pub use see::{

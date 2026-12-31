@@ -14,9 +14,11 @@ use rusqlite::{
     params_from_iter,
 };
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::Notify;
 use tokio::task::block_in_place;
 use ulid::Ulid;
 
+use crate::live::OpenSession;
 use crate::models::{MAX_CALL_MICRO_DOLLARS, MICRO_DOLLARS_PER_CENT, Model, Usage, Work};
 use crate::requests::{PaidRequest, Reserved, Submission};
 
@@ -252,7 +254,7 @@ pub fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
 /// estimate; dropped before it is sent, the next budget check gives it back.
 #[must_use]
 pub struct Reservation {
-    ledger: Ledger,
+    pub(crate) ledger: Ledger,
     call_id: String,
     model: String,
     estimate_micro_dollars: i64,
@@ -602,6 +604,9 @@ pub struct Ledger {
     store: Arc<Mutex<Store>>,
     file: Arc<Path>,
     wait: Duration,
+    /// The live speech sessions that are not paid yet, by call id.
+    pub(crate) dictations: Arc<Mutex<BTreeMap<String, OpenSession>>>,
+    pub(crate) price_asked: Arc<Notify>,
 }
 
 impl Ledger {
@@ -691,6 +696,8 @@ impl Ledger {
             })),
             file: file.into(),
             wait: WRITE_WAIT,
+            dictations: Arc::default(),
+            price_asked: Arc::default(),
         })
     }
 
@@ -988,6 +995,11 @@ impl Ledger {
         Ok(())
     }
 
+    /// Waits until a price that was asked for after its call has come, or was given up.
+    pub async fn price_asked(&self) {
+        self.price_asked.notified().await;
+    }
+
     pub fn count_unanswered_at_estimate(&self, call_id: &str) -> Result<(), LedgerError> {
         // Before the locks: a busy file must not hold back other purchases.
         self.flush()?;
@@ -995,6 +1007,11 @@ impl Ledger {
         let claim = self.payment_claim(call_id)?;
         let estimate = Self::unanswered_estimate(&self.store(), call_id)?;
         if let Some(estimate) = estimate {
+            // On disk before the cost, or not at all: the receipt has a file of its own, which
+            // takes it while this one is busy, and the estimate would then read as a price.
+            let store = self.store_to_write(Instant::now())?;
+            off_runtime(|| store.connection.execute(UNCONFIRMED, [call_id]))?;
+            drop(store);
             self.receipt(call_id, "cost", None, Some(estimate), None)?;
         }
         drop((scan, claim));
@@ -1514,6 +1531,21 @@ impl Ledger {
                 [call_id],
                 |row| row.get(0),
             )
+        })
+    }
+
+    /// The price that OpenRouter gave; `None` while only an estimate is known.
+    pub fn confirmed_cost_of(&self, call_id: &str) -> Result<Option<i64>, LedgerError> {
+        self.read_spending(|spending| {
+            spending
+                .query_row(
+                    "SELECT cost FROM spending
+                 WHERE call_id = ?1 AND COALESCE(is_unconfirmed, 0) = 0",
+                    [call_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map(Option::flatten)
         })
     }
 

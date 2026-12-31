@@ -10,9 +10,10 @@ use editor_agent::{AgentCommand, CopyClipSettings, EditRequest, Submission, same
 use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
-    MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Overlay,
-    OverlayId, PlacedClip, Project, ProjectHold, Refused, SaveQueue, StorageError, Target,
-    TimeBase, Title, TitleId, TrackKind, Video, VideoId, load_project, media_path,
+    MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
+    Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, Project, ProjectHold, Refused,
+    SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
+    captions_off_voice, load_project, media_path,
 };
 use editor_engine::{
     ExportFailure, ExportJob, ExportReadFailure, ExportStatus, free_path, has_green_screen,
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
-use crate::editor::speech_job::{installed_model, prefetch};
+use crate::editor::speech_job::{installed_model, prefetch, stored_voice_words};
 use crate::editor::track_name;
 use crate::files;
 use crate::language::{Language, tr};
@@ -42,7 +43,11 @@ pub use sticker::write_canvas;
 
 pub use left_area::LeftArea;
 pub use range::range_within;
-pub use selection::{TITLE_CENTER, new_music, new_title, phrase_in_style};
+use selection::place_changed;
+pub use selection::{
+    DEFAULT_STRENGTH, FileDropped, Shown, TITLE_CENTER, new_layer, new_music, new_title,
+    phrase_in_style,
+};
 
 const THUMBNAIL_HEIGHT: u32 = 144;
 const MAX_THUMBNAILS: i64 = 240;
@@ -228,10 +233,11 @@ pub enum ExportSummary {
     Failed,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum HeldOverVideo {
-    Title(Landing),
-    Phrase(CaptionId),
+    /// The block on the timeline, and the words on it.
+    Block(Landing, SharedString),
+    Phrase(VideoId, CaptionId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,6 +342,8 @@ pub struct Session {
     importing: Option<(SharedString, u64)>,
     /// The additions of files still under way: one for all the files added together.
     running_imports: usize,
+    /// An edit of a group of files runs: the group is checked once, when it is finished.
+    is_joining: bool,
     /// Set to end the copies under way, each of which holds it.
     import_stop: Arc<AtomicBool>,
     saving: Option<Task<()>>,
@@ -419,6 +427,7 @@ impl Session {
                 done_message: None,
                 importing: None,
                 running_imports: 0,
+                is_joining: false,
                 import_stop: Arc::default(),
                 saving: None,
                 save_due: None,
@@ -769,12 +778,8 @@ impl Session {
     /// The two clips at the cut that is closest to the playhead.
     pub fn nearest_cut(&self, cx: &App) -> Option<(PlacedClip<'_>, PlacedClip<'_>)> {
         let frame = self.playback.read(cx).frame();
-        let video = self.video();
 
-        video
-            .placed_clips()
-            .zip(video.placed_clips().skip(1))
-            .min_by_key(|(_, to)| (to.start - frame).abs())
+        self.video().nearest_cut(frame)
     }
 
     pub fn filmstrip(&self, media_id: MediaId) -> Option<&Filmstrip> {
@@ -808,6 +813,9 @@ impl Session {
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
+        if !self.is_joining {
+            self.warn_captions_off_voice(before, self.video_id, cx);
+        }
         if let Some(media_id) = removed {
             self.removed_media = Some((media_id, self.project().clone()));
         }
@@ -860,6 +868,54 @@ impl Session {
                 cx.emit(PersonEdited(video.video_id));
             }
         }
+    }
+
+    /// Says when an edit by hand took captions off the voiceover they were on.
+    fn warn_captions_off_voice(
+        &self,
+        before: Arc<Project>,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
+        let after = self.project().clone();
+        if Arc::ptr_eq(&before, &after) {
+            return;
+        }
+        let folder = self.folder.clone();
+        cx.spawn(async move |session, cx| {
+            let edited = after.clone();
+            let is_off = cx
+                .background_spawn(async move {
+                    let speech = stored_voice_words(&folder, &before, video_id);
+                    let videos = (before.video(video_id), edited.video(video_id));
+                    let (Some(old), Some(new)) = videos else {
+                        return false;
+                    };
+                    !captions_off_voice(&edited, old, new, &speech).is_empty()
+                })
+                .await;
+            let _ = session.update(cx, |session, cx| {
+                // A newer edit makes this old news.
+                if is_off && Arc::ptr_eq(&after, session.project()) {
+                    let warning = tr(
+                        "Captions no longer match the voiceover. Undo, or use \
+                         Captions from speech again",
+                        "Субтитры разошлись с озвучкой. Отмените правку или снова \
+                         сделайте субтитры из речи",
+                    );
+                    match &mut session.message {
+                        None => session.message = Some(warning.into()),
+                        // A refused file of the same drop keeps its reason.
+                        Some(message) if !message.contains(warning) => {
+                            *message = format!("{message}. {warning}");
+                        }
+                        Some(_) => {}
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Tells the person why an operation was refused.
@@ -928,6 +984,26 @@ impl Session {
             Refused::SoundOnVideo => {
                 tr("Drop a sound on the timeline", "Звук бросают на таймлайн").to_owned()
             }
+            Refused::NoClip => tr(
+                "Drop it on a clip or above the clips",
+                "Бросьте на клип или над клипами",
+            )
+            .to_owned(),
+            Refused::TooManyLayers => too_many_layers().to_owned(),
+            Refused::NoCut => tr(
+                "Drop a transition on a cut between two clips",
+                "Переход бросают на стык двух клипов",
+            )
+            .to_owned(),
+            Refused::Hidden(kind) => format!(
+                "{} «{}» {}",
+                tr("The track", "Дорожка"),
+                track_name(self.video(), kind, 0),
+                tr(
+                    "is hidden. Show it to add this",
+                    "скрыта. Чтобы добавить, покажите её"
+                ),
+            ),
         }
     }
 
@@ -983,6 +1059,11 @@ impl Session {
         if let Ok(operation) = request.operation(self.project(), self.video_id()) {
             self.apply(operation, window, cx);
         }
+    }
+
+    /// Whether nothing came between the last step of a drag, which left `base`, and now.
+    pub fn is_drag_open(&self, base: &Arc<Project>) -> bool {
+        Arc::ptr_eq(base, self.project()) && self.editor.has_open_step(self.video_id)
     }
 
     /// The next steps of a drag that started with `apply`.
@@ -1641,6 +1722,9 @@ impl Session {
             });
             let _ = session.update(cx, |session, cx| {
                 session.end_import(cx);
+                if let Some((_, original)) = step {
+                    session.warn_captions_off_voice(original, video_id, cx);
+                }
                 if !added.is_empty() {
                     session.show_panel(Some(Panel::Media), cx);
                     session.is_media_revealed = true;
@@ -1694,26 +1778,36 @@ impl Session {
     }
 
     /// Runs the edit for one file and joins its history step to `step`, that of the files added
-    /// with it before: one undo takes all of them back.
+    /// with it before: one undo takes all of them back. `step` also keeps the project as it was
+    /// before the first of them.
     fn join_step(
         &mut self,
-        step: &mut Option<SystemTime>,
+        step: &mut Option<(SystemTime, Arc<Project>)>,
         video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
     ) -> bool {
         let before = self.newest_step(video_id);
+        let project = self.project().clone();
+        self.is_joining = true;
         add(self, cx);
+        self.is_joining = false;
         let added = self.newest_step(video_id);
-        if added == before {
+        let Some(added_at) = added.filter(|_| added != before) else {
             return false;
-        }
-        // An edit the person made while the files were copied stays a step of its own.
-        if step.is_some() && *step == before {
-            self.editor.join_last_step(video_id);
-            self.save_soon(cx);
-        }
-        *step = added;
+        };
+        let original = match step.take() {
+            Some((at, original)) => {
+                // An edit the person made while the files were copied stays a step of its own.
+                if Some(at) == before {
+                    self.editor.join_last_step(video_id);
+                    self.save_soon(cx);
+                }
+                original
+            }
+            None => project,
+        };
+        *step = Some((added_at, original));
 
         true
     }
@@ -1741,13 +1835,18 @@ impl Session {
         &mut self,
         media: Media,
         is_meme: bool,
+        // The one that was open when the copy began.
+        video_id: VideoId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_source(&media, window, cx);
+        if self.video_id != video_id {
+            self.message = Some(place_changed());
+            cx.notify();
+            return;
+        }
         if is_meme && media.kind != MediaKind::Audio && self.video().duration() > 0 {
-            if self.project().media(media.media_id).is_none() {
-                self.analyse(&media, cx);
-            }
             self.add_overlay(media, window, cx);
         } else {
             self.insert_media(&media, None, window, cx);
@@ -1996,30 +2095,28 @@ impl Session {
 
     /// Puts a video or a picture of the project above the video, at the playhead.
     pub fn add_overlay(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
-        let playhead = self.playback.read(cx).frame();
         let video = self.video();
-        let end = video.duration();
-        if end == 0 || media.kind == MediaKind::Audio {
+        if video.duration() == 0 || media.kind == MediaKind::Audio {
             return;
         }
 
-        // An animation loops, so it stays as long as a picture does.
-        let picture_length = video.frame_rate.micros_to_frames(DEFAULT_PICTURE_MICROS);
-        let length = if media.is_loop() {
-            picture_length
-        } else {
-            media_frames(&media, video.frame_rate)
+        let (source_start, dropped) = Self::dropped(&media, video.frame_rate, None);
+        let dropped = dropped.with_green_screen(self.green_screen(&media.file));
+        let pointed = Pointed {
+            frame: self.playback.read(cx).frame(),
+            over: Over::Picture { center: None },
+            is_following: false,
         };
-        // At the very end it starts earlier, long enough to be seen and grabbed.
-        let start = playhead.min(end - length.min(picture_length)).max(0);
-        let landing = Landing {
-            kind: TrackKind::Overlays,
-            track: 0,
-            start,
-            duration: length.min(end - start),
-            is_cover: false,
-        };
-        self.add_overlay_at(media, landing, false, window, cx);
+        match self.project().landing(video, dropped, pointed) {
+            Ok(landing) => {
+                let shown = self.shown(dropped, landing, pointed);
+                self.add_overlay_at(media, (shown, pointed), source_start, false, window, cx);
+            }
+            Err(refused) => {
+                self.message = Some(self.refused_drop(refused));
+                cx.notify();
+            }
+        }
     }
 
     /// `is_dropped`: the person dragged it here. Without that it comes in as a meme does, with its
@@ -2027,23 +2124,24 @@ impl Session {
     fn add_overlay_at(
         &mut self,
         media: Media,
-        landing: Landing,
+        // Asked once the file is read, at the moment it was aimed at: an edit moves frames.
+        (shown, pointed): (Shown, Pointed),
+        source_start: i64,
         is_dropped: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.media_file(&media) else {
-            return;
-        };
+        let (folder, file) = (self.folder.clone(), media.file.clone());
         let meme_sound = (!is_dropped && media.has_audio)
             .then(|| media.time_base.ticks_to_micros(media.duration));
         let known_screen = self.green_screen(&media.file);
 
-        // The person may open another video while the file is read.
-        let video_id = self.video_id;
+        let aim = self.aim_at(pointed.frame);
         cx.spawn_in(window, async move |session, cx| {
             let measured = cx
                 .background_spawn(async move {
+                    let path =
+                        media_path(&folder, &file).context("the source is outside the project")?;
                     let volume = meme_sound
                         .map(|micros| meme_volume(&path, micros))
                         .transpose()?;
@@ -2052,16 +2150,33 @@ impl Session {
                 })
                 .await;
             let _ = session.update_in(cx, |session, window, cx| match measured {
-                Ok(measured) if session.video_id == video_id => {
-                    session.insert_overlay(&media, landing, measured, window, cx);
-                }
-                Ok(_) => {
-                    let message = tr(
-                        "Another video was opened, so nothing was added over it",
-                        "Открыто другое видео, поэтому поверх него ничего не добавлено",
-                    );
-                    session.message = Some(message.into());
-                    cx.notify();
+                Ok(measured) => {
+                    let found = session.aimed_at(aim).map(|frame| {
+                        let at = Pointed { frame, ..pointed };
+                        let project = session.project();
+                        (frame, project.landing(session.video(), shown.dropped, at))
+                    });
+                    match found {
+                        Some((frame, Ok(landing)))
+                            if shown.is_still(landing, frame, session.video()) =>
+                        {
+                            session.insert_overlay(
+                                &media,
+                                landing,
+                                source_start,
+                                measured,
+                                window,
+                                cx,
+                            );
+                        }
+                        found => {
+                            session.message = Some(match found {
+                                Some((_, Err(refused))) => session.refused_drop(refused),
+                                _ => place_changed(),
+                            });
+                            cx.notify();
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::info!(error = format!("{error:#}"), "overlay refused");
@@ -2078,6 +2193,7 @@ impl Session {
         &mut self,
         media: &Media,
         landing: Landing,
+        source_start: i64,
         (has_screen, volume_percent): (bool, Option<u32>),
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2085,35 +2201,19 @@ impl Session {
         let video = self.video();
         let (start, duration) = (landing.start, landing.duration);
         let mut overlay = Overlay::new(media.media_id, start, duration, has_screen);
+        overlay.source_start = source_start;
         overlay.volume_percent = volume_percent.unwrap_or(overlay.volume_percent);
         if landing.is_cover {
             overlay.make_cover(video, media);
         } else {
             let size = (media.width, media.height);
             let platforms = &cx.global::<Settings>().platforms;
-            let place = platforms.free_place(video, size, overlay.scale_percent);
-            overlay.center_x = place.center_x;
-            overlay.center_y = place.center_y;
-            overlay.scale_percent = place.scale_percent;
+            place_overlay(&mut overlay, video, size, landing.center, platforms);
         }
         let overlay_id = overlay.overlay_id;
 
         let video_id = self.video_id;
-        let added = Operation::AddOverlay { video_id, overlay };
-        let operation = if self.project().media(media.media_id).is_some() {
-            added
-        } else {
-            // A meme from the library joins the sources in the same step of the history.
-            Operation::Batch {
-                operations: vec![
-                    Operation::AddMedia {
-                        media: media.clone(),
-                    },
-                    added,
-                ],
-            }
-        };
-        self.apply(operation, window, cx);
+        self.apply(Operation::AddOverlay { video_id, overlay }, window, cx);
         self.select_overlay(overlay_id, cx);
     }
 
@@ -2932,13 +3032,17 @@ pub fn part_name(platform: &str, number: usize, count: usize) -> SharedString {
     format!("{platform} {number} {} {count}", tr("of", "из")).into()
 }
 
+fn too_many_layers() -> &'static str {
+    tr(
+        "Too many effect layers at one moment. Move or delete one",
+        "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
+    )
+}
+
 /// The validator's words are for the log and the agent, not for the person.
 fn invalid_edit_text(reason: &str) -> &'static str {
     if reason.ends_with("too many overlapping effect layers") {
-        tr(
-            "Too many effect layers at one moment. Move or delete one",
-            "Слишком много слоёв эффекта в одном месте. Сдвиньте или удалите один",
-        )
+        too_many_layers()
     } else {
         tr(
             "The edit was not made. Try it another way",
@@ -2977,6 +3081,19 @@ pub fn refused_text(refused: &[String]) -> String {
             }
         }
     }
+}
+
+/// Clear of the platform's interface, or with its middle at `center`, where a person put it.
+pub fn place_overlay(
+    overlay: &mut Overlay,
+    video: &Video,
+    size: (u32, u32),
+    center: Option<(i32, i32)>,
+    platforms: &PlatformTable,
+) {
+    let place = platforms.free_place(video, size, overlay.scale_percent);
+    (overlay.center_x, overlay.center_y) = center.unwrap_or((place.center_x, place.center_y));
+    overlay.scale_percent = place.scale_percent;
 }
 
 /// A quiet recording fills the height of the timeline as well as a loud one.

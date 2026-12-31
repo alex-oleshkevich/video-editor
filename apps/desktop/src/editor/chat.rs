@@ -4,6 +4,7 @@ mod permission_card;
 mod review_panel;
 mod selection;
 mod shot_card;
+mod voice;
 mod work;
 
 pub(super) use create_form::Making;
@@ -26,7 +27,7 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Enter, Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -43,7 +44,7 @@ use crate::assistant::{
     Watching,
 };
 use crate::creation::{self, Job, Jobs, State};
-use crate::language::{Language, tr};
+use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
@@ -135,6 +136,7 @@ pub struct ChatView {
     chosen_result: Option<(String, MediaId)>,
     /// The count of key changes that the last look at the key saw.
     key_changes: Option<u64>,
+    dictation: voice::Dictation,
     _subscriptions: [Subscription; 8],
 }
 
@@ -265,6 +267,7 @@ impl ChatView {
             opened_steps: HashSet::new(),
             placeholder: "",
             seen_done,
+            dictation: voice::Dictation::Idle,
             _subscriptions: subscriptions,
         };
         chat.update_placeholder(window, cx);
@@ -368,6 +371,7 @@ impl ChatView {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A turn can have ended with its news not heard yet: what waited goes first.
         self.settle(window, cx);
+        self.drop_dictation(window, cx);
         let text = self.message.read(cx).value().trim().to_owned();
         let assistant = self.assistant.read(cx);
         let is_stopping = assistant
@@ -524,7 +528,7 @@ impl ChatView {
             self.message
                 .update(cx, |message, cx| message.focus(window, cx));
         // A card that asks is answered first.
-        } else if self.returning.take().is_some() {
+        } else if self.returning.take().is_some() || self.drop_dictation(window, cx) {
             cx.notify();
         } else if self.first.is_some() || self.assistant.read(cx).is_busy() {
             self.stop(window, cx);
@@ -1237,16 +1241,15 @@ impl ChatView {
                 cheaper_micro_dollars,
                 ..
             } => {
-                let add = add_label();
-                let cheaper = cheaper_micro_dollars.map(|price| {
-                    let label = tr("Cheaper model", "Модель дешевле");
-                    (Answer::Cheaper, format!("{label}, {}", price_up(price)))
-                });
                 let finish = tr("Finish without this", "Закончить без этого").to_owned();
+                let cheaper = cheaper_micro_dollars.map(|hold| {
+                    let label = tr("Cheaper model, hold", "Модель дешевле, резерв");
+                    (Answer::Cheaper, format!("{label} {}", price_up(hold)))
+                });
                 [
-                    Some((Answer::Raise, add)),
-                    cheaper,
+                    Some((Answer::Raise, add_label())),
                     Some((Answer::Finish, finish)),
+                    cheaper,
                 ]
                 .into_iter()
                 .flatten()
@@ -1267,7 +1270,7 @@ impl ChatView {
                     Answer::Allow,
                     format!(
                         "{} {}",
-                        tr("Continue for", "Продолжить за"),
+                        tr("Continue, hold", "Продолжить, резерв"),
                         price_up(*estimate_micro_dollars)
                     ),
                 ),
@@ -1286,6 +1289,16 @@ impl ChatView {
             _ => Vec::new(),
         };
         let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
+        let is_about_hold = matches!(problem, Problem::OverLimit { .. } | Problem::Ask { .. });
+        let mut text = shown_problem_text(problem, cx);
+        if is_about_hold && exchange.spent_micro_dollars > 0 {
+            let spent = tr(
+                "Spent on this request, including money still held:",
+                "Потрачено на эту просьбу, включая ещё не списанные резервы:",
+            );
+            let sum = spent_dollars(exchange.spent_micro_dollars);
+            text = format!("{spent} {sum}.\n{text}");
+        }
 
         Some(
             div()
@@ -1293,7 +1306,7 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(div().mb(px(8.0)).child(shown_problem_text(problem, cx)))
+                .child(div().mb(px(8.0)).child(text))
                 .children(
                     answers
                         .into_iter()
@@ -1465,14 +1478,28 @@ impl ChatView {
             .rounded(px(12.0))
             .bg(theme::raised())
             .children(self.selection_chip(cx))
+            .children(self.dictation_status(cx))
             .child(
-                div().min_w_0().py(px(5.0)).child(
-                    Textarea::new(&self.message)
-                        .appearance(false)
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
-                ),
+                div()
+                    .min_w_0()
+                    .py(px(5.0))
+                    // A readonly field handles no Enter, so it arrives here.
+                    .when(self.is_dictating(), |field| {
+                        field.on_action(cx.listener(|chat, enter: &Enter, window, cx| {
+                            if !enter.shift {
+                                chat.send(window, cx);
+                            }
+                        }))
+                    })
+                    .child(
+                        Textarea::new(&self.message)
+                            // What is heard is written here: an edit would be written over.
+                            .readonly(self.is_dictating())
+                            .appearance(false)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .aria_label(tr("Message to the assistant", "Сообщение помощнику")),
+                    ),
             )
             .child(
                 div()
@@ -1487,6 +1514,7 @@ impl ChatView {
                         self.catalog.as_ref(),
                         cx,
                     )))
+                    .child(self.dictation_button(cx))
                     .child(action),
             )
             .relative()
@@ -1656,6 +1684,15 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
     text
 }
 
+fn hold_meaning() -> &'static str {
+    tr(
+        "The hold is a ceiling for the budget check before the step, not its expected price. The \
+         real price is recorded after it.",
+        "Резерв — это потолок для проверки бюджета до шага, а не его ожидаемая цена. Настоящая \
+         цена записывается после шага.",
+    )
+}
+
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
@@ -1679,14 +1716,21 @@ fn problem_text(problem: &Problem) -> String {
                 Scope::Month => tr("the month budget", "в бюджете месяца"),
             };
             return if is_russian {
-                format!("Следующий шаг стоит до {price}, а {budget} осталось {left}.\nЧто делаем?")
+                format!(
+                    "На следующий шаг нужен резерв {price}, а {budget} осталось {left}. {}\nЧто делаем?",
+                    hold_meaning()
+                )
             } else {
                 format!(
-                    "The next step costs up to {price}, and {budget} has {left} left.\nWhat do we do?"
+                    "The next step needs a hold of {price}, and {budget} has {left} left. {}\nWhat do we do?",
+                    hold_meaning()
                 )
             };
         }
-        Problem::Ask { .. } => tr("Go on with the next step?", "Сделать следующий шаг?"),
+        Problem::Ask { .. } => {
+            let question = tr("Go on with the next step?", "Сделать следующий шаг?");
+            return format!("{question} {}", hold_meaning());
+        }
         Problem::NoKey => tr(
             "The built-in agent needs your OpenRouter key. Add it in Settings",
             "Встроенному агенту нужен ваш ключ OpenRouter. Добавьте его в настройках",

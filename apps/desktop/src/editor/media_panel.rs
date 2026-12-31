@@ -7,14 +7,14 @@ use editor_core::{Media, MediaKind, Operation, can_replace_source};
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, KeyboardButton, ObjectFit, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Task,
-    WeakEntity, Window, div, img, prelude::*, px, uniform_list,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText,
+    Subscription, Task, WeakEntity, Window, div, img, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
 use super::chat::Making;
-use super::dragged::{DragGhost, DraggedMedia};
+use super::dragged::{DragGhost, Dragged};
 use super::media_match::{self, Moment};
 use super::panel::panel_header;
 use super::scene_dialog;
@@ -149,7 +149,12 @@ impl MediaPanel {
             .cloned();
         let media_id = hit.media_id;
         let range = hit.start..hit.end;
-        let dragged = DraggedMedia(media.clone(), Some(range.clone()));
+        let dragged = Dragged::Media {
+            media: media.clone(),
+            range: Some(range.clone()),
+            thumbnail: picture.clone(),
+        };
+        let name = SharedString::from(media.name.clone());
         let seconds = hit.start / MICROS_PER_SECOND;
         let highlight = HighlightStyle {
             font_weight: Some(FontWeight::SEMIBOLD),
@@ -176,8 +181,8 @@ impl MediaPanel {
                     }))
                     .child(clock_text(seconds))
                     .child(div().min_w_0().truncate().child(text))
-                    .on_drag(dragged, |dragged, _, _, cx| {
-                        cx.new(|_| DragGhost(dragged.0.name.clone().into()))
+                    .on_drag(dragged, move |_, grabbed, _, cx| {
+                        cx.new(|_| DragGhost(name.clone(), grabbed))
                     })
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.session.update(cx, |session, cx| {
@@ -298,7 +303,12 @@ impl MediaPanel {
         let media_id = media.media_id;
         let is_selected = session.chosen_media_id == Some(media_id);
         let (clicked, added, inserted) = (media.clone(), media.clone(), media.clone());
-        let dragged = DraggedMedia(media.clone(), None);
+        let dragged = Dragged::Media {
+            media: media.clone(),
+            range: None,
+            thumbnail: picture.clone(),
+        };
+        let name = SharedString::from(media.name.clone());
         let panel = cx.weak_entity();
         let saved = media.clone();
         let is_saved = session.library_saves.contains_key(&media.media_id);
@@ -339,8 +349,8 @@ impl MediaPanel {
                     panel.insert(&clicked, window, cx);
                 }
             }))
-            .on_drag(dragged, |dragged, _, _, cx| {
-                cx.new(|_| DragGhost(dragged.0.name.clone().into()))
+            .on_drag(dragged, move |_, grabbed, _, cx| {
+                cx.new(|_| DragGhost(name.clone(), grabbed))
             })
             .children(media_tile_content(media, picture))
             .when(is_selected, |tile| {

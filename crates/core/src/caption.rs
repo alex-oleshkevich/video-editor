@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::operation::checked_text;
 use crate::project::{Caption, CaptionId, CaptionWord, MediaId, MusicClip, Project, Video};
@@ -11,6 +11,8 @@ const MAX_CAPTION_CHARS: usize = 40;
 const MAX_LINES: usize = 2;
 const LONG_WORD_LETTERS: usize = 7;
 const SHORT_PHRASE_WORDS: usize = 4;
+/// How far from its sound a word of a caption may show and still count as on it.
+const SYNC_TOLERANCE_MICROS: i64 = 300_000;
 
 /// A word heard in a source, with times in microseconds of that source.
 #[derive(Clone, Debug)]
@@ -190,10 +192,6 @@ impl Caption {
 /// The captions whose key words change when a plain rule picks them: numbers, names inside a
 /// sentence and long words said once; one in a short phrase, two in a longer one.
 pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
-    let bare = |word: &str| {
-        word.trim_matches(|letter: char| !letter.is_alphanumeric())
-            .to_owned()
-    };
     let mut uses: HashMap<String, u32> = HashMap::new();
     for word in captions
         .iter()
@@ -247,6 +245,10 @@ pub fn find_key_words(captions: &[Caption]) -> Vec<Caption> {
         .collect()
 }
 
+fn bare(word: &str) -> &str {
+    word.trim_matches(|letter: char| !letter.is_alphanumeric())
+}
+
 /// A stretch of a source as the video plays it.
 struct Played<'a> {
     media_id: MediaId,
@@ -266,14 +268,7 @@ pub fn captions_from_speech(
     video: &Video,
     speech: &HashMap<MediaId, Vec<SpokenWord>>,
 ) -> Vec<Caption> {
-    let voices = video.heard_voices().map(|music| Played {
-        media_id: music.media_id,
-        source_start: music.source_start,
-        start: music.start,
-        duration: music.duration.min(video.duration() - music.start),
-        speed_percent: 100,
-        voice: Some(music),
-    });
+    let voices = played_voices(video);
     let clips = video
         .placed_clips()
         .filter(|placed| video.is_clip_audible(placed.clip))
@@ -314,6 +309,116 @@ pub fn captions_from_speech(
     words.sort_by_key(|word| word.start);
 
     grouped(video, &words)
+}
+
+fn played_voices(video: &Video) -> impl Iterator<Item = Played<'_>> {
+    video.heard_voices().map(move |music| Played {
+        media_id: music.media_id,
+        source_start: music.source_start,
+        start: music.start,
+        duration: music.duration.min(video.duration() - music.start),
+        speed_percent: 100,
+        voice: Some(music),
+    })
+}
+
+/// The captions that showed the words of a voice sound in `before`, as it said them, and do not in
+/// `after`. A voice whose words are not in `speech` cannot be checked.
+pub fn captions_off_voice(
+    project: &Project,
+    before: &Video,
+    after: &Video,
+    speech: &HashMap<MediaId, Vec<SpokenWord>>,
+) -> Vec<CaptionId> {
+    // Captions retimed or reworded alone are what their author wants, not drift.
+    if before.clips == after.clips && before.music == after.music {
+        return Vec::new();
+    }
+    let said_before = voice_words(project, before, speech);
+    let said_after = voice_words(project, after, speech);
+    let tolerance = before.frame_rate.micros_to_frames(SYNC_TOLERANCE_MICROS);
+    let now: HashMap<CaptionId, &Caption> = after
+        .captions
+        .iter()
+        .map(|caption| (caption.caption_id, caption))
+        .collect();
+    // A voice that was taken out leaves its captions nothing to line up with.
+    let still_heard: HashSet<MediaId> = after.heard_voices().map(|music| music.media_id).collect();
+
+    before
+        .captions
+        .iter()
+        .filter(|old| {
+            let Some(new) = now.get(&old.caption_id) else {
+                return false;
+            };
+            let spoken = said_during(&said_before, old, tolerance);
+            let spoken_now = said_during(&said_after, new, tolerance);
+            let mut sources: Vec<MediaId> = spoken.iter().map(|said| said.media_id).collect();
+            sources.sort_unstable();
+            sources.dedup();
+
+            sources.into_iter().any(|media_id| {
+                still_heard.contains(&media_id)
+                    && is_said(old, media_id, spoken, tolerance)
+                    && !is_said(new, media_id, spoken_now, tolerance)
+            })
+        })
+        .map(|old| old.caption_id)
+        .collect()
+}
+
+/// The words the voice sounds say where the video plays them, in the order of the timeline.
+fn voice_words<'a>(
+    project: &Project,
+    video: &Video,
+    speech: &'a HashMap<MediaId, Vec<SpokenWord>>,
+) -> Vec<Heard<'a>> {
+    let mut words: Vec<Heard> = played_voices(video)
+        .flat_map(|played| {
+            let mut words = heard_words(project, video, speech, &played);
+            words.retain(|word| {
+                let span = word.start..word.end;
+                !played.voice.is_some_and(|music| music.is_silent_over(span))
+            });
+            words
+        })
+        .collect();
+    words.sort_by_key(|word| word.start);
+
+    words
+}
+
+/// The words said while the caption shows. Found by time, so other narration costs nothing.
+fn said_during<'a>(words: &'a [Heard<'a>], caption: &Caption, tolerance: i64) -> &'a [Heard<'a>] {
+    let first = caption.start - tolerance;
+    let last = caption.start + caption.duration + tolerance;
+    let from = words.partition_point(|said| said.start < first);
+    let to = words.partition_point(|said| said.start <= last);
+
+    &words[from..to]
+}
+
+/// Whether one voice source says most words of the caption, each once and in order, at the times
+/// the caption shows them.
+fn is_said(caption: &Caption, media_id: MediaId, during: &[Heard], tolerance: i64) -> bool {
+    let words = caption.timed_words();
+    let mut rest = during.iter().filter(|said| said.media_id == media_id);
+    let mut matched = 0;
+    for word in &words {
+        let shown = caption.start + word.start;
+        let mut ahead = rest.clone();
+        let is_found = ahead.any(|said| {
+            (said.start - shown).abs() <= tolerance
+                && bare(said.text).to_lowercase() == bare(&word.text).to_lowercase()
+        });
+        if is_found {
+            rest = ahead;
+            matched += 1;
+        }
+    }
+
+    matched * 2 > words.len()
 }
 
 fn heard_words<'a>(

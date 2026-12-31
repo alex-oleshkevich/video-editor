@@ -7,12 +7,12 @@ use editor_library::{Filter, Item, Library, LibraryError, LibraryId, Origin, sou
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyboardButton, ListAlignment, ListState, ObjectFit,
-    ParentElement, Render, RenderImage, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Task, Window, div, img, list, prelude::*, px,
+    ParentElement, Render, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, Subscription, Task, Window, div, img, list, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use crate::editor::{DragGhost, DraggedFile};
+use crate::editor::{DragGhost, Dragged, LibraryFile};
 use crate::files;
 use crate::language::tr;
 use crate::parts::{
@@ -231,6 +231,7 @@ impl LibraryView {
 
         let folder = self.session.read(cx).folder().to_owned();
         let project = self.session.read(cx).project().clone();
+        let video_id = self.session.read(cx).video_id();
         let name = entry.item.name.clone();
         let is_meme = entry.item.is_meme;
         let is_generated = matches!(entry.item.origin, Origin::Created { .. });
@@ -249,7 +250,7 @@ impl LibraryView {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.is_inserting = false;
                 view.session.update(cx, |session, cx| match imported {
-                    Ok(media) => session.insert_from_library(media, is_meme, window, cx),
+                    Ok(media) => session.insert_from_library(media, is_meme, video_id, window, cx),
                     Err(_) => {
                         tracing::info!(%library_id, "cannot insert from the library");
                         session.message = Some(refused_text(&[name]));
@@ -450,14 +451,22 @@ impl LibraryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let thumbnail = match self.thumbnails.get(&library_id) {
+            Some(Thumbnail::Ready(picture)) => Some(picture.clone()),
+            _ => None,
+        };
         let dragged = self.entry(library_id).and_then(|entry| {
-            Some(DraggedFile {
+            let file = LibraryFile {
                 path: entry.path.clone()?,
                 name: entry.item.name.clone(),
                 is_generated: matches!(entry.item.origin, Origin::Created { .. }),
+                is_meme: entry.item.is_meme,
                 kind: entry.item.kind,
                 micros: entry.item.duration_micros,
-            })
+                size: (entry.item.width, entry.item.height),
+                thumbnail,
+            };
+            Some((SharedString::from(file.name.clone()), Dragged::File(file)))
         });
 
         let (focus, _) = self.focus.entry(library_id).or_insert_with(|| {
@@ -470,9 +479,9 @@ impl LibraryView {
 
         plain_button(gpui::SharedString::from(library_id.to_string()), label)
             .track_focus(focus)
-            .when_some(dragged, |tile, dragged| {
-                tile.on_drag(dragged, |dragged, _, _, cx| {
-                    cx.new(|_| DragGhost(dragged.name.clone().into()))
+            .when_some(dragged, |tile, (name, dragged)| {
+                tile.on_drag(dragged, move |_, grabbed, _, cx| {
+                    cx.new(|_| DragGhost(name.clone(), grabbed))
                 })
             })
             .aria_selected(self.selected == Some(library_id))
@@ -1007,6 +1016,12 @@ fn source_text(origin: &Origin) -> String {
         )
         .into(),
         Origin::Created { model, .. } if model.is_empty() => tr("Made by AI", "Создано ИИ").into(),
+        // No price is known: a zero would read as free.
+        Origin::Created {
+            model,
+            cost_micro_dollars: 0,
+            ..
+        } => model.clone(),
         Origin::Created {
             model,
             cost_micro_dollars,

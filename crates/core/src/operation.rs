@@ -1412,12 +1412,7 @@ fn insert_clip(
     checked_clip(project, video, clip)?;
 
     let media = media(project, clip.media_id)?;
-    let is_first_video = media.kind == MediaKind::Video
-        && video.has_default_frame()
-        // A platform is a format somebody chose.
-        && video.platform.is_none()
-        && project.source_frame(video).is_none();
-    let frame = is_first_video.then(|| media.frame());
+    let frame = project.first_video_frame(video, media.kind, (media.width, media.height));
 
     let video = video_mut(project, video_id)?;
     if let Some((width, height)) = frame {
