@@ -46,7 +46,7 @@ pub use edit::{
     ToolKeyframe, TrimClip, freeze_frame,
 };
 pub use edit::{
-    AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource,
+    AddSticker, AddTrack, CopyClipSettings, DeleteTrack, RenameVideo, ReplaceClipSource, SetBrief,
 };
 pub use insert::{
     AddMeme, AddOverlay, AddSound, InsertRequest, LibraryKind, SearchLibrary, SearchMemes,
@@ -69,8 +69,8 @@ pub use permission::{
 };
 pub use plan::{Advice, Changes, ChangesByVideo, PlanStep, Yes, removes_material, saved_steps};
 pub use requests::{
-    ChatRequest, Checked, ImageRequest, MusicRequest, PaidRequest, Reserved, SoundRequest,
-    SourceVideo, Submission, TranscribeRequest, VideoRequest,
+    ChatRequest, Checked, ImageRequest, MAX_SOUND_SECONDS, MusicRequest, PaidRequest, Reserved,
+    SoundRequest, SourceVideo, Submission, TranscribeRequest, VideoRequest,
 };
 pub use review::describe_review;
 pub use see::{

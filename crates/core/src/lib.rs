@@ -51,6 +51,7 @@ pub use look::{
 };
 pub use operation::{
     Edge, MAX_HASHTAGS, MAX_POST_CHARS, Operation, OperationError, can_replace_source, check_post,
+    trimmed_clip,
 };
 pub use part_file::PartFile;
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
@@ -59,12 +60,12 @@ pub use platform::{
     PlatformTable, SHORT_SIDES, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME, parts,
 };
 pub use project::{
-    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
-    Effect, EffectId, EffectKind, EffectLayer, Filter, FilterKind, GeneratedVariant,
-    MAX_ACTIVE_EFFECT_LAYERS, MAX_TRACKS, Media, MediaId, MediaKind, MessageId, MusicClip, MusicId,
-    Overlay, OverlayId, PlacedClip, PlacedTransition, ProgressBar, Project, ProjectId,
-    SCHEMA_VERSION, Title, TitleId, TitleStyle, Track, TrackKind, Tracks, Transition,
-    TransitionKind, TransitionSound, Video, VideoId,
+    Brief, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers,
+    ColorAdjustment, Effect, EffectId, EffectKind, EffectLayer, Filter, FilterKind,
+    GeneratedVariant, MAX_ACTIVE_EFFECT_LAYERS, MAX_BRIEF_CHARS, MAX_TRACKS, Media, MediaId,
+    MediaKind, MessageId, MusicClip, MusicId, Overlay, OverlayId, PlacedClip, PlacedTransition,
+    ProgressBar, Project, ProjectId, SCHEMA_VERSION, Title, TitleId, TitleStyle, Track, TrackKind,
+    Tracks, Transition, TransitionKind, TransitionSound, Video, VideoId,
 };
 pub use review::{
     Finding, Measured, Problem, ReviewText, ShownText, review, slow_fast_captions, speech_scraps,

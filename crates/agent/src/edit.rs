@@ -2,11 +2,11 @@ use anyhow::{Context, Result, bail, ensure};
 use editor_core::{
     Border, Camera, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
     ColorAdjustment, Crop, Edge, Effect, EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter,
-    FilterKind, Framing, GreenScreen, Item, Keyframe, Media, MediaId, MediaKind, Motion, MusicClip,
-    MusicId, Operation, Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform,
-    PlatformTable, Project, Property, SQUARE_FRAME, SoundItem, StickerKind, TALL_FRAME, Target,
-    TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind, Transition,
-    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, WIDE_FRAME, framed,
+    FilterKind, Framing, GreenScreen, Item, Keyframe, MAX_BRIEF_CHARS, Media, MediaId, MediaKind,
+    Motion, MusicClip, MusicId, Operation, Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip,
+    Placement, Platform, PlatformTable, Project, Property, SQUARE_FRAME, SoundItem, StickerKind,
+    TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind,
+    Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle, WIDE_FRAME, framed,
     sound_of_caption, value_at,
 };
 use schemars::JsonSchema;
@@ -74,6 +74,7 @@ pub enum EditRequest {
     SetFormat(SetFormat),
     SetCover(SetCover),
     WritePost(WritePost),
+    SetBrief(SetBrief),
     SetOverlay(SetOverlay),
     DeleteOverlay(DeleteOverlay),
     DeleteSound(DeleteSound),
@@ -330,6 +331,23 @@ pub struct WritePost {
     pub text: String,
     #[schemars(length(max = 30))]
     pub hashtags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetBrief {
+    #[schemars(
+        length(max = MAX_BRIEF_CHARS),
+        description = "Who the videos are for, in one line"
+    )]
+    pub audience: Option<String>,
+    #[schemars(
+        length(max = MAX_BRIEF_CHARS),
+        description = "What the videos must get from them, in one line"
+    )]
+    pub goal: Option<String>,
+    #[schemars(length(max = MAX_BRIEF_CHARS), description = "How they sound, in one line")]
+    pub tone: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -1297,6 +1315,27 @@ impl EditRequest {
                 text: request.text.clone(),
                 hashtags: request.hashtags.clone(),
             },
+            Self::SetBrief(SetBrief {
+                ref audience,
+                ref goal,
+                ref tone,
+            }) => {
+                ensure!(
+                    audience.is_some() || goal.is_some() || tone.is_some(),
+                    "give audience, goal or tone"
+                );
+                let mut brief = project.brief.clone().unwrap_or_default();
+                for (field, given) in [
+                    (&mut brief.audience, audience),
+                    (&mut brief.goal, goal),
+                    (&mut brief.tone, tone),
+                ] {
+                    if let Some(given) = given {
+                        field.clone_from(given);
+                    }
+                }
+                Operation::SetBrief { video_id, brief }
+            }
             Self::SetSpeed(SetSpeed {
                 clip_id,
                 speed_percent,
