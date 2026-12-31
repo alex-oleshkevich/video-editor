@@ -15,9 +15,9 @@ use editor_agent::{
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
-    ClipId, ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
-    MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
+    ClipId, ColorAdjustment, Edge, Editor, Effect, EffectKind, Item, Keyframe, Media, MediaId,
+    MediaKind, MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property,
+    TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
 };
 use serde_json::json;
 
@@ -238,18 +238,29 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
 }
 
 // A cheaper model may not take away what is in the video, but may work on it.
-// GIVEN two clips, a sound, a caption and a title
-// WHEN an edit deletes one of them, or trims a clip by a third of a second
+// GIVEN a clip with an effect, a clip at ten times the speed, a sound, a caption and a title
+// WHEN an edit deletes one of them, takes the effect off, trims the first clip by one frame, or
+// brings back an older video where that clip shows another range of the same length
 // THEN it removes material
 // AND a split, a move, a new speed and an added clip do not
 #[test]
 fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
-    let sample = sample();
+    let mut sample = sample();
     let (video_id, clip_id) = (sample.project.videos[0].video_id, sample.first);
+    let mut older = sample.project.videos[0].clone();
+    older.clips[0].source_start = 5_000_000;
+    let clips = &mut sample.project.videos[0].clips;
+    clips[0].effect = Some(Effect {
+        kind: EffectKind::Film,
+        strength_percent: 50,
+    });
+    older.clips[0].effect = clips[0].effect;
+    (clips[1].speed_percent, clips[1].duration) = (1000, 9);
+    older.clips[1] = clips[1].clone();
     let removes = |operation: Operation| {
         let mut project = sample.project.clone();
         operation.apply(&mut project).unwrap();
-        removes_material(&sample.project.videos[0], &project.videos[0])
+        removes_material(&sample.project, &project, video_id)
     };
     let (music_id, caption_id, title_id) = (sample.music_id, sample.caption_id, sample.title_id);
 
@@ -259,7 +270,15 @@ fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
             video_id,
             clip_id,
             edge: Edge::End,
-            by: -10,
+            by: -1,
+        },
+        Operation::RestoreVideo {
+            video: Box::new(older),
+        },
+        Operation::SetClipEffect {
+            video_id,
+            clip_id,
+            effect: None,
         },
         Operation::DeleteMusic { video_id, music_id },
         Operation::DeleteCaption {

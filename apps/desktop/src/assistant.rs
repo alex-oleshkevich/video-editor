@@ -52,11 +52,11 @@ pub use shots::ShotCard;
 const MAX_SHOWN_REFUSALS: usize = 50;
 const BIG_EDIT: &str = "This is a big edit and nothing was changed. Call propose_plan \
                         with the steps, then stop.";
-const KEEPS_MATERIAL: &str = "The person has not agreed that the cheaper model removes or cuts \
-                              what is in the video: nothing was changed. Do not try another way. \
-                              Finish the rest of the request. If it asks for this removal, offer \
-                              it with suggest, naming what goes and its time. undo still takes \
-                              back an edit of this reply.";
+const KEEPS_MATERIAL: &str = "The person has not agreed that the cheaper model removes, cuts \
+                              or replaces what is in the video: nothing was changed. Do not try \
+                              another way. Finish the rest of the request. If it asks for this \
+                              change, offer it with suggest, naming what goes and its time. undo \
+                              still takes back an edit of this reply.";
 const STOPPED: &str = "The person stopped the turn";
 const SOUND_PLACED_BY_ITSELF: &str = " When ready, it goes to the timeline as voice at the playhead by itself: do not add it. If it \
      is longer than the video has left there, it stays in the media and get_project says so.";
@@ -713,15 +713,8 @@ impl Assistant {
             return false;
         }
         let mut after = project.clone();
-        let is_applied = operation.apply(&mut after).is_ok();
 
-        // Other footage of the same length takes the place of what was there.
-        matches!(operation, Operation::ReplaceClipSource { .. })
-            || is_applied
-                && project
-                    .video(video_id)
-                    .zip(after.video(video_id))
-                    .is_some_and(|(before, after)| removes_material(before, after))
+        operation.apply(&mut after).is_ok() && removes_material(project, &after, video_id)
     }
 
     /// The last reply, while its card asks whether to go on after a manual edit.
@@ -2241,6 +2234,15 @@ impl Assistant {
                         Ok(_) if assistant.barred(turn, Some(video_id), cx).is_some() => {
                             let why = assistant.barred(turn, Some(video_id), cx);
                             let _ = reply.send(ToolReply::Refused(why.unwrap_or(STOPPED).into()));
+                        }
+                        // Its result takes the place of a clip when it comes, after this check.
+                        Ok((order, _))
+                            if assistant.keeps_material()
+                                && order.change.as_ref().is_some_and(|change| {
+                                    change.is_placed && !change.is_extension
+                                }) =>
+                        {
+                            let _ = reply.send(ToolReply::Refused(KEEPS_MATERIAL.into()));
                         }
                         Ok((mut order, quote)) => {
                             let is_effect = order.kind == Kind::Effect;

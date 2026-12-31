@@ -1,10 +1,12 @@
 //! A plan the person agrees to before a big edit.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::HashSet;
+use std::iter;
 
 use anyhow::{Result, ensure};
-use editor_core::{MediaId, Video, VideoId};
+use editor_core::{
+    Clip, ClipId, EffectId, MediaId, MusicId, OverlayId, Project, TitleId, Video, VideoId,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -148,32 +150,108 @@ impl Changes {
     }
 }
 
-/// Whether `after` lacks something that `before` shows or plays: a part of its footage, a phrase
-/// of its captions, or a text, a sound, an overlay or an effect.
-pub fn removes_material(before: &Video, after: &Video) -> bool {
-    // A new speed rounds the length of its clip down to whole frames.
-    let speeds = after.clips.iter().map(|clip| clip.speed_percent);
-    let rounding = i64::from(speeds.max().unwrap_or(1)) - 1;
-    let left = footage(after);
-    let is_cut = footage(before)
-        .iter()
-        .any(|(media_id, amount)| left.get(media_id).unwrap_or(&0) + rounding < *amount);
-
-    is_cut
-        || caption_words(after) < caption_words(before)
-        || is_any_gone(&before.titles, &after.titles, |title| title.title_id)
-        || is_any_gone(&before.music, &after.music, |music| music.music_id)
-        || is_any_gone(&before.overlays, &after.overlays, |it| it.overlay_id)
-        || is_any_gone(&before.effects, &after.effects, |layer| layer.effect_id)
+/// Something of a video that is there or not.
+#[derive(PartialEq, Eq, Hash)]
+enum Part {
+    ClipEffect(ClipId),
+    ClipFilter(ClipId),
+    Title(TitleId),
+    Sound(MusicId),
+    Overlay(OverlayId),
+    Layer(EffectId),
+    LayerEffect(EffectId),
+    LayerFilter(EffectId),
 }
 
-/// How much of each source the main track plays. A split, a move and a new speed keep it.
-fn footage(video: &Video) -> HashMap<MediaId, i64> {
-    let mut amounts: HashMap<MediaId, i64> = HashMap::new();
-    for clip in &video.clips {
-        *amounts.entry(clip.media_id).or_default() += clip.duration * i64::from(clip.speed_percent);
+/// Whether the video lacks something in `after` that it has in `before`: a part of the footage of
+/// a clip, words of its captions, or a text, a sound, an overlay, an effect or a filter.
+pub fn removes_material(before: &Project, after: &Project, video_id: VideoId) -> bool {
+    let (Some(old), Some(new)) = (before.video(video_id), after.video(video_id)) else {
+        return true;
+    };
+    let old_ids: HashSet<ClipId> = old.clips.iter().map(|clip| clip.clip_id).collect();
+    let added: Vec<&Clip> = new
+        .clips
+        .iter()
+        .filter(|clip| !old_ids.contains(&clip.clip_id))
+        .collect();
+
+    old.clips
+        .iter()
+        .any(|clip| !keeps_footage(before, (old, clip), new, &added))
+        || caption_words(new) < caption_words(old)
+        || !parts(old).is_subset(&parts(new))
+}
+
+/// Whether the clip is there and still shows all of its source range, alone or with `added`: a
+/// split gives a new id to what it takes from the clip.
+fn keeps_footage(
+    project: &Project,
+    (old, clip): (&Video, &Clip),
+    new: &Video,
+    added: &[&Clip],
+) -> bool {
+    let same = new.clips.iter().find(|it| it.clip_id == clip.clip_id);
+    let (Some(same), Some(media)) = (same, project.media(clip.media_id)) else {
+        return false;
+    };
+    let pieces: Vec<&Clip> = iter::once(same)
+        .chain(added.iter().copied())
+        .filter(|piece| piece.media_id == clip.media_id && piece.is_frozen == clip.is_frozen)
+        .collect();
+    if clip.is_frozen {
+        let held = pieces
+            .iter()
+            .filter(|piece| piece.source_start == clip.source_start);
+        return held.map(|piece| piece.duration).sum::<i64>() >= clip.duration;
     }
-    amounts
+
+    // A split rounds to a tick, and a new speed rounds the clip down to whole frames.
+    let is_retimed = same.speed_percent != clip.speed_percent;
+    let tick = i64::from(is_retimed || pieces.len() > 1);
+    let frame = if is_retimed {
+        media
+            .time_base
+            .ticks_of_frames(1, new.frame_rate, same.speed_percent)
+    } else {
+        0
+    };
+    let mut ranges: Vec<(i64, i64)> = pieces
+        .iter()
+        .map(|piece| {
+            let end = piece.source_ticks_at(piece.duration, new.frame_rate, media.time_base);
+            (piece.source_start, end)
+        })
+        .collect();
+    ranges.sort_unstable();
+
+    let mut shown_to = clip.source_start;
+    for (from, to) in ranges {
+        if from <= shown_to + tick {
+            shown_to = shown_to.max(to);
+        }
+    }
+
+    shown_to + tick + frame >= clip.source_ticks_at(clip.duration, old.frame_rate, media.time_base)
+}
+
+fn parts(video: &Video) -> HashSet<Part> {
+    let mut parts = HashSet::new();
+    for clip in &video.clips {
+        parts.extend(clip.effect.map(|_| Part::ClipEffect(clip.clip_id)));
+        parts.extend(clip.filter.map(|_| Part::ClipFilter(clip.clip_id)));
+    }
+    for layer in &video.effects {
+        parts.insert(Part::Layer(layer.effect_id));
+        parts.extend(layer.kind.map(|_| Part::LayerEffect(layer.effect_id)));
+        parts.extend(layer.filter.map(|_| Part::LayerFilter(layer.effect_id)));
+    }
+    parts.extend(video.titles.iter().map(|title| Part::Title(title.title_id)));
+    parts.extend(video.music.iter().map(|music| Part::Sound(music.music_id)));
+    let overlays = video.overlays.iter();
+    parts.extend(overlays.map(|overlay| Part::Overlay(overlay.overlay_id)));
+
+    parts
 }
 
 fn caption_words(video: &Video) -> usize {
@@ -181,9 +259,4 @@ fn caption_words(video: &Video) -> usize {
     captions
         .map(|caption| caption.text.split_whitespace().count())
         .sum()
-}
-
-fn is_any_gone<T, Id: Eq + Hash>(before: &[T], after: &[T], id: impl Fn(&T) -> Id) -> bool {
-    let kept: HashSet<Id> = after.iter().map(&id).collect();
-    before.iter().any(|item| !kept.contains(&id(item)))
 }
