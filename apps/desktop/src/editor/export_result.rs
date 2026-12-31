@@ -39,7 +39,7 @@ const COVER_WIDTH: f32 = 216.0;
 const COVER_HEIGHT: f32 = 332.0;
 const SHOWN_TAG_CHARS: usize = 16;
 const FILE_ROW_HEIGHT: f32 = 28.0;
-const MAX_FILES_VISIBLE: f32 = 6.5;
+const MAX_FILES_VISIBLE: f32 = 10.75;
 
 pub struct ExportResult {
     session: Entity<Session>,
@@ -542,7 +542,7 @@ impl ExportResult {
             .child(
                 div()
                     .id("result-files")
-                    // Half a row shows that the list goes on.
+                    // The part of a row below the last whole one shows that the list goes on.
                     .max_h(px(FILE_ROW_HEIGHT * MAX_FILES_VISIBLE))
                     .overflow_y_scroll()
                     .children(self.files.iter().cloned().enumerate().map(|(index, path)| {
