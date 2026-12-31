@@ -109,6 +109,7 @@ impl<R> Checked<R> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ChatRequest<'a> {
     pub messages: &'a [Value],
     pub tools: &'a [Value],
@@ -117,6 +118,7 @@ pub struct ChatRequest<'a> {
     pub is_watching: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct VideoRequest<'a> {
     pub prompt: &'a str,
     /// The length of the result, or of the added part of an extension.
@@ -131,26 +133,31 @@ pub struct VideoRequest<'a> {
 }
 
 /// Only the selected range, never the whole source.
+#[derive(Clone, Copy)]
 pub struct SourceVideo<'a> {
     pub mp4: &'a [u8],
     pub seconds: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct ImageRequest<'a> {
     pub prompt: &'a str,
     pub references_png: &'a [&'a [u8]],
     pub aspect_ratio: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
 pub struct MusicRequest<'a> {
     pub prompt: &'a str,
 }
 
+#[derive(Clone, Copy)]
 pub struct SoundRequest<'a> {
     pub prompt: &'a str,
 }
 
 /// The speech of the person, and nothing else.
+#[derive(Clone, Copy)]
 pub struct TranscribeRequest {
     /// The most the live session can last: its price is held before it starts.
     pub seconds: u32,

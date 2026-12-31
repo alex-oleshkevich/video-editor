@@ -143,7 +143,9 @@ async fn dictate(
     let request = TranscribeRequest {
         seconds: HELD_SECONDS,
     };
-    let reserved = ledger.reserve_for(&task_id, &project_id, model, request, yes.as_mut())?;
+    let reserved = ledger
+        .after_sounds(|| ledger.reserve_for(&task_id, &project_id, model, request, yes.as_mut()))
+        .await?;
     let checked = reserved.checked(Submission::default(), catalog.fetched_at);
     let on_heard = move |new: &Dictated| {
         *heard.lock().unwrap_or_else(PoisonError::into_inner) = new.clone();

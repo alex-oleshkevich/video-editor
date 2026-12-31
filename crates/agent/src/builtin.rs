@@ -424,6 +424,7 @@ impl Session {
         confirmation: Option<&mut Confirmation>,
         tools: &[Value],
     ) -> Result<Reply, Halt> {
+        self.settings.ledger.sounds_priced().await;
         // The budget is read before every call, so the model sees what earlier steps left.
         let left = self
             .settings
@@ -459,16 +460,19 @@ impl Session {
                 questions_off.load(Ordering::Relaxed)
             })
         });
-        let reserved = self
-            .settings
-            .ledger
-            .reserve_for(
-                &task.task_id,
-                &self.settings.project_id,
-                model,
-                request(model),
-                unasked.as_mut().or(confirmation),
-            )
+        let mut confirmation = unasked.as_mut().or(confirmation);
+        let ledger = &self.settings.ledger;
+        let reserved = ledger
+            .after_sounds(|| {
+                ledger.reserve_for(
+                    &task.task_id,
+                    &self.settings.project_id,
+                    model,
+                    request(model),
+                    confirmation.as_deref_mut(),
+                )
+            })
+            .await
             .map_err(|refusal| {
                 let cheaper = match &refusal {
                     LedgerError::OverLimit {

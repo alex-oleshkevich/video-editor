@@ -16,6 +16,7 @@ use rusqlite::{
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Notify;
 use tokio::task::block_in_place;
+use tokio::time::sleep;
 use ulid::Ulid;
 
 use crate::live::OpenSession;
@@ -43,6 +44,9 @@ const SCAN_RETRY: Duration = Duration::from_millis(5);
 const WRITE_ATTEMPTS: u32 = 20;
 const FIRST_WRITE_DELAY: Duration = Duration::from_millis(50);
 const MAX_WRITE_DELAY: Duration = Duration::from_secs(5);
+pub(crate) const SOUND_POLL: Duration = Duration::from_millis(200);
+// Far above the time one sound takes. Older rows can come from before calls were marked as sent.
+const UNPRICED_SOUND_SECONDS: i64 = 24 * 60 * 60;
 const OPEN_ATTEMPTS: u32 = 100;
 const OPEN_DELAY: Duration = Duration::from_millis(50);
 const SETTLE: &str = "UPDATE calls SET cost = ?2, units = COALESCE(?3, units) WHERE call_id = ?1";
@@ -125,6 +129,8 @@ pub enum LedgerError {
     Receipt,
     #[error("a previous payment is unconfirmed")]
     UnconfirmedPayment,
+    #[error("a sound that is being made has no price yet")]
+    UnpricedSound,
     #[error("the provider is being asked for the cost")]
     PaymentLookup,
     #[error("the budget limit changed in another window")]
@@ -279,6 +285,7 @@ impl Reservation {
         }
         store.replay(Duration::ZERO)?;
         self.ledger.check_unanswered(&store)?;
+        check_sounds(&store.connection, Some(&self.call_id))?;
         let (task_id, project_id, month): (String, String, String) = store.connection.query_row(
             &format!("SELECT task_id, project_id, {THIS_MONTH} FROM calls WHERE call_id = ?1"),
             [&self.call_id],
@@ -884,6 +891,34 @@ impl Ledger {
         name.into()
     }
 
+    /// Reserves once no sound is being made. Dropping the future stops the wait, and a sound that
+    /// ends without a price ends it with `UnconfirmedPayment`.
+    pub async fn after_sounds<T>(
+        &self,
+        mut reserve: impl FnMut() -> Result<T, LedgerError>,
+    ) -> Result<T, LedgerError> {
+        loop {
+            match reserve() {
+                Err(LedgerError::UnpricedSound) => self.sounds_priced().await,
+                reserved => return reserved,
+            }
+        }
+    }
+
+    /// Returns also when a sound will get no price: the next reservation then says so.
+    pub(crate) async fn sounds_priced(&self) {
+        while matches!(self.check_payments(), Err(LedgerError::UnpricedSound)) {
+            sleep(SOUND_POLL).await;
+        }
+    }
+
+    fn check_payments(&self) -> Result<(), LedgerError> {
+        let mut store = self.store();
+        store.replay(Duration::ZERO)?;
+        self.check_unanswered(&store)?;
+        check_sounds(&store.connection, None)
+    }
+
     fn check_unanswered(&self, store: &Store) -> Result<(), LedgerError> {
         off_runtime(|| self.scan_unanswered(store))
     }
@@ -1262,6 +1297,7 @@ impl Ledger {
                 Ok(())
             },
             |change| {
+                check_sounds(&change, None)?;
                 check_cost_hold(&change, &charge.task_id)?;
                 let (at, month): (i64, String) = change.query_row(
                     &format!("SELECT unixepoch('now'), {THIS_MONTH}"),
@@ -1712,6 +1748,21 @@ fn allowance(connection: &Connection, scope: Scope, key: &str) -> rusqlite::Resu
         params![scope.name(), key],
         |row| row.get(0),
     )
+}
+
+// The API names no longest clip, so the hold of a sound does not cap its price: nothing else is
+// bought beside it. `sending` is the call that asks, when its own money is held already.
+fn check_sounds(connection: &Connection, sending: Option<&str>) -> Result<(), LedgerError> {
+    let is_unpriced = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calls WHERE work = ?1 AND cost IS NULL
+            AND call_id IS NOT ?2 AND at > unixepoch('now') - ?3)",
+        params![Work::Sound.name(), sending, UNPRICED_SOUND_SECONDS],
+        |row| row.get(0),
+    )?;
+    if is_unpriced {
+        return Err(LedgerError::UnpricedSound);
+    }
+    Ok(())
 }
 
 // One overrun of a call the person was asked about stops all paid calls. Those of calls made with
