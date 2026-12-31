@@ -170,33 +170,32 @@ pub fn removes_material(before: &Project, after: &Project, video_id: VideoId) ->
         return true;
     };
     let old_ids: HashSet<ClipId> = old.clips.iter().map(|clip| clip.clip_id).collect();
-    let added: Vec<&Clip> = new
-        .clips
-        .iter()
-        .filter(|clip| !old_ids.contains(&clip.clip_id))
-        .collect();
 
     old.clips
         .iter()
-        .any(|clip| !keeps_footage(before, (old, clip), new, &added))
+        .any(|clip| !keeps_footage(before, (old, clip), new, &old_ids))
         || caption_words(new) < caption_words(old)
         || !parts(old).is_subset(&parts(new))
 }
 
-/// Whether the clip is there and still shows all of its source range, alone or with `added`: a
-/// split gives a new id to what it takes from the clip.
+/// Whether the clip is there and still shows all of its source range, alone or with the new clips
+/// right after it: a split puts what it takes from the clip there, under a new id.
 fn keeps_footage(
     project: &Project,
     (old, clip): (&Video, &Clip),
     new: &Video,
-    added: &[&Clip],
+    old_ids: &HashSet<ClipId>,
 ) -> bool {
-    let same = new.clips.iter().find(|it| it.clip_id == clip.clip_id);
-    let (Some(same), Some(media)) = (same, project.media(clip.media_id)) else {
+    let index = new.clips.iter().position(|it| it.clip_id == clip.clip_id);
+    let (Some(index), Some(media)) = (index, project.media(clip.media_id)) else {
         return false;
     };
+    let same = &new.clips[index];
+    let added = new.clips[index + 1..]
+        .iter()
+        .take_while(|piece| !old_ids.contains(&piece.clip_id));
     let pieces: Vec<&Clip> = iter::once(same)
-        .chain(added.iter().copied())
+        .chain(added)
         .filter(|piece| piece.media_id == clip.media_id && piece.is_frozen == clip.is_frozen)
         .collect();
     if clip.is_frozen {
@@ -206,16 +205,21 @@ fn keeps_footage(
         return held.map(|piece| piece.duration).sum::<i64>() >= clip.duration;
     }
 
-    // A split rounds to a tick, and a new speed rounds the clip down to whole frames.
+    // Frames of the source, in hundredths. A new speed drops what does not fill a whole frame.
+    let amount = |clip: &Clip| clip.duration * i64::from(clip.speed_percent);
     let is_retimed = same.speed_percent != clip.speed_percent;
-    let tick = i64::from(is_retimed || pieces.len() > 1);
-    let frame = if is_retimed {
-        media
-            .time_base
-            .ticks_of_frames(1, new.frame_rate, same.speed_percent)
+    let dropped = if is_retimed {
+        amount(clip) % i64::from(same.speed_percent)
     } else {
         0
     };
+    if pieces.iter().map(|piece| amount(piece)).sum::<i64>() + dropped < amount(clip) {
+        return false;
+    }
+
+    // Ticks are whole, so a split or a new speed can move an edge by one.
+    let tick = i64::from(is_retimed || pieces.len() > 1);
+    let dropped_ticks = media.time_base.ticks_of_frames(dropped, new.frame_rate, 1);
     let mut ranges: Vec<(i64, i64)> = pieces
         .iter()
         .map(|piece| {
@@ -232,7 +236,8 @@ fn keeps_footage(
         }
     }
 
-    shown_to + tick + frame >= clip.source_ticks_at(clip.duration, old.frame_rate, media.time_base)
+    shown_to + tick + dropped_ticks
+        >= clip.source_ticks_at(clip.duration, old.frame_rate, media.time_base)
 }
 
 fn parts(video: &Video) -> HashSet<Part> {

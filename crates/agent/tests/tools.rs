@@ -240,7 +240,8 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
 // A cheaper model may not take away what is in the video, but may work on it.
 // GIVEN a clip with an effect, a clip at ten times the speed, a sound, a caption and a title
 // WHEN an edit deletes one of them, takes the effect off, trims the first clip by one frame, or
-// brings back an older video where that clip shows another range of the same length
+// brings back an older video where that clip shows another range of the same length or is two
+// frames of the source short at double speed
 // THEN it removes material
 // AND a split, a move, a new speed and an added clip do not
 #[test]
@@ -257,6 +258,12 @@ fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
     older.clips[0].effect = clips[0].effect;
     (clips[1].speed_percent, clips[1].duration) = (1000, 9);
     older.clips[1] = clips[1].clone();
+    let mut faster = older.clone();
+    faster.clips[0] = Clip {
+        duration: 44,
+        speed_percent: 200,
+        ..clips[0].clone()
+    };
     let removes = |operation: Operation| {
         let mut project = sample.project.clone();
         operation.apply(&mut project).unwrap();
@@ -274,6 +281,9 @@ fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
         },
         Operation::RestoreVideo {
             video: Box::new(older),
+        },
+        Operation::RestoreVideo {
+            video: Box::new(faster),
         },
         Operation::SetClipEffect {
             video_id,
@@ -314,6 +324,31 @@ fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
     ] {
         assert!(!removes(operation.clone()), "{operation:?}");
     }
+}
+
+// One piece of footage does not stand in for two.
+// GIVEN two clips that show the same 90 frames
+// WHEN each is split at 45 frames, and then one of the two second halves is gone
+// THEN the split removes nothing
+// AND the video with one second half lacks material
+#[test]
+fn a_piece_of_a_split_counts_for_one_clip() {
+    let mut project = sample().project;
+    let video_id = project.videos[0].video_id;
+    project.videos[0].clips[1].source_start = 0;
+    let mut split = project.clone();
+    for clip in &project.videos[0].clips {
+        let cut = Operation::SplitClip {
+            video_id,
+            clip_id: clip.clip_id,
+            at: 45,
+        };
+        cut.apply(&mut split).unwrap();
+    }
+    assert!(!removes_material(&project, &split, video_id));
+
+    split.videos[0].clips.remove(1);
+    assert!(removes_material(&project, &split, video_id));
 }
 
 fn durations(video: &Video) -> Vec<i64> {
