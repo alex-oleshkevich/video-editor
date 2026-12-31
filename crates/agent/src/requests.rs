@@ -8,11 +8,8 @@ use crate::models::{Usage, Work};
 
 // The longest clip a sound model returns; the API names no length to ask for.
 const MAX_SOUND_SECONDS: u32 = 360;
-// The frames are at most 512 pixels on the long side or 384 high. Claude, Gemini and GPT count less
-// for one, except gpt-4o-mini.
+// A guess on the high side: the model list names no price of one picture.
 const IMAGE_TOKENS: u64 = 3_000;
-// What a provider writes around the messages: its own instructions for the use of tools.
-const WRAPPER_TOKENS: u64 = 1_000;
 
 #[derive(Clone, Default)]
 pub struct Submission(Arc<AtomicU8>);
@@ -118,31 +115,6 @@ pub struct ChatRequest<'a> {
     pub max_output_tokens: u64,
     /// Video understanding, which the budget reports apart from the chat.
     pub is_watching: bool,
-    /// An earlier request with the same tools to the same model.
-    pub counted: Option<&'a Counted>,
-}
-
-/// A request that was answered, and the tokens the provider counted for it and its answer.
-pub struct Counted {
-    pub(crate) model_id: String,
-    pub(crate) messages: Vec<Value>,
-    pub(crate) tokens: u64,
-}
-
-impl Counted {
-    /// Each counted message stands for one message at most, in the same order.
-    fn uncounted<'a>(&self, messages: &'a [Value]) -> Vec<&'a Value> {
-        let mut counted = self.messages.as_slice();
-        let is_new = |message: &&Value| match counted.iter().position(|old| old == *message) {
-            Some(place) => {
-                counted = &counted[place + 1..];
-                false
-            }
-            None => true,
-        };
-
-        messages.iter().filter(is_new).collect()
-    }
 }
 
 pub struct VideoRequest<'a> {
@@ -195,7 +167,7 @@ impl PaidRequest for ChatRequest<'_> {
 
     fn usage(&self) -> Usage<'_> {
         Usage::Tokens {
-            input: self.input_tokens(),
+            input: input_tokens(self.messages, self.tools),
             output: self.max_output_tokens,
         }
     }
@@ -274,45 +246,24 @@ impl PaidRequest for TranscribeRequest {
     }
 }
 
-impl ChatRequest<'_> {
-    /// The most the provider can count for the request.
-    fn input_tokens(&self) -> u64 {
-        let (counted, rest) = match self.counted {
-            Some(counted) => (counted.tokens, counted.uncounted(self.messages)),
-            None => (0, self.messages.iter().chain(self.tools).collect()),
-        };
-
-        counted + WRAPPER_TOKENS + rest.into_iter().map(most_tokens).sum::<u64>()
-    }
-}
-
-fn most_tokens(message: &Value) -> u64 {
-    let Some(parts) = message["content"].as_array() else {
-        return most_text_tokens(&message.to_string());
-    };
-
-    parts
-        .iter()
-        .map(|part| {
-            if part["type"] == "image_url" {
-                IMAGE_TOKENS
-            } else {
-                most_text_tokens(&part.to_string())
+fn input_tokens(messages: &[Value], tools: &[Value]) -> u64 {
+    let mut bytes = 0;
+    let mut images = 0;
+    for value in messages.iter().chain(tools) {
+        match value["content"].as_array() {
+            Some(parts) => {
+                for part in parts {
+                    if part["type"] == "image_url" {
+                        images += 1;
+                    } else {
+                        bytes += part.to_string().len() as u64;
+                    }
+                }
             }
-        })
-        .sum()
-}
+            None => bytes += value.to_string().len() as u64,
+        }
+    }
 
-// A token covers at least one byte of what the model reads. That can be longer than the text here:
-// a provider may write a character as `\u0416`, or as the plain letters it stands for.
-fn most_text_tokens(text: &str) -> u64 {
-    text.chars()
-        .map(|character| match character {
-            '\0'..='\x7f' => 1,
-            '\u{f77}'..='\u{f79}' | '\u{2000}'..='\u{2bff}' => 12,
-            '\u{3200}'..='\u{33ff}' => 18,
-            '\u{fdf2}'..='\u{fdfc}' => 33,
-            _ => 6 * character.len_utf16() as u64,
-        })
-        .sum()
+    // A token covers at least one byte, so the text cannot cost more than this.
+    bytes + images * IMAGE_TOKENS
 }

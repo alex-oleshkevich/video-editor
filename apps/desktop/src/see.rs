@@ -789,7 +789,6 @@ fn request(to_watch: &ToWatch) -> ChatRequest<'_> {
         tools: &[],
         max_output_tokens: NOTE_TOKENS * to_watch.spans.len() as u64 + NOTE_REASONING_TOKENS,
         is_watching: true,
-        counted: None,
     }
 }
 
@@ -883,7 +882,7 @@ pub async fn watch(
             };
             let reserved = ledger
                 .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
-                .map_err(|error| asked_of_all(problem(Halt::Budget(error, None))))?;
+                .map_err(|error| asked_of_all(problem(Halt::Budget(error))))?;
             // The switch can be turned on while the reservation waits for the budget file.
             if is_held() {
                 reserved.release();

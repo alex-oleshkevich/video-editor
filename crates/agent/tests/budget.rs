@@ -581,8 +581,6 @@ fn a_length_the_model_does_not_list_has_no_price() {
         tasks: Vec::new(),
         required_inputs: Vec::new(),
         frame_images: Vec::new(),
-        has_every_price: false,
-        has_one_build: false,
     };
 
     for seconds in [0, 7] {
@@ -664,8 +662,6 @@ fn video_model() -> Model {
         tasks: Vec::new(),
         required_inputs: Vec::new(),
         frame_images: Vec::new(),
-        has_every_price: false,
-        has_one_build: false,
     }
 }
 

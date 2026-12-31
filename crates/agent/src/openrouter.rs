@@ -192,8 +192,6 @@ pub struct Reply {
     pub shortfall: Option<Shortfall>,
     /// `None` when the answer named no price; the ledger then keeps the estimate.
     pub cost_micro_dollars: Option<i64>,
-    /// Of the request and the answer, thinking included, as the provider counted them.
-    pub tokens: Option<u64>,
 }
 
 /// Every connection that carries the key is made with these.
@@ -539,16 +537,7 @@ impl Client {
             "chat answered"
         );
 
-        let tokens = reply
-            .prompt_tokens
-            .filter(|tokens| *tokens > 0)
-            .zip(reply.completion_tokens)
-            .and_then(|(prompt, completion)| {
-                Some(u64::try_from(prompt).ok()? + u64::try_from(completion).ok()?)
-            });
-
         Ok(Reply {
-            tokens,
             text: reply.text,
             tool_uses: reply.tool_uses.into_values().filter(is_call).collect(),
             reasoning_details: reply.reasoning_details,

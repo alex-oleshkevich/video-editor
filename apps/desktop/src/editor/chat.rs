@@ -44,7 +44,7 @@ use crate::assistant::{
     Watching,
 };
 use crate::creation::{self, Job, Jobs, State};
-use crate::language::{Language, tr};
+use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
@@ -67,7 +67,6 @@ const MAX_REQUEST_PICTURES: usize = 8;
 #[derive(Clone, Copy)]
 enum Answer {
     Raise,
-    Cheaper,
     Finish,
     Allow,
     Refuse,
@@ -1237,25 +1236,13 @@ impl ChatView {
     fn stopped(&self, index: usize, exchange: &Exchange, cx: &Context<Self>) -> Option<Div> {
         let problem = exchange.problem.as_ref()?;
         let answers = match problem {
-            Problem::OverLimit {
-                cheaper_micro_dollars,
-                ..
-            } => {
-                let add = add_label();
-                let cheaper = cheaper_micro_dollars.map(|price| {
-                    let label = tr("Cheaper model", "Модель дешевле");
-                    (Answer::Cheaper, format!("{label}, {}", price_up(price)))
-                });
-                let finish = tr("Finish without this", "Закончить без этого").to_owned();
-                [
-                    Some((Answer::Raise, add)),
-                    cheaper,
-                    Some((Answer::Finish, finish)),
-                ]
-                .into_iter()
-                .flatten()
-                .collect()
-            }
+            Problem::OverLimit { .. } => vec![
+                (Answer::Raise, add_label()),
+                (
+                    Answer::Finish,
+                    tr("Finish without this", "Закончить без этого").to_owned(),
+                ),
+            ],
             Problem::CostIncreased { .. } => vec![
                 (Answer::Raise, tr("Continue", "Продолжить").to_owned()),
                 (
@@ -1271,7 +1258,7 @@ impl ChatView {
                     Answer::Allow,
                     format!(
                         "{} {}",
-                        tr("Continue for", "Продолжить за"),
+                        tr("Continue, hold", "Продолжить, резерв"),
                         price_up(*estimate_micro_dollars)
                     ),
                 ),
@@ -1290,6 +1277,13 @@ impl ChatView {
             _ => Vec::new(),
         };
         let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
+        let is_about_hold = matches!(problem, Problem::OverLimit { .. } | Problem::Ask { .. });
+        let mut text = shown_problem_text(problem, cx);
+        if is_about_hold && exchange.spent_micro_dollars > 0 {
+            let spent = tr("This request has spent", "На эту просьбу потрачено");
+            let sum = spent_dollars(exchange.spent_micro_dollars);
+            text = format!("{spent} {sum}.\n{text}");
+        }
 
         Some(
             div()
@@ -1297,7 +1291,7 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(div().mb(px(8.0)).child(shown_problem_text(problem, cx)))
+                .child(div().mb(px(8.0)).child(text))
                 .children(
                     answers
                         .into_iter()
@@ -1361,7 +1355,6 @@ impl ChatView {
         let workspace = self.workspace.clone();
         self.assistant.update(cx, |assistant, cx| match answer {
             Answer::Raise => assistant.raise_limit(window, cx),
-            Answer::Cheaper => assistant.use_cheaper_model(window, cx),
             Answer::Allow => assistant.allow_price(window, cx),
             Answer::Continue => assistant.continue_task(window, cx),
             Answer::Finish | Answer::Refuse => assistant.finish_without(cx),
@@ -1675,6 +1668,15 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
     text
 }
 
+fn hold_meaning() -> &'static str {
+    tr(
+        "The hold is a ceiling for the budget check before the step, not its expected price. The \
+         real price is recorded after it.",
+        "Резерв — это потолок для проверки бюджета до шага, а не его ожидаемая цена. Настоящая \
+         цена записывается после шага.",
+    )
+}
+
 fn problem_text(problem: &Problem) -> String {
     let is_russian = Language::current() == Language::Russian;
     let text = match problem {
@@ -1698,17 +1700,21 @@ fn problem_text(problem: &Problem) -> String {
                 Scope::Month => tr("the month budget", "в бюджете месяца"),
             };
             return if is_russian {
-                format!("Следующий шаг стоит до {price}, а {budget} осталось {left}.\nЧто делаем?")
+                format!(
+                    "На следующий шаг нужен резерв {price}, а {budget} осталось {left}. {}\nЧто делаем?",
+                    hold_meaning()
+                )
             } else {
                 format!(
-                    "The next step costs up to {price}, and {budget} has {left} left.\nWhat do we do?"
+                    "The next step needs a hold of {price}, and {budget} has {left} left. {}\nWhat do we do?",
+                    hold_meaning()
                 )
             };
         }
-        Problem::Ask { .. } => tr(
-            "Pay the model for the next step of your request? The price is the most it can cost",
-            "Оплатить модели следующий шаг вашей просьбы? Цена — максимум, который он может стоить",
-        ),
+        Problem::Ask { .. } => {
+            let question = tr("Go on with the next step?", "Сделать следующий шаг?");
+            return format!("{question} {}", hold_meaning());
+        }
         Problem::NoKey => tr(
             "The built-in agent needs your OpenRouter key. Add it in Settings",
             "Встроенному агенту нужен ваш ключ OpenRouter. Добавьте его в настройках",

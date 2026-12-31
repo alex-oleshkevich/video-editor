@@ -250,7 +250,6 @@ pub enum Problem {
         offer: Box<AllowanceOffer>,
         left_micro_dollars: i64,
         estimate_micro_dollars: i64,
-        cheaper_micro_dollars: Option<i64>,
     },
     Ask {
         task_id: String,
@@ -1414,23 +1413,6 @@ impl Assistant {
                 }
             });
         }));
-    }
-
-    pub fn use_cheaper_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Problem::OverLimit {
-            cheaper_micro_dollars: Some(price),
-            ..
-        }) = self.take_question()
-        else {
-            return;
-        };
-        let Some(exchange) = self.exchanges.last_mut() else {
-            return;
-        };
-        // A press on a price: the switch says nothing more about this request.
-        exchange.skips_questions = None;
-        let yes = Confirmation::given_by_the_person(&exchange.task_id, price);
-        self.resume(window, cx, |agent| agent.resume_cheaper(Some(yes)));
     }
 
     pub fn allow_price(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3689,47 +3671,37 @@ pub(crate) fn png(width: u32, height: u32, mut bgra: Vec<u8>) -> Result<Vec<u8>>
 
 pub(crate) fn problem(halt: Halt) -> Problem {
     match halt {
-        Halt::Budget(
-            LedgerError::CostIncreased {
-                call_id,
-                cost,
-                estimate,
-                is_sum,
-            },
-            _,
-        ) => Problem::CostIncreased {
+        Halt::Budget(LedgerError::CostIncreased {
+            call_id,
+            cost,
+            estimate,
+            is_sum,
+        }) => Problem::CostIncreased {
             call_id,
             cost,
             estimate,
             is_sum,
         },
-        Halt::Budget(
-            LedgerError::OverLimit {
-                scope,
-                left_micro_dollars,
-                estimate_micro_dollars,
-                offer,
-            },
-            cheaper_micro_dollars,
-        ) => Problem::OverLimit {
+        Halt::Budget(LedgerError::OverLimit {
+            scope,
+            left_micro_dollars,
+            estimate_micro_dollars,
+            offer,
+        }) => Problem::OverLimit {
             scope,
             offer,
             left_micro_dollars,
             estimate_micro_dollars,
-            cheaper_micro_dollars,
         },
-        Halt::Budget(
-            LedgerError::NeedsConfirmation {
-                task_id,
-                estimate_micro_dollars,
-                ..
-            },
-            _,
-        ) => Problem::Ask {
+        Halt::Budget(LedgerError::NeedsConfirmation {
+            task_id,
+            estimate_micro_dollars,
+            ..
+        }) => Problem::Ask {
             task_id,
             estimate_micro_dollars,
         },
-        Halt::Budget(LedgerError::UnconfirmedPayment, _) => Problem::UnconfirmedPayment,
+        Halt::Budget(LedgerError::UnconfirmedPayment) => Problem::UnconfirmedPayment,
         Halt::Budget(..) => Problem::NoBudget,
         Halt::Api(ApiError::KeyRefused) => Problem::KeyRefused,
         Halt::Api(ApiError::PriceExpired) => Problem::NoModels,
@@ -3941,13 +3913,11 @@ fn start_built_in(
     let model = account::model_for(&catalog, models, Work::Chat, thoroughness)
         .cloned()
         .ok_or(Problem::NoModels)?;
-    let cheaper = catalog.automatic(Work::Chat, Thoroughness::Fast).cloned();
 
     let settings = BuiltinSettings {
         catalog_fetched_at: catalog.fetched_at,
         client,
         ledger: ledger.clone(),
-        cheaper: cheaper.filter(|cheaper| cheaper.model_id != model.model_id),
         model,
         project_id,
     };

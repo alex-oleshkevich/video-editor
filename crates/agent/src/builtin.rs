@@ -20,7 +20,7 @@ use crate::edit::{
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
-use crate::requests::{ChatRequest, Counted, PaidRequest, Submission};
+use crate::requests::{ChatRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{
     AgentEvent, AgentFailure, Message, Shortfall, ToolAction, ToolCall, ToolReply, TurnEnd,
@@ -45,17 +45,14 @@ pub struct BuiltinSettings {
     pub ledger: Ledger,
     /// A model for `Work::Chat` from the catalog.
     pub model: Model,
-    /// Offered when a task stops on a limit.
-    pub cheaper: Option<Model>,
     pub project_id: String,
 }
 
 /// Why the built-in agent stopped a turn.
 #[derive(Debug)]
 pub enum Halt {
-    /// A limit of the app, or a price that the person must confirm. The second value is what
-    /// the same call costs with the cheaper model, when that fits under the limit.
-    Budget(LedgerError, Option<i64>),
+    /// A limit of the app, or a price that the person must confirm.
+    Budget(LedgerError),
     Api(ApiError),
     TooManySteps,
     /// The turn ended without a whole answer.
@@ -65,7 +62,7 @@ pub enum Halt {
 impl From<ApiError> for Halt {
     fn from(error: ApiError) -> Self {
         match error {
-            ApiError::Budget(error) => Self::Budget(error, None),
+            ApiError::Budget(error) => Self::Budget(error),
             error => Self::Api(error),
         }
     }
@@ -74,7 +71,6 @@ impl From<ApiError> for Halt {
 enum Command {
     Prompt(Message, Submission),
     Resume(Option<Confirmation>),
-    ResumeCheaper(Option<Confirmation>),
     Cancel,
 }
 
@@ -129,7 +125,6 @@ impl BuiltinAgent {
             events,
             history: VecDeque::new(),
             halted: None,
-            counted: None,
             spent_micro_dollars: 0,
         };
         thread::Builder::new()
@@ -186,11 +181,6 @@ impl BuiltinAgent {
         let _ = self.commands.send(Command::Resume(confirmation));
     }
 
-    /// The same as `resume`, with the cheaper model for the rest of the task.
-    pub fn resume_cheaper(&self, confirmation: Option<Confirmation>) {
-        let _ = self.commands.send(Command::ResumeCheaper(confirmation));
-    }
-
     pub fn cancel(&self) {
         let mut submission = self
             .submission
@@ -217,7 +207,6 @@ struct Session {
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
     halted: Option<Task>,
-    counted: Option<Counted>,
     spent_micro_dollars: i64,
 }
 
@@ -243,19 +232,6 @@ impl Session {
                     Some(task) => (task, confirmation),
                     None => continue,
                 },
-                Command::ResumeCheaper(confirmation) => {
-                    match (self.halted.take(), &self.settings.cheaper) {
-                        (Some(mut task), Some(cheaper)) => {
-                            task.model = cheaper.clone();
-                            fit_to(&task.model, &mut task.turn);
-                            (task, confirmation)
-                        }
-                        (halted, _) => {
-                            self.halted = halted;
-                            continue;
-                        }
-                    }
-                }
                 // A stopped task that the person cancels can no longer be resumed or paid for.
                 Command::Cancel => {
                     if let Some(halted) = self.halted.take() {
@@ -429,24 +405,16 @@ impl Session {
             let left = left.map_or_else(|| "no limit".to_owned(), |(_, left)| dollars(left));
             format!("From the editor: budget left for this task: {left}.")
         });
-        let messages_with = |turn: &[Value]| {
-            let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
-            messages.extend(self.history.iter().flatten().cloned());
-            messages.extend_from_slice(turn);
-            add_line(messages.last_mut(), budget.as_deref());
-            messages
-        };
-        let messages = messages_with(&task.turn);
+        let mut messages = vec![json!({ "role": "system", "content": INSTRUCTIONS })];
+        messages.extend(self.history.iter().flatten().cloned());
+        messages.extend_from_slice(&task.turn);
+        add_line(messages.last_mut(), budget.as_deref());
 
         let model = &task.model;
-        let request = |model: &Model| ChatRequest {
+        let request = ChatRequest {
             messages: &messages,
             tools,
             is_watching: false,
-            counted: self
-                .counted
-                .as_ref()
-                .filter(|counted| model.has_one_build && counted.model_id == model.model_id),
             max_output_tokens: match model.max_output_tokens {
                 0 => MAX_OUTPUT_TOKENS,
                 of_model => of_model.min(MAX_OUTPUT_TOKENS),
@@ -465,36 +433,10 @@ impl Session {
                 &task.task_id,
                 &self.settings.project_id,
                 model,
-                request(model),
+                request,
                 unasked.as_mut().or(confirmation),
             )
-            .map_err(|refusal| {
-                let cheaper = match &refusal {
-                    LedgerError::OverLimit {
-                        left_micro_dollars,
-                        estimate_micro_dollars,
-                        ..
-                    } => self
-                        .settings
-                        .cheaper
-                        .as_ref()
-                        .and_then(|cheaper| {
-                            let mut turn = task.turn.clone();
-                            fit_to(cheaper, &mut turn);
-                            let messages = messages_with(&turn);
-                            let request = ChatRequest {
-                                messages: &messages,
-                                ..request(cheaper)
-                            };
-                            cheaper.estimate(request.usage())
-                        })
-                        .filter(|cheaper| {
-                            cheaper < estimate_micro_dollars && cheaper <= left_micro_dollars
-                        }),
-                    _ => None,
-                };
-                Halt::Budget(refusal, cheaper)
-            })?;
+            .map_err(Halt::Budget)?;
         add_line(task.turn.last_mut(), budget.as_deref());
         task.step_count += 1;
         let estimate = reserved.estimate_micro_dollars();
@@ -537,13 +479,6 @@ impl Session {
             .await
             .unwrap_or(Err(ApiError::Network));
         let reply = reply.map_err(Halt::from)?;
-        if let Some(tokens) = reply.tokens {
-            self.counted = Some(Counted {
-                model_id: task.model.model_id.clone(),
-                messages,
-                tokens,
-            });
-        }
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
         self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);
@@ -751,14 +686,6 @@ fn add_line(message: Option<&mut Value>, line: Option<&str>) {
         Value::String(text) => text.push_str(&format!("\n\n{line}")),
         _ => {}
     }
-}
-
-/// What another model can take of a turn that is not over.
-fn fit_to(model: &Model, turn: &mut [Value]) {
-    if !takes_images(model) {
-        drop_pictures(turn);
-    }
-    drop_reasoning(turn);
 }
 
 // Only the steps of one turn need it, and another model may refuse it.
