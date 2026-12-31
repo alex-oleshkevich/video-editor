@@ -121,8 +121,8 @@ impl Making {
             Self::Video | Self::Image => tr("What should it show?", "Что должно быть в кадре?"),
             Self::Music => tr("How should it sound?", "Как это должно звучать?"),
             Self::Effect => tr(
-                "How should it sound? Put words to say in quotes",
-                "Как это должно звучать? Слова для озвучки — в кавычках",
+                "How should it sound? For a voiceover, write Say: \"your words\"",
+                "Как это должно звучать? Для озвучки напишите Скажи: «ваши слова»",
             ),
         }
     }

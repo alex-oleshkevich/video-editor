@@ -648,13 +648,14 @@ fn a_late_report_of_an_outside_agent_does_not_lower_the_cost() {
     assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
 }
 
-// A voiceover is held by the length of its text, and a sound without words at the most there is.
+// A voiceover is held by the length of its text, and every other sound at the most there is.
 // GIVEN a sound model at $0.15 a minute
-// WHEN a voiceover of 40 characters, a noise, a sound of a stated 20 s and one of 10 min are priced
-// THEN the voiceover is held for 15 s and the noise for the 6 min the model can return
-// AND the stated 20 s are held for 40 s, and nothing above 6 min
+// WHEN a voiceover of 40 characters is priced, alone and with stated lengths of 1 s, 20 s and 10 min
+// AND a sound without quoted words and a noise that quotes a film are priced, each stated as 1 s
+// THEN the voiceover is held for 15 s, a stated length only raises that, and never above 6 min
+// AND the other sounds are held for the 6 min the model can return
 #[test]
-fn a_sound_is_held_by_its_words_or_stated_length() {
+fn only_a_voiceover_is_held_below_the_longest_sound() {
     let model = Model {
         price: Price::AudioSecond(2_500_000_000),
         ..video_model()
@@ -663,9 +664,12 @@ fn a_sound_is_held_by_its_words_or_stated_length() {
 
     let voiceover = "Say warmly: \"Fresh coffee every morning\"";
     assert_eq!(held(voiceover, None), Some(37_500));
-    assert_eq!(held("A door with a \"thud\"", None), Some(900_000));
-    assert_eq!(held("Rain on a roof", Some(20)), Some(100_000));
-    assert_eq!(held("Rain on a roof", Some(600)), Some(900_000));
+    assert_eq!(held(voiceover, Some(1)), Some(37_500));
+    assert_eq!(held(voiceover, Some(20)), Some(100_000));
+    assert_eq!(held(voiceover, Some(600)), Some(900_000));
+    assert_eq!(held("Rain on a tin roof", Some(1)), Some(900_000));
+    let noise = "A slam like in \"The Shining\"";
+    assert_eq!(held(noise, Some(1)), Some(900_000));
 }
 
 fn video_model() -> Model {

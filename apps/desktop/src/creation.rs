@@ -91,7 +91,7 @@ impl Kind {
 pub struct Order {
     pub kind: Kind,
     pub prompt: String,
-    /// The length of a video, or the stated length of a sound effect; 0 when none is stated.
+    /// The length of a video, or the stated length of a sound; 0 when none is stated.
     pub seconds: u32,
     pub aspect_ratio: String,
     #[serde(skip)]

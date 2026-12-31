@@ -59,12 +59,13 @@ No task relaxes these without the user's approval.
   reservation. For a step of the built-in agent the reservation is the likely price without the
   cache: usually above the real price, and not a ceiling, so one step can go a little over a limit.
   The next one waits for its price, also when it was stopped, and does not start over the limit. A
-  voiceover that quotes its words, or a sound with a stated length, is reserved by that length, which
-  is not a ceiling either: rarely it costs more and goes over a limit. Other paid calls wait until
-  the price of a sound is known or the person counts its estimate. An agent cannot raise a limit.
-  With "Ask for permission" off, the price threshold, a dearer quote and a small overrun do not ask;
-  reservations, limits, an unconfirmed payment, face consent and "Advice only" still hold, and only
-  the person changes the switch or a limit.
+  voiceover (a sound that quotes two or more words to say, at the start or after a colon) is reserved
+  by the length of its text, and a stated length can only raise that. This is not a ceiling either:
+  rarely a voiceover costs more and goes over a limit. Other paid calls wait until the price of a
+  sound is known or the person counts its estimate. An agent cannot raise a limit. With "Ask for
+  permission" off, the price threshold, a dearer quote and a small overrun do not ask; reservations,
+  limits, an unconfirmed payment, face consent and "Advice only" still hold, and only the person
+  changes the switch or a limit.
 - **Media leaves the computer only when the task needs it.** Send the selected range or sampled
   frames, never the whole source, and only to the provider the user chose.
 - **An agent gets editor tools, not the shell.** The app grants its own MCP tools; it shows every

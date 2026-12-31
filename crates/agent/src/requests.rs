@@ -233,29 +233,38 @@ pub struct SoundRequest<'a> {
 }
 
 impl SoundRequest<'_> {
-    /// A voiceover quotes the words to say. One quoted word is mostly the name of a noise.
+    /// A voiceover quotes two or more words to say, at the start or after a colon. A quote in any
+    /// other place is mostly a name in the description of a noise.
     pub fn is_voiceover(&self) -> bool {
-        self.prompt
-            .split(['"', '“', '”', '„', '«', '»'])
-            .skip(1)
-            .step_by(2)
-            .any(|quoted| quoted.split_whitespace().nth(1).is_some())
+        let parts: Vec<&str> = self.prompt.split(['"', '“', '”', '„', '«', '»']).collect();
+
+        // Each pair is the text before a quote and the text inside it.
+        let (pairs, _) = parts.as_chunks::<2>();
+
+        pairs.iter().enumerate().any(|(index, [before, quoted])| {
+            let before = before.trim_end();
+            let is_said = before.ends_with(':') || (index == 0 && before.is_empty());
+            is_said && quoted.split_whitespace().nth(1).is_some()
+        })
     }
 
     // The model chooses the length: this is a likely most, not a ceiling.
     fn held_seconds(&self) -> u32 {
-        // All of the prompt is counted, not only the quoted words: a part of the margin.
-        let spoken = self.is_voiceover().then(|| {
-            let seconds = self.prompt.chars().count().div_ceil(SLOW_CHARS_PER_SECOND);
-            u32::try_from(seconds).unwrap_or(MAX_SOUND_SECONDS)
-        });
-        let stated = self
-            .seconds
-            .map(|seconds| seconds.saturating_add(seconds / 2));
+        if !self.is_voiceover() {
+            return MAX_SOUND_SECONDS;
+        }
 
-        spoken.max(stated).map_or(MAX_SOUND_SECONDS, |seconds| {
-            seconds.saturating_add(SPARE_SECONDS).min(MAX_SOUND_SECONDS)
-        })
+        // All of the prompt is counted, not only the quoted words: a part of the margin.
+        let spoken = self.prompt.chars().count().div_ceil(SLOW_CHARS_PER_SECOND);
+        let spoken = u32::try_from(spoken).unwrap_or(MAX_SOUND_SECONDS);
+        // The agent states the length: it can only raise the hold.
+        let stated = self.seconds.unwrap_or(0);
+        let stated = stated.saturating_add(stated / 2);
+
+        spoken
+            .max(stated)
+            .saturating_add(SPARE_SECONDS)
+            .min(MAX_SOUND_SECONDS)
     }
 }
 
