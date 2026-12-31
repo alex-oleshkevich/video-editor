@@ -297,7 +297,7 @@ pub fn unanswered_payment(cx: &App) -> Option<Div> {
     Some(card(
         "warning",
         title.into(),
-        text.into(),
+        text,
         vec![
             act_button(
                 "ask-unanswered-payment",
