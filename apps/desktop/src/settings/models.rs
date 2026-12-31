@@ -26,8 +26,11 @@ const OPTIONS_SHOWN: usize = 7;
 const MICRO_PER_DOLLAR: i64 = 1_000_000;
 const PRICE_SECONDS: u32 = 10;
 const SECONDS_PER_MINUTE: u32 = 60;
+const SECONDS_PER_HOUR: u32 = 3_600;
+// Tenths of a cent.
+const SHOWN_HOUR_STEP: i64 = 1_000;
 
-const WORKS: [(Work, Label); 7] = [
+const WORKS: [(Work, Label); 8] = [
     (Work::Chat, Label("Chat and editing", "Чат и монтаж")),
     (Work::Watch, Label("Watching video", "Просмотр видео")),
     (Work::CreateVideo, Label("Creating video", "Создание видео")),
@@ -35,6 +38,10 @@ const WORKS: [(Work, Label); 7] = [
     (Work::Image, Label("Pictures", "Картинки")),
     (Work::Music, Label("Music", "Музыка")),
     (Work::Sound, Label("Sound effects", "Звуковые эффекты")),
+    (
+        Work::Transcribe,
+        Label("Speech recognition", "Распознавание речи"),
+    ),
 ];
 
 enum List {
@@ -542,6 +549,12 @@ fn price_text(model: &Model, work: Work) -> Option<String> {
                 seconds: SECONDS_PER_MINUTE,
             })
             .map(money),
+        // The price of a second is rounded up, so an hour of them is a hair above the listed one.
+        (_, Work::Transcribe) => model
+            .estimate(Usage::Speech {
+                seconds: SECONDS_PER_HOUR,
+            })
+            .map(|hour| money(hour - hour % SHOWN_HOUR_STEP)),
         _ => None,
     }
 }
@@ -562,6 +575,7 @@ fn price_meaning(work: Work) -> &'static str {
         ),
         Work::Music => ("Price per song or fragment", "Цена за песню или фрагмент"),
         Work::Sound => ("Price per minute of sound", "Цена за минуту звука"),
+        Work::Transcribe => ("Price per hour of speech", "Цена за час речи"),
     };
 
     match Language::current() {

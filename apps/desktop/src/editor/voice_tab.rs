@@ -469,7 +469,7 @@ fn still_quieter(numbers: &[usize]) -> String {
     }
 }
 
-fn failure_text(failure: RecordFailure) -> &'static str {
+pub(super) fn failure_text(failure: RecordFailure) -> &'static str {
     match failure {
         RecordFailure::NoMicrophone => tr(
             "No microphone found. Connect one and try again",

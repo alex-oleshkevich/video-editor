@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
+use tracing_subscriber::filter::{FilterExt, LevelFilter, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, fmt, registry};
@@ -44,6 +45,19 @@ const WINDOW_WIDTH: f32 = 1440.0;
 const WINDOW_HEIGHT: f32 = 900.0;
 const MIN_WINDOW_WIDTH: f32 = 1100.0;
 const MIN_WINDOW_HEIGHT: f32 = 640.0;
+
+/// These libraries log whole messages, and a message can hold what the person wrote or said. No
+/// setting of `RUST_LOG` turns them on.
+fn logs_messages(target: &str) -> bool {
+    [
+        "agent_client_protocol",
+        "rmcp",
+        "tungstenite",
+        "tokio_tungstenite",
+    ]
+    .iter()
+    .any(|library| target.starts_with(library))
+}
 
 fn main() -> Result<()> {
     // The bridge owns the standard output, so nothing may print before it.
@@ -59,11 +73,12 @@ fn main() -> Result<()> {
         return result;
     }
 
-    // These libraries log whole messages, and a message can hold what the person wrote.
+    // Without a level of its own this filter would let every record of `log` through to the check.
+    let is_loggable =
+        filter_fn(|record| !logs_messages(record.target())).with_max_level_hint(LevelFilter::TRACE);
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warn"))
-        .add_directive("agent_client_protocol=off".parse()?)
-        .add_directive("rmcp=off".parse()?);
+        .and(is_loggable);
     let agent_log = files::AgentLog::start();
     let agent_steps = fmt::layer()
         .with_ansi(false)

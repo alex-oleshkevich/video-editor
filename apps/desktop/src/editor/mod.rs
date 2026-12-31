@@ -506,6 +506,13 @@ impl EditorView {
         self.chat.update(cx, |_, cx| ChatView::read_catalog(cx));
     }
 
+    /// The microphone must not stay on while its button is out of sight.
+    pub fn drop_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| {
+            chat.drop_dictation(window, cx);
+        });
+    }
+
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Result(_))) {
             self.close_overlay(window, cx);
@@ -629,6 +636,7 @@ impl EditorView {
                     window.toggle_fullscreen();
                 }
                 self.overlay = None;
+                self.drop_dictation(window, cx);
                 self.full_screen = Some(FullScreen {
                     has_taken_the_window,
                     close_shown: None,

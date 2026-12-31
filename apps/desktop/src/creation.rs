@@ -1198,13 +1198,13 @@ pub fn arrival(
     }
 }
 
-struct Prepared {
-    client: Client,
-    ledger: Ledger,
+pub struct Prepared {
+    pub client: Client,
+    pub ledger: Ledger,
 }
 
 // It reads the keychain and the disk: never on the UI thread.
-fn prepare() -> Result<Prepared, Problem> {
+pub fn prepare() -> Result<Prepared, Problem> {
     let key = read_key()
         .map_err(|_| Problem::NoKeychain)?
         .ok_or(Problem::NoKey)?;

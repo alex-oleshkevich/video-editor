@@ -9,13 +9,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use editor_agent::{
     AgentEvent, ApiError, ApiKey, AttachedFrame, BuiltinAgent, BuiltinSettings, Catalog,
-    ChatRequest, Checked, Client, Confirmation, EditRequest, Grouping, Halt, ImageRequest, Ledger,
-    LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable, Shortfall, Submission,
-    ToolAction, ToolReply, TurnEnd, Usage, VideoRequest, Work, in_background, search,
+    ChatRequest, Checked, Client, Confirmation, Dictated, EditRequest, Grouping, Halt,
+    ImageRequest, Ledger, LedgerError, Limits, Message, Model, Price, Reserved, Scope, Searchable,
+    Shortfall, Submission, ToolAction, ToolReply, TranscribeRequest, TurnEnd, Usage, VideoRequest,
+    Work, audio_channel, cancel_channel, in_background, search,
 };
 use editor_core::{MediaId, VideoId};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use support::{Answer, DOLLAR, Folder, KEY, Server, charge, limits, set_limits};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use ulid::Ulid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -2190,6 +2196,186 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
     );
     assert!(ledger.was_free(&call_id).unwrap());
     assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+fn speech_model() -> Model {
+    Model {
+        model_id: "elevenlabs/scribe-v3-live".into(),
+        ..media_model(Price::AudioSecond(50_000_000))
+    }
+}
+
+fn reserved_speech(ledger: &Ledger) -> Reserved<TranscribeRequest> {
+    let request = TranscribeRequest { seconds: 300 };
+    ledger
+        .reserve_for("task", "project", &speech_model(), request, None)
+        .unwrap()
+}
+
+// Words arrive while the person speaks, and the session is paid for the time it was open.
+// GIVEN a speech model at $0.00005 a second and a hold for 300 seconds, $0.015
+// WHEN a piece of sound is sent and the sound then ends
+// THEN the guess arrives first and the final words replace it
+// AND the sound goes with the key, and the last chunk asks to commit
+// AND the seconds the session was open replace the hold
+#[tokio::test]
+async fn dictated_words_arrive_and_the_open_seconds_are_paid() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut key = None;
+        let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
+            key = request.headers().get("authorization").cloned();
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        let said = |kind: &str, text: &str| {
+            Frame::text(json!({ "message_type": kind, "text": text }).to_string())
+        };
+        let first = socket.next().await.unwrap().unwrap();
+        socket
+            .send(said("partial_transcript", "hel"))
+            .await
+            .unwrap();
+        let last = socket.next().await.unwrap().unwrap();
+        let words = said("committed_transcript", " hello ");
+        socket.send(words).await.unwrap();
+        socket.close(None).await.unwrap();
+        while socket.next().await.is_some() {}
+        let chunk = |frame: Frame| -> serde_json::Value {
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        };
+        (key, chunk(first), chunk(last))
+    });
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    assert_eq!(reserved.estimate_micro_dollars(), 15_000);
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    drop(sender);
+    let mut heard = Vec::new();
+    let (_cancel, cancelled) = cancel_channel();
+
+    client
+        .dictate(checked(reserved), audio, cancelled, |new| {
+            heard.push(new.clone());
+        })
+        .await
+        .unwrap();
+
+    let version = |committed: &str, partial: &str| Dictated {
+        committed: committed.into(),
+        partial: partial.into(),
+    };
+    assert_eq!(heard, [version("", "hel"), version("hello", "")]);
+    let (key, first, last) = server.await.unwrap();
+    assert_eq!(key.unwrap(), format!("Bearer {KEY}").as_str());
+    assert_eq!(
+        first,
+        json!({ "message_type": "input_audio_chunk", "audio_base_64": "AQI=",
+            "commit": false, "sample_rate": 16000 })
+    );
+    assert_eq!(last["commit"], true);
+    let cost = ledger.cost_of(&call_id).unwrap();
+    assert!((50..15_000).contains(&cost), "{cost}");
+}
+
+// A session that is refused costs nothing.
+// GIVEN a key without access to live speech, which is answered with 403
+// WHEN the person dictates
+// THEN the reply says that the key has no access
+// AND the money held for the session is given back
+#[tokio::test]
+async fn a_refused_live_session_gives_the_money_back() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Status(403));
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (_cancel, cancelled) = cancel_channel();
+
+    let result = server
+        .client()
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::NoLiveAccess)), "{result:?}");
+    assert!(ledger.was_free(&call_id).unwrap());
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 0);
+}
+
+// A dictation that was cancelled opens no paid session.
+// GIVEN a hold for a session, sound that waits to be sent, and a dictation that was cancelled
+// WHEN the session would open
+// THEN no request reaches the server
+// AND the money held for the session is given back
+#[tokio::test]
+async fn a_cancelled_dictation_opens_no_session() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let server = Server::start(|_, _| Answer::Status(403));
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (cancel, cancelled) = cancel_channel();
+    drop(cancel);
+
+    let result = server
+        .client()
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::Stopped)), "{result:?}");
+    assert!(server.requests().is_empty());
+    assert!(ledger.was_free(&call_id).unwrap());
+}
+
+// A quit pays for the open session, and pays once.
+// GIVEN an open live session
+// WHEN the app quits
+// THEN the session is paid before it has ended
+// AND its later end does not change what was paid
+#[tokio::test]
+async fn a_quit_pays_for_the_open_session() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let client = Client::with_local_server(ApiKey::new(KEY), &base, WAIT).unwrap();
+    let reserved = reserved_speech(&ledger);
+    let call_id = reserved.call_id().to_owned();
+    let (quitting, paid_call) = (ledger.clone(), call_id.clone());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let accept = |_: &Request, response: Response| Ok(response);
+        let mut socket = accept_hdr_async(stream, accept).await.unwrap();
+        socket.next().await.unwrap().unwrap();
+        quitting.settle_open_dictation();
+        assert!(quitting.was_settled(&paid_call).unwrap());
+        let paid = quitting.cost_of(&paid_call).unwrap();
+        socket.close(None).await.unwrap();
+        while socket.next().await.is_some() {}
+        paid
+    });
+    let (sender, audio) = audio_channel();
+    sender.send(vec![1, 2]).unwrap();
+    let (_cancel, cancelled) = cancel_channel();
+
+    let result = client
+        .dictate(checked(reserved), audio, cancelled, |_| {})
+        .await;
+
+    assert!(matches!(result, Err(ApiError::Disconnected)), "{result:?}");
+    let paid = server.await.unwrap();
+    assert_eq!(ledger.cost_of(&call_id).unwrap(), paid);
 }
 
 // The built-in agent says why a turn has no whole answer, and runs nothing of a cut one.

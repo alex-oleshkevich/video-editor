@@ -23,6 +23,7 @@ cosmic-text = "0.19.0"
 cpal = "0.18.2"
 ebur128 = "0.1.11"
 ffmpeg-next = "9.1.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 gpui = "0.3.0"
 image = { version = "0.25.10", default-features = false }
 gpui-component = "1.1.0"
@@ -41,6 +42,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 trash = "5.4.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

@@ -457,6 +457,9 @@ impl Workspace {
             Screen::Editor(editor) => Some(editor.clone()),
             _ => None,
         };
+        if let Some(editor) = &editor {
+            editor.update(cx, |editor, cx| editor.drop_dictation(window, cx));
+        }
         let view = cx.new(|cx| SettingsView::new(workspace, page, window, cx));
         self.screen = Screen::Settings(view, editor);
         cx.notify();
