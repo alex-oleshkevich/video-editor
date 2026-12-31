@@ -20,7 +20,7 @@ use crate::edit::{
 use crate::ledger::{Confirmation, Ledger, LedgerError};
 use crate::models::{Catalog, Model, Work, dollars};
 use crate::openrouter::{ApiError, Client, RUNTIME, Reply, ToolUse, image_part};
-use crate::requests::{ChatRequest, PaidRequest, Submission};
+use crate::requests::{ChatRequest, Counted, PaidRequest, Submission};
 use crate::tools::{INSTRUCTIONS, OPEN_SKILL, action, built_in, reply_timeout, tools};
 use crate::{
     AgentEvent, AgentFailure, Message, Shortfall, ToolAction, ToolCall, ToolReply, TurnEnd,
@@ -129,6 +129,7 @@ impl BuiltinAgent {
             events,
             history: VecDeque::new(),
             halted: None,
+            counted: None,
             spent_micro_dollars: 0,
         };
         thread::Builder::new()
@@ -216,6 +217,7 @@ struct Session {
     /// One list of messages for each turn, so a tool call never loses its result.
     history: VecDeque<Vec<Value>>,
     halted: Option<Task>,
+    counted: Option<Counted>,
     spent_micro_dollars: i64,
 }
 
@@ -441,6 +443,10 @@ impl Session {
             messages: &messages,
             tools,
             is_watching: false,
+            counted: self
+                .counted
+                .as_ref()
+                .filter(|counted| model.has_one_build && counted.model_id == model.model_id),
             max_output_tokens: match model.max_output_tokens {
                 0 => MAX_OUTPUT_TOKENS,
                 of_model => of_model.min(MAX_OUTPUT_TOKENS),
@@ -531,6 +537,13 @@ impl Session {
             .await
             .unwrap_or(Err(ApiError::Network));
         let reply = reply.map_err(Halt::from)?;
+        if let Some(tokens) = reply.tokens {
+            self.counted = Some(Counted {
+                model_id: task.model.model_id.clone(),
+                messages,
+                tokens,
+            });
+        }
 
         let cost = reply.cost_micro_dollars.unwrap_or(estimate);
         self.spent_micro_dollars = self.spent_micro_dollars.saturating_add(cost);

@@ -1705,7 +1705,10 @@ fn problem_text(problem: &Problem) -> String {
                 )
             };
         }
-        Problem::Ask { .. } => tr("Go on with the next step?", "Сделать следующий шаг?"),
+        Problem::Ask { .. } => tr(
+            "Pay the model for the next step of your request? The price is the most it can cost",
+            "Оплатить модели следующий шаг вашей просьбы? Цена — максимум, который он может стоить",
+        ),
         Problem::NoKey => tr(
             "The built-in agent needs your OpenRouter key. Add it in Settings",
             "Встроенному агенту нужен ваш ключ OpenRouter. Добавьте его в настройках",

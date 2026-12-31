@@ -46,6 +46,8 @@ fn chat_model() -> Model {
         tasks: Vec::new(),
         required_inputs: Vec::new(),
         frame_images: Vec::new(),
+        has_every_price: false,
+        has_one_build: false,
     }
 }
 
@@ -492,6 +494,7 @@ async fn a_known_cost_survives_a_broken_stream() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -519,6 +522,7 @@ async fn zero_cost_in_a_broken_stream_is_not_a_refusal() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -552,6 +556,7 @@ async fn a_locked_receipt_database_does_not_block_another_chat() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let slow_call = slow_folder
         .ledger()
@@ -594,6 +599,7 @@ async fn an_overrun_before_sending_keeps_the_next_request_home() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let first = ledger
         .reserve_for("first", "project", &chat_model(), request(), None)
@@ -716,6 +722,7 @@ async fn a_watching_request_caps_reasoning_and_price() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: true,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
@@ -789,6 +796,7 @@ async fn only_claude_is_asked_to_cache_and_a_cache_write_is_reserved() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         let reserved = ledger
             .reserve_for("task", "project", model, request, None)
@@ -889,6 +897,7 @@ async fn the_reservation_covers_the_price_cap() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &model, request, None)
@@ -906,8 +915,154 @@ async fn the_reservation_covers_the_price_cap() {
         json!({ "max_price": { "prompt": 0.3, "completion": 1.2 } })
     );
     // A token is at most one byte; dollars a million tokens are micro-dollars a token.
-    let input_tokens = messages[0].to_string().len() as i64;
+    let input_tokens = messages[0].to_string().len() as i64 + 1000;
     assert_eq!(estimate, (input_tokens * 3 + 1000 * 12 + 9) / 10);
+}
+
+// Text in any script is held at the most tokens a provider can make of it.
+// GIVEN a model that may cost up to $2 a million input tokens
+// WHEN 100 letters `a` in a message give way to 100 characters of another script
+// THEN each is held as the longest form a provider may read: `\u0416`, or the words of a ligature
+#[test]
+fn text_in_any_script_is_held_at_its_longest_form() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let model = media_model(Price::Tokens {
+        input: 1_000_000,
+        output: 1_000_000,
+        request: 0,
+        long: Vec::new(),
+        cache_writes: Vec::new(),
+    });
+    let held = |character: &str| {
+        let messages = [json!({ "role": "user", "content": character.repeat(100) })];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: &[],
+            max_output_tokens: 1000,
+            is_watching: false,
+            counted: None,
+        };
+        let reserved = ledger
+            .reserve_for("task", "project", &model, request, None)
+            .unwrap();
+        let estimate = reserved.estimate_micro_dollars();
+        reserved.release();
+        estimate
+    };
+
+    let latin = held("a");
+
+    for (character, tokens) in [
+        ("Ж", 6),
+        ("語", 6),
+        ("🎬", 12),
+        ("㌖", 18),
+        ("\u{fdfa}", 33),
+    ] {
+        assert_eq!(held(character) - latin, 100 * (tokens - 1) * 2);
+    }
+}
+
+// The price of a chat model covers each provider that may answer.
+// GIVEN a chat model listed at $2 a million input tokens
+// AND providers at $2 and $2.20, who take a quarter more for a write to the cache
+// AND a priority tier at $12, which is not asked for
+// WHEN the list of models is read
+// THEN a million input tokens are held at the $2.20 provider's cache write and 1%
+#[tokio::test]
+async fn a_chat_is_held_at_the_dearest_provider() {
+    const MODEL_ID: &str = "anthropic/claude-sonnet-5.6";
+    let server = Server::start(|request, _| {
+        let pricing = |input: &str, write: &str| {
+            json!({ "prompt": input, "completion": "0.00001", "input_cache_write": write,
+                "discount": 0 })
+        };
+        let data = if request.line.contains(&format!("{MODEL_ID}/endpoints")) {
+            json!({ "name": "Sonnet", "endpoints": [
+                { "pricing": pricing("0.000002", "0.0000025"), "service_tier": null },
+                { "pricing": pricing("0.0000022", "0.00000275"), "service_tier": null },
+                { "pricing": pricing("0.000012", "0.000015"), "service_tier": "priority" },
+            ] })
+        } else if request.line.contains("output_modalities=all") {
+            json!([{ "id": MODEL_ID, "name": "Sonnet",
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "supported_parameters": ["tools"], "pricing": pricing("0.000002", "0.0000025") }])
+        } else {
+            json!([])
+        };
+        Answer::Json(json!({ "data": data }).to_string())
+    });
+
+    let catalog = Catalog::fetch(&server.client()).await.unwrap();
+
+    let million = Usage::Tokens {
+        input: 1_000_000,
+        output: 0,
+    };
+    let model = catalog.get(MODEL_ID).unwrap();
+    assert_eq!(model.estimate(million), Some(2_777_500));
+}
+
+// A step is held at what the provider counted before, and only the new messages at their most.
+// GIVEN a model that is the same at all providers, at up to $4 / $20 a million tokens
+// AND a first step that the provider counts as 20,000 tokens and 500 of answer
+// WHEN that step leaves a tenth of its estimate, too little for the next one
+// THEN the next step is held at less than half of the first
+// AND at no less than the 20,500 counted tokens, the wrapper of 1,000 and an answer of 1,000
+#[test]
+fn the_next_step_is_held_at_what_the_provider_counted() {
+    let folder = Folder::new();
+    set_limits(&folder.ledger(), limits(1)).unwrap();
+    let first_estimate = Arc::new(AtomicI64::new(0));
+    let estimate = Arc::clone(&first_estimate);
+    let server = Server::start(move |_, _| {
+        let cost = estimate.load(Ordering::SeqCst) / 10 * 9;
+        Answer::Events(vec![json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_0",
+                "function": { "name": "no_such_tool", "arguments": "{}" } }] } }],
+            "usage": { "cost": cost as f64 / DOLLAR as f64,
+                "prompt_tokens": 20_000, "completion_tokens": 500 },
+        })])
+    });
+    let (agent, events) = BuiltinAgent::start(BuiltinSettings {
+        catalog_fetched_at: now(),
+        client: server.client(),
+        ledger: folder.ledger(),
+        model: Model {
+            has_one_build: true,
+            ..chat_model()
+        },
+        cheaper: None,
+        project_id: "project".into(),
+    })
+    .unwrap();
+    let refused_estimate = || {
+        loop {
+            if let AgentEvent::Halted(Halt::Budget(
+                LedgerError::OverLimit {
+                    estimate_micro_dollars,
+                    ..
+                },
+                _,
+            )) = events.recv_timeout(WAIT).unwrap()
+            {
+                events.recv_timeout(WAIT).unwrap();
+                break estimate_micro_dollars;
+            }
+        }
+    };
+
+    agent.send(message("cut the start"));
+    let first = refused_estimate();
+    first_estimate.store(first, Ordering::SeqCst);
+    set_limits(&folder.ledger(), limits(first)).unwrap();
+    agent.resume(None);
+    let next = refused_estimate();
+
+    assert_eq!(server.requests().len(), 1);
+    assert!(next < first / 2, "{next} after {first}");
+    assert!(next >= 21_500 * 4 + 1_000 * 20, "{next}");
 }
 
 // A chat is asked about by its listed price and limited by the most it can cost.
@@ -925,6 +1080,7 @@ fn a_chat_is_asked_about_at_the_listed_price_and_limited_at_the_ceiling() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let model = chat_model();
     let mut asking = limits(DOLLAR);
@@ -954,6 +1110,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let model = chat_model();
     let reserved = ledger
@@ -1990,6 +2147,7 @@ async fn a_held_call_asks_when_questions_are_back_on() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let held = ledger
         .reserve_for("task", "project", &chat_model(), request, Some(&mut yes))
@@ -2048,6 +2206,7 @@ async fn a_held_call_that_no_longer_fits_is_not_sent() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         ledger
             .reserve_for("task", "project", &model, request, Some(&mut unasked()))
@@ -2177,6 +2336,7 @@ async fn a_retry_that_is_no_longer_allowed_is_not_sent() {
         tools: &[],
         max_output_tokens: 1000,
         is_watching: false,
+        counted: None,
     };
     let reserved = ledger
         .reserve_for("task", "project", &chat_model(), request, None)
@@ -2497,6 +2657,7 @@ async fn a_stream_without_an_answer_fails() {
             tools: &[],
             max_output_tokens: 1000,
             is_watching: false,
+            counted: None,
         };
         let reserved = folder
             .ledger()

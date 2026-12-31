@@ -3010,6 +3010,8 @@ mod tests {
             tasks: Vec::new(),
             required_inputs: Vec::new(),
             frame_images: Vec::new(),
+            has_every_price: false,
+            has_one_build: false,
         }
     }
 

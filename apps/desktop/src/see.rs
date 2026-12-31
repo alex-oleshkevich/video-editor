@@ -789,6 +789,7 @@ fn request(to_watch: &ToWatch) -> ChatRequest<'_> {
         tools: &[],
         max_output_tokens: NOTE_TOKENS * to_watch.spans.len() as u64 + NOTE_REASONING_TOKENS,
         is_watching: true,
+        counted: None,
     }
 }
 

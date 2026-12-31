@@ -20,6 +20,8 @@ pub(crate) const MAX_CALL_MICRO_DOLLARS: i64 = 1_000_000_000_000;
 const PICO_PER_MICRO: u128 = 1_000_000;
 // The listed price is the cheapest provider's: a cap at it leaves no other one to fall back on.
 const CEILING_FACTOR: u64 = 2;
+// A cap exactly at a price could lose its provider to rounding.
+const KNOWN_PRICE_MARGIN: u64 = 100;
 const MIN_INPUT_CEILING: u64 = 300_000;
 const MIN_OUTPUT_CEILING: u64 = 1_200_000;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
@@ -229,6 +231,12 @@ pub struct Model {
     /// Which frames of a new video it can be given: `first_frame`, `last_frame`.
     #[serde(default)]
     pub frame_images: Vec<String>,
+    /// `price` is the dearest of all its providers, not the cheapest one's.
+    #[serde(default)]
+    pub has_every_price: bool,
+    /// Every provider runs the same build of it, so they all count the same tokens.
+    #[serde(default)]
+    pub has_one_build: bool,
 }
 
 impl Model {
@@ -289,6 +297,11 @@ impl Model {
         let (input, output) = self.token_prices(input_tokens)?;
         if input == 0 && output == 0 {
             return Some((0, 0));
+        }
+        if self.has_every_price {
+            let with_margin =
+                |price: Pico| price.saturating_add(price.div_ceil(KNOWN_PRICE_MARGIN));
+            return Some((with_margin(input), with_margin(output)));
         }
 
         Some((
@@ -561,12 +574,14 @@ impl Catalog {
         for model_id in LIVE_TRANSCRIPTION {
             let client = client.clone();
             // One that does not load is not listed.
-            live.spawn(async move {
-                let path = format!("models/{model_id}/endpoints");
-                let answer: Result<DescribedModel, ApiError> = client.public(&path).await;
-                answer
-                    .ok()
-                    .and_then(|answer| live_model(model_id, answer.data))
+            live.spawn(async move { live_model(model_id, described(&client, model_id).await?) });
+        }
+        let mut chats = JoinSet::new();
+        for model_id in Work::Chat.preferred() {
+            let client = client.clone();
+            chats.spawn(async move {
+                let price = dearest_price(&described(&client, model_id).await?)?;
+                Some((model_id, price))
             });
         }
         let live: Vec<Model> = live.join_all().await.into_iter().flatten().collect();
@@ -582,6 +597,12 @@ impl Catalog {
                 .filter(|listed| is_model_id(&listed.id) && !listed.id.ends_with(":batch"))
                 .map(|listed| model(listed, &videos, &images)),
         );
+        for (model_id, price) in chats.join_all().await.into_iter().flatten() {
+            if let Some(model) = models.iter_mut().find(|model| model.model_id == model_id) {
+                model.price = price;
+                model.has_every_price = true;
+            }
+        }
         let fetched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -616,6 +637,13 @@ impl Catalog {
     }
 }
 
+async fn described(client: &Client, model_id: &str) -> Option<Described> {
+    let path = format!("models/{model_id}/endpoints");
+    let answer: Result<DescribedModel, ApiError> = client.public(&path).await;
+
+    answer.ok().map(|answer| answer.data)
+}
+
 // The id goes into a URL path.
 fn is_model_id(model_id: &str) -> bool {
     !model_id.contains("..")
@@ -644,6 +672,7 @@ struct Listed {
     name: String,
     architecture: Architecture,
     pricing: HashMap<String, Value>,
+    is_open_weight: Option<bool>,
     #[serde(default)]
     supported_parameters: Option<Vec<String>>,
     #[serde(default)]
@@ -690,13 +719,9 @@ struct Described {
 
 #[derive(Deserialize)]
 struct PricedEndpoint {
-    pricing: HourPrice,
-}
-
-#[derive(Deserialize)]
-struct HourPrice {
-    /// Dollars for an hour of the session, for a live speech model.
-    prompt: String,
+    /// `prompt` of a live speech model is dollars for an hour of the session.
+    pricing: HashMap<String, Value>,
+    service_tier: Option<String>,
 }
 
 // The dearest endpoint, as any of them can serve the session.
@@ -704,7 +729,7 @@ fn live_model(model_id: &str, described: Described) -> Option<Model> {
     let hours: Option<Vec<u64>> = described
         .endpoints
         .iter()
-        .map(|endpoint| scaled(&endpoint.pricing.prompt, PICO_DIGITS))
+        .map(|endpoint| pico(endpoint.pricing.get("prompt")?))
         .collect();
     let hour = hours?.into_iter().max().filter(|hour| *hour > 0)?;
 
@@ -721,7 +746,47 @@ fn live_model(model_id: &str, described: Described) -> Option<Model> {
         tasks: Vec::new(),
         required_inputs: Vec::new(),
         frame_images: Vec::new(),
+        has_every_price: false,
+        has_one_build: false,
     })
+}
+
+/// Covers each provider that a request without a service tier goes to.
+fn dearest_price(described: &Described) -> Option<Price> {
+    let mut dearest: Option<Price> = None;
+    let standard = described
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.service_tier.is_none());
+    for endpoint in standard {
+        let mut price = token_price(&endpoint.pricing)?;
+        if let (
+            Price::Tokens {
+                input,
+                output,
+                request,
+                long,
+                cache_writes,
+            },
+            Some(Price::Tokens {
+                input: other_input,
+                output: other_output,
+                request: other_request,
+                long: other_long,
+                cache_writes: other_writes,
+            }),
+        ) = (&mut price, dearest)
+        {
+            *input = other_input.max(*input);
+            *output = other_output.max(*output);
+            *request = other_request.max(*request);
+            long.extend(other_long);
+            cache_writes.extend(other_writes);
+        }
+        dearest = Some(price);
+    }
+
+    dearest
 }
 
 #[derive(Deserialize)]
@@ -776,8 +841,11 @@ fn listed_price(listed: &Listed) -> Price {
     tokens_or_request_price(listed).unwrap_or(Price::Unknown)
 }
 
+fn pico(value: &Value) -> Option<Pico> {
+    scaled(value.as_str()?, PICO_DIGITS)
+}
+
 fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
-    let price = |value: &Value| scaled(value.as_str()?, PICO_DIGITS);
     let gives = |name: &str| {
         listed
             .architecture
@@ -785,12 +853,7 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
             .iter()
             .any(|o| o == name)
     };
-    let input = price(listed.pricing.get("prompt")?)?;
-    let output = price(listed.pricing.get("completion")?)?;
-    let request = match listed.pricing.get("request") {
-        Some(value) => price(value)?,
-        None => 0,
-    };
+    let (input, output, request) = base_prices(&listed.pricing)?;
 
     if gives("audio") && request > 0 {
         return (input == 0 && output == 0).then_some(Price::Song(request));
@@ -799,11 +862,28 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
     if gives("speech") && input == 0 && output > 0 {
         return (request == 0).then_some(Price::AudioSecond(output));
     }
-    if !gives("text") {
-        return None;
-    }
 
-    let overrides = match listed.pricing.get("overrides") {
+    gives("text")
+        .then(|| token_price(&listed.pricing))
+        .flatten()
+}
+
+fn base_prices(pricing: &HashMap<String, Value>) -> Option<(Pico, Pico, Pico)> {
+    let request = match pricing.get("request") {
+        Some(value) => pico(value)?,
+        None => 0,
+    };
+
+    Some((
+        pico(pricing.get("prompt")?)?,
+        pico(pricing.get("completion")?)?,
+        request,
+    ))
+}
+
+fn token_price(pricing: &HashMap<String, Value>) -> Option<Price> {
+    let (input, output, request) = base_prices(pricing)?;
+    let overrides = match pricing.get("overrides") {
         Some(value) => value.as_array()?.as_slice(),
         None => &[],
     };
@@ -811,7 +891,7 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
         .iter()
         .map(|more| {
             let at = |name: &str, or| match more.get(name) {
-                Some(value) => price(value),
+                Some(value) => pico(value),
                 None => Some(or),
             };
             let from = match more.get("min_prompt_tokens") {
@@ -821,10 +901,7 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
             Some((from, at("prompt", input)?, at("completion", output)?))
         })
         .collect::<Option<_>>()?;
-    let base_write = listed
-        .pricing
-        .get("input_cache_write")
-        .map(|write| (0, write));
+    let base_write = pricing.get("input_cache_write").map(|write| (0, write));
     let long_writes = overrides.iter().filter_map(|more| {
         let from = more.get("min_prompt_tokens").and_then(Value::as_u64);
         Some((from.unwrap_or(0), more.get("input_cache_write")?))
@@ -832,7 +909,7 @@ fn tokens_or_request_price(listed: &Listed) -> Option<Price> {
     let cache_writes = base_write
         .into_iter()
         .chain(long_writes)
-        .map(|(from, write)| Some((from, price(write)?)))
+        .map(|(from, write)| Some((from, pico(write)?)))
         .collect::<Option<_>>()?;
 
     Some(Price::Tokens {
@@ -888,6 +965,9 @@ fn model(
             .top_provider
             .and_then(|provider| provider.max_completion_tokens)
             .unwrap_or(0),
+        has_every_price: false,
+        // An id with `~` moves on to the next model.
+        has_one_build: listed.is_open_weight == Some(false) && !listed.id.starts_with('~'),
         model_id: listed.id,
         name: listed.name,
         inputs: listed.architecture.input_modalities,
