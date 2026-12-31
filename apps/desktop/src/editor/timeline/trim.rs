@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use editor_core::{Clip, ClipId, Edge, Operation, PlacedClip, Project, VideoId};
+use editor_core::{
+    Clip, ClipId, Edge, MediaKind, Operation, PlacedClip, Project, VideoId, trimmed_clip,
+};
 use gpui::{AppContext as _, Context, Task, Window};
 
 use super::{DRAG_START, Drag, TimelineView};
 use crate::session::Session;
-
-/// How many frames in a row rounding is expected to refuse, and one more.
-const HOLE_REACH: i64 = 4;
 
 /// A handle of a clip being dragged. The project does not change until it is let go.
 pub(super) struct Trim {
@@ -38,18 +37,11 @@ impl Trim {
         let by = self.by?;
         let video = session.video();
         let placed = video.placed_clip(self.clip_id)?;
-        let mut clip = placed.clip.clone();
+        let media = session.project().media(placed.clip.media_id)?;
+        let clip = trimmed_clip(video, media, placed.clip, self.edge, by)?;
         let start = match self.edge {
-            Edge::Start => {
-                let time_base = session.project().media(clip.media_id)?.time_base;
-                clip.source_start = clip.source_ticks_at(by, video.frame_rate, time_base);
-                clip.duration -= by;
-                placed.start + by
-            }
-            Edge::End => {
-                clip.duration += by;
-                placed.start
-            }
+            Edge::Start => placed.start + by,
+            Edge::End => placed.start,
         };
 
         Some((start, clip))
@@ -252,8 +244,7 @@ fn edge_frame(placed: PlacedClip, edge: Edge) -> i64 {
 }
 
 /// The trim core takes that is nearest to `wanted`, with the project it makes. Rounding of
-/// source ticks refuses single frames among the ones it takes, so each guess also tries the
-/// frames next to it.
+/// source ticks leaves holes of any width among the taken ones, so every frame is tried.
 fn accepted(
     project: &Project,
     video_id: VideoId,
@@ -261,7 +252,33 @@ fn accepted(
     edge: Edge,
     wanted: i64,
 ) -> (i64, Project) {
-    let trimmed_by = |by| {
+    let untrimmed = || (0, project.clone());
+    let Some(video) = project.video(video_id) else {
+        return untrimmed();
+    };
+    let Some(placed) = video.placed_clip(clip_id) else {
+        return untrimmed();
+    };
+    let clip = placed.clip;
+    let Some(media) = project.media(clip.media_id) else {
+        return untrimmed();
+    };
+
+    // No edge moves further than the clip or its source is long. A still picture has no end.
+    let reach = if media.kind == MediaKind::Image || clip.is_frozen {
+        wanted.abs()
+    } else {
+        let source = media
+            .time_base
+            .frames_covering(media.duration, video.frame_rate)
+            * 100
+            / i64::from(clip.speed_percent);
+        wanted.abs().min(clip.duration.max(source))
+    };
+    let step = wanted.signum();
+    let fits = |frames: &i64| trimmed_clip(video, media, clip, edge, step * frames).is_some();
+    let applied = |frames: i64| {
+        let by = step * frames;
         let operation = Operation::TrimClip {
             video_id,
             clip_id,
@@ -271,24 +288,16 @@ fn accepted(
         let mut trimmed = project.clone();
         operation.apply(&mut trimmed).ok().map(|()| (by, trimmed))
     };
-    let step = wanted.signum();
-    // The first taken frame from `far` back toward no trim.
-    let near =
-        |far: i64| (0..HOLE_REACH.min(far.abs())).find_map(|back| trimmed_by(far - step * back));
-    if let Some(found) = near(wanted) {
-        return found;
+
+    // A locked track that refuses the shortest trim refuses every longer one: without this look,
+    // each of their frames would be applied in turn.
+    if (1..=reach).find(fits).and_then(applied).is_none() {
+        return untrimmed();
     }
 
-    let (mut taken, mut refused) = (0, wanted);
-    while (refused - taken).abs() > 1 {
-        let middle = taken + (refused - taken) / 2;
-        match near(middle).filter(|(by, _)| by.abs() > taken.abs()) {
-            Some((by, _)) => taken = by,
-            None => refused = middle,
-        }
-    }
-
-    near(taken + step * HOLE_REACH.min((wanted - taken).abs()))
-        .or_else(|| trimmed_by(taken))
-        .unwrap_or_else(|| (0, project.clone()))
+    (1..=reach)
+        .rev()
+        .filter(fits)
+        .find_map(applied)
+        .unwrap_or_else(untrimmed)
 }
