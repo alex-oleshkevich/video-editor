@@ -1280,7 +1280,10 @@ impl ChatView {
         let is_about_hold = matches!(problem, Problem::OverLimit { .. } | Problem::Ask { .. });
         let mut text = shown_problem_text(problem, cx);
         if is_about_hold && exchange.spent_micro_dollars > 0 {
-            let spent = tr("This request has spent", "На эту просьбу потрачено");
+            let spent = tr(
+                "Spent on this request, including money still held:",
+                "Потрачено на эту просьбу, включая ещё не списанные резервы:",
+            );
             let sum = spent_dollars(exchange.spent_micro_dollars);
             text = format!("{spent} {sum}.\n{text}");
         }
