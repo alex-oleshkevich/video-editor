@@ -881,7 +881,10 @@ pub async fn watch(
                     .map(|price| Confirmation::given_by_the_person(&task_id, price))
             };
             let reserved = ledger
-                .reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
+                .after_sounds(|| {
+                    ledger.reserve_for(&task_id, &project_id, &offer.model, request, yes.as_mut())
+                })
+                .await
                 .map_err(|error| asked_of_all(problem(Halt::Budget(error, None))))?;
             // The switch can be turned on while the reservation waits for the budget file.
             if is_held() {

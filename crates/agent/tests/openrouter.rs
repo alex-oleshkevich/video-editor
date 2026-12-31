@@ -118,6 +118,18 @@ fn reserved_video(ledger: &Ledger) -> Reserved<VideoRequest<'static>> {
         .unwrap()
 }
 
+// Held at $0.90.
+fn reserved_sound(ledger: &Ledger) -> Reserved<SoundRequest<'static>> {
+    let mut asking = ledger.limits().unwrap();
+    asking.confirm_above = None;
+    set_limits(ledger, asking).unwrap();
+    let model = media_model(Price::AudioSecond(2_500_000_000));
+    let request = SoundRequest { prompt: "a line" };
+    ledger
+        .reserve_for("task", "project", &model, request, None)
+        .unwrap()
+}
+
 fn message(text: &str) -> Message {
     Message {
         task_id: text.into(),
@@ -372,15 +384,16 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
 
 // Nothing is bought beside a sound that has no price yet, as it may cost more than its hold.
 // GIVEN a task limit of $1.00, a picture held at $0.10 and a sound held at $0.90
-// WHEN the picture is sent, and another one of $0.10 is asked for while the sound is being made
-// THEN both are refused and the first one is not sent
-// AND the sound then costs $1.00, and the task has spent no more than its limit
+// WHEN both are sent, and another picture is asked for while the sound is being made
+// THEN the other picture is refused, and the held one waits
+// AND once the sound has cost $1.00, the held one is refused too and never sent
+// AND the task has spent no more than its limit
 #[tokio::test]
 async fn nothing_is_bought_beside_a_sound_without_a_price() {
     let folder = Folder::new();
     let ledger = folder.ledger();
     set_limits(&ledger, limits(DOLLAR)).unwrap();
-    let beside = folder.ledger().with_wait(Duration::from_millis(50));
+    let beside = folder.ledger();
     let (sender, bought) = channel();
     let server = Server::start(move |request, _| {
         if request.line.contains("/audio/speech") {
@@ -407,27 +420,89 @@ async fn nothing_is_bought_beside_a_sound_without_a_price() {
     let picture = ledger
         .reserve_for("task", "project", &picture_model, picture, None)
         .unwrap();
-    let sound_model = media_model(Price::AudioSecond(2_500_000_000));
-    let sound = SoundRequest { prompt: "a line" };
-    let sound = ledger
-        .reserve_for("task", "project", &sound_model, sound, None)
-        .unwrap();
+    let sound = reserved_sound(&ledger);
 
-    let sent = client
-        .image(checked(picture), &folder.0.join("picture.png"))
-        .await;
-    assert!(matches!(sent, Err(ApiError::Receipt)));
-    assert!(server.requests().is_empty());
+    let (picture_file, sound_file) = (folder.0.join("picture.png"), folder.0.join("line.mp3"));
+    let (picture_sent, sound_made) = tokio::join!(
+        client.image(checked(picture), &picture_file),
+        client.sound(checked(sound), &sound_file)
+    );
 
-    client
-        .sound(checked(sound), &folder.0.join("line.mp3"))
-        .await
-        .unwrap();
+    sound_made.unwrap();
     assert!(matches!(
         bought.recv().unwrap(),
-        Err(LedgerError::UnconfirmedPayment)
+        Err(LedgerError::UnpricedSound)
     ));
+    assert!(matches!(picture_sent, Err(ApiError::Budget(_))));
+    let requests = server.requests();
+    assert!(requests.iter().all(|sent| !sent.line.contains("/images")));
     assert_eq!(ledger.spent_on_task("task").unwrap(), DOLLAR);
+}
+
+// A sound that ends without a price during a check of payments still stops the purchase.
+// GIVEN a sound that failed with no price
+// AND a check that read the sent calls before it ended, so it does not know of this one
+// WHEN a picture is reserved
+// THEN it is refused
+#[tokio::test]
+async fn a_sound_that_ends_during_a_check_still_stops_a_purchase() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    set_limits(&ledger, limits(DOLLAR)).unwrap();
+    let server = Server::start(|_, _| Answer::Status(500));
+    let sound = checked(reserved_sound(&ledger));
+    let failed = server
+        .client()
+        .sound(sound, &folder.0.join("line.mp3"))
+        .await;
+    assert!(matches!(failed, Err(ApiError::Server(500))));
+
+    let receipts = rusqlite::Connection::open(folder.0.join("budget.receipts.db")).unwrap();
+    receipts.execute("DELETE FROM submitted", []).unwrap();
+
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::UnpricedSound)
+    ));
+}
+
+// The agent takes its next step after a sound has its price, and a stop ends the wait.
+// GIVEN a sound that is being made
+// WHEN the person sends a message
+// THEN nothing is sent and nothing fails, and a stop ends the turn as cancelled
+// AND the next message is answered once the sound has its price
+#[test]
+fn the_agent_waits_for_a_sound_and_can_be_stopped() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let sound = reserved_sound(&ledger);
+    let server = Server::start(|_, _| {
+        Answer::Events(vec![
+            json!({ "choices": [{ "delta": { "content": "Done." } }] }),
+            json!({ "choices": [], "usage": { "cost": 0.002 } }),
+        ])
+    });
+    let (agent, events) = start(&server, &folder);
+
+    agent.send(message("go on"));
+    assert!(events.recv_timeout(Duration::from_millis(500)).is_err());
+    agent.cancel();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        AgentEvent::TurnEnded(TurnEnd::Cancelled)
+    ));
+
+    agent.send(message("go on now"));
+    assert!(events.recv_timeout(Duration::from_millis(500)).is_err());
+    assert!(server.requests().is_empty());
+    sound.release();
+    let end = loop {
+        if let AgentEvent::TurnEnded(end) = events.recv_timeout(WAIT).unwrap() {
+            break end;
+        }
+    };
+    assert!(matches!(end, TurnEnd::Done));
+    assert_eq!(server.requests().len(), 1);
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.

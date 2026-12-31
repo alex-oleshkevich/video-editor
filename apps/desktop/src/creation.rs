@@ -1757,7 +1757,9 @@ impl Jobs {
             held: None,
         };
         job.task = Some(cx.spawn(async move |jobs, cx| {
-            let holds = cx.background_spawn(async move { call.hold(count) }).await;
+            let holds = in_background(call.hold(count))
+                .await
+                .unwrap_or(Err(Stop::Failed(Problem::Refused, 0)));
             let _ = jobs.update(cx, |jobs, cx| match holds {
                 Ok(holds) => jobs.start_variants(job_id, holds, cx),
                 Err(stop) => jobs.stop(job_id, stop, false, cx),
@@ -2445,7 +2447,7 @@ impl Call {
         let held = self.held.take();
         let mut unasked = self.unasked();
         let (task_id, project_id) = (&self.task_id, &self.project_id);
-        let confirmation = unasked.as_mut().or(self.confirmation.as_mut());
+        let mut confirmation = unasked.as_mut().or(self.confirmation.as_mut());
         let prompt = &self.order.prompt;
         let call_id;
         let download;
@@ -2456,7 +2458,11 @@ impl Call {
                 let reserved = match held {
                     Some(held) => held.take(model, request)?,
                     None => {
-                        ledger.reserve_for(task_id, project_id, model, request, confirmation)?
+                        let reserve = || {
+                            let yes = confirmation.as_deref_mut();
+                            ledger.reserve_for(task_id, project_id, model, request, yes)
+                        };
+                        ledger.after_sounds(reserve).await?
                     }
                 };
                 call_id = reserved.call_id().to_owned();
@@ -2469,8 +2475,12 @@ impl Call {
             Kind::Image => {
                 let reference = self.order.image_reference();
                 let request = self.order.image_request(reference.as_slice());
-                let reserved =
-                    ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
+                let reserved = ledger
+                    .after_sounds(|| {
+                        let yes = confirmation.as_deref_mut();
+                        ledger.reserve_for(task_id, project_id, model, request, yes)
+                    })
+                    .await?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
                     self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
@@ -2480,8 +2490,12 @@ impl Call {
             }
             Kind::Music => {
                 let request = MusicRequest { prompt };
-                let reserved =
-                    ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
+                let reserved = ledger
+                    .after_sounds(|| {
+                        let yes = confirmation.as_deref_mut();
+                        ledger.reserve_for(task_id, project_id, model, request, yes)
+                    })
+                    .await?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
                     self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
@@ -2491,8 +2505,12 @@ impl Call {
             }
             Kind::Effect => {
                 let request = SoundRequest { prompt };
-                let reserved =
-                    ledger.reserve_for(task_id, project_id, model, request, confirmation)?;
+                let reserved = ledger
+                    .after_sounds(|| {
+                        let yes = confirmation.as_deref_mut();
+                        ledger.reserve_for(task_id, project_id, model, request, yes)
+                    })
+                    .await?;
                 call_id = reserved.call_id().to_owned();
                 let reserved = off_runtime(|| {
                     self.note(reserved, catalog.fetched_at, &model.model_id, &downloads)
@@ -2559,25 +2577,26 @@ impl Call {
     }
 
     // It reads the disk and the network, so it is not for the UI thread.
-    fn hold(mut self, count: u32) -> Result<Vec<Hold>, Stop> {
-        let prepared = prepare().map_err(|problem| Stop::Failed(problem, 0))?;
-        let catalog =
-            account::catalog(&prepared.client).ok_or(Stop::Failed(Problem::Offline, 0))?;
+    async fn hold(mut self, count: u32) -> Result<Vec<Hold>, Stop> {
+        let (ledger, catalog) = off_runtime(|| {
+            let Prepared { client, ledger } = prepare()?;
+            let catalog = account::catalog(&client).ok_or(Problem::Offline)?;
+            Ok::<_, Problem>((ledger, catalog))
+        })
+        .map_err(|problem| Stop::Failed(problem, 0))?;
         let model = self.model_to_buy_from(&catalog)?;
         let cheaper = cheaper_quote(&catalog, &self.chosen, &self.order, self.thoroughness);
         let mut unasked = self.unasked();
         let request = self.order.video_request(model);
 
-        prepared
-            .ledger
-            .hold(
-                &self.task_id,
-                &self.project_id,
-                model,
-                &request,
-                count,
-                unasked.as_mut().or(self.confirmation.as_mut()),
-            )
+        let (task_id, project_id) = (&self.task_id, &self.project_id);
+        let mut confirmation = unasked.as_mut().or(self.confirmation.as_mut());
+        ledger
+            .after_sounds(|| {
+                let yes = confirmation.as_deref_mut();
+                ledger.hold(task_id, project_id, model, &request, count, yes)
+            })
+            .await
             .map_err(|error| Stop::from(error).with_cheaper(cheaper, count))
     }
 

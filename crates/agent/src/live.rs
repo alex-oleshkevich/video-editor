@@ -237,15 +237,11 @@ impl Client {
         held_seconds: u32,
         cancel: &mut CancelReceiver,
     ) -> Result<(Response, Meter), ApiError> {
-        let prepared = self
-            .upgrade_request(reservation.model())
-            .and_then(|request| {
-                before_sending(&mut reservation)?;
-                match cancel.try_recv() {
-                    Err(TryRecvError::Empty) => Ok(request),
-                    _ => Err(ApiError::Stopped),
-                }
-            });
+        let checked = before_sending(&mut reservation).await;
+        let prepared = checked.and_then(|()| match cancel.try_recv() {
+            Err(TryRecvError::Empty) => self.upgrade_request(reservation.model()),
+            _ => Err(ApiError::Stopped),
+        });
         let (request, key) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {

@@ -22,10 +22,11 @@ use ulid::Ulid;
 
 use crate::Shortfall;
 use crate::key::ApiKey;
-use crate::ledger::{LedgerError, Reservation, UnfinishedVideo};
+use crate::ledger::{LedgerError, Reservation, SOUND_POLL, UnfinishedVideo};
 use crate::models::{Catalog, micro_dollars};
 use crate::requests::{
-    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, VideoRequest,
+    ChatRequest, Checked, ImageRequest, MusicRequest, Reserved, SoundRequest, Submission,
+    VideoRequest,
 };
 use crate::tools::base64;
 
@@ -210,21 +211,33 @@ pub(crate) fn http_builder() -> reqwest::ClientBuilder {
 }
 
 /// The last checks of a paid request. On an error nothing may be sent, and the money goes back.
-pub(crate) fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
+/// It waits while a sound is being made, unless the person stops the call.
+pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
     if reservation
         .catalog_fetched_at
         .is_some_and(|date| !Catalog::prices_are_fresh(date))
     {
         return Err(ApiError::PriceExpired);
     }
-    let checked = reservation
-        .check_before_sending()
-        .and_then(|()| reservation.prepare_receipt());
+    let is_stopped = |reservation: &Reservation| {
+        let submission = reservation.submission.as_ref();
+        submission.is_some_and(Submission::is_stopped)
+    };
+    let checked = loop {
+        match reservation.check_before_sending() {
+            Err(LedgerError::UnpricedSound) if !is_stopped(reservation) => {
+                sleep(SOUND_POLL).await;
+            }
+            checked => break checked,
+        }
+    };
+    let checked = checked.and_then(|()| reservation.prepare_receipt());
     if let Err(error) = checked {
         return Err(match error {
             LedgerError::CostIncreased { .. }
             | LedgerError::OverLimit { .. }
             | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
+            LedgerError::UnpricedSound => ApiError::Stopped,
             _ => ApiError::Receipt,
         });
     }
@@ -395,7 +408,7 @@ impl Client {
             if let Some(deadline) = deadline {
                 request = request.timeout(deadline);
             }
-            if let Err(error) = before_sending(&mut reservation) {
+            if let Err(error) = before_sending(&mut reservation).await {
                 reservation.release();
                 return Err(error);
             }
