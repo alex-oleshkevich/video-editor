@@ -1490,11 +1490,10 @@ impl Video {
         ClipLayers {
             start,
             // One made for a sound is not on the picture: a swap leaves it with its sound.
-            captions: (self.captions.iter())
+            captions: (self.captions_without_lost_sounds())
                 .filter(|item| item.anchor_music_id.is_none())
                 .filter(|item| is_on(item.start, item.duration))
                 .take(MAX_SAVED_LAYERS)
-                .cloned()
                 .collect(),
             titles: (self.titles.iter())
                 .filter(|item| is_on(item.start, item.duration))
@@ -1648,6 +1647,16 @@ impl Video {
         shown
             .find(|caption| self.is_on_sound(caption))
             .or_else(|| self.captions.iter().find(is_shown))
+    }
+
+    /// The captions, where one whose sound was deleted names none.
+    pub(crate) fn captions_without_lost_sounds(&self) -> impl Iterator<Item = Caption> {
+        self.captions.iter().map(|caption| Caption {
+            anchor_music_id: caption
+                .anchor_music_id
+                .filter(|_| self.is_on_sound(caption)),
+            ..caption.clone()
+        })
     }
 
     /// Whether the sound the caption was made for is still in the video.

@@ -322,12 +322,9 @@ fn restored_layers(
     let (was, will) = (cut_to(old_length), cut_to(new_length));
 
     let mut steps = Vec::new();
-    let captions = [
-        &was.captions,
-        &video.captions,
-        &will.captions,
-        &after.captions,
-    ];
+    // The saved captions name no lost sound. With one named here, all would look changed by hand.
+    let now = video.captions_without_lost_sounds().collect::<Vec<_>>();
+    let captions = [&was.captions, &now, &will.captions, &after.captions];
     for (is, caption) in wanted(&saved.captions, captions, |c| c.caption_id) {
         if is.as_ref() != Some(&caption) {
             // An update moves the words along with the start; these are where they belong.
