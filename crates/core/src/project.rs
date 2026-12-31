@@ -66,6 +66,7 @@ const CAPTION_CENTER_Y: i32 = 720;
 const BAR_HEIGHT_PERCENT: u32 = 2;
 /// From the edge of a frame with no platform, in thousandths of its height.
 const BAR_MARGIN: i32 = 20;
+pub const MAX_BRIEF_CHARS: usize = 300;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -74,6 +75,29 @@ pub struct Project {
     pub name: String,
     pub media: Vec<Media>,
     pub videos: Vec<Video>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<Brief>,
+}
+
+/// For whom, why and in what tone the videos of the project are made, so that nobody is asked
+/// again. Each text is one line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Brief {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub audience: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub goal: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tone: String,
+}
+
+impl Brief {
+    pub fn is_valid(&self) -> bool {
+        [&self.audience, &self.goal, &self.tone].iter().all(|text| {
+            text.chars().count() <= MAX_BRIEF_CHARS && !text.chars().any(char::is_control)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1079,6 +1103,7 @@ impl Project {
             videos: vec![Video::vertical(name.clone())],
             name,
             media: Vec::new(),
+            brief: None,
         }
     }
 

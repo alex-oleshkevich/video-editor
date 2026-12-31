@@ -2505,6 +2505,7 @@ impl Session {
             name: project.name.clone(),
             media: project.media.clone(),
             videos: project.video(video_id).cloned().into_iter().collect(),
+            brief: project.brief.clone(),
         });
         let project = project.with_frame_rate(video_id, settings.frame_rate);
         let project = Arc::new(project);

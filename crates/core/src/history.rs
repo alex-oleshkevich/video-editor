@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::operation::{Operation, OperationError};
-use crate::project::{MessageId, Project, ProjectId, Video, VideoId};
+use crate::project::{Brief, MessageId, Project, ProjectId, Video, VideoId};
 use crate::storage::{folder_inside, validate};
 
 const HISTORY_VERSION: u32 = 1;
@@ -38,6 +38,16 @@ pub struct HistoryEntry {
     pub at: SystemTime,
     before: Video,
     after: Video,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brief: Option<BriefChange>,
+}
+
+/// The brief of the project around a step that changed it. A step without it leaves the brief
+/// alone, because the brief may have changed in the history of another video since.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BriefChange {
+    before: Option<Brief>,
+    after: Option<Brief>,
 }
 
 impl HistoryEntry {
@@ -83,6 +93,45 @@ impl HistoryEntry {
             };
         }
     }
+
+    fn add_brief(&mut self, change: Option<BriefChange>) {
+        let Some(mut change) = change else {
+            return;
+        };
+        if let Some(first) = self.brief.take() {
+            change.before = first.before;
+        }
+        self.brief = Some(change);
+    }
+}
+
+/// The brief after `to` steps, from `brief` as it is after `from` steps. One that a step of
+/// another video changed since stays.
+fn brief_at(
+    entries: &[Arc<HistoryEntry>],
+    brief: &Option<Brief>,
+    from: usize,
+    to: usize,
+) -> Option<Brief> {
+    let mut brief = brief.clone();
+    let changes = |range: Range<usize>| {
+        let steps = entries[range].iter();
+        steps.filter_map(|entry| entry.brief.as_ref())
+    };
+    if to < from {
+        for change in changes(to..from).rev() {
+            if brief == change.after {
+                brief.clone_from(&change.before);
+            }
+        }
+    } else {
+        for change in changes(from..to) {
+            if brief == change.before {
+                brief.clone_from(&change.after);
+            }
+        }
+    }
+    brief
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -107,6 +156,7 @@ impl History {
         before: &Video,
         after: &Video,
         returned_to: Option<u64>,
+        brief: Option<BriefChange>,
     ) {
         self.last_step_id += 1;
         self.entries.push(Arc::new(HistoryEntry {
@@ -117,6 +167,7 @@ impl History {
             at: SystemTime::now(),
             before: before.clone(),
             after: after.clone(),
+            brief,
         }));
         if self.entries.len() > MAX_HISTORY_STEPS {
             self.entries.remove(0);
@@ -125,30 +176,44 @@ impl History {
         self.undone_by.clear();
     }
 
-    fn keep_undone(&mut self) {
+    fn keep_undone(&mut self, brief: &Option<Brief>) {
         let entries = self.entries.clone();
+        let applied = self.applied;
         let mut undos = vec![(Author::Person, entries.len())];
         undos.append(&mut self.undone_by);
         let ends: Vec<usize> = undos[1..]
             .iter()
             .map(|(_, start)| *start)
-            .chain([self.applied])
+            .chain([applied])
             .collect();
 
         for ((author, start), end) in undos.into_iter().zip(ends) {
             if end < start {
                 let before = &entries[start - 1].after;
                 let after = &entries[end].before;
-                self.push_restore(author, before, after, step_before(&entries, end));
+                let brief_before = brief_at(&entries, brief, applied, start);
+                let brief_after = brief_at(&entries, brief, applied, end);
+                let brief = (brief_before != brief_after).then_some(BriefChange {
+                    before: brief_before,
+                    after: brief_after,
+                });
+                self.push_restore(author, before, after, step_before(&entries, end), brief);
             }
         }
     }
 
-    fn push_restore(&mut self, author: Author, before: &Video, after: &Video, step_id: u64) {
+    fn push_restore(
+        &mut self,
+        author: Author,
+        before: &Video,
+        after: &Video,
+        step_id: u64,
+        brief: Option<BriefChange>,
+    ) {
         let operation = Operation::RestoreVideo {
             video: Box::new(after.clone()),
         };
-        self.push(author, operation, before, after, Some(step_id));
+        self.push(author, operation, before, after, Some(step_id), brief);
     }
 
     fn has_valid_step_ids(&self) -> bool {
@@ -275,6 +340,13 @@ impl Editor {
             };
             let mut candidate = Project::clone(&editor.project);
             let valid = history.entries.iter().all(|entry| {
+                let mut briefs = entry
+                    .brief
+                    .iter()
+                    .flat_map(|change| [&change.before, &change.after]);
+                if !briefs.all(|brief| brief.as_ref().is_none_or(Brief::is_valid)) {
+                    return false;
+                }
                 [&entry.before, &entry.after].into_iter().all(|snapshot| {
                     if snapshot.video_id != video.video_id {
                         return false;
@@ -558,6 +630,14 @@ impl Editor {
             EditKind::Return(step_id) => Some(step_id),
             _ => None,
         };
+        if let Some(step_id) = returned_to
+            && let Some(video_id) = operation.video_id()?
+        {
+            let entries = self.entries(video_id);
+            let target = entries.iter().position(|entry| entry.step_id == step_id);
+            let target = target.map_or(0, |index| index + 1);
+            project.brief = brief_at(entries, &project.brief, self.applied(video_id), target);
+        }
         let result = match (&operation, author, returned_to) {
             (Operation::RestoreVideo { video }, Author::Person, Some(_)) => {
                 put(&mut project, video);
@@ -585,6 +665,10 @@ impl Editor {
         if let Some(video_id) = operation.video_id()? {
             let before = found(&self.project, video_id)?;
             let after = found(&project, video_id)?;
+            let brief = (self.project.brief != project.brief).then(|| BriefChange {
+                before: self.project.brief.clone(),
+                after: project.brief.clone(),
+            });
             let history = Arc::make_mut(&mut self.histories)
                 .entry(video_id)
                 .or_default();
@@ -594,7 +678,7 @@ impl Editor {
                 });
             history.has_open_step = false;
 
-            if before != after || is_other_step {
+            if before != after || brief.is_some() || is_other_step {
                 let undone = &history.entries[history.applied..];
                 let is_own_draft = history.undone_by == [(author, history.entries.len())]
                     && undone.iter().all(|entry| entry.author == author);
@@ -624,7 +708,7 @@ impl Editor {
                     .ok_or(OperationError::OutOfRange("history step number"))?;
                 history.has_open_step = author == Author::Person && returned_to.is_none();
                 if keep_undone {
-                    history.keep_undone();
+                    history.keep_undone(&self.project.brief);
                 } else {
                     history.entries.truncate(history.applied);
                     history.undone_by.clear();
@@ -640,11 +724,12 @@ impl Editor {
                         entry.returned_to = returned_to;
                     }
                     entry.after = after.clone();
+                    entry.add_brief(brief);
                     self.project = Arc::new(project);
                     return Ok(());
                 }
 
-                history.push(author, operation, before, after, returned_to);
+                history.push(author, operation, before, after, returned_to, brief);
             }
         }
         self.project = Arc::new(project);
@@ -693,6 +778,7 @@ impl Editor {
             name: self.project.name.clone(),
             media: self.project.media.clone(),
             videos: videos.collect(),
+            brief: self.project.brief.clone(),
         };
         operation.apply_checked(&mut project)?;
 
@@ -725,6 +811,7 @@ impl Editor {
             let entry = Arc::make_mut(entry);
             entry.add(last.operation.clone());
             entry.after = last.after.clone();
+            entry.add_brief(last.brief.clone());
             entry.at = last.at;
         }
         history.applied = history.entries.len();
@@ -783,6 +870,12 @@ impl Editor {
             history.undone_by.push((author, history.applied));
         }
         history.undone_by.retain(|(_, start)| *start > applied);
+        let brief = brief_at(
+            &history.entries,
+            &self.project.brief,
+            history.applied,
+            applied,
+        );
         history.applied = applied;
         history.has_open_step = false;
 
@@ -791,7 +884,9 @@ impl Editor {
             None => history.entries.last().map(|last| &last.after),
         };
         if let Some(video) = video {
-            put(Arc::make_mut(&mut self.project), video);
+            let project = Arc::make_mut(&mut self.project);
+            put(project, video);
+            project.brief = brief;
         }
     }
 }
