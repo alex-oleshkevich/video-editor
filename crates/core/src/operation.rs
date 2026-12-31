@@ -1501,19 +1501,19 @@ fn split_clip(
     Ok(())
 }
 
-fn trim_clip(
-    project: &mut Project,
-    video_id: VideoId,
-    clip_id: ClipId,
+/// The clip as `TrimClip` leaves it, or `None` where the clip or its source refuses the trim. The
+/// rest of the project can still refuse it, as a locked track does.
+pub fn trimmed_clip(
+    video: &Video,
+    media: &Media,
+    clip: &Clip,
     edge: Edge,
     by: i64,
-) -> Result<(), OperationError> {
+) -> Option<Clip> {
     if by.unsigned_abs() > MAX_FRAMES as u64 {
-        return Err(OperationError::OutOfRange("trim"));
+        return None;
     }
-    let (index, mut clip) = find_clip(project, video_id, clip_id)?;
-    let media = media(project, clip.media_id)?;
-    let video = video(project, video_id)?;
+    let mut clip = clip.clone();
 
     match edge {
         Edge::Start => {
@@ -1528,9 +1528,25 @@ fn trim_clip(
         }
         Edge::End => clip.duration += by,
     }
-    if clip.duration < 1 || clip.source_start < 0 || !fits_source(video, media, &clip) {
-        return Err(OperationError::OutOfRange("trim"));
-    }
+    let is_possible =
+        clip.duration >= 1 && clip.source_start >= 0 && fits_source(video, media, &clip);
+
+    is_possible.then_some(clip)
+}
+
+fn trim_clip(
+    project: &mut Project,
+    video_id: VideoId,
+    clip_id: ClipId,
+    edge: Edge,
+    by: i64,
+) -> Result<(), OperationError> {
+    let video = video(project, video_id)?;
+    let index = clip_index(video, clip_id)?;
+    let current = &video.clips[index];
+    let media = media(project, current.media_id)?;
+    let clip =
+        trimmed_clip(video, media, current, edge, by).ok_or(OperationError::OutOfRange("trim"))?;
 
     let head_trim = match edge {
         Edge::Start => by,
