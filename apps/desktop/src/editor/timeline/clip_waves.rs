@@ -208,6 +208,8 @@ impl ClipWaves {
                 for (tile, image) in images {
                     if let Some(cached) = waves.tiles.get_mut(&tile) {
                         cached.image = image;
+                        // New tiles outlive the next eviction, which may come before they show.
+                        cached.shown_in = waves.frame;
                         // A part of a scale cannot stand in for the next one.
                         if is_whole {
                             let kind = (tile.peaks, tile.speed_percent);
