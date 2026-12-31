@@ -1007,8 +1007,11 @@ impl Ledger {
         let claim = self.payment_claim(call_id)?;
         let estimate = Self::unanswered_estimate(&self.store(), call_id)?;
         if let Some(estimate) = estimate {
-            // Marked before the cost is there, so no reader takes the estimate for a price.
-            self.write(UNCONFIRMED, vec![Value::from(call_id.to_owned())]);
+            // On disk before the cost, or not at all: the receipt has a file of its own, which
+            // takes it while this one is busy, and the estimate would then read as a price.
+            let store = self.store_to_write(Instant::now())?;
+            off_runtime(|| store.connection.execute(UNCONFIRMED, [call_id]))?;
+            drop(store);
             self.receipt(call_id, "cost", None, Some(estimate), None)?;
         }
         drop((scan, claim));
