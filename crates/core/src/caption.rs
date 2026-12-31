@@ -5,6 +5,7 @@ use crate::operation::checked_text;
 use crate::project::{
     Caption, CaptionId, CaptionWord, MediaId, MediaKind, MusicClip, MusicId, Project, Video,
 };
+use crate::time::TimeBase;
 
 pub(crate) const MAX_PAUSE_MICROS: i64 = 600_000;
 const HOLD_MICROS: i64 = 300_000;
@@ -158,8 +159,12 @@ impl Caption {
         Some((first, second))
     }
 
-    /// The phrase with `next` added to it; `None` when the two texts are too long for one.
+    /// The phrase with `next` added to it; `None` when the two texts are too long for one or the
+    /// two were made for different sounds.
     pub fn joined(&self, next: &Self) -> Option<Self> {
+        if self.anchor_music_id != next.anchor_music_id {
+            return None;
+        }
         let text = checked_text(&format!("{} {}", self.text.trim(), next.text.trim())).ok()?;
         let mut words = Vec::new();
         if !self.words.is_empty() || !next.words.is_empty() {
@@ -327,9 +332,9 @@ fn anchor(project: &Project, music: &MusicClip) -> Option<MusicId> {
 /// replaces, else the only voice heard there. Over a clip that is heard too nobody can tell.
 pub fn sound_of_caption(project: &Project, video: &Video, caption: &Caption) -> Option<MusicId> {
     let middle = caption.start + caption.duration / 2;
-    let replaced = video.caption_at(middle).and_then(|old| old.anchor_music_id);
-    if replaced.is_some_and(|id| video.music.iter().any(|music| music.music_id == id)) {
-        return replaced;
+    let replaced = video.caption_at(middle);
+    if let Some(old) = replaced.filter(|old| video.is_on_sound(old)) {
+        return old.anchor_music_id;
     }
 
     let is_clip_heard = video.clip_at(middle).is_some_and(|placed| {
@@ -352,16 +357,23 @@ pub(crate) fn captions_on_sounds(project: &Project, before: &Video, after: &Vide
     let rate = after.frame_rate;
     let video_end = after.duration();
     let is_picture_edit = before.clips != after.clips;
+    let left: HashMap<MusicId, &MusicClip> = after
+        .music
+        .iter()
+        .map(|music| (music.music_id, music))
+        .collect();
+    let time_bases: HashMap<MediaId, TimeBase> = project
+        .media
+        .iter()
+        .map(|media| (media.media_id, media.time_base))
+        .collect();
     // How far each sound that is left has moved, and where its captions end at the latest.
     let sounds: HashMap<MusicId, (i64, i64)> = before
         .music
         .iter()
         .filter_map(|old| {
-            let new = after
-                .music
-                .iter()
-                .find(|new| new.music_id == old.music_id)?;
-            let time_base = project.media(new.media_id)?.time_base;
+            let new = left.get(&old.music_id)?;
+            let time_base = time_bases.get(&new.media_id)?;
             // A sound that lost its head starts later but says its words when it did.
             let head = time_base.ticks_to_micros(new.source_start - old.source_start);
             let by = new.start - old.start - rate.nearest_frame(head);

@@ -719,6 +719,47 @@ fn an_edit_of_the_clips_leaves_voiceover_captions_with_their_sound() {
     }
 }
 
+// Where a clip brings its speech under a voiceover, the phrase of the voiceover is shown.
+// GIVEN a voiceover caption on frames 5 to 15 and a speech caption 10 frames long at the start of
+// the third clip
+// WHEN the third clip is moved to the start
+// THEN the speech caption is shown at frame 2 and the voiceover caption at frame 7
+#[test]
+fn a_voiceover_caption_is_shown_over_the_speech_of_a_clip() {
+    let (mut editor, video_id, music) = narrated_clips();
+    add_caption(&mut editor, video_id, 90);
+    let third = editor.project().videos[0].clips[2].clip_id;
+
+    let moved = editor.project().videos[0].move_clips(&[third], 0);
+    editor.apply(moved).unwrap();
+
+    let sound_at = |frame| {
+        let shown = editor.project().videos[0].caption_at(frame);
+        shown.unwrap().anchor_music_id
+    };
+    assert_eq!(sound_at(2), None);
+    assert_eq!(sound_at(7), Some(music.music_id));
+}
+
+// What is saved with a generated clip has the captions of its picture only.
+// GIVEN a voiceover caption at frame 5 and a speech caption at frame 15, both on the first clip
+// WHEN a result made from that clip is remembered
+// THEN the speech caption alone is saved with it
+#[test]
+fn a_remembered_result_saves_no_voiceover_captions() {
+    let (mut editor, video_id, _) = narrated_clips();
+    add_caption(&mut editor, video_id, 15);
+    let first = editor.project().videos[0].clips[0].clone();
+
+    remember_result(&mut editor, video_id, &first, 20);
+
+    let saved = &editor.project().videos[0].generated_variants[0]
+        .layers
+        .captions;
+    let starts: Vec<i64> = saved.iter().map(|caption| caption.start).collect();
+    assert_eq!(starts, [15]);
+}
+
 // Captions follow their sound when it is moved, and only then.
 // GIVEN a voiceover at frame 0 with a caption at frame 5
 // WHEN it is moved to frame 20, then loses 10 frames of its head, then is deleted

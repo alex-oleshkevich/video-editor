@@ -588,7 +588,7 @@ fn a_passage_too_fast_as_a_whole_is_left_alone() {
 // WHEN it is split at frame 27, close to the third word
 // THEN the parts are "Привет мой" and "кофе", and the second starts at frame 30
 // AND every word keeps its frame on the timeline and its mark
-// AND a join of the two parts gives the phrase back
+// AND a join of the two parts gives the phrase back, unless the second is of another sound
 #[test]
 fn a_split_keeps_the_words_and_a_join_undoes_it() {
     let (project, media_id) = project_with_clips(&[(0, 150, 100)]);
@@ -612,4 +612,9 @@ fn a_split_keeps_the_words_and_a_join_undoes_it() {
     );
     assert_eq!(first.key_words(), [1]);
     assert_eq!(first.joined(&second), Some(phrase));
+    let of_a_voice = Caption {
+        anchor_music_id: Some(MusicId::new()),
+        ..second
+    };
+    assert_eq!(first.joined(&of_a_voice), None);
 }

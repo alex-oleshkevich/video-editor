@@ -1489,7 +1489,9 @@ impl Video {
 
         ClipLayers {
             start,
+            // One made for a sound is not on the picture: a swap leaves it with its sound.
             captions: (self.captions.iter())
+                .filter(|item| item.anchor_music_id.is_none())
                 .filter(|item| is_on(item.start, item.duration))
                 .take(MAX_SAVED_LAYERS)
                 .cloned()
@@ -1636,10 +1638,23 @@ impl Video {
         }
     }
 
+    /// The phrase shown at `frame`. Where a clip brought its speech under a voiceover, the one of
+    /// the voiceover, as `captions_from_speech` has it.
     pub fn caption_at(&self, frame: i64) -> Option<&Caption> {
-        self.captions
-            .iter()
-            .find(|caption| (caption.start..caption.start + caption.duration).contains(&frame))
+        let is_shown =
+            |caption: &&Caption| (caption.start..caption.start + caption.duration).contains(&frame);
+        let mut shown = self.captions.iter().filter(is_shown);
+
+        shown
+            .find(|caption| self.is_on_sound(caption))
+            .or_else(|| self.captions.iter().find(is_shown))
+    }
+
+    /// Whether the sound the caption was made for is still in the video.
+    pub(crate) fn is_on_sound(&self, caption: &Caption) -> bool {
+        caption
+            .anchor_music_id
+            .is_some_and(|id| self.music.iter().any(|music| music.music_id == id))
     }
 }
 

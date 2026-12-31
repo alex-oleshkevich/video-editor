@@ -517,11 +517,16 @@ impl Session {
     /// The selected phrase with the next one added, and the id of the one that goes away.
     pub fn joined_phrase(&self) -> Option<(Caption, CaptionId)> {
         let phrase = self.selected_phrase()?;
-        let mut captions = self.video().captions.iter();
-        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
-        let next = captions.next()?;
+        let next = self.phrase_after(phrase)?;
 
         Some((phrase.joined(next)?, next.caption_id))
+    }
+
+    pub fn phrase_after(&self, phrase: &Caption) -> Option<&Caption> {
+        let mut captions = self.video().captions.iter();
+        captions.find(|caption| caption.caption_id == phrase.caption_id)?;
+
+        captions.next()
     }
 
     pub fn join_phrases(&mut self, window: &mut Window, cx: &mut Context<Self>) {

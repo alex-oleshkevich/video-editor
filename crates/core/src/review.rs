@@ -436,7 +436,11 @@ fn joined_with_neighbour(
     let join = |first: usize| {
         let (one, two) = (captions.get(first)?, captions.get(first + 1)?);
         let pause = two.start - one.start - one.duration;
-        if pause > longest_pause || one.look != two.look || one.style != two.style {
+        if pause > longest_pause
+            || one.look != two.look
+            || one.style != two.style
+            || one.anchor_music_id != two.anchor_music_id
+        {
             return None;
         }
         let shift = two.start - one.start;
