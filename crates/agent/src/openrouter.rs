@@ -43,6 +43,9 @@ const MAX_POLL_DELAY: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: u32 = 3;
+// Each wait is twice the one before: together about eight minutes.
+const FIRST_PRICE_DELAY: Duration = Duration::from_secs(1);
+const PRICE_ATTEMPTS: u32 = 9;
 const MAX_REDIRECTS: u32 = 3;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -596,7 +599,8 @@ impl Client {
         saved
     }
 
-    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read.
+    /// A sound effect as MP3. The answer is the file itself; its price comes from a second read,
+    /// which goes on after the answer while OpenRouter does not have it yet.
     #[instrument(
         skip_all,
         fields(call_id = checked.0.reservation.call_id(), http_status, stream_code),
@@ -627,11 +631,37 @@ impl Client {
             Ok(audio) => save(destination, &audio).await,
             Err(error) => Err(error),
         };
-        if let Some(cost) = self.generation_cost(generation_id.as_deref()).await {
-            let _ = reservation.settle(cost, None);
+        match self.generation_cost(generation_id.as_deref()).await {
+            Some(cost) => {
+                let _ = reservation.settle(cost, None);
+            }
+            None if generation_id.is_some() => self.ask_price_later(reservation),
+            None => {}
         }
 
         saved
+    }
+
+    // The claim ends first, so spending stays paused while the price is pending: the API names no
+    // longest clip, so nothing proves that speech costs at most its estimate.
+    fn ask_price_later(&self, reservation: Reservation) {
+        let client = self.clone();
+        let ledger = reservation.ledger.clone();
+        let call_id = reservation.call_id().to_owned();
+        drop(reservation);
+        tokio::spawn(async move {
+            let mut delay = FIRST_PRICE_DELAY;
+            for _ in 0..PRICE_ATTEMPTS {
+                sleep(delay).await;
+                delay *= 2;
+                // It fails while another one asks; the person can also count the estimate.
+                let _ = ledger.recover_payment(&client, &call_id).await;
+                if matches!(ledger.was_settled(&call_id), Ok(true)) {
+                    break;
+                }
+            }
+            ledger.price_asked.notify_one();
+        });
     }
 
     /// A picture, saved to `destination`.
