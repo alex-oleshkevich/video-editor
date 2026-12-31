@@ -369,7 +369,7 @@ async fn a_late_sound_price_pauses_spending_until_it_comes() {
     assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), None);
     assert!(matches!(
         ledger.reserve(charge("a/picture", 100_000), None),
-        Err(LedgerError::UnconfirmedPayment)
+        Err(LedgerError::PaymentLookup)
     ));
     tokio::time::timeout(WAIT, ledger.price_asked())
         .await
@@ -503,6 +503,91 @@ fn the_agent_waits_for_a_sound_and_can_be_stopped() {
     };
     assert!(matches!(end, TurnEnd::Done));
     assert_eq!(server.requests().len(), 1);
+}
+
+// The agent goes on after a sound whose price comes late.
+// GIVEN a sound that is made, and OpenRouter has no price for it at the first question
+// WHEN the agent takes its next step
+// THEN the turn does not fail, and the step is sent after the price of $0.0268 has come
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_goes_on_once_a_late_sound_price_comes() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if request.line.contains("/chat/completions") {
+            Answer::Events(vec![
+                json!({ "choices": [{ "delta": { "content": "Done." } }] }),
+                json!({ "choices": [], "usage": { "cost": 0.002 } }),
+            ])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Json(json!({ "data": { "total_cost": 0.0268 } }).to_string())
+        }
+    });
+    let sound = reserved_sound(&ledger);
+    let call_id = sound.call_id().to_owned();
+    server
+        .client_waiting(WAIT)
+        .sound(checked(sound), &folder.0.join("line.mp3"))
+        .await
+        .unwrap();
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), None);
+
+    let (agent, events) = start(&server, &folder);
+    agent.send(message("add the captions"));
+    let end = loop {
+        if let AgentEvent::TurnEnded(end) = events.recv_timeout(WAIT).unwrap() {
+            break end;
+        }
+    };
+
+    assert!(matches!(end, TurnEnd::Done));
+    assert_eq!(ledger.confirmed_cost_of(&call_id).unwrap(), Some(26_800));
+    let requests = server.requests();
+    let is_step = |sent: &support::Request| sent.line.contains("/chat/completions");
+    assert_eq!(requests.iter().position(is_step), Some(3));
+}
+
+// A provider that stalls does not keep other purchases waiting for long.
+// GIVEN a sound held at $0.90, and an OpenRouter that never answers what it cost
+// WHEN the app has asked for 9 minutes
+// THEN it stops asking, and a purchase is refused as an unconfirmed payment
+// AND the $0.90 stay counted
+#[tokio::test]
+async fn a_stalled_price_question_ends_at_its_deadline() {
+    let folder = Folder::new();
+    let ledger = folder.ledger();
+    let asked = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        if request.line.contains("/audio/speech") {
+            Answer::Speech(vec![1, 2, 3])
+        } else if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            Answer::Status(404)
+        } else {
+            Answer::Never
+        }
+    });
+    let sound = reserved_sound(&ledger);
+    server
+        .client_waiting(Duration::from_secs(300))
+        .sound(checked(sound), &folder.0.join("line.mp3"))
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    ledger.price_asked().await;
+
+    assert!(started.elapsed() <= Duration::from_secs(9 * 60 + 1));
+    assert!(matches!(
+        ledger.reserve(charge("a/picture", 100_000), None),
+        Err(LedgerError::UnconfirmedPayment)
+    ));
+    assert_eq!(ledger.spent_on_task("task").unwrap(), 900_000);
 }
 
 // The prices of the list are read exactly and rounded up, and a huge list is refused.
@@ -1185,7 +1270,7 @@ async fn chat_refusal_holds_the_estimate_until_the_person_counts_it() {
             .unwrap();
         assert!(matches!(
             reopened.reserve_for("task", "project", &model, request(), None),
-            Err(LedgerError::UnconfirmedPayment)
+            Err(LedgerError::PaymentLookup)
         ));
         reopened.count_unanswered_at_estimate(&call_id)
     },);

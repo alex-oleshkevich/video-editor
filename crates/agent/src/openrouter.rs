@@ -47,6 +47,9 @@ const MAX_ATTEMPTS: u32 = 3;
 // Each wait is twice the one before: together about eight minutes.
 const FIRST_PRICE_DELAY: Duration = Duration::from_secs(1);
 const PRICE_ATTEMPTS: u32 = 9;
+// Other purchases wait for all the questions together, and "Count estimate" for a single one.
+const PRICE_DEADLINE: Duration = Duration::from_secs(9 * 60);
+const PRICE_QUESTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: u32 = 3;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -211,7 +214,7 @@ pub(crate) fn http_builder() -> reqwest::ClientBuilder {
 }
 
 /// The last checks of a paid request. On an error nothing may be sent, and the money goes back.
-/// It waits while a sound is being made, unless the person stops the call.
+/// It waits while a sound is being made or a price is asked for, unless the person stops the call.
 pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), ApiError> {
     let is_stopped = |reservation: &Reservation| {
         let submission = reservation.submission.as_ref();
@@ -219,7 +222,7 @@ pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), 
     };
     let checked = loop {
         match reservation.check_before_sending() {
-            Err(LedgerError::UnpricedSound) if !is_stopped(reservation) => {
+            Err(error) if error.is_price_pending() && !is_stopped(reservation) => {
                 sleep(SOUND_POLL).await;
             }
             checked => break checked,
@@ -238,7 +241,7 @@ pub(crate) async fn before_sending(reservation: &mut Reservation) -> Result<(), 
             LedgerError::CostIncreased { .. }
             | LedgerError::OverLimit { .. }
             | LedgerError::NeedsConfirmation { .. } => ApiError::Budget(error),
-            LedgerError::UnpricedSound => ApiError::Stopped,
+            error if error.is_price_pending() => ApiError::Stopped,
             _ => ApiError::Receipt,
         });
     }
@@ -656,24 +659,31 @@ impl Client {
         saved
     }
 
-    // The claim ends first, so spending stays paused while the price is pending: the API names no
-    // longest clip, so nothing proves that speech costs at most its estimate.
+    // Other purchases wait as long as this asks: the API names no longest clip, so nothing proves
+    // that speech costs at most its estimate.
     fn ask_price_later(&self, reservation: Reservation) {
         let client = self.clone();
         let ledger = reservation.ledger.clone();
         let call_id = reservation.call_id().to_owned();
+        // Taken before the call ends: in between, its price would read as one that nobody asks for.
+        let asking = ledger.claim_price(&call_id);
         drop(reservation);
         tokio::spawn(async move {
-            let mut delay = FIRST_PRICE_DELAY;
-            for _ in 0..PRICE_ATTEMPTS {
-                sleep(delay).await;
-                delay *= 2;
-                // It fails while another one asks; the person can also count the estimate.
-                let _ = ledger.recover_payment(&client, &call_id).await;
-                if matches!(ledger.was_settled(&call_id), Ok(true)) {
-                    break;
+            let questions = async {
+                let mut delay = FIRST_PRICE_DELAY;
+                for _ in 0..PRICE_ATTEMPTS {
+                    sleep(delay).await;
+                    delay *= 2;
+                    // It fails while another one asks; the person can also count the estimate.
+                    let question = ledger.recover_payment(&client, &call_id);
+                    let _ = timeout(PRICE_QUESTION_TIMEOUT, question).await;
+                    if matches!(ledger.was_settled(&call_id), Ok(true)) {
+                        break;
+                    }
                 }
-            }
+            };
+            let _ = timeout(PRICE_DEADLINE, questions).await;
+            drop(asking);
             ledger.price_asked.notify_one();
         });
     }

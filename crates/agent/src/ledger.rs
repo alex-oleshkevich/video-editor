@@ -137,6 +137,13 @@ pub enum LedgerError {
     LimitsChanged,
 }
 
+impl LedgerError {
+    /// The price of an earlier call can still come: worth a wait.
+    pub(crate) fn is_price_pending(&self) -> bool {
+        matches!(self, Self::UnpricedSound | Self::PaymentLookup)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Task,
@@ -891,15 +898,15 @@ impl Ledger {
         name.into()
     }
 
-    /// Reserves once no sound is being made. Dropping the future stops the wait, and a sound that
-    /// ends without a price ends it with `UnconfirmedPayment`.
+    /// Reserves once no sound is being made and no price is being asked for. Dropping the future
+    /// stops the wait, and a price that does not come ends it with `UnconfirmedPayment`.
     pub async fn after_sounds<T>(
         &self,
         mut reserve: impl FnMut() -> Result<T, LedgerError>,
     ) -> Result<T, LedgerError> {
         loop {
             match reserve() {
-                Err(LedgerError::UnpricedSound) => self.sounds_priced().await,
+                Err(error) if error.is_price_pending() => self.sounds_priced().await,
                 reserved => return reserved,
             }
         }
@@ -907,7 +914,7 @@ impl Ledger {
 
     /// Returns also when a sound will get no price: the next reservation then says so.
     pub(crate) async fn sounds_priced(&self) {
-        while matches!(self.check_payments(), Err(LedgerError::UnpricedSound)) {
+        while matches!(self.check_payments(), Err(error) if error.is_price_pending()) {
             sleep(SOUND_POLL).await;
         }
     }
@@ -924,10 +931,7 @@ impl Ledger {
     }
 
     fn scan_unanswered(&self, store: &Store) -> Result<(), LedgerError> {
-        let _scan = self.scan_lock().map_err(|error| match error {
-            LedgerError::PaymentLookup => LedgerError::UnconfirmedPayment,
-            error => error,
-        })?;
+        let _scan = self.scan_lock(LedgerError::UnconfirmedPayment)?;
         self.release_unsent(store)?;
         let mut query = store.receipts.prepare("SELECT call_id FROM submitted")?;
         for call_id in query.query_map([], |row| row.get::<_, String>(0))? {
@@ -942,7 +946,11 @@ impl Ledger {
                     )
                     .optional()?;
                 if unanswered != Some(false) {
-                    return Err(LedgerError::UnconfirmedPayment);
+                    let asker = self.claim_price(&call_id);
+                    return Err(match asker.map_err(|_| LedgerError::Receipt)? {
+                        Some(_) => LedgerError::UnconfirmedPayment,
+                        None => LedgerError::PaymentLookup,
+                    });
                 }
                 store.receipts.execute(CLEAR_PENDING, [&call_id])?;
             }
@@ -968,7 +976,7 @@ impl Ledger {
         let mut store = self.store();
         store.flush_receipts()?;
         off_runtime(|| {
-            let _scan = self.scan_lock()?;
+            let _scan = self.scan_lock(LedgerError::PaymentLookup)?;
             self.release_unsent(&store)?;
             let mut query = store.receipts.prepare("SELECT call_id FROM submitted")?;
             for call_id in query.query_map([], |row| row.get::<_, String>(0))? {
@@ -1038,7 +1046,7 @@ impl Ledger {
     pub fn count_unanswered_at_estimate(&self, call_id: &str) -> Result<(), LedgerError> {
         // Before the locks: a busy file must not hold back other purchases.
         self.flush()?;
-        let scan = off_runtime(|| self.scan_lock())?;
+        let scan = off_runtime(|| self.scan_lock(LedgerError::PaymentLookup))?;
         let claim = self.payment_claim(call_id)?;
         let estimate = Self::unanswered_estimate(&self.store(), call_id)?;
         if let Some(estimate) = estimate {
@@ -1060,7 +1068,7 @@ impl Ledger {
     }
 
     fn lookup_locks(&self) -> Result<(File, File), LedgerError> {
-        let scan = self.scan_lock()?;
+        let scan = self.scan_lock(LedgerError::PaymentLookup)?;
         let under_way = self
             .open_claim(LOOKUP_UNDER_WAY_LOCK)
             .and_then(|file| file.lock().map(|()| file))
@@ -1070,8 +1078,9 @@ impl Ledger {
     }
 
     // Held by whoever tries the call locks, so a held call lock then means an active purchase.
-    // Another scan ends soon and is waited for; a lookup waits for the provider and is not.
-    fn scan_lock(&self) -> Result<File, LedgerError> {
+    // Another scan ends soon and is waited for, and `stuck` is the error when it does not; a lookup
+    // waits for the provider and is not waited for here.
+    fn scan_lock(&self, stuck: LedgerError) -> Result<File, LedgerError> {
         let started = Instant::now();
         loop {
             match self.try_claim(PAYMENT_LOOKUP_LOCK) {
@@ -1086,12 +1095,20 @@ impl Ledger {
                 under_way.try_lock_shared(),
                 Err(std::fs::TryLockError::WouldBlock)
             );
-            if is_looked_up || started.elapsed() >= SCAN_WAIT.min(self.wait) {
+            if is_looked_up {
                 return Err(LedgerError::PaymentLookup);
+            }
+            if started.elapsed() >= SCAN_WAIT.min(self.wait) {
+                return Err(stuck);
             }
             drop(under_way);
             thread::sleep(SCAN_RETRY);
         }
+    }
+
+    /// Held by whoever asks for a late price, also between two questions. `None`: it is held.
+    pub(crate) fn claim_price(&self, call_id: &str) -> std::io::Result<Option<File>> {
+        self.try_claim(&format!("{call_id}.price"))
     }
 
     // `None` when another one holds the job.
@@ -1169,7 +1186,7 @@ impl Ledger {
         self.store().replay(Duration::ZERO)?;
         let claim = self.claim(call_id).or_else(|| {
             // A payment scan holds a call lock for a moment: ask again once no scan runs.
-            let _scan = off_runtime(|| self.scan_lock());
+            let _scan = off_runtime(|| self.scan_lock(LedgerError::PaymentLookup));
             self.claim(call_id)
         });
         let Some(claim) = claim else {
