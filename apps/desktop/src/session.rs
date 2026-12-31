@@ -810,7 +810,7 @@ impl Session {
         let removed = removed.filter(|_| result.is_ok());
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
-        self.warn_captions_off_voice(before, cx);
+        self.warn_captions_off_voice(before, self.video_id, cx);
         if let Some(media_id) = removed {
             self.removed_media = Some((media_id, self.project().clone()));
         }
@@ -866,12 +866,17 @@ impl Session {
     }
 
     /// Says when an edit by hand took captions off the voiceover they were on.
-    fn warn_captions_off_voice(&self, before: Arc<Project>, cx: &mut Context<Self>) {
+    fn warn_captions_off_voice(
+        &self,
+        before: Arc<Project>,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
         let after = self.project().clone();
         if Arc::ptr_eq(&before, &after) {
             return;
         }
-        let (folder, video_id) = (self.folder.clone(), self.video_id);
+        let folder = self.folder.clone();
         cx.spawn(async move |session, cx| {
             let edited = after.clone();
             let is_off = cx
@@ -887,15 +892,20 @@ impl Session {
             let _ = session.update(cx, |session, cx| {
                 // A newer edit makes this old news.
                 if is_off && Arc::ptr_eq(&after, session.project()) {
-                    session.message = Some(
-                        tr(
-                            "Captions no longer match the voiceover. Undo, or use \
-                             Captions from speech again",
-                            "Субтитры разошлись с озвучкой. Отмените правку или снова \
-                             сделайте субтитры из речи",
-                        )
-                        .into(),
+                    let warning = tr(
+                        "Captions no longer match the voiceover. Undo, or use \
+                         Captions from speech again",
+                        "Субтитры разошлись с озвучкой. Отмените правку или снова \
+                         сделайте субтитры из речи",
                     );
+                    match &mut session.message {
+                        None => session.message = Some(warning.into()),
+                        // A refused file of the same drop keeps its reason.
+                        Some(message) if !message.contains(warning) => {
+                            *message = format!("{message}. {warning}");
+                        }
+                        Some(_) => {}
+                    }
                     cx.notify();
                 }
             });
@@ -1760,26 +1770,34 @@ impl Session {
     }
 
     /// Runs the edit for one file and joins its history step to `step`, that of the files added
-    /// with it before: one undo takes all of them back.
+    /// with it before: one undo takes all of them back. `step` also keeps the project as it was
+    /// before the first of them.
     fn join_step(
         &mut self,
-        step: &mut Option<SystemTime>,
+        step: &mut Option<(SystemTime, Arc<Project>)>,
         video_id: VideoId,
         cx: &mut Context<Self>,
         add: impl FnOnce(&mut Self, &mut Context<Self>),
     ) -> bool {
         let before = self.newest_step(video_id);
+        let project = self.project().clone();
         add(self, cx);
         let added = self.newest_step(video_id);
-        if added == before {
+        let Some(added_at) = added.filter(|_| added != before) else {
             return false;
-        }
+        };
         // An edit the person made while the files were copied stays a step of its own.
-        if step.is_some() && *step == before {
-            self.editor.join_last_step(video_id);
-            self.save_soon(cx);
-        }
-        *step = added;
+        let original = match step.take() {
+            Some((at, original)) if Some(at) == before => {
+                self.editor.join_last_step(video_id);
+                self.save_soon(cx);
+                // Each file was checked alone: the files together may have moved the captions.
+                self.warn_captions_off_voice(original.clone(), video_id, cx);
+                original
+            }
+            _ => project,
+        };
+        *step = Some((added_at, original));
 
         true
     }

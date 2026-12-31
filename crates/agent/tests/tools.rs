@@ -823,17 +823,16 @@ fn an_edit_names_the_captions_it_took_off_the_voiceover() {
 }
 
 // Captions of a talking clip move with it under a background voice, and that is right.
-// GIVEN a caption "grind it fine" on the clip and a voice that says other words at that time
+// GIVEN a caption "go go now" on the clip and a voice that says "go" once at that time
 // WHEN a copy of the first clip is put at the start
 // THEN the reply names no caption as off the voice
 #[test]
 fn a_talking_clip_caption_under_another_voice_is_not_reported() {
     let (mut project, voice_id) = narrated();
-    let said = spoken(&[(500, "welcome"), (900, "back"), (1300, "friends")]);
-    let speech = HashMap::from([(voice_id, said)]);
+    let speech = HashMap::from([(voice_id, spoken(&[(700, "go")]))]);
     let caption = &mut project.videos[0].captions[0];
     (caption.start, caption.duration) = (15, 45);
-    caption.text = "grind it fine".into();
+    caption.text = "go go now".into();
     caption.words = Vec::new();
 
     let changes = copy_first_clip_to_start(&project, &speech);

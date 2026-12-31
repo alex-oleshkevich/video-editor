@@ -350,48 +350,58 @@ pub fn captions_off_voice(
             let Some(new) = now.get(&old.caption_id) else {
                 return false;
             };
-            let Some(media_id) = voice_of(old, &said_before, tolerance) else {
-                return false;
-            };
-            // Captions of a voice that was taken out have nothing to line up with.
-            after.heard_voices().any(|music| music.media_id == media_id)
-                && voice_of(new, &said_after, tolerance).is_none()
+            said_before.iter().any(|(media_id, words)| {
+                // A voice that was taken out has no entry: nothing is left to line up with.
+                said_after.get(media_id).is_some_and(|words_now| {
+                    is_said(old, words, tolerance) && !is_said(new, words_now, tolerance)
+                })
+            })
         })
         .map(|old| old.caption_id)
         .collect()
 }
 
-/// The words the voice sounds say, where the video plays them.
+/// The words each voice source says where the video plays them, in the order of the timeline.
 fn voice_words<'a>(
     project: &Project,
     video: &Video,
     speech: &'a HashMap<MediaId, Vec<SpokenWord>>,
-) -> Vec<Heard<'a>> {
-    played_voices(video)
-        .flat_map(|played| {
-            let mut words = heard_words(project, video, speech, &played);
-            words.retain(|word| {
-                let span = word.start..word.end;
-                !played.voice.is_some_and(|music| music.is_silent_over(span))
-            });
-            words
-        })
-        .collect()
+) -> HashMap<MediaId, Vec<Heard<'a>>> {
+    let mut sources: HashMap<MediaId, Vec<Heard>> = HashMap::new();
+    for played in played_voices(video) {
+        let mut words = heard_words(project, video, speech, &played);
+        words.retain(|word| {
+            let span = word.start..word.end;
+            !played.voice.is_some_and(|music| music.is_silent_over(span))
+        });
+        sources.entry(played.media_id).or_default().extend(words);
+    }
+    for words in sources.values_mut() {
+        words.sort_by_key(|word| word.start);
+    }
+
+    sources
 }
 
-/// The voice source that says most words of the caption at the time the caption shows them.
-fn voice_of(caption: &Caption, voice_words: &[Heard], tolerance: i64) -> Option<MediaId> {
+/// Whether one voice source says most words of the caption, each once and in order, at the times
+/// the caption shows them.
+fn is_said(caption: &Caption, source: &[Heard], tolerance: i64) -> bool {
     let words = caption.timed_words();
-    let mut on_sound = words.iter().filter_map(|word| {
+    let (mut next, mut matched) = (0, 0);
+    for word in &words {
         let shown = caption.start + word.start;
-        voice_words.iter().find(|said| {
-            (said.start - shown).abs() <= tolerance
-                && bare(said.text).to_lowercase() == bare(&word.text).to_lowercase()
-        })
-    });
-    let first = on_sound.next()?;
+        let from = next.max(source.partition_point(|said| said.start < shown - tolerance));
+        let found = source[from..]
+            .iter()
+            .take_while(|said| said.start <= shown + tolerance)
+            .position(|said| bare(said.text).to_lowercase() == bare(&word.text).to_lowercase());
+        if let Some(found) = found {
+            next = from + found + 1;
+            matched += 1;
+        }
+    }
 
-    ((1 + on_sound.count()) * 2 > words.len()).then_some(first.media_id)
+    matched * 2 > words.len()
 }
 
 fn heard_words<'a>(
