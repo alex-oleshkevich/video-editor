@@ -435,6 +435,16 @@ impl Command {
                 Some(phrase) if session.video().captions.last() == Some(phrase) => {
                     tr("Choose an earlier phrase", "Выберите фразу раньше")
                 }
+                Some(phrase)
+                    if session
+                        .phrase_after(phrase)
+                        .is_some_and(|next| next.anchor_music_id != phrase.anchor_music_id) =>
+                {
+                    tr(
+                        "The next phrase belongs to another sound",
+                        "Следующая фраза относится к другому звуку",
+                    )
+                }
                 Some(_) => tr("Shorten a phrase first", "Сначала сократите фразу"),
             },
             Need::Clips | Need::Splittable => tr(

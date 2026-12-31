@@ -644,6 +644,7 @@ fn a_clean_picture_leaves_the_caption_out() {
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     });
     let captioned = Arc::new(captioned);
     let video_id = bare.videos[0].video_id;
