@@ -10,13 +10,14 @@ use editor_agent::{
     SetCaption, SetCaptions, SetColor, SetEffect, SetLook, SetOverlay, SetPlacement, SetSpeed,
     SetText, SetTransition, Show, SplitClip, Spoken, StyleChoice, TrimClip, beat_cut, correct_note,
     cut_said, cut_waste, describe_catalog, describe_changes, describe_project, describe_view,
-    load_notes, said_words, same_media, save_notes, silence_cut, sounded, waste, word_cut, word_id,
+    load_notes, removes_material, said_words, same_media, save_notes, silence_cut, sounded, waste,
+    word_cut, word_id,
 };
 use editor_core::{
     Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
-    ClipId, ColorAdjustment, Edge, Editor, EffectKind, Item, Keyframe, Media, MediaId, MediaKind,
-    MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property, TimeBase,
-    Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
+    ClipId, ColorAdjustment, Edge, Editor, Effect, EffectKind, Item, Keyframe, Media, MediaId,
+    MediaKind, MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property,
+    TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId, VideoStyle,
 };
 use serde_json::json;
 
@@ -234,6 +235,120 @@ fn edited(sample: &Sample, request: EditRequest) -> anyhow::Result<Video> {
     request.operation(&project, video_id)?.apply(&mut project)?;
 
     Ok(project.videos.remove(0))
+}
+
+// A cheaper model may not take away what is in the video, but may work on it.
+// GIVEN a clip with an effect, a clip at ten times the speed, a sound, a caption and a title
+// WHEN an edit deletes one of them, takes the effect off, trims the first clip by one frame, or
+// brings back an older video where that clip shows another range of the same length or is two
+// frames of the source short at double speed
+// THEN it removes material
+// AND a split, a move, a new speed and an added clip do not
+#[test]
+fn an_edit_that_takes_something_away_is_told_from_one_that_does_not() {
+    let mut sample = sample();
+    let (video_id, clip_id) = (sample.project.videos[0].video_id, sample.first);
+    let mut older = sample.project.videos[0].clone();
+    older.clips[0].source_start = 5_000_000;
+    let clips = &mut sample.project.videos[0].clips;
+    clips[0].effect = Some(Effect {
+        kind: EffectKind::Film,
+        strength_percent: 50,
+    });
+    older.clips[0].effect = clips[0].effect;
+    (clips[1].speed_percent, clips[1].duration) = (1000, 9);
+    older.clips[1] = clips[1].clone();
+    let mut faster = older.clone();
+    faster.clips[0] = Clip {
+        duration: 44,
+        speed_percent: 200,
+        ..clips[0].clone()
+    };
+    let removes = |operation: Operation| {
+        let mut project = sample.project.clone();
+        operation.apply(&mut project).unwrap();
+        removes_material(&sample.project, &project, video_id)
+    };
+    let (music_id, caption_id, title_id) = (sample.music_id, sample.caption_id, sample.title_id);
+
+    for operation in [
+        Operation::DeleteClip { video_id, clip_id },
+        Operation::TrimClip {
+            video_id,
+            clip_id,
+            edge: Edge::End,
+            by: -1,
+        },
+        Operation::RestoreVideo {
+            video: Box::new(older),
+        },
+        Operation::RestoreVideo {
+            video: Box::new(faster),
+        },
+        Operation::SetClipEffect {
+            video_id,
+            clip_id,
+            effect: None,
+        },
+        Operation::DeleteMusic { video_id, music_id },
+        Operation::DeleteCaption {
+            video_id,
+            caption_id,
+        },
+        Operation::DeleteTitle { video_id, title_id },
+    ] {
+        assert!(removes(operation.clone()), "{operation:?}");
+    }
+
+    for operation in [
+        Operation::SplitClip {
+            video_id,
+            clip_id,
+            at: 30,
+        },
+        Operation::MoveClip {
+            video_id,
+            clip_id,
+            to_index: 1,
+        },
+        Operation::SetClipSpeed {
+            video_id,
+            clip_id,
+            speed_percent: 70,
+        },
+        Operation::InsertClip {
+            video_id,
+            index: 0,
+            clip: Clip::new(sample.media_id, 0, 30),
+        },
+    ] {
+        assert!(!removes(operation.clone()), "{operation:?}");
+    }
+}
+
+// One piece of footage does not stand in for two.
+// GIVEN two clips that show the same 90 frames
+// WHEN each is split at 45 frames, and then one of the two second halves is gone
+// THEN the split removes nothing
+// AND the video with one second half lacks material
+#[test]
+fn a_piece_of_a_split_counts_for_one_clip() {
+    let mut project = sample().project;
+    let video_id = project.videos[0].video_id;
+    project.videos[0].clips[1].source_start = 0;
+    let mut split = project.clone();
+    for clip in &project.videos[0].clips {
+        let cut = Operation::SplitClip {
+            video_id,
+            clip_id: clip.clip_id,
+            at: 45,
+        };
+        cut.apply(&mut split).unwrap();
+    }
+    assert!(!removes_material(&project, &split, video_id));
+
+    split.videos[0].clips.remove(1);
+    assert!(removes_material(&project, &split, video_id));
 }
 
 fn durations(video: &Video) -> Vec<i64> {

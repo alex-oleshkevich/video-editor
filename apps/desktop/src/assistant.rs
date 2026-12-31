@@ -18,6 +18,7 @@ use editor_agent::{
     PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Shortfall,
     Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work,
     Yes, describe_catalog, describe_changes, describe_project, describe_view, read_key,
+    removes_material,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, PlatformTable,
@@ -51,6 +52,11 @@ pub use shots::ShotCard;
 const MAX_SHOWN_REFUSALS: usize = 50;
 const BIG_EDIT: &str = "This is a big edit and nothing was changed. Call propose_plan \
                         with the steps, then stop.";
+const KEEPS_MATERIAL: &str = "The person has not agreed that the cheaper model removes, cuts \
+                              or replaces what is in the video: nothing was changed. Do not try \
+                              another way. Finish the rest of the request. If it asks for this \
+                              change, offer it with suggest, naming what goes and its time. undo \
+                              still takes back an edit of this reply.";
 const STOPPED: &str = "The person stopped the turn";
 const SOUND_PLACED_BY_ITSELF: &str = " When ready, it goes to the timeline as voice at the playhead by itself: do not add it. If it \
      is longer than the video has left there, it stays in the media and get_project says so.";
@@ -330,6 +336,8 @@ pub struct Exchange {
     pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
     yes: Option<Yes>,
+    /// The person took the cheaper model in the middle: a yes to its price, not to removals.
+    is_on_cheaper_model: bool,
     screen: Screen,
 }
 
@@ -693,6 +701,22 @@ impl Assistant {
             .map(|_| OTHER_VIDEO)
     }
 
+    /// Whether the cheaper model works on without a yes of the person to what it removes.
+    fn keeps_material(&self) -> bool {
+        self.exchanges
+            .last()
+            .is_some_and(|exchange| exchange.is_on_cheaper_model && exchange.yes.is_none())
+    }
+
+    fn removes_unasked(&self, project: &Project, video_id: VideoId, operation: &Operation) -> bool {
+        if !self.keeps_material() {
+            return false;
+        }
+        let mut after = project.clone();
+
+        operation.apply(&mut after).is_ok() && removes_material(project, &after, video_id)
+    }
+
     /// The last reply, while its card asks whether to go on after a manual edit.
     pub fn paused(&self) -> Option<&Exchange> {
         self.exchanges.last().filter(|exchange| {
@@ -959,6 +983,7 @@ impl Assistant {
             is_restored: false,
             yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
                 .then(|| settings::advice().yes()),
+            is_on_cheaper_model: false,
             screen,
         });
         self.deliver(text, agreed, window, cx);
@@ -1022,6 +1047,7 @@ impl Assistant {
         exchange.shown_failures = 0;
         exchange.is_writing = false;
         exchange.is_slow = false;
+        exchange.is_on_cheaper_model = false;
         exchange.screen = screen;
         exchange.started_at = started_before(exchange.worked_seconds);
         let text = format!("{GO_ON}{}", exchange.request);
@@ -1429,6 +1455,7 @@ impl Assistant {
         };
         // A press on a price: the switch says nothing more about this request.
         exchange.skips_questions = None;
+        exchange.is_on_cheaper_model = true;
         let yes = Confirmation::given_by_the_person(&exchange.task_id, price);
         self.resume(window, cx, |agent| agent.resume_cheaper(Some(yes)));
     }
@@ -2208,6 +2235,15 @@ impl Assistant {
                             let why = assistant.barred(turn, Some(video_id), cx);
                             let _ = reply.send(ToolReply::Refused(why.unwrap_or(STOPPED).into()));
                         }
+                        // Its result takes the place of a clip when it comes, after this check.
+                        Ok((order, _))
+                            if assistant.keeps_material()
+                                && order.change.as_ref().is_some_and(|change| {
+                                    change.is_placed && !change.is_extension
+                                }) =>
+                        {
+                            let _ = reply.send(ToolReply::Refused(KEEPS_MATERIAL.into()));
+                        }
                         Ok((mut order, quote)) => {
                             let is_effect = order.kind == Kind::Effect;
                             order.place = is_effect.then_some(place);
@@ -2434,6 +2470,9 @@ impl Assistant {
                     .operation(&project, video_id)
                     .map_err(|error| format!("{error:#}"))
                     .and_then(|operation| {
+                        if self.removes_unasked(&project, video_id, &operation) {
+                            return Err(KEEPS_MATERIAL.into());
+                        }
                         if let Some(changes) = gate
                             && (added_clips > 1
                                 || is_big_edit(
@@ -2703,6 +2742,14 @@ impl Assistant {
                     let _ = reply.send(ToolReply::Refused(PERSONS_STEP.into()));
                     return;
                 }
+                let editor = session.read(cx).editor();
+                let last = editor.entries(video_id)[..editor.applied(video_id)].last();
+                let is_of_this_reply =
+                    last.is_some_and(|step| step.author == Author::Agent(message_id));
+                if self.keeps_material() && !is_of_this_reply {
+                    let _ = reply.send(ToolReply::Refused(KEEPS_MATERIAL.into()));
+                    return;
+                }
                 let result = session.update(cx, |session, cx| {
                     session.undo_agent_step(message_id, video_id, window, cx)
                 });
@@ -2739,6 +2786,10 @@ impl Assistant {
                 let operation = Operation::RestoreVideo {
                     video: Box::new(video.clone()),
                 };
+                if self.removes_unasked(&project, video_id, &operation) {
+                    let _ = reply.send(ToolReply::Refused(KEEPS_MATERIAL.into()));
+                    return;
+                }
                 let applied = session.update(cx, |session, cx| {
                     session.return_to(Author::Agent(message_id), video_id, step_id, window, cx)
                 });
@@ -2777,6 +2828,9 @@ impl Assistant {
             .as_ref()
             .map_or(0, |(operation, _)| u32::from(inserts_clip(operation)));
         let applied = prepared.and_then(|(operation, note)| {
+            if self.removes_unasked(&project, video_id, &operation) {
+                bail!(KEEPS_MATERIAL);
+            }
             if let Some(changes) = gate
                 && is_big_edit(
                     &project,
