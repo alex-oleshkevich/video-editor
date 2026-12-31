@@ -312,7 +312,7 @@ pub fn captions_from_speech(
 }
 
 fn played_voices(video: &Video) -> impl Iterator<Item = Played<'_>> {
-    video.heard_voices().map(|music| Played {
+    video.heard_voices().map(move |music| Played {
         media_id: music.media_id,
         source_start: music.source_start,
         start: music.start,
