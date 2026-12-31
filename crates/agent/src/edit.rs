@@ -6,7 +6,8 @@ use editor_core::{
     MusicId, Operation, Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip, Placement, Platform,
     PlatformTable, Project, Property, SQUARE_FRAME, SoundItem, StickerKind, TALL_FRAME, Target,
     TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind, Transition,
-    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, WIDE_FRAME, framed, value_at,
+    TransitionKind, TransitionSound, Video, VideoId, VideoStyle, WIDE_FRAME, framed,
+    sound_of_caption, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -1525,7 +1526,8 @@ impl EditRequest {
                 Operation::UpdateCaption { video_id, caption }
             }
             Self::AddCaption(ref request) => {
-                let caption = new_caption(video, request, &retimed)?;
+                let mut caption = new_caption(video, request, &retimed)?;
+                caption.anchor_music_id = sound_of_caption(project, video, &caption);
                 ensure_no_phrase(video, (caption.start, caption.duration), None)?;
                 video.add_caption(caption)
             }
@@ -1541,7 +1543,9 @@ impl EditRequest {
                 };
                 for (index, request) in captions.iter().enumerate() {
                     let item = || format!("captions[{index}]");
-                    let caption = new_caption(&rewritten, request, &retimed).with_context(item)?;
+                    let mut caption =
+                        new_caption(&rewritten, request, &retimed).with_context(item)?;
+                    caption.anchor_music_id = sound_of_caption(project, video, &caption);
                     ensure_no_phrase(&rewritten, (caption.start, caption.duration), None)
                         .ok()
                         .context("overlaps an earlier item of the list")
@@ -1679,6 +1683,7 @@ fn new_caption(
         look: None,
         style: None,
         words: Vec::new(),
+        anchor_music_id: None,
     };
     video.check_caption(&caption)?;
 

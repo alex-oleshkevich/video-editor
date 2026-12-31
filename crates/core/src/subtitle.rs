@@ -160,6 +160,7 @@ fn parse_subtitles(
             look: None,
             style: None,
             words,
+            anchor_music_id: None,
         });
     }
     captions.sort_by_key(|caption| caption.start);

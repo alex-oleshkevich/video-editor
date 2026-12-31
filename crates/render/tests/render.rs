@@ -1193,6 +1193,7 @@ fn a_word_with_no_frame_is_never_the_current_one() {
         look: None,
         style: None,
         words: vec![word(0, 0, "раз"), word(5, 25, "два"), word(30, 0, "три")],
+        anchor_music_id: None,
     });
     let said = |frame| caption_layer(&video, frame).and_then(|layer| layer.words_said);
     let expected = |count| SaidWords {

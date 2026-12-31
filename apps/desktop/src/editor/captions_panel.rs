@@ -9,7 +9,7 @@ use std::time::Duration;
 use editor_agent::SpeechLanguage;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Operation, SubtitleError, SubtitleFormat, TextLook, VideoId,
-    captions_from_speech, read_subtitles, write_subtitles,
+    captions_from_speech, read_subtitles, sound_of_caption, write_subtitles,
 };
 use editor_media::{LOCAL_MODELS, Model, speech_runs_here};
 use gpui::{
@@ -292,7 +292,7 @@ impl CaptionsPanel {
             .map(|caption| caption.start)
             .find(|next| *next > start)
             .unwrap_or(video.duration());
-        let caption = Caption {
+        let mut caption = Caption {
             caption_id: CaptionId::new(),
             start,
             duration: longest.min(next - start),
@@ -300,11 +300,13 @@ impl CaptionsPanel {
             look: None,
             style: None,
             words: Vec::new(),
+            anchor_music_id: None,
         };
         if caption.duration < 1 {
             return;
         }
 
+        caption.anchor_music_id = sound_of_caption(session.project(), video, &caption);
         let operation = video.add_caption(caption.clone());
         self.session
             .update(cx, |session, cx| session.apply(operation, window, cx));
@@ -1185,7 +1187,7 @@ pub(super) fn import_subtitle_file(
                     read_subtitles(file, format, rate, duration)
                 })
                 .await;
-            let (captions, was_cut) = match imported {
+            let (mut captions, was_cut) = match imported {
                 Ok((captions, was_cut)) if !captions.is_empty() => (captions, was_cut),
                 result => {
                     let message = match result {
@@ -1229,7 +1231,12 @@ pub(super) fn import_subtitle_file(
                     }
                     let first_caption_id = captions[0].caption_id;
                     session.update(cx, |session, cx| {
-                        let operation = session.video().replace_captions(captions);
+                        let video = session.video();
+                        for caption in &mut captions {
+                            caption.anchor_music_id =
+                                sound_of_caption(session.project(), video, caption);
+                        }
+                        let operation = video.replace_captions(captions);
                         session.apply(operation, window, cx);
                     });
                     if was_cut

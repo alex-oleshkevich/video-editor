@@ -792,6 +792,10 @@ pub struct Caption {
     /// When each word of `text` is heard. Empty for a caption written by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<CaptionWord>,
+    /// The sound it was made for: it stays with that sound. Without one, also when that sound was
+    /// deleted, it stays on the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_music_id: Option<MusicId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1485,10 +1489,11 @@ impl Video {
 
         ClipLayers {
             start,
-            captions: (self.captions.iter())
+            // One made for a sound is not on the picture: a swap leaves it with its sound.
+            captions: (self.captions_without_lost_sounds())
+                .filter(|item| item.anchor_music_id.is_none())
                 .filter(|item| is_on(item.start, item.duration))
                 .take(MAX_SAVED_LAYERS)
-                .cloned()
                 .collect(),
             titles: (self.titles.iter())
                 .filter(|item| is_on(item.start, item.duration))
@@ -1632,10 +1637,33 @@ impl Video {
         }
     }
 
+    /// The phrase shown at `frame`. Where a clip brought its speech under a voiceover, the one of
+    /// the voiceover, as `captions_from_speech` has it.
     pub fn caption_at(&self, frame: i64) -> Option<&Caption> {
-        self.captions
-            .iter()
-            .find(|caption| (caption.start..caption.start + caption.duration).contains(&frame))
+        let is_shown =
+            |caption: &&Caption| (caption.start..caption.start + caption.duration).contains(&frame);
+        let mut shown = self.captions.iter().filter(is_shown);
+
+        shown
+            .find(|caption| self.is_on_sound(caption))
+            .or_else(|| self.captions.iter().find(is_shown))
+    }
+
+    /// The captions, where one whose sound was deleted names none.
+    pub(crate) fn captions_without_lost_sounds(&self) -> impl Iterator<Item = Caption> {
+        self.captions.iter().map(|caption| Caption {
+            anchor_music_id: caption
+                .anchor_music_id
+                .filter(|_| self.is_on_sound(caption)),
+            ..caption.clone()
+        })
+    }
+
+    /// Whether the sound the caption was made for is still in the video.
+    pub(crate) fn is_on_sound(&self, caption: &Caption) -> bool {
+        caption
+            .anchor_music_id
+            .is_some_and(|id| self.music.iter().any(|music| music.music_id == id))
     }
 }
 

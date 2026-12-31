@@ -1,3 +1,4 @@
+use crate::caption::captions_on_sounds;
 use crate::cut::{cut_ranges, is_own_sound};
 use crate::operation::{fits_source, media};
 use crate::{
@@ -159,7 +160,26 @@ fn swap(
         .ok_or(OperationError::NotFound("video"))?;
 
     if longer < 0 {
-        steps.extend(kept_music(project, video, left, video_id, old, start));
+        let kept = kept_music(project, video, left, video_id, old, start);
+        Operation::Batch {
+            operations: kept.clone(),
+        }
+        .apply(&mut after)?;
+        steps.extend(kept);
+        let left = after
+            .video(video_id)
+            .ok_or(OperationError::NotFound("video"))?;
+        // The cut took the captions of a sound it covered, and only the sound is back.
+        let captions = captions_on_sounds(project, video, left);
+        if captions != left.captions {
+            let gone = left.captions.iter().map(|caption| caption.caption_id);
+            steps.extend(gone.map(|caption_id| Operation::DeleteCaption {
+                video_id,
+                caption_id,
+            }));
+            let added = captions.into_iter();
+            steps.extend(added.map(|caption| Operation::AddCaption { video_id, caption }));
+        }
     } else if longer > 0
         && let Some(variant) = saved_variant(video, old_id)
         && new.duration <= variant.original.duration
@@ -302,12 +322,9 @@ fn restored_layers(
     let (was, will) = (cut_to(old_length), cut_to(new_length));
 
     let mut steps = Vec::new();
-    let captions = [
-        &was.captions,
-        &video.captions,
-        &will.captions,
-        &after.captions,
-    ];
+    // The saved captions name no lost sound. With one named here, all would look changed by hand.
+    let now = video.captions_without_lost_sounds().collect::<Vec<_>>();
+    let captions = [&was.captions, &now, &will.captions, &after.captions];
     for (is, caption) in wanted(&saved.captions, captions, |c| c.caption_id) {
         if is.as_ref() != Some(&caption) {
             // An update moves the words along with the start; these are where they belong.
