@@ -278,6 +278,8 @@ pub struct TimelineView {
     rows_shown: usize,
     /// Where a drag has got to since the last frame.
     pointer: Option<Point<Pixels>>,
+    /// Where the pointer was when it first moved in a drag.
+    drag_from: Option<Point<Pixels>>,
     width: f32,
     height: f32,
     /// The track whose name is being typed.
@@ -322,7 +324,8 @@ impl TimelineView {
 
         let layer = session.read(cx).agent_layer.clone();
         let asked_to_see = cx.subscribe(&layer, |timeline, _, &Reveal(item, start), cx| {
-            timeline.reveal(item, start, cx);
+            let video = timeline.session.read(cx).video();
+            timeline.reveal(timeline.rows(cx).of_item(video, item), start, cx);
         });
 
         let mut view = Self {
@@ -350,6 +353,7 @@ impl TimelineView {
             rows_scroll: RowsScroll::default(),
             rows_shown: 0,
             pointer: None,
+            drag_from: None,
             width: 0.0,
             height: 0.0,
             renaming: None,
@@ -481,21 +485,21 @@ impl TimelineView {
         };
 
         if let Some((start, _)) = video.span(item) {
-            self.reveal(item, start, cx);
+            self.reveal(self.rows(cx).of_item(video, item), start, cx);
         }
         self.session
             .update(cx, |session, cx| session.select_item(item, cx));
         cx.notify();
     }
 
-    /// Scrolls so that the row of `item` and the frame it starts at are in view.
-    fn reveal(&mut self, item: Item, start: i64, cx: &mut Context<Self>) {
+    /// Scrolls so that this row and frame are in view.
+    fn reveal(&mut self, row: Option<Row>, start: i64, cx: &mut Context<Self>) {
         let video = self.session.read(cx).video();
         let x = self.scale(video).x(start);
         if !(START..self.width - GUTTER).contains(&x) {
             self.scroll = (self.scroll + x - START).clamp(0.0, self.max_scroll(video));
         }
-        if let Some(row) = self.rows(cx).of_item(video, item) {
+        if let Some(row) = row {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
             let offset = self.rows_scroll.offset.get();
             self.rows_scroll.offset.set(offset.min(row.top).max(lowest));
@@ -888,8 +892,12 @@ impl TimelineView {
         };
         let (new_x, new_y) = self.place(position);
         if !matches!(self.drag, None | Some(Drag::Playhead)) {
-            let layer = self.session.read(cx).agent_layer.clone();
-            layer.update(cx, |layer, cx| layer.hide(cx));
+            let from = *self.drag_from.get_or_insert(position);
+            // A hand that shakes in a click is no drag.
+            if (position - from).magnitude() >= f64::from(DRAG_START) {
+                let layer = self.session.read(cx).agent_layer.clone();
+                layer.update(cx, |layer, cx| layer.hide(cx));
+            }
         }
         match &mut self.drag {
             None | Some(Drag::Keyframe { .. }) => {}
@@ -962,6 +970,7 @@ impl TimelineView {
 
     fn mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_pointer(window, cx);
+        self.drag_from = None;
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -2908,12 +2917,14 @@ impl PlayControls {
             .flatten()
             .map(|change| {
                 let (start, end) = change.span;
+                // What was cut off the end began where the video is over.
+                let (start, end) = ((start as f32).min(last - 1.0), (end as f32).min(last));
                 div()
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(relative(start as f32 / last))
-                    .w(relative((end - start) as f32 / last))
+                    .left(relative(start / last))
+                    .w(relative((end - start) / last))
                     .min_w(px(CHANGED_PART_HEIGHT))
                     .rounded(px(2.0))
                     .bg(theme::agent())

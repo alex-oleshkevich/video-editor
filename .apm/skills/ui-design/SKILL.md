@@ -17,8 +17,8 @@ holds what is ours, and it wins where they differ. Colors live in `theme.rs`, pa
 - **Only the footage has color.** The interface is neutral grey. The blue accent marks the playhead,
   the selection and the keyboard focus, and nothing else.
 - **One exception: the lilac of the agent** (`theme::agent()`) marks what the agent changed or looks
-  at, on the timeline, over the video and on the seek line. A label or an icon stands beside it.
-  Nothing else takes this color.
+  at, on the timeline, over the video and on the seek line. A label or an icon stands beside it; on the
+  seek line, which has no room, the step in the chat names it. Nothing else takes this color.
 - **One white button per area**: the action the person came for. All other actions are grey or plain.
 - **Space separates, not boxes.** A panel is a flat ground. A raised ground is for things a person
   can press or type in. A card never holds a card.

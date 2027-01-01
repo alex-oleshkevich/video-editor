@@ -27,6 +27,7 @@ icons!(
     "chevron-down",
     "chevron-left",
     "chevron-right",
+    "chevron-up",
     "close",
     "color",
     "copy",
