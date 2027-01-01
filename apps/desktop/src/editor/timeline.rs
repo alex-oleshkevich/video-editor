@@ -322,7 +322,8 @@ impl TimelineView {
         let layer = session.read(cx).agent_layer.clone();
         let asked_to_see = cx.subscribe(&layer, |timeline, _, &Reveal(item, start), cx| {
             let video = timeline.session.read(cx).video();
-            timeline.reveal(timeline.rows(cx).of_item(video, item), start, cx);
+            let row = timeline.rows(cx).of_item(video, item);
+            timeline.reveal(row, start, timeline.middle(), cx);
         });
 
         let mut view = Self {
