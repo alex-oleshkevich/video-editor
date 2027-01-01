@@ -16,7 +16,7 @@ use agent_client_protocol::{AcpAgentConfig, Agent as AcpRole, Client, Error, Lin
 use anyhow::Result;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::oneshot;
 
 use crate::AgentCommand;
@@ -53,11 +53,15 @@ pub struct Account {
 }
 
 pub enum SignInEvent {
-    /// The page to open, and the code the person types there.
+    /// The page to sign in on, and the code the person types there.
     Page {
         url: String,
         code: Option<String>,
+        /// The agent opens it itself: the app only offers it.
+        is_opened: bool,
     },
+    /// The person is through. Who they are is asked next.
+    LoggedIn,
     Done(SignInState),
     Failed,
 }
@@ -151,19 +155,17 @@ async fn run(
             program, arguments, ..
         } => launch(program).await.args(arguments),
     };
-    let mut process = spawn(&launch, folder).ok()?;
-    // Gone from the handle once the process is waited for.
-    let group = process.id()?;
     let limit = match task {
         Task::State => STATE_TIMEOUT,
         Task::SignIn(_) => SIGN_IN_TIMEOUT,
     };
 
+    let mut programs = Vec::new();
     let work = async {
         if is_claude_code {
-            claude(&mut process, folder, &launch, task).await
+            claude(&mut programs, folder, &launch, task).await
         } else {
-            over_acp(&mut process, task).await
+            over_acp(start(&mut programs, &launch, folder)?, task).await
         }
     };
     let state = tokio::select! {
@@ -171,10 +173,31 @@ async fn run(
         _ = stopped => None,
     };
 
-    stop_all_but_the_browser(group).await;
-    let _ = process.kill().await;
+    for program in &mut programs {
+        stop_all_but_the_browser(program).await;
+        let _ = program.process.kill().await;
+    }
 
     state
+}
+
+struct Program {
+    process: Child,
+    /// Taken at the start: the handle forgets it once the process is waited for.
+    group: u32,
+}
+
+/// Starts one program of a sign in. It is listed, so that the end of the sign in reaches it.
+fn start<'a>(
+    programs: &'a mut Vec<Program>,
+    launch: &AcpAgentConfig,
+    folder: &Path,
+) -> Option<&'a mut Child> {
+    let process = spawn(launch, folder).ok()?;
+    let group = process.id()?;
+    programs.push(Program { process, group });
+
+    programs.last_mut().map(|program| &mut program.process)
 }
 
 fn spawn(launch: &AcpAgentConfig, folder: &Path) -> std::io::Result<Child> {
@@ -206,23 +229,24 @@ struct ClaudeStatus {
 }
 
 async fn claude(
-    process: &mut Child,
+    programs: &mut Vec<Program>,
     folder: &Path,
     launch: &AcpAgentConfig,
     task: Task,
 ) -> Option<SignInState> {
+    let Task::SignIn(events) = task else {
+        return claude_answer(start(programs, launch, folder)?).await;
+    };
+
+    let process = start(programs, launch, folder)?;
     // Kept open: the sign in waits on it, and `wait` would close it.
     let _input = process.stdin.take();
-    if matches!(task, Task::State) {
-        return claude_answer(process).await;
-    }
-
-    // Only drained: a browser that keeps the output open must not hold up the end.
-    let mut output = process.stdout.take()?;
-    tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
+    // Not waited for: a browser that keeps the output open must not hold up the end.
+    tokio::spawn(offer_link(process.stdout.take()?, events.clone()));
     if !process.wait().await.ok()?.success() {
         return None;
     }
+    let _ = events.send(SignInEvent::LoggedIn);
 
     // The same command line, with "status" for what follows "auth".
     let mut arguments = launch.arguments().to_vec();
@@ -232,9 +256,27 @@ async fn claude(
         .into_iter()
         .fold(AcpAgentConfig::new(launch.command()), AcpAgentConfig::arg)
         .envs(launch.environment().clone());
-    let mut status = spawn(&status, folder).ok()?;
 
-    Some(claude_answer(&mut status).await.unwrap_or_default())
+    claude_answer(start(programs, &status, folder)?).await
+}
+
+/// `claude` opens the browser itself and prints a page for when that fails.
+async fn offer_link(output: ChildStdout, events: Sender<SignInEvent>) {
+    let mut lines = BufReader::new(output.take(MAX_OUTPUT_BYTES)).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if is_web_page(line.trim()) {
+            let _ = events.send(SignInEvent::Page {
+                url: line.trim().to_owned(),
+                code: None,
+                is_opened: true,
+            });
+            break;
+        }
+    }
+
+    // Still drained: a full pipe would stop the sign in.
+    let mut rest = lines.into_inner().into_inner().into_inner();
+    let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
 }
 
 /// What `auth status` answers. It exits with an error when nobody is signed in, and still says so.
@@ -276,7 +318,8 @@ async fn over_acp(process: &mut Child, task: Task) -> Option<SignInState> {
                 .transpose()
                 .map(|line| (line, lines))
         });
-    let pages = match &task {
+    // Taken by the first page: one sign in opens one, and a question about it none.
+    let mut pages = match &task {
         Task::State => None,
         Task::SignIn(events) => Some(events.clone()),
     };
@@ -285,13 +328,13 @@ async fn over_acp(process: &mut Child, task: Task) -> Option<SignInState> {
         .v1()
         .on_receive_request(
             async move |request: CreateElicitationRequest, responder, _connection| {
-                let page = page_of(&request);
-                let action = match (&pages, page) {
-                    (Some(pages), Some(page)) => {
+                let page = page_of(&request).and_then(|page| Some((pages.take()?, page)));
+                let action = match page {
+                    Some((pages, page)) => {
                         let _ = pages.send(page);
                         ElicitationAction::Accept(ElicitationAcceptAction::new())
                     }
-                    _ => ElicitationAction::Decline,
+                    None => ElicitationAction::Decline,
                 };
                 responder.respond(CreateElicitationResponse::new(action))
             },
@@ -314,13 +357,14 @@ async fn over_acp(process: &mut Child, task: Task) -> Option<SignInState> {
                         .any(|method| method.id().0.as_ref() == wanted)
                 };
 
-                if let Task::SignIn(_) = task {
+                if let Task::SignIn(events) = &task {
                     let method = BROWSER_SIGN_INS
                         .into_iter()
                         .find(|method| offers(method))
                         .ok_or_else(Error::method_not_found)?;
                     let request = AuthenticateRequest::new(method);
                     connection.send_request(request).block_task().await?;
+                    let _ = events.send(SignInEvent::LoggedIn);
                 } else if !names_account {
                     // Grok offers its saved sign in only while it has one.
                     return Ok(if offers(SAVED_SIGN_IN) {
@@ -378,14 +422,18 @@ fn page_of(request: &CreateElicitationRequest) -> Option<SignInEvent> {
         return None;
     };
     let url = &page.url;
-    let is_web_page = url.starts_with("https://")
-        && url.len() <= MAX_URL_CHARS
-        && url.chars().all(|character| character.is_ascii_graphic());
 
-    is_web_page.then(|| SignInEvent::Page {
+    is_web_page(url).then(|| SignInEvent::Page {
         url: url.clone(),
         code: code_of(url),
+        is_opened: false,
     })
+}
+
+fn is_web_page(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() <= MAX_URL_CHARS
+        && url.chars().all(|character| character.is_ascii_graphic())
 }
 
 fn code_of(url: &str) -> Option<String> {
@@ -406,7 +454,7 @@ fn code_of(url: &str) -> Option<String> {
 /// The adapters start more programs, which outlive the first one, so the whole group is ended.
 /// A browser that was not open yet is in it too: it and what it started have to stay.
 #[cfg(unix)]
-async fn stop_all_but_the_browser(group: u32) {
+async fn stop_all_but_the_browser(program: &Program) {
     let listed = Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,args="])
         .output()
@@ -415,7 +463,7 @@ async fn stop_all_but_the_browser(group: u32) {
         tracing::warn!("cannot list the processes of a sign in");
         return;
     };
-    let ended = of_the_sign_in(&String::from_utf8_lossy(&listed.stdout), group);
+    let ended = of_the_sign_in(&String::from_utf8_lossy(&listed.stdout), program.group);
     if !ended.is_empty() {
         let _ = Command::new("kill")
             .arg("-KILL")
@@ -426,9 +474,14 @@ async fn stop_all_but_the_browser(group: u32) {
     }
 }
 
+// Ends the whole tree. Not tried on Windows: a browser that the program had to start may be in
+// the tree and end with it.
 #[cfg(windows)]
-async fn stop_all_but_the_browser(process_id: u32) {
-    // Windows starts a browser outside the tree of the program that asked for it.
+async fn stop_all_but_the_browser(program: &Program) {
+    // A process that was waited for may have handed its id to another one.
+    let Some(process_id) = program.process.id() else {
+        return;
+    };
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &process_id.to_string()])
         .creation_flags(CREATE_NO_WINDOW)
@@ -438,7 +491,7 @@ async fn stop_all_but_the_browser(process_id: u32) {
         .await;
 }
 
-/// The processes of the group, but those that have the address of a page among their arguments,
+/// The processes of the group, but those that have the address of a page as an argument,
 /// as a browser and its opener do, and what those started.
 #[cfg(unix)]
 fn of_the_sign_in(listed: &str, group: u32) -> Vec<String> {
@@ -451,7 +504,9 @@ fn of_the_sign_in(listed: &str, group: u32) -> Vec<String> {
             continue;
         };
         if group_id.parse() == Ok(group) {
-            let is_browser = fields.any(|argument| argument.contains("://"));
+            let is_browser = fields.any(|argument| {
+                argument.starts_with("http://") || argument.starts_with("https://")
+            });
             members.push((process_id, parent_id, is_browser));
         }
     }

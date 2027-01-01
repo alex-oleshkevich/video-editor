@@ -1,19 +1,21 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
 use editor_agent::{Account, AgentCommand, SignIn, SignInEvent, SignInState};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Global, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, div, prelude::*, px,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::ActiveTheme;
 
 use super::agents::{gray_button, inset};
 use super::{AgentKind, AgentStarts, LastStart, Settings, SettingsView};
-use crate::assistant::agent_folder;
+use crate::assistant::{agent_folder, allow_start, may_start, warn_before_start};
 use crate::language::{Language, tr};
 use crate::parts::{icon, primary_button, spinner};
 use crate::theme;
@@ -34,14 +36,33 @@ struct Row {
 }
 
 enum Attempt {
-    /// The app asks who is signed in; the person asked for nothing.
-    Asking(Run),
+    /// The app asks who is signed in. `ended` is how the person's last attempt ended: the
+    /// question does not hide it.
+    Asking {
+        run: Run,
+        ended: Option<Ended>,
+    },
     Running {
         run: Run,
         page: Option<Page>,
     },
+    Ended(Ended),
+}
+
+#[derive(Clone, Copy)]
+enum Ended {
     Cancelled,
     Failed,
+}
+
+impl Attempt {
+    fn ended(&self) -> Option<Ended> {
+        match self {
+            Self::Asking { ended, .. } => *ended,
+            Self::Running { .. } => None,
+            Self::Ended(ended) => Some(*ended),
+        }
+    }
 }
 
 struct Run {
@@ -99,28 +120,49 @@ pub fn state_of(kind: AgentKind, cx: &App) -> SignInState {
     }
 }
 
-/// Signs the person in to an agent, from the settings or from the model menu.
-pub fn start(kind: AgentKind, cx: &mut App) {
+/// Signs the person in to an agent, from the settings or from the model menu. An agent that was
+/// not allowed to start is asked about first.
+pub fn start(kind: AgentKind, window: &mut Window, cx: &mut App) {
+    let Some(command) = cx.global::<Settings>().agent.command_of(kind) else {
+        return;
+    };
+    if may_start(&command, cx) {
+        begin(kind, cx);
+        return;
+    }
+
+    let allow = move |_: &mut Window, cx: &mut App| {
+        allow_start(command.clone(), cx);
+        begin(kind, cx);
+    };
+    warn_before_start(window, cx, allow, |_| {});
+}
+
+fn begin(kind: AgentKind, cx: &mut App) {
     if is_running(kind, cx) {
         return;
     }
-    let attempt = run(kind, SignIn::start, cx)
-        .map_or(Attempt::Failed, |run| Attempt::Running { run, page: None });
+    let attempt = run(kind, SignIn::start, cx).map_or(Attempt::Ended(Ended::Failed), |run| {
+        Attempt::Running { run, page: None }
+    });
     replace(kind, Some(attempt), cx);
 }
 
-/// Asks an agent who is signed in.
+/// Asks an agent who is signed in, if it may be started without a question.
 pub(super) fn check(kind: AgentKind, cx: &mut App) {
     // The others say nothing before a sign in.
     let answers = matches!(
         kind,
         AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Grok
     );
-    if !answers || is_running(kind, cx) {
+    let command = cx.global::<Settings>().agent.command_of(kind);
+    let is_allowed = command.is_some_and(|command| may_start(&command, cx));
+    if !answers || !is_allowed || is_running(kind, cx) {
         return;
     }
+    let ended = row(kind, cx).attempt.as_ref().and_then(Attempt::ended);
     if let Some(run) = run(kind, SignIn::ask, cx) {
-        replace(kind, Some(Attempt::Asking(run)), cx);
+        replace(kind, Some(Attempt::Asking { run, ended }), cx);
     }
 }
 
@@ -153,7 +195,7 @@ fn run(kind: AgentKind, begin: Begin, cx: &mut App) -> Option<Run> {
 /// Ends what the old attempt runs, off the UI thread: ending processes takes a moment.
 fn replace(kind: AgentKind, attempt: Option<Attempt>, cx: &mut App) {
     let old = std::mem::replace(&mut row(kind, cx).attempt, attempt);
-    if let Some(Attempt::Asking(run) | Attempt::Running { run, .. }) = old {
+    if let Some(Attempt::Asking { run, .. } | Attempt::Running { run, .. }) = old {
         let process = run.process;
         cx.background_spawn(async move { drop(process) }).detach();
     }
@@ -180,30 +222,82 @@ fn hear(kind: AgentKind, events: &Receiver<SignInEvent>, cx: &mut App) -> bool {
         Err(TryRecvError::Disconnected) => SignInEvent::Failed,
     };
     match event {
-        SignInEvent::Page { url, code } => {
-            cx.open_url(&url);
+        SignInEvent::Page {
+            url,
+            code,
+            is_opened,
+        } => {
+            if !is_opened {
+                open_page(&url);
+            }
             if let Some(Attempt::Running { page, .. }) = &mut row(kind, cx).attempt {
                 *page = Some(Page { url, code });
             }
             true
         }
+        SignInEvent::LoggedIn => {
+            learn(kind, SignInState::SignedIn(Account::default()), cx);
+            // Nothing is left to cancel: the rest only asks who it is.
+            let attempt = &mut row(kind, cx).attempt;
+            *attempt = match attempt.take() {
+                Some(Attempt::Running { run, .. }) => Some(Attempt::Asking { run, ended: None }),
+                other => other,
+            };
+            true
+        }
         SignInEvent::Done(state) => {
-            // What a start found before is no longer true.
-            if state != SignInState::Unknown
-                && let Some(command) = cx.global::<Settings>().agent.command_of(kind)
-            {
-                cx.default_global::<AgentStarts>().0.remove(&command);
-            }
-            row(kind, cx).state = state;
-            replace(kind, None, cx);
+            let ended = row(kind, cx).attempt.as_ref().and_then(Attempt::ended);
+            // An earlier failure says nothing once the person is signed in.
+            let ended = ended.filter(|_| !matches!(state, SignInState::SignedIn(_)));
+            learn(kind, state, cx);
+            replace(kind, ended.map(Attempt::Ended), cx);
             false
         }
         SignInEvent::Failed => {
-            let failed = is_running(kind, cx).then_some(Attempt::Failed);
-            replace(kind, failed, cx);
+            let ended = match &row(kind, cx).attempt {
+                Some(Attempt::Running { .. }) => Some(Ended::Failed),
+                attempt => attempt.as_ref().and_then(Attempt::ended),
+            };
+            replace(kind, ended.map(Attempt::Ended), cx);
             false
         }
     }
+}
+
+fn learn(kind: AgentKind, state: SignInState, cx: &mut App) {
+    // What a start found before is no longer true.
+    if state != SignInState::Unknown
+        && let Some(command) = cx.global::<Settings>().agent.command_of(kind)
+    {
+        cx.default_global::<AgentStarts>().0.remove(&command);
+    }
+    row(kind, cx).state = state;
+}
+
+/// Opens a page to sign in on. Not through GPUI: on Windows and macOS it logs the whole address
+/// it cannot open, and `xdg-open` prints it. This one holds a code.
+fn open_page(url: &str) {
+    let (program, option) = if cfg!(windows) {
+        ("rundll32", Some("url.dll,FileProtocolHandler"))
+    } else if cfg!(target_os = "macos") {
+        ("open", None)
+    } else {
+        ("xdg-open", None)
+    };
+    let mut opener = Command::new(program);
+    opener
+        .args(option)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // A thread of its own: `xdg-open` can stay as long as the browser it started.
+    thread::spawn(move || {
+        if !opener.status().is_ok_and(|status| status.success()) {
+            tracing::warn!("cannot open the page of a sign in");
+        }
+    });
 }
 
 fn account_note(kind: AgentKind, account: &Account) -> String {
@@ -266,13 +360,14 @@ impl SettingsView {
             .and_then(|row| row.attempt.as_ref());
         let waiting = |text: &'static str| line(spinner(("signing-in", kind as usize)), text);
         let is_running = matches!(attempt, Some(Attempt::Running { .. }));
+        let ended = attempt.and_then(Attempt::ended);
         let page = match attempt {
             Some(Attempt::Running { page, .. }) => page.as_ref(),
             _ => None,
         };
 
-        let note = match attempt {
-            Some(Attempt::Running { .. }) => waiting(match page {
+        let note = match (attempt, ended) {
+            (Some(Attempt::Running { .. }), _) => waiting(match page {
                 Some(Page { code: Some(_), .. }) => tr(
                     "Open the page and enter the code there",
                     "Откройте страницу и введите там код",
@@ -283,9 +378,9 @@ impl SettingsView {
                 ),
                 None => tr("Waiting for you in the browser", "Жду входа в браузере"),
             }),
-            Some(Attempt::Cancelled) => warning(tr("Sign-in cancelled", "Вход отменён")),
-            Some(Attempt::Failed) => warning(tr("Could not sign in", "Не удалось войти")),
-            Some(Attempt::Asking(_)) | None => match &state {
+            (_, Some(Ended::Cancelled)) => warning(tr("Sign-in cancelled", "Вход отменён")),
+            (_, Some(Ended::Failed)) => warning(tr("Could not sign in", "Не удалось войти")),
+            (_, None) => match &state {
                 SignInState::SignedIn(account) => line(
                     icon("check", px(14.0), theme::text()),
                     account_note(kind, account),
@@ -299,23 +394,23 @@ impl SettingsView {
         };
         let page = page.map(|page| self.page_panel(page, cx));
 
-        let is_signed_in = matches!(state, SignInState::SignedIn(_))
-            && matches!(attempt, Some(Attempt::Asking(_)) | None);
+        let is_signed_in =
+            matches!(state, SignInState::SignedIn(_)) && !is_running && ended.is_none();
         let action = if is_running {
             let cancel = gray_button(("cancel-sign-in", kind as usize), tr("Cancel", "Отмена"));
             Some(
                 cancel
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        replace(kind, Some(Attempt::Cancelled), cx);
+                        replace(kind, Some(Attempt::Ended(Ended::Cancelled)), cx);
                     }))
                     .into_any_element(),
             )
         } else {
             (!is_signed_in).then(|| {
                 primary_button(("sign-in", kind as usize), tr("Sign in", "Войти"))
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         view.is_copied = false;
-                        start(kind, cx);
+                        start(kind, window, cx);
                     }))
                     .into_any_element()
             })
@@ -347,7 +442,7 @@ impl SettingsView {
         });
         let url = page.url.clone();
         let open = primary_button("open-page", tr("Open the page", "Открыть страницу"))
-            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)));
+            .on_click(cx.listener(move |_, _, _, _| open_page(&url)));
 
         div()
             .flex()

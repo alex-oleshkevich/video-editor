@@ -180,6 +180,8 @@ fn main() {
             the_account_is_read_from_claude_code_and_from_an_agent_that_names_it();
             #[cfg(unix)]
             a_cancelled_sign_in_ends_its_processes_but_the_browser();
+            #[cfg(unix)]
+            a_dropped_sign_in_ends_the_question_about_the_account();
             the_line_about_the_frame_goes_only_with_the_picture();
             an_outside_turn_without_an_answer_says_why();
             a_question_about_an_edit_names_its_files_and_their_change();
@@ -579,27 +581,33 @@ fn fake_command(arguments: &[&str]) -> AgentCommand {
 }
 
 fn signed_in_account(events: &Receiver<SignInEvent>) -> (Option<String>, Option<String>) {
-    let Ok(SignInEvent::Done(SignInState::SignedIn(account))) = events.recv_timeout(EVENT_TIMEOUT)
-    else {
-        panic!("not signed in");
-    };
-    (account.address, account.plan)
+    loop {
+        match events.recv_timeout(EVENT_TIMEOUT) {
+            Ok(SignInEvent::Page { .. } | SignInEvent::LoggedIn) => {}
+            Ok(SignInEvent::Done(SignInState::SignedIn(account))) => {
+                return (account.address, account.plan);
+            }
+            _ => panic!("not signed in"),
+        }
+    }
 }
 
 // The app signs in through the agent and opens nothing but a web page.
-// GIVEN an agent that asks to open a file and then its sign-in page with a code
+// GIVEN an agent that asks to open a file, then its sign-in page with a code, then another page
 // WHEN the person signs in
-// THEN the file is declined, and the page and its code reach the app
+// THEN the file and the second page are declined, and the first page and its code reach the app
 // AND the sign in ends signed in
 fn a_sign_in_opens_only_a_web_page_and_ends_signed_in() {
     let command = fake_command(&["sign-in"]);
     let (_sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
 
-    let Ok(SignInEvent::Page { url, code }) = events.recv_timeout(EVENT_TIMEOUT) else {
+    let Ok(SignInEvent::Page { url, code, .. }) = events.recv_timeout(EVENT_TIMEOUT) else {
         panic!("no page");
     };
     assert_eq!(url, "https://example.invalid/device?code=ABCD-EFGH");
     assert_eq!(code.as_deref(), Some("ABCD-EFGH"));
+    let next = events.recv_timeout(EVENT_TIMEOUT);
+    assert!(matches!(next, Ok(SignInEvent::LoggedIn)));
     signed_in_account(&events);
 }
 
@@ -607,13 +615,7 @@ fn a_sign_in_opens_only_a_web_page_and_ends_signed_in() {
 // WHEN each is asked who is signed in, and the person signs in to Claude Code
 // THEN the address and the plan come back
 fn the_account_is_read_from_claude_code_and_from_an_agent_that_names_it() {
-    let claude = || AgentCommand::ClaudeCode {
-        program: std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        arguments: vec![FAKE_AGENT.to_owned(), "claude-account".to_owned()],
-    };
+    let claude = || fake_claude(&["claude-account"]);
     let address = Some("someone@example.com".to_owned());
     let account = (address.clone(), Some("max".to_owned()));
     for begin in [SignIn::ask, SignIn::start] {
@@ -627,20 +629,69 @@ fn the_account_is_read_from_claude_code_and_from_an_agent_that_names_it() {
     assert_eq!(signed_in_account(&events), account);
 }
 
+fn fake_claude(arguments: &[&str]) -> AgentCommand {
+    let AgentCommand::Outside {
+        program, arguments, ..
+    } = fake_command(arguments)
+    else {
+        unreachable!();
+    };
+    AgentCommand::ClaudeCode { program, arguments }
+}
+
+// GIVEN Claude Code whose sign in ended well, and which does not say who signed in
+// WHEN the sign in is dropped
+// THEN the page it printed and the news that the person is through reached the app
+// AND the program that was asked who it is ends too
+#[cfg(unix)]
+fn a_dropped_sign_in_ends_the_question_about_the_account() {
+    let started = std::env::temp_dir().join(format!("editor-status-{}", std::process::id()));
+    let command = fake_claude(&["claude-hangs", started.to_str().unwrap()]);
+    let (sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+
+    let since = Instant::now();
+    let asks = loop {
+        let written = std::fs::read_to_string(&started).unwrap_or_default();
+        if !written.is_empty() {
+            break written;
+        }
+        assert!(since.elapsed() < EVENT_TIMEOUT);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut told = (false, false);
+    while told != (true, true) {
+        match events.recv_timeout(EVENT_TIMEOUT) {
+            Ok(SignInEvent::Page { url, is_opened, .. }) => {
+                assert_eq!(url, "https://example.invalid/authorize?code=true");
+                assert!(is_opened);
+                told.0 = true;
+            }
+            Ok(SignInEvent::LoggedIn) => told.1 = true,
+            _ => panic!("the sign in ended"),
+        }
+    }
+    drop(sign_in);
+    std::fs::remove_file(&started).unwrap();
+
+    assert!(!is_alive(&asks), "the question still runs");
+}
+
+#[cfg(unix)]
+fn is_alive(process_id: &str) -> bool {
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", process_id])
+        .output()
+        .unwrap()
+        .stdout;
+    !matches!(state.trim_ascii().first(), None | Some(b'Z'))
+}
+
 // A cancelled sign in leaves no process of its own and does not close the browser.
 // GIVEN a sign in that started a helper and opened a browser
 // WHEN it is dropped
 // THEN the helper ends and the browser stays
 #[cfg(unix)]
 fn a_cancelled_sign_in_ends_its_processes_but_the_browser() {
-    let is_alive = |process_id: &str| {
-        let state = Command::new("ps")
-            .args(["-o", "stat=", "-p", process_id])
-            .output()
-            .unwrap()
-            .stdout;
-        !matches!(state.trim_ascii().first(), None | Some(b'Z'))
-    };
     let started = std::env::temp_dir().join(format!("editor-sign-in-{}", std::process::id()));
     let command = fake_command(&["sign-in-hangs", started.to_str().unwrap()]);
     let (sign_in, _events) = SignIn::start(command, std::env::temp_dir()).unwrap();
@@ -1213,6 +1264,18 @@ fn notify(update: Value) {
 
 fn fake_agent(mode: Option<&str>) {
     // Stands for `claude auth status` and `claude auth login`.
+    if mode == Some("claude-hangs") {
+        if std::env::args().any(|argument| argument == "status") {
+            let file = std::env::args().nth(3).unwrap();
+            std::fs::write(file, std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        } else {
+            println!("If the browser didn't open, visit:");
+            println!("https://example.invalid/authorize?code=true");
+            print!("Paste code here if prompted > ");
+        }
+        return;
+    }
     if mode == Some("claude-account") {
         if std::env::args().any(|argument| argument == "status") {
             let status = json!({
@@ -1292,6 +1355,7 @@ fn fake_agent(mode: Option<&str>) {
                     let pages = [
                         ("file:///etc/hosts", "decline"),
                         ("https://example.invalid/device?code=ABCD-EFGH", "accept"),
+                        ("https://example.invalid/again", "decline"),
                     ];
                     for (url, answer) in pages {
                         // The shape that Muse 1.5.5 sends.

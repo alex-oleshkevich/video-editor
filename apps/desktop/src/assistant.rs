@@ -14,11 +14,11 @@ use anyhow::{Context as _, Result, bail};
 use editor_agent::{
     Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, AttachedFrame,
     BuiltinAgent, BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation,
-    CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MUSE_FOLDER, MatchColor, Message,
-    PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Shortfall,
-    Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work,
-    Yes, describe_catalog, describe_changes, describe_project, describe_view, read_key,
-    removes_material,
+    CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MUSE_FOLDER, MatchColor,
+    Message, PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected,
+    Shortfall, Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd,
+    Usage, Work, Yes, describe_catalog, describe_changes, describe_project, describe_view,
+    read_key, removes_material,
 };
 use editor_core::{
     Author, ChatMessage, Finding, HistoryEntry, MediaId, MessageId, Operation, OperationError,
@@ -487,6 +487,51 @@ struct StartedOutsideAgents(HashSet<AgentCommand>);
 
 impl Global for StartedOutsideAgents {}
 
+/// Whether the agent starts without a question: the editor limits its tools, or the person
+/// allowed it already.
+pub fn may_start(command: &AgentCommand, cx: &App) -> bool {
+    !command.needs_start_warning()
+        || cx
+            .try_global::<StartedOutsideAgents>()
+            .is_some_and(|started| started.0.contains(command))
+}
+
+pub fn allow_start(command: AgentCommand, cx: &mut App) {
+    cx.default_global::<StartedOutsideAgents>()
+        .0
+        .insert(command);
+}
+
+/// The question before the first start of an agent whose tools the editor cannot limit.
+pub fn warn_before_start(
+    window: &mut Window,
+    cx: &mut App,
+    on_start: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    on_cancel: impl Fn(&mut App) + Clone + 'static,
+) {
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let (on_start, on_cancel) = (on_start.clone(), on_cancel.clone());
+        dialog
+            .confirm()
+            .centered()
+            .title(tr("Start this agent?", "Запустить агента?"))
+            .description(tr(
+                "This agent may read files, run commands, and use services from its own settings. The editor shows approval requests only when the agent sends them.",
+                "Этот агент может читать файлы, запускать команды и пользоваться сервисами из своих настроек. Редактор показывает запросы на разрешение, только если агент их отправляет.",
+            ))
+            .ok_text(tr("Start", "Запустить"))
+            .cancel_text(tr("Cancel", "Отмена"))
+            .on_ok(move |_, window, cx| {
+                on_start(window, cx);
+                true
+            })
+            .on_cancel(move |_, _, cx| {
+                on_cancel(cx);
+                true
+            })
+    });
+}
+
 enum Backend {
     Program(Agent),
     BuiltIn { agent: BuiltinAgent, ledger: Ledger },
@@ -860,57 +905,37 @@ impl Assistant {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(warning_command) = cx.global::<Settings>().agent.command().filter(|command| {
-            command.needs_start_warning()
-                && !cx
-                    .try_global::<StartedOutsideAgents>()
-                    .is_some_and(|started| started.0.contains(command))
-        }) else {
+        let Some(warning_command) = cx
+            .global::<Settings>()
+            .agent
+            .command()
+            .filter(|command| !may_start(command, cx))
+        else {
             return false;
         };
         let video_id = self.session.read(cx).video_id();
         let assistant = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let assistant = assistant.clone();
-            let warning_command = warning_command.clone();
-            let (then, words) = (then.clone(), words.clone());
-            let (cancelled, declined) = (assistant.clone(), words.clone());
-            dialog
-                .confirm()
-                .centered()
-                .title(tr("Start this agent?", "Запустить агента?"))
-                .description(tr(
-                    "This agent may read files, run commands, and use services from its own settings. The editor shows approval requests only when the agent sends them.",
-                    "Этот агент может читать файлы, запускать команды и пользоваться сервисами из своих настроек. Редактор показывает запросы на разрешение, только если агент их отправляет.",
-                ))
-                .ok_text(tr("Start", "Запустить"))
-                .cancel_text(tr("Cancel", "Отмена"))
-                .on_ok(move |_, window, cx| {
-                    let _ = assistant.update(cx, |assistant, cx| {
-                        if cx.global::<Settings>().agent.command().as_ref()
-                            == Some(&warning_command)
-                            && assistant.session.read(cx).video_id() == video_id
-                        {
-                            cx.default_global::<StartedOutsideAgents>()
-                                .0
-                                .insert(warning_command.clone());
-                            then(assistant, window, cx);
-                        } else if words.is_some() {
-                            assistant.unsent = words.clone();
-                            cx.notify();
-                        }
-                    });
-                    true
-                })
-                .on_cancel(move |_, _, cx| {
-                    if declined.is_some() {
-                        let _ = cancelled.update(cx, |assistant, cx| {
-                            assistant.unsent = declined.clone();
-                            cx.notify();
-                        });
-                    }
-                    true
-                })
+        let (cancelled, declined) = (assistant.clone(), words.clone());
+        let on_start = move |window: &mut Window, cx: &mut App| {
+            let _ = assistant.update(cx, |assistant, cx| {
+                if cx.global::<Settings>().agent.command().as_ref() == Some(&warning_command)
+                    && assistant.session.read(cx).video_id() == video_id
+                {
+                    allow_start(warning_command.clone(), cx);
+                    then(assistant, window, cx);
+                } else if words.is_some() {
+                    assistant.unsent = words.clone();
+                    cx.notify();
+                }
+            });
+        };
+        warn_before_start(window, cx, on_start, move |cx| {
+            if declined.is_some() {
+                let _ = cancelled.update(cx, |assistant, cx| {
+                    assistant.unsent = declined.clone();
+                    cx.notify();
+                });
+            }
         });
 
         true

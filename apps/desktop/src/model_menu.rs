@@ -454,7 +454,7 @@ impl ModelMenu {
                 action @ (Action::Connect | Action::AddProvider | Action::SignIn(_)),
             ) => {
                 if let Action::SignIn(kind) = *action {
-                    sign_in::start(kind, cx);
+                    sign_in::start(kind, window, cx);
                 }
                 self.popup = None;
                 cx.emit(OpenProviders);
