@@ -65,15 +65,15 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
 
 /// How far the newest turn is, for what is drawn of the agent over the editor.
 pub(super) fn turn(assistant: &Assistant, folder: &Path, cx: &App) -> Turn {
-    let state = assistant.exchanges.last().map(|exchange| &exchange.state);
+    let Some(exchange) = assistant.exchanges.last() else {
+        return Turn::Idle;
+    };
+    let message_id = exchange.message_id();
 
-    match (activity(assistant, folder, cx), state) {
-        (Some(Activity::Working), _) => Turn::Working,
-        (Some(Activity::Waiting), _)
-        | (None, Some(TurnState::Cancelled | TurnState::Failed | TurnState::Stopped(_))) => {
-            Turn::Halted
-        }
-        (None, _) => Turn::Over,
+    match activity(assistant, folder, cx) {
+        Some(Activity::Working) => Turn::Working(message_id),
+        None if exchange.state == TurnState::Done => Turn::Done(message_id),
+        Some(Activity::Waiting) | None => Turn::Halted(message_id),
     }
 }
 

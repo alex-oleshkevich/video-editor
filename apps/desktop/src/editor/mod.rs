@@ -917,10 +917,11 @@ impl EditorView {
         let session = self.session.read(cx);
         let assistant = self.chat.read(cx).assistant().read(cx);
         let turn = status_bar::turn(assistant, session.folder(), cx);
+        let (project, video_id) = (session.project().clone(), session.video_id());
         session
             .agent_layer
             .clone()
-            .update(cx, |layer, cx| layer.set_turn(turn, cx));
+            .update(cx, |layer, cx| layer.set_turn(turn, &project, video_id, cx));
     }
 
     fn toggle_left(&mut self, toggle: fn(LeftArea) -> LeftArea, cx: &mut Context<Self>) {

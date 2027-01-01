@@ -44,7 +44,7 @@ use super::{
     NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, chat_width,
     toggle_playback,
 };
-use crate::agent_layer::changed_part;
+use crate::agent_layer::{Reveal, changed_part};
 use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
 use crate::playback::Playback;
@@ -305,6 +305,7 @@ pub struct TimelineView {
     offers_split: bool,
     _session_changed: Subscription,
     _playhead_moved: Subscription,
+    _asked_to_see: Subscription,
 }
 
 impl TimelineView {
@@ -316,6 +317,13 @@ impl TimelineView {
             if timeline.can_split(cx) != timeline.offers_split {
                 cx.notify();
             }
+        });
+
+        let layer = session.read(cx).agent_layer.clone();
+        let asked_to_see = cx.subscribe(&layer, |timeline, _, &Reveal(item, start), cx| {
+            let video = timeline.session.read(cx).video();
+            let row = timeline.rows(cx).of_item(video, item);
+            timeline.reveal(row, start, timeline.middle(), cx);
         });
 
         let mut view = Self {
@@ -333,6 +341,7 @@ impl TimelineView {
             drag_blocks: None,
             offers_split: false,
             _playhead_moved: playhead_moved,
+            _asked_to_see: asked_to_see,
             session,
             zoom: FIT_ZOOM,
             pinch: None,
@@ -2924,12 +2933,14 @@ impl PlayControls {
             .flatten()
             .map(|change| {
                 let (start, end) = changed_part(change);
+                // What was cut off the end began where the video is over.
+                let (start, end) = ((start as f32).min(last - 1.0), (end as f32).min(last));
                 div()
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(relative(start as f32 / last))
-                    .w(relative((end - start) as f32 / last))
+                    .left(relative(start / last))
+                    .w(relative((end - start) / last))
                     .min_w(px(CHANGED_PART_HEIGHT))
                     .rounded(px(2.0))
                     .bg(theme::agent())

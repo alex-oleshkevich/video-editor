@@ -3,8 +3,8 @@ use std::mem::discriminant;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use editor_core::{ChangeKind, FrameRate, Item, ItemChange, Project, Video, VideoId};
-use gpui::{Context, Div, FontWeight, SharedString, Task, div, prelude::*, px};
+use editor_core::{ChangeKind, FrameRate, Item, ItemChange, MessageId, Project, Video, VideoId};
+use gpui::{Context, Div, EventEmitter, FontWeight, SharedString, Task, div, prelude::*, px};
 
 use crate::editor::TRANSITIONS;
 use crate::language::{Language, decimal, tr};
@@ -25,6 +25,8 @@ pub const TRAVEL: Duration = Duration::from_millis(450);
 const LOOK_SHOWS: Duration = Duration::from_millis(900);
 /// Once the turn is over, changes out of view are offered this long.
 const PILL_STAYS: Duration = Duration::from_secs(4);
+/// How long all that a turn touched, or a step did, is lit.
+const GLOW: Duration = Duration::from_millis(1600);
 const LABEL_TEXT_CHARS: usize = 24;
 const CURSOR_SIZE: f32 = 22.0;
 /// The tip of the arrow inside its icon.
@@ -40,15 +42,20 @@ const MICROS_PER_TENTH: i64 = 100_000;
 
 /// What the last edits of the agent changed, while it is being shown.
 pub struct Show {
-    /// The project before the first of these edits.
-    base: Arc<Project>,
+    /// The project before the first of these edits. A glow has none: no edit joins it.
+    base: Option<Arc<Project>>,
     pub changes: Arc<[ItemChange]>,
     edits: usize,
     pub since: Instant,
     pub label: SharedString,
     /// Changes out of view are still offered.
     pub has_pill: bool,
+    /// Everything lights at once, and nothing moves.
+    pub is_glow: bool,
 }
+
+/// The person asked to see this item, which starts at this frame.
+pub struct Reveal(pub Item, pub i64);
 
 /// The frames the agent looks at.
 pub struct Look {
@@ -72,17 +79,67 @@ impl Show {
         let label = label(&changes, edits, before, video);
 
         Some(Self {
-            base,
+            base: Some(base),
             changes: changes.into(),
             edits,
             since,
             label,
             has_pill: true,
+            is_glow: false,
         })
     }
 
+    fn glow(changes: Vec<ItemChange>, has_pill: bool) -> Option<Self> {
+        (!changes.is_empty()).then(|| Self {
+            base: None,
+            changes: changes.into(),
+            edits: 1,
+            since: Instant::now(),
+            label: SharedString::default(),
+            has_pill,
+            is_glow: true,
+        })
+    }
+
+    /// All that differs from `base`, each thing lit where it is now.
+    fn touched(base: &Project, after: &Project, video_id: VideoId) -> Option<Self> {
+        let (before, video) = (base.video(video_id)?, after.video(video_id)?);
+        let changes = video.changes_since(before, &after.media).into_iter();
+        let changes = changes.map(|change| {
+            let kind = match change.kind {
+                ChangeKind::Removed { .. } | ChangeKind::Cut { .. } => change.kind,
+                _ => ChangeKind::Changed,
+            };
+            ItemChange { kind, ..change }
+        });
+
+        Self::glow(changes.collect(), true)
+    }
+
+    fn stays(&self) -> Duration {
+        if self.is_glow {
+            GLOW
+        } else {
+            COME_IN + HOLD + FADE
+        }
+    }
+
     fn length(&self) -> Duration {
-        STAGGER + COME_IN + HOLD + FADE
+        if self.is_glow {
+            GLOW
+        } else {
+            STAGGER + self.stays()
+        }
+    }
+
+    /// How bright a mark is this long after it began: it comes, holds and fades.
+    pub fn brightness(&self, age: Duration) -> f32 {
+        let fading = (age + FADE).saturating_sub(self.stays());
+        if fading.is_zero() {
+            (age.as_secs_f32() / COME_IN.as_secs_f32()).min(1.0)
+        } else {
+            (1.0 - fading.as_secs_f32() / FADE.as_secs_f32()).max(0.0)
+        }
     }
 
     pub fn is_over(&self) -> bool {
@@ -90,24 +147,17 @@ impl Show {
     }
 }
 
-/// How bright a mark is this long after it began: it comes, holds and fades.
-pub fn brightness(age: Duration) -> f32 {
-    let fading = age.saturating_sub(COME_IN + HOLD);
-    if fading.is_zero() {
-        (age.as_secs_f32() / COME_IN.as_secs_f32()).min(1.0)
-    } else {
-        (1.0 - fading.as_secs_f32() / FADE.as_secs_f32()).max(0.0)
-    }
-}
-
 /// How far the running turn of the agent is.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Turn {
-    Working,
+    /// On the answer to this message.
+    Working(MessageId),
     /// It waits for the person, was stopped or failed.
-    Halted,
+    Halted(MessageId),
+    /// The answer to this message ended well.
+    Done(MessageId),
     #[default]
-    Over,
+    Idle,
 }
 
 /// What the agent does in the open video, for the views that draw it over the editor. It is never
@@ -117,14 +167,36 @@ pub struct AgentLayer {
     pub show: Option<Show>,
     pub turn: Turn,
     pub look: Option<Look>,
+    /// The project before the first edit of this message.
+    turn_base: Option<(MessageId, Arc<Project>)>,
     show_end: Option<Task<()>>,
     look_end: Option<Task<()>>,
     pill_end: Option<Task<()>>,
+    glow_start: Option<Task<()>>,
 }
+
+impl EventEmitter<Reveal> for AgentLayer {}
 
 impl AgentLayer {
     /// An edit of the agent: `before` is the project without it.
     pub fn edited(
+        &mut self,
+        message_id: MessageId,
+        before: Arc<Project>,
+        after: &Project,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
+        // A file that an earlier turn asked for is shown, but is no work of the running one.
+        if [Turn::Working(message_id), Turn::Halted(message_id)].contains(&self.turn) {
+            let base = self.turn_base.take().filter(|(of, _)| *of == message_id);
+            self.turn_base = Some(base.unwrap_or_else(|| (message_id, before.clone())));
+            self.glow_start = None;
+        }
+        self.replay(before, after, video_id, cx);
+    }
+
+    fn replay(
         &mut self,
         before: Arc<Project>,
         after: &Project,
@@ -134,17 +206,18 @@ impl AgentLayer {
         let merged = self
             .show
             .as_ref()
-            .filter(|show| show.since.elapsed() < MERGE_WINDOW);
+            .filter(|show| show.since.elapsed() < MERGE_WINDOW)
+            .and_then(|show| Some((show.base.clone()?, show.since, show.edits + 1)));
         let is_merged = merged.is_some();
-        let (base, since, edits) = match merged {
-            Some(show) => (show.base.clone(), show.since, show.edits + 1),
-            None => (before, Instant::now(), 1),
-        };
+        let (base, since, edits) = merged.unwrap_or_else(|| (before, Instant::now(), 1));
 
         match Show::of(base, after, video_id, edits, since) {
             Some(show) => self.start(show, cx),
             // The edits of one show took each other back.
-            None if is_merged => self.hide(cx),
+            None if is_merged => {
+                self.show = None;
+                cx.notify();
+            }
             None => {}
         }
     }
@@ -153,22 +226,80 @@ impl AgentLayer {
         let length = show.length();
         self.show = Some(show);
         // A view that does not animate learns the end from this.
-        self.show_end = Some(after(length, |_, _| {}, cx));
+        self.show_end = Some(later(length, |_, _| {}, cx));
         self.end_pill_later(cx);
         cx.notify();
     }
 
-    pub fn set_turn(&mut self, turn: Turn, cx: &mut Context<Self>) {
-        if self.turn != turn {
-            self.turn = turn;
-            self.end_pill_later(cx);
-            cx.notify();
+    pub fn set_turn(
+        &mut self,
+        turn: Turn,
+        project: &Project,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.turn == turn {
+            return;
+        }
+        self.turn = turn;
+        if let Turn::Done(message_id) = turn {
+            self.glow_later(message_id, project, video_id, cx);
+        }
+        self.end_pill_later(cx);
+        cx.notify();
+    }
+
+    /// Everything the turn touched lights once, after its last edit was shown to the end.
+    fn glow_later(
+        &mut self,
+        message_id: MessageId,
+        project: &Project,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
+        let base = self.turn_base.take().filter(|(of, _)| *of == message_id);
+        let Some(mut glow) = base.and_then(|(_, base)| Show::touched(&base, project, video_id))
+        else {
+            return;
+        };
+        let wait = self.show.as_ref().map_or(Duration::ZERO, |show| {
+            show.length().saturating_sub(show.since.elapsed())
+        });
+        self.glow_start = Some(later(
+            wait,
+            move |layer, cx| {
+                glow.since = Instant::now();
+                layer.start(glow, cx);
+            },
+            cx,
+        ));
+    }
+
+    /// The items the person asked to see light once, where they are now.
+    pub fn light(&mut self, video: &Video, items: &HashSet<Item>, cx: &mut Context<Self>) {
+        let changes: Vec<ItemChange> = video
+            .items()
+            .into_iter()
+            .filter(|item| items.contains(item))
+            .filter_map(|item| {
+                Some(ItemChange {
+                    item,
+                    kind: ChangeKind::Changed,
+                    span: video.span(item)?,
+                })
+            })
+            .collect();
+        let first = changes.iter().min_by_key(|change| change.span.0).copied();
+        if let Some((show, first)) = Show::glow(changes, false).zip(first) {
+            self.glow_start = None;
+            self.start(show, cx);
+            cx.emit(Reveal(first.item, first.span.0));
         }
     }
 
     fn end_pill_later(&mut self, cx: &mut Context<Self>) {
-        let is_over = self.turn == Turn::Over && self.show.is_some();
-        self.pill_end = is_over.then(|| after(PILL_STAYS, Self::close_pill, cx));
+        let is_over = !matches!(self.turn, Turn::Working(_)) && self.show.is_some();
+        self.pill_end = is_over.then(|| later(PILL_STAYS, Self::close_pill, cx));
     }
 
     pub fn close_pill(&mut self, cx: &mut Context<Self>) {
@@ -193,11 +324,13 @@ impl AgentLayer {
             return;
         };
         let left = LOOK_SHOWS.saturating_sub(look.since.elapsed());
-        self.look_end = Some(after(left, |layer, _| layer.look = None, cx));
+        self.look_end = Some(later(left, |layer, _| layer.look = None, cx));
     }
 
     /// The person took over, or what was shown is gone from the screen.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.turn_base = None;
+        self.glow_start = None;
         let had_look = self.look.take().is_some();
         if self.show.take().is_some() || had_look {
             cx.notify();
@@ -206,7 +339,7 @@ impl AgentLayer {
 }
 
 /// Changes the layer and draws it again when `wait` is over, unless the task is dropped first.
-fn after(
+fn later(
     wait: Duration,
     change: impl FnOnce(&mut AgentLayer, &mut Context<AgentLayer>) + 'static,
     cx: &mut Context<AgentLayer>,

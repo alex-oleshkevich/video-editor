@@ -1107,11 +1107,12 @@ impl Session {
     ) -> Result<()> {
         let before = self.project().clone();
         let result = self.editor.apply_as(Author::Agent(message_id), operation);
-        self.finish_agent_edit(before, result, window, cx)
+        self.finish_agent_edit(message_id, before, result, window, cx)
     }
 
     fn finish_agent_edit(
         &mut self,
+        message_id: MessageId,
         before: Arc<Project>,
         result: Result<(), OperationError>,
         window: &mut Window,
@@ -1119,16 +1120,17 @@ impl Session {
     ) -> Result<()> {
         result?;
         self.finish_edit(Ok(()), window, cx);
-        self.show_agent_edit(before, cx);
+        self.show_agent_edit(message_id, before, cx);
 
         Ok(())
     }
 
-    fn show_agent_edit(&self, before: Arc<Project>, cx: &mut Context<Self>) {
+    fn show_agent_edit(&self, message_id: MessageId, before: Arc<Project>, cx: &mut Context<Self>) {
         let after = self.project();
         let video_id = self.video_id;
-        self.agent_layer
-            .update(cx, |layer, cx| layer.edited(before, after, video_id, cx));
+        self.agent_layer.update(cx, |layer, cx| {
+            layer.edited(message_id, before, after, video_id, cx)
+        });
     }
 
     pub fn applied_steps(&self) -> usize {
@@ -1162,7 +1164,7 @@ impl Session {
     ) -> Result<()> {
         let before = self.project().clone();
         let result = self.editor.undo_as(Author::Agent(message_id), video_id);
-        self.finish_agent_edit(before, result, window, cx)
+        self.finish_agent_edit(message_id, before, result, window, cx)
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1186,8 +1188,8 @@ impl Session {
             self.removed_media = None;
         }
 
-        if author != Author::Person {
-            return self.finish_agent_edit(before, result, window, cx);
+        if let Author::Agent(message_id) = author {
+            return self.finish_agent_edit(message_id, before, result, window, cx);
         }
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
@@ -1960,8 +1962,8 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
-        if asked_by.is_some() {
-            self.show_agent_edit(before, cx);
+        if let Some(message_id) = asked_by {
+            self.show_agent_edit(message_id, before, cx);
         }
 
         aside

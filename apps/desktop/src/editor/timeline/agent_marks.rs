@@ -11,8 +11,8 @@ use gpui_component::tooltip::Tooltip;
 use super::rows::{FILM_HEIGHT, Row, Rows};
 use super::{ClipPicture, HEADS_WIDTH, ROWS_TOP, Scale, TimelineView, slot_pictures};
 use crate::agent_layer::{
-    COME_IN, Look, STAGGER, TRAVEL, Turn, brightness, changed_part, cursor, is_label_flipped,
-    is_start_trimmed, keep_inside,
+    COME_IN, Look, STAGGER, TRAVEL, Turn, changed_part, cursor, is_label_flipped, is_start_trimmed,
+    keep_inside,
 };
 use crate::language::tr;
 use crate::parts::{clock_text, icon, plain_button};
@@ -111,10 +111,7 @@ pub(super) struct AgentMarks {
     session: Entity<Session>,
     timeline: WeakEntity<TimelineView>,
     ground: Option<Ground>,
-    /// Where the cursor was drawn last.
-    cursor: Option<(f32, f32)>,
-    /// Where it glides from, to what was aimed at then.
-    glide: Option<(Instant, (f32, f32))>,
+    pointer: Pointer,
     _changed: [Subscription; 2],
 }
 
@@ -134,8 +131,7 @@ impl AgentMarks {
             session,
             timeline: timeline.downgrade(),
             ground: None,
-            cursor: None,
-            glide: None,
+            pointer: Pointer::default(),
         }
     }
 
@@ -144,16 +140,15 @@ impl AgentMarks {
         cx.notify();
     }
 
-    /// The marks of one change, `age` after they began. The last of them lie on top.
+    /// The marks of one change, this bright and this far on their way. The last of them lie on top.
     fn marks(
         &self,
         ground: &Ground,
         change: &ItemChange,
         place: Place,
-        (age, travel): (Duration, f32),
+        (opacity, travel): (f32, f32),
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let opacity = brightness(age);
         let video = self.session.read(cx).video();
         let at = |frame| ground.scale.x(frame);
 
@@ -294,7 +289,7 @@ impl Render for AgentMarks {
             return marks;
         };
         if layer.show.is_none() && layer.look.is_none() {
-            self.cursor = None;
+            self.pointer.at = None;
             return marks;
         }
         let video = self.session.read(cx).video();
@@ -328,24 +323,31 @@ impl Render for AgentMarks {
 
             seen.retain(|_| !is_over);
             seen.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
-            let spread = STAGGER / seen.len().saturating_sub(1).max(1) as u32;
+            let spread = if show.is_glow {
+                Duration::ZERO
+            } else {
+                STAGGER / seen.len().saturating_sub(1).max(1) as u32
+            };
             let elapsed = show.since.elapsed();
             for (nth, (place, change)) in seen.iter().enumerate() {
                 // Without motion everything is at its end at once.
                 let when = if is_still {
-                    (STAGGER, 1.0)
+                    (1.0, 1.0)
                 } else {
                     let age = elapsed.saturating_sub(spread * nth as u32);
-                    (age, travel(elapsed))
+                    (show.brightness(age), travel(elapsed))
                 };
                 drawn.extend(self.marks(ground, change, *place, when, cx));
             }
             let along = if is_still { 1.0 } else { travel(elapsed) };
-            aim = seen.first().map(|(place, change)| Aim {
-                at: target(ground, change, *place, along),
-                since: show.since,
-                label: show.label.clone(),
-            });
+            aim = seen
+                .first()
+                .filter(|_| !show.is_glow)
+                .map(|(place, change)| Aim {
+                    at: target(ground, change, *place, along),
+                    since: show.since,
+                    label: show.label.clone(),
+                });
         }
 
         if let Some(Look { frames, since }) = &layer.look {
@@ -372,7 +374,7 @@ impl Render for AgentMarks {
         if is_moving && !is_still {
             window.request_animation_frame();
         }
-        let pointer = self.pointer(aim, turn, is_still);
+        let pointer = self.pointer.place(ground, aim, turn, is_still);
         let pointer = pointer.map(|(at, label, opacity)| {
             let at = keep_inside(at, (HEADS_WIDTH + 2.0, ROWS_TOP), (width, height));
             let is_flipped = label
@@ -385,39 +387,61 @@ impl Render for AgentMarks {
     }
 }
 
-impl AgentMarks {
-    /// Where the cursor is drawn, with what label and how bright.
-    fn pointer(
+/// The cursor of the agent on the timeline. It is kept as a time and a height in the rows, so a
+/// scroll or a zoom takes it along.
+#[derive(Default)]
+struct Pointer {
+    /// Where it was drawn last.
+    at: Option<(i64, f32)>,
+    /// Where it glides from, to what was aimed at then.
+    glide: Option<(Instant, (i64, f32))>,
+}
+
+impl Pointer {
+    /// Where the cursor is drawn now, with what label and how bright.
+    fn place(
         &mut self,
+        ground: &Ground,
         aim: Option<Aim>,
         turn: Turn,
         is_still: bool,
     ) -> Option<((f32, f32), Option<SharedString>, f32)> {
-        if turn == Turn::Halted {
-            self.cursor = None;
+        if matches!(turn, Turn::Halted(_)) {
+            self.at = None;
             return None;
         }
-        // Between two edits of a turn it rests where it was.
+        let kept = |(x, y): (f32, f32)| (ground.scale.micros(x), y + ground.scroll_y);
+        let shown =
+            |(micros, y): (i64, f32)| (ground.scale.x_of_micros(micros), y - ground.scroll_y);
+        // Between two edits of a turn it rests where it was, or out of sight with that place.
         let Some(aim) = aim else {
-            let resting = self.cursor.filter(|_| turn == Turn::Working)?;
-            return Some((resting, None, RESTING_OPACITY));
+            let resting = self
+                .at
+                .filter(|_| matches!(turn, Turn::Working(_)))
+                .map(shown)?;
+            let is_seen = (HEADS_WIDTH..ground.width).contains(&resting.0)
+                && (ROWS_TOP..ground.height).contains(&resting.1);
+            return is_seen.then_some((resting, None, RESTING_OPACITY));
         };
         let from = match self.glide {
             Some((since, from)) if since == aim.since => from,
-            _ => self.cursor.unwrap_or(aim.at),
+            _ => self.at.unwrap_or_else(|| kept(aim.at)),
         };
         self.glide = Some((aim.since, from));
+        let from = shown(from);
         let way = if is_still {
             1.0
         } else {
             eased(aim.since.elapsed().as_secs_f32() / GLIDE.as_secs_f32())
         };
         let at = (lerp(from.0, aim.at.0, way), lerp(from.1, aim.at.1, way));
-        self.cursor = Some(at);
+        self.at = Some(kept(at));
 
         Some((at, Some(aim.label), 1.0))
     }
+}
 
+impl AgentMarks {
     /// The offer to scroll to the nearest change that is out of view.
     fn pill(
         &self,

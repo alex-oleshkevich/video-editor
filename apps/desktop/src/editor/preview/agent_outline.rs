@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use super::{FRAME_PADDING, Item, PreviewView, corners};
-use crate::agent_layer::{AgentLayer, Turn, brightness, cursor, is_label_flipped, keep_inside};
+use crate::agent_layer::{AgentLayer, Turn, cursor, is_label_flipped, keep_inside};
 use crate::editor::is_timeline_shown;
 use crate::settings::Settings;
 use crate::theme;
@@ -85,7 +85,7 @@ impl Render for AgentOutline {
             return marks;
         };
         let (changes, since, label) = (show.changes.clone(), show.since, show.label.clone());
-        let (is_over, turn) = (show.is_over(), layer.turn);
+        let (is_over, is_glow, turn) = (show.is_over(), show.is_glow, layer.turn);
         let is_still = cx.reduce_motion();
         if !is_over && !is_still {
             window.request_animation_frame();
@@ -93,7 +93,7 @@ impl Render for AgentOutline {
         let opacity = if is_still {
             1.0
         } else {
-            brightness(since.elapsed())
+            show.brightness(since.elapsed())
         };
         let frames = if is_over {
             Vec::new()
@@ -103,12 +103,12 @@ impl Render for AgentOutline {
         };
 
         // With the timeline shown the cursor is there.
-        if turn == Turn::Halted || is_timeline_shown(cx) {
+        if matches!(turn, Turn::Halted(_)) || is_glow || is_timeline_shown(cx) {
             self.cursor = None;
         } else if let Some(frame) = frames.first() {
             self.cursor = Some(frame[2]);
         }
-        let is_resting = is_over && turn == Turn::Working;
+        let is_resting = is_over && matches!(turn, Turn::Working(_));
         let preview = self.preview.read(cx);
         let pointer = self
             .cursor

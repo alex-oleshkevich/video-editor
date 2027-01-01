@@ -19,7 +19,7 @@ use std::sync::Arc;
 use editor_agent::{
     AgentCommand, AgentFailure, MAX_REQUEST_FILES, Refused, Scope, Shortfall, Work, dollars,
 };
-use editor_core::{MediaId, MediaKind, VideoId};
+use editor_core::{Item, MediaId, MediaKind, VideoId};
 use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
     FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
@@ -32,6 +32,7 @@ use gpui_component::label::Label;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{MarkdownExtensions, TextView};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable, Size};
 
 use super::created::{add_label, earlier_charge, may_stop_asking, show_clip, stop_asking_line};
@@ -790,7 +791,7 @@ impl ChatView {
             let current = (is_open_ended && is_blank(start, exchange.reply.len()))
                 .then(|| rows.pop())
                 .flatten()
-                .map(|row| row_element(first + rows.len(), row));
+                .map(|row| self.work_row(index, first + rows.len(), row, cx));
             // The time of the whole turn, on its last row.
             let seconds = (is_last && !is_open_ended).then_some(exchange.worked_seconds);
             let folded = (!rows.is_empty())
@@ -809,6 +810,46 @@ impl ChatView {
         shown.extend(text(from, exchange.reply.len()));
 
         shown
+    }
+
+    /// A step that changed things which are still there shows them on a press.
+    fn work_row(&self, reply: usize, number: usize, row: Row, cx: &Context<Self>) -> AnyElement {
+        let element = row_element(number, row);
+        let Row::Step(step) = row else {
+            return element;
+        };
+        let session = self.session.read(cx);
+        let is_there = |(video_id, items): &&(VideoId, Arc<HashSet<Item>>)| {
+            *video_id == session.video_id()
+                && session
+                    .video()
+                    .items()
+                    .iter()
+                    .any(|item| items.contains(item))
+        };
+        let places = step.places.as_ref().filter(|_| step.running == 0);
+        let Some((_, items)) = places.filter(is_there) else {
+            return element;
+        };
+        let items = items.clone();
+        let tip = tr("Show on the timeline", "Показать на таймлайне");
+        let id = SharedString::from(format!("step-{reply}-{number}"));
+
+        plain_button(id, step_text(step.kind, false))
+            .w_full()
+            .hover(|style| style.bg(theme::raised()))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(move |chat, _, _, cx| chat.show_items(&items, cx)))
+            .child(element)
+            .into_any_element()
+    }
+
+    fn show_items(&self, items: &HashSet<Item>, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let (layer, project) = (session.agent_layer.clone(), session.project().clone());
+        if let Some(video) = project.video(session.video_id()) {
+            layer.update(cx, |layer, cx| layer.light(video, items, cx));
+        }
     }
 
     /// "N steps": the rows under it are built once the person opens it.
@@ -875,10 +916,9 @@ impl ChatView {
             .child(row)
             .children(is_opened.then(|| {
                 let rows = rows.iter().enumerate();
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(rows.map(|(number, row)| row_element(first + number, *row)))
+                div().flex().flex_col().children(
+                    rows.map(|(number, row)| self.work_row(group.0, first + number, *row, cx)),
+                )
             }))
     }
 
