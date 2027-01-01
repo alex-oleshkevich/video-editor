@@ -86,6 +86,8 @@ struct Picker {
     cursor: usize,
     focus: FocusHandle,
     dialog: FocusHandle,
+    /// What the dialog was opened from.
+    opener: Option<FocusHandle>,
     scroll: UniformListScrollHandle,
 }
 
@@ -448,8 +450,8 @@ impl MediaLibrary {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.take().is_some() {
-            window.focus(&self.focus, cx);
+        if let Some(picker) = self.picker.take() {
+            window.focus(picker.opener.as_ref().unwrap_or(&self.focus), cx);
         } else if !self.selected.is_empty() {
             self.selected.clear();
             // The bar goes away with whatever had the focus on it.
@@ -556,11 +558,13 @@ impl MediaLibrary {
     }
 
     fn choose_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opener = window.focused(cx);
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         self.picker = Some(Picker {
             cursor: 0,
             focus,
+            opener,
             dialog: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
         });

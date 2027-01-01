@@ -277,6 +277,8 @@ pub struct EditorView {
     chat_focus: FocusHandle,
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
+    /// What the open overlay came from, and whether a mouse press had put the focus there.
+    opener: Option<(FocusHandle, bool)>,
     title_bar: Entity<TitleBarView>,
     rail: Entity<RailView>,
     preview: Entity<PreviewView>,
@@ -394,11 +396,7 @@ enum Overlay {
     Queue(Entity<ExportQueue>),
     Result(Entity<ExportResult>),
     Videos(FocusHandle),
-    Palette {
-        palette: Entity<Palette>,
-        /// Where the keyboard was, to give it back.
-        back: Option<FocusHandle>,
-    },
+    Palette(Entity<Palette>),
     Shortcuts(FocusHandle),
 }
 
@@ -435,6 +433,7 @@ impl EditorView {
             focus,
             chat_focus: cx.focus_handle(),
             clicked_focus: None,
+            opener: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
             preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
@@ -521,6 +520,7 @@ impl EditorView {
             return;
         }
 
+        self.remember_opener(window, cx);
         let session = self.session.clone();
         let editor = cx.weak_entity();
         self.overlay = Some(Overlay::Export(
@@ -549,6 +549,7 @@ impl EditorView {
             } else {
                 None
             };
+        self.remember_opener(window, cx);
         let session = self.session.clone();
         self.overlay = if let Some((video_id, project, edit)) = ready {
             let editor = cx.weak_entity();
@@ -580,12 +581,28 @@ impl EditorView {
         self.dismiss_overlay(window, cx);
     }
 
+    /// Call before an overlay takes the focus. One that replaces another keeps the first opener.
+    fn remember_opener(&mut self, window: &Window, cx: &App) {
+        if self.overlay.is_none() {
+            self.opener = window.focused(cx).map(|focused| {
+                let is_clicked = self.clicked_focus.as_ref() == Some(&focused);
+                (focused, is_clicked)
+            });
+        }
+    }
+
     fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let back = match self.overlay.take() {
-            Some(Overlay::Palette { back, .. }) => back,
-            _ => None,
-        };
-        window.focus(back.as_ref().unwrap_or(&self.focus), cx);
+        self.overlay = None;
+        match self.opener.take() {
+            Some((opener, is_clicked)) => {
+                // Or Space would press the opener again instead of playing.
+                if is_clicked {
+                    self.clicked_focus = Some(opener.clone());
+                }
+                window.focus(&opener, cx);
+            }
+            None => window.focus(&self.focus, cx),
+        }
         cx.notify();
     }
 
@@ -672,6 +689,7 @@ impl EditorView {
     }
 
     pub fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_opener(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.overlay = Some(Overlay::Shortcuts(focus));
@@ -682,7 +700,7 @@ impl EditorView {
         // A dialog with work in it is not replaced.
         let is_busy = matches!(
             self.overlay,
-            Some(Overlay::Export(_) | Overlay::Result(_) | Overlay::Palette { .. })
+            Some(Overlay::Export(_) | Overlay::Result(_) | Overlay::Palette(_))
         );
         if is_busy || self.full_screen.is_some() || self.files.is_some() {
             return;
@@ -704,7 +722,7 @@ impl EditorView {
         commands.sort_by_key(|(command, _)| command.rank(&self.recent_commands));
         // An open list is drawn over the palette.
         self.format_bar.update(cx, |bar, cx| bar.close(window, cx));
-        let back = window.focused(cx);
+        self.remember_opener(window, cx);
         let palette = cx.new(|cx| Palette::new(commands, window, cx));
         cx.subscribe_in(
             &palette,
@@ -721,7 +739,7 @@ impl EditorView {
         )
         .detach();
         window.focus(&palette.focus_handle(cx), cx);
-        self.overlay = Some(Overlay::Palette { palette, back });
+        self.overlay = Some(Overlay::Palette(palette));
         cx.notify();
     }
 
@@ -851,7 +869,7 @@ impl EditorView {
                 .into_any_element(),
             ),
             Overlay::Videos(focus) => Some(self.video_list(focus, cx)),
-            Overlay::Palette { palette, .. } => Some(
+            Overlay::Palette(palette) => Some(
                 crate::parts::dialog_shade(
                     "palette-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),

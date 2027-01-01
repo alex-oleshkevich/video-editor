@@ -5,7 +5,7 @@ use std::sync::Arc;
 use editor_core::MediaKind;
 use editor_library::{Filter, Item, Library, LibraryError, LibraryId, Origin, source_host};
 use gpui::{
-    AnyElement, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyboardButton, ListAlignment, ListState, ObjectFit,
     ParentElement, Render, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled,
     StyledImage, Subscription, Task, Window, div, img, list, prelude::*, px,
@@ -82,6 +82,9 @@ pub struct LibraryView {
     list: ListState,
     selected: Option<LibraryId>,
     footer: Footer,
+    edit_focus: FocusHandle,
+    delete_focus: FocusHandle,
+    cancel_focus: FocusHandle,
     thumbnails: HashMap<LibraryId, Thumbnail>,
     focus: HashMap<LibraryId, (FocusHandle, Subscription)>,
     is_adding: bool,
@@ -105,9 +108,9 @@ impl LibraryView {
                 view.reload(cx);
             }
         });
-        let named = cx.subscribe(&name, |view, _, event, cx| {
+        let named = cx.subscribe_in(&name, window, |view, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                view.save_changes(cx);
+                view.save_changes(window, cx);
             }
         });
 
@@ -122,6 +125,9 @@ impl LibraryView {
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             selected: None,
             footer: Footer::Actions,
+            edit_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            delete_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            cancel_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             thumbnails: HashMap::new(),
             focus: HashMap::new(),
             listening: Listening::default(),
@@ -365,7 +371,7 @@ impl LibraryView {
         cx.notify();
     }
 
-    fn save_changes(&mut self, cx: &mut Context<Self>) {
+    fn save_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -377,6 +383,7 @@ impl LibraryView {
             return;
         }
 
+        self.move_focus(&self.edit_focus, window, cx);
         self.change(
             move |library| library.update(library_id, &name, &description, is_meme),
             cx,
@@ -829,6 +836,7 @@ impl LibraryView {
                     }));
 
                 let edit = quiet_button("edit-item", tr("Edit", "Изменить"))
+                    .track_focus(&self.edit_focus)
                     .on_click(cx.listener(|view, _, window, cx| view.start_editing(window, cx)));
                 let meme = quiet_button(
                     "toggle-meme",
@@ -839,12 +847,13 @@ impl LibraryView {
                     },
                 )
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_meme(cx)));
-                let delete = quiet_button("delete-item", tr("Delete", "Удалить")).on_click(
-                    cx.listener(|view, _, _, cx| {
+                let delete = quiet_button("delete-item", tr("Delete", "Удалить"))
+                    .track_focus(&self.delete_focus)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.move_focus(&view.cancel_focus, window, cx);
                         view.footer = Footer::ConfirmDelete;
                         cx.notify();
-                    }),
-                );
+                    }));
 
                 let description = (!item.description.is_empty()).then(|| {
                     div()
@@ -876,7 +885,7 @@ impl LibraryView {
             }
             Footer::Editing => {
                 let save = primary_button("save-item", tr("Save", "Сохранить"))
-                    .on_click(cx.listener(|view, _, _, cx| view.save_changes(cx)));
+                    .on_click(cx.listener(|view, _, window, cx| view.save_changes(window, cx)));
 
                 footer
                     .child(
@@ -912,13 +921,25 @@ impl LibraryView {
         })
     }
 
+    /// Follows the keyboard into and out of the forms. After a mouse press the keys stay put.
+    fn move_focus(&self, target: &FocusHandle, window: &mut Window, cx: &mut App) {
+        if window.last_input_was_keyboard() {
+            window.focus(target, cx);
+        }
+    }
+
     fn cancel(&self, cx: &mut Context<Self>) -> Div {
-        let cancel = quiet_button("cancel-change", tr("Cancel", "Отмена")).on_click(cx.listener(
-            |view, _, _, cx| {
+        let cancel = quiet_button("cancel-change", tr("Cancel", "Отмена"))
+            .track_focus(&self.cancel_focus)
+            .on_click(cx.listener(|view, _, window, cx| {
+                let opener = match view.footer {
+                    Footer::ConfirmDelete => &view.delete_focus,
+                    _ => &view.edit_focus,
+                };
+                view.move_focus(opener, window, cx);
                 view.footer = Footer::Actions;
                 cx.notify();
-            },
-        ));
+            }));
 
         div().flex().justify_center().child(cancel)
     }

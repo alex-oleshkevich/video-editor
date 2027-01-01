@@ -121,6 +121,8 @@ pub struct ChatView {
     create: Entity<CreateForm>,
     /// The "+" of the input, where the keyboard goes after an order.
     create_focus: FocusHandle,
+    /// What the create form was opened from.
+    form_opener: Option<FocusHandle>,
     /// By `task_id`: how many messages stand before an order, and what the person typed for it.
     order_places: HashMap<String, (usize, SharedString)>,
     /// The messages that were there when the project opened.
@@ -200,8 +202,7 @@ impl ChatView {
                 chat.note_order(ordered, window, cx);
             }),
             cx.subscribe_in(&create, window, |chat, _, _: &Closed, window, cx| {
-                chat.message
-                    .update(cx, |message, cx| message.focus(window, cx));
+                chat.leave_form(window, cx);
             }),
             cx.observe_in(&jobs, window, |chat, _, window, cx| {
                 chat.compare_finished(window, cx);
@@ -244,6 +245,7 @@ impl ChatView {
         let mut chat = Self {
             create,
             create_focus: cx.focus_handle().tab_stop(true),
+            form_opener: None,
             order_places: HashMap::new(),
             opened_with,
             cancelling: None,
@@ -281,8 +283,22 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A change of what is made keeps the first opener.
+        if self.create.read(cx).making().is_none() {
+            self.form_opener = window.focused(cx);
+        }
         self.create
             .update(cx, |create, cx| create.open(making, window, cx));
+    }
+
+    /// Back to the opener of the closed form. After a mouse press the next letters are a message.
+    fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.form_opener.take() {
+            Some(opener) if window.last_input_was_keyboard() => window.focus(&opener, cx),
+            _ => self
+                .message
+                .update(cx, |message, cx| message.focus(window, cx)),
+        }
     }
 
     fn note_order(&mut self, ordered: &Ordered, window: &mut Window, cx: &mut Context<Self>) {
@@ -525,8 +541,7 @@ impl ChatView {
     pub(in crate::editor) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.create.read(cx).making().is_some() {
             self.create.update(cx, |create, cx| create.close(cx));
-            self.message
-                .update(cx, |message, cx| message.focus(window, cx));
+            self.leave_form(window, cx);
         // A card that asks is answered first.
         } else if self.returning.take().is_some() || self.drop_dictation(window, cx) {
             cx.notify();
@@ -1419,6 +1434,8 @@ impl ChatView {
                         // After the menu has given the focus back.
                         window.defer(cx, move |window, cx| {
                             let _ = chat.update(cx, |chat, cx| {
+                                // What the menu gave the focus to is gone with it.
+                                window.focus(&chat.create_focus, cx);
                                 chat.open_form(making, window, cx);
                             });
                         });

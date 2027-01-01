@@ -71,6 +71,11 @@ impl KeyField {
 
     /// The keychain and OpenRouter both block, so they answer later.
     fn apply(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        // The button that asked for the change goes away with it.
+        if !matches!(change, Change::Read) {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+
         cx.spawn_in(window, async move |view, cx| {
             let is_change = !matches!(change, Change::Read);
             let changed = cx
