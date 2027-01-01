@@ -380,6 +380,13 @@ pub(crate) fn validate(project: &Project) -> Result<(), StorageError> {
     if project.videos.is_empty() {
         return Err(damaged("no videos"));
     }
+    if project
+        .brief
+        .as_ref()
+        .is_some_and(|brief| !brief.is_valid())
+    {
+        return Err(damaged("brief"));
+    }
 
     let mut media_ids = HashMap::new();
     for media in &project.media {

@@ -3,15 +3,16 @@ use thiserror::Error;
 
 use crate::animation::{Camera, Keyframe, Property};
 use crate::caption::{captions_on_sounds, clamp_words, move_words, retimed_words};
+use crate::chat::hidden;
 use crate::cut::{cut_ranges, is_own_sound, sound_piece};
 use crate::group::Item;
 use crate::look::TextLook;
 use crate::placement::{ClipBackground, GreenScreen, Placement, SoundItem, Target};
 use crate::platform::Platform;
 use crate::project::{
-    Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers, ColorAdjustment,
-    Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind, MusicClip,
-    MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
+    Brief, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipId, ClipLayers,
+    ColorAdjustment, Effect, EffectId, EffectLayer, Filter, MAX_TRACKS, Media, MediaId, MediaKind,
+    MusicClip, MusicId, Overlay, OverlayId, ProgressBar, Project, Title, TitleId, Track, TrackKind,
     Transition, Video, VideoId,
 };
 use crate::project::{GeneratedVariant, MAX_GENERATED_VARIANTS};
@@ -126,6 +127,12 @@ pub enum Operation {
         video_id: VideoId,
         text: String,
         hashtags: Vec<String>,
+    },
+    /// The brief belongs to the project. The step stands in the history of this video, where
+    /// undo takes it back.
+    SetBrief {
+        video_id: VideoId,
+        brief: Brief,
     },
     InsertClip {
         video_id: VideoId,
@@ -473,7 +480,8 @@ impl Operation {
             | Self::SetVideoFormat { .. }
             | Self::SetCover { .. }
             | Self::SetCoverImage { .. }
-            | Self::WritePost { .. } => return None,
+            | Self::WritePost { .. }
+            | Self::SetBrief { .. } => return None,
         };
 
         locked(kind, 0)
@@ -498,6 +506,7 @@ impl Operation {
             | Self::SetCover { video_id, .. }
             | Self::SetCoverImage { video_id, .. }
             | Self::WritePost { video_id, .. }
+            | Self::SetBrief { video_id, .. }
             | Self::InsertClip { video_id, .. }
             | Self::SplitClip { video_id, .. }
             | Self::CutRanges { video_id, .. }
@@ -777,6 +786,24 @@ impl Operation {
                 let video = video_mut(project, *video_id)?;
                 video.cover_ms = None;
                 video.cover_media_id = Some(*media_id);
+            }
+            Self::SetBrief { video_id, brief } => {
+                video_mut(project, *video_id)?;
+                let brief = Brief {
+                    audience: brief.audience.trim().to_owned(),
+                    goal: brief.goal.trim().to_owned(),
+                    tone: brief.tone.trim().to_owned(),
+                };
+                if !brief.is_valid() {
+                    return Err(OperationError::OutOfRange("brief"));
+                }
+                // As in the chat: a shared project and a model get no key or path of this computer.
+                let brief = Brief {
+                    audience: hidden(&brief.audience),
+                    goal: hidden(&brief.goal),
+                    tone: hidden(&brief.tone),
+                };
+                project.brief = (brief != Brief::default()).then_some(brief);
             }
             Self::WritePost {
                 video_id,
@@ -1501,19 +1528,19 @@ fn split_clip(
     Ok(())
 }
 
-fn trim_clip(
-    project: &mut Project,
-    video_id: VideoId,
-    clip_id: ClipId,
+/// The clip as `TrimClip` leaves it, or `None` where the clip or its source refuses the trim. The
+/// rest of the project can still refuse it, as a locked track does.
+pub fn trimmed_clip(
+    video: &Video,
+    media: &Media,
+    clip: &Clip,
     edge: Edge,
     by: i64,
-) -> Result<(), OperationError> {
+) -> Option<Clip> {
     if by.unsigned_abs() > MAX_FRAMES as u64 {
-        return Err(OperationError::OutOfRange("trim"));
+        return None;
     }
-    let (index, mut clip) = find_clip(project, video_id, clip_id)?;
-    let media = media(project, clip.media_id)?;
-    let video = video(project, video_id)?;
+    let mut clip = clip.clone();
 
     match edge {
         Edge::Start => {
@@ -1528,9 +1555,25 @@ fn trim_clip(
         }
         Edge::End => clip.duration += by,
     }
-    if clip.duration < 1 || clip.source_start < 0 || !fits_source(video, media, &clip) {
-        return Err(OperationError::OutOfRange("trim"));
-    }
+    let is_possible =
+        clip.duration >= 1 && clip.source_start >= 0 && fits_source(video, media, &clip);
+
+    is_possible.then_some(clip)
+}
+
+fn trim_clip(
+    project: &mut Project,
+    video_id: VideoId,
+    clip_id: ClipId,
+    edge: Edge,
+    by: i64,
+) -> Result<(), OperationError> {
+    let video = video(project, video_id)?;
+    let index = clip_index(video, clip_id)?;
+    let current = &video.clips[index];
+    let media = media(project, current.media_id)?;
+    let clip =
+        trimmed_clip(video, media, current, edge, by).ok_or(OperationError::OutOfRange("trim"))?;
 
     let head_trim = match edge {
         Edge::Start => by,
