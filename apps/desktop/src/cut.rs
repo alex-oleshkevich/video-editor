@@ -176,9 +176,11 @@ pub fn beats(
         .iter()
         .find(|music| music.music_id == music_id)
         .and_then(|music| project.media(music.media_id))
-        .context("the video has no such music")?;
+        .context("the video has no such music: get_project lists the music")?;
     let analysis = see::analysis(folder, media)?;
-    let beats = analysis.beats.context("this music has no beat to cut to")?;
+    let beats = analysis
+        .beats
+        .context("this music has no beat to cut to: use other music")?;
 
     Ok(beats
         .beats

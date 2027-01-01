@@ -150,10 +150,9 @@ enum FrameSlot {
     Last,
 }
 
-/// The job that a press on the price started, and the words the person typed for it.
+/// The job that a press on the price started.
 pub struct Ordered {
     pub job_id: u64,
-    pub typed: SharedString,
 }
 
 /// The person closed the form with its chip.
@@ -340,7 +339,8 @@ impl CreateForm {
         let kind = making.kind();
         let video = self.session.read(cx).video();
         let aspect_ratio = aspect_ratio(video.width, video.height);
-        let mut prompt = self.typed(cx);
+        let prompt = self.typed(cx);
+        let mut told = None;
         let video_seconds = self.video_seconds(cx);
         if kind == Kind::Music && !prompt.is_empty() {
             let voice = if self.has_voice {
@@ -348,10 +348,11 @@ impl CreateForm {
             } else {
                 "Instrumental, no vocals"
             };
-            prompt = format!("{}. {voice}.", prompt.trim_end_matches('.'));
+            let mut with_choices = format!("{}. {voice}.", prompt.trim_end_matches('.'));
             if self.fits_video && video_seconds > 0 {
-                prompt = format!("{prompt} About {video_seconds} seconds long.");
+                with_choices = format!("{with_choices} About {video_seconds} seconds long.");
             }
+            told = Some(with_choices);
         }
         let png = |slot: FrameSlot| match &self.frames[slot as usize] {
             Shot::Taken(frame) if making == Making::Video => Some(frame.png.clone()),
@@ -364,6 +365,7 @@ impl CreateForm {
         Order {
             change,
             prompt,
+            told,
             seconds: if kind == Kind::Video {
                 self.chosen_seconds(&self.lengths(making, cx))
             } else {
@@ -442,7 +444,6 @@ impl CreateForm {
     fn start(&mut self, order: Order, quote: Quote, window: &mut Window, cx: &mut Context<Self>) {
         let variants = self.variants_of(&order);
         let session = self.session.clone();
-        let typed = self.typed(cx).into();
         let job_id = self.jobs.update(cx, |jobs, cx| {
             jobs.start(order, quote, variants, &session, cx)
         });
@@ -452,7 +453,7 @@ impl CreateForm {
         self.prompt
             .update(cx, |prompt, cx| prompt.set_value("", window, cx));
         self.close(cx);
-        cx.emit(Ordered { job_id, typed });
+        cx.emit(Ordered { job_id });
     }
 
     /// Nothing is cut or sent before the yes.

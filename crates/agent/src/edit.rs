@@ -3,11 +3,11 @@ use editor_core::{
     Border, Camera, Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId,
     ColorAdjustment, Crop, Edge, Effect, EffectId, EffectKind, EffectLayer, FONT_FAMILIES, Filter,
     FilterKind, Framing, GreenScreen, Item, Keyframe, MAX_BRIEF_CHARS, Media, MediaId, MediaKind,
-    Motion, MusicClip, MusicId, Operation, Overlay, OverlayId, PORTRAIT_FRAME, PlacedClip,
-    Placement, Platform, PlatformTable, Project, Property, SQUARE_FRAME, SoundItem, StickerKind,
-    TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title, TitleId, TitleStyle, TrackKind,
-    Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle, WIDE_FRAME, framed,
-    sound_of_caption, value_at,
+    Motion, MusicClip, MusicId, Operation, OperationError, Overlay, OverlayId, PORTRAIT_FRAME,
+    PlacedClip, Placement, Platform, PlatformTable, Project, Property, SQUARE_FRAME, SoundItem,
+    StickerKind, TALL_FRAME, Target, TextAnimation, TextEffect, TextLook, Title, TitleId,
+    TitleStyle, TrackKind, Transition, TransitionKind, TransitionSound, Video, VideoId, VideoStyle,
+    WIDE_FRAME, framed, sound_of_caption, value_at,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
@@ -112,6 +112,7 @@ pub struct DuplicateClips {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetMarkers {
+    #[schemars(description = "Ms from the start of the video")]
     pub at_ms: Vec<i64>,
 }
 
@@ -220,7 +221,9 @@ impl StyleChoice {
 pub struct SetLook {
     #[schemars(description = "none takes the style of the whole video off")]
     pub style: StyleChoice,
+    #[schemars(description = "Start of the range, ms from the start of the video")]
     pub from_ms: Option<i64>,
+    #[schemars(description = "End of the range, ms from the start of the video")]
     pub to_ms: Option<i64>,
 }
 
@@ -258,7 +261,7 @@ pub struct TrimClip {
     pub clip_id: ClipId,
     #[schemars(with = "String", extend("enum" = ["start", "end"]))]
     pub edge: Edge,
-    #[schemars(description = "How far to move the edge, ms; positive moves it right")]
+    #[schemars(description = "How far to move the edge, ms of the video; positive moves it right")]
     pub by_ms: i64,
 }
 
@@ -315,7 +318,10 @@ pub enum FormatFit {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetCover {
-    #[schemars(range(min = 0, max = 86400000))]
+    #[schemars(
+        range(min = 0, max = 86400000),
+        description = "A frame of the video, ms from its start"
+    )]
     pub at_ms: Option<i64>,
     #[schemars(
         with = "Option<String>",
@@ -522,7 +528,7 @@ pub struct SetTransition {
         description = "null removes the transition"
     )]
     pub kind: Option<TransitionKind>,
-    #[schemars(range(min = 1, max = 3000))]
+    #[schemars(range(min = 1, max = 3000), description = "Length, ms of the video")]
     pub duration_ms: i64,
     #[schemars(
         with = "Option<String>",
@@ -623,7 +629,7 @@ pub struct SetAnimation {
 #[serde(deny_unknown_fields)]
 pub struct SetMotion {
     pub kind: TextEffect,
-    #[schemars(range(min = 1, max = 10000))]
+    #[schemars(range(min = 1, max = 10000), description = "Length, ms of the video")]
     pub duration_ms: i64,
 }
 
@@ -728,9 +734,9 @@ pub struct SetAudio {
         description = "0 is silent, 100 is as recorded"
     )]
     pub volume_percent: Option<u32>,
-    #[schemars(description = "The sound comes up over this long, ms; 0 is at once")]
+    #[schemars(description = "The sound comes up over this long, ms of the video; 0 is at once")]
     pub fade_in_ms: Option<i64>,
-    #[schemars(description = "The sound dies away over this long, ms; 0 is at once")]
+    #[schemars(description = "The sound dies away over this long, ms of the video; 0 is at once")]
     pub fade_out_ms: Option<i64>,
     #[schemars(
         description = "Music only: a quarter as loud while somebody speaks, so keep its volume at 40 or more"
@@ -749,7 +755,10 @@ pub struct SetAudio {
                        or brings back the beginning; with to_ms it moves the sound"
     )]
     pub from_ms: Option<i64>,
-    #[schemars(description = "Music only: it ends here, ms. Alone it cuts or extends the end")]
+    #[schemars(
+        description = "Music only: it ends here, ms from the start of the video. Alone it \
+                       moves the end"
+    )]
     pub to_ms: Option<i64>,
     #[schemars(description = "Music only: where its source file starts to play, ms")]
     pub source_from_ms: Option<i64>,
@@ -869,7 +878,7 @@ pub struct DeleteOverlay {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolKeyframe {
-    #[schemars(description = "Ms from the start of the clip or overlay")]
+    #[schemars(description = "Ms from the start of that clip, overlay, music or effect layer")]
     pub at_ms: i64,
     pub property: Property,
     #[schemars(
@@ -886,7 +895,7 @@ pub struct Animate {
     pub effect_id: Option<EffectId>,
     #[schemars(
         with = "Option<String>",
-        description = "Give one of clip_id, overlay_id and music_id"
+        description = "Give one of clip_id, overlay_id, music_id and effect_id"
     )]
     pub clip_id: Option<ClipId>,
     #[schemars(with = "Option<String>")]
@@ -896,7 +905,7 @@ pub struct Animate {
         description = "For points of its volume only; they take the place of volume_percent"
     )]
     pub music_id: Option<MusicId>,
-    #[schemars(description = "All keyframes, in place of the old ones; an empty list stops them")]
+    #[schemars(description = "An empty list stops them")]
     pub keyframes: Option<Vec<ToolKeyframe>>,
     #[serde(default, deserialize_with = "given")]
     #[schemars(
@@ -913,7 +922,7 @@ pub struct FreezeFrame {
     pub clip_id: ClipId,
     #[schemars(description = "The picture to hold, ms from the start of the video")]
     pub at_ms: i64,
-    #[schemars(description = "How long to hold it, ms")]
+    #[schemars(description = "How long to hold it, ms of the video")]
     pub duration_ms: i64,
 }
 
@@ -980,7 +989,7 @@ impl EditRequest {
             Self::ReplaceClipSource(ref request) => {
                 let media = project
                     .media(request.media_id)
-                    .context("media is not in the project")?;
+                    .context("media is not in the project: get_project lists the media")?;
                 Operation::ReplaceClipSource {
                     video_id,
                     clip_id: request.clip_id,
@@ -1001,7 +1010,7 @@ impl EditRequest {
                     placed(video, clip_id)?;
                     ensure!(
                         clip_id != source.clip_id,
-                        "choose other clips as destinations"
+                        "to_clip_ids holds from_clip_id: choose other clips as destinations"
                     );
                     operations.extend([
                         Operation::SetClipColor {
@@ -1044,13 +1053,19 @@ impl EditRequest {
                 video.duplicate(&items).context("no clips to duplicate")?.0
             }
             Self::SetMarkers(ref request) => {
-                ensure!(request.at_ms.len() <= MAX_SET_MARKERS, "too many markers");
+                ensure!(
+                    request.at_ms.len() <= MAX_SET_MARKERS,
+                    "too many markers: give at most {MAX_SET_MARKERS}"
+                );
                 let markers = request
                     .at_ms
                     .iter()
                     .map(|&ms| {
                         let at = frame(ms)?;
-                        ensure!(at <= video.duration(), "marker is outside the video");
+                        ensure!(
+                            at <= video.duration(),
+                            "a marker is past the end of the video: give at_ms up to its length_ms"
+                        );
                         Ok(at)
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1075,10 +1090,10 @@ impl EditRequest {
                 };
                 ensure!(
                     *index < video.track_count(kind),
-                    "the video has no such track"
+                    "the video has no track of that kind and index: get_project lists the tracks"
                 );
                 let mut track = video.tracks.get(kind, *index);
-                ensure!(!track.is_locked, "the track is locked");
+                ensure!(!track.is_locked, OperationError::LockedTrack(kind, *index));
                 if let Some(name) = name {
                     track.name.clone_from(name);
                 }
@@ -1104,7 +1119,7 @@ impl EditRequest {
             Self::RenameVideo(ref request) => {
                 project
                     .video(request.video_id)
-                    .context("video is not in the project")?;
+                    .context("video is not in the project: list_videos lists the videos")?;
                 Operation::RenameVideo {
                     video_id: request.video_id,
                     name: checked_video_name(&request.name)?,
@@ -1144,7 +1159,7 @@ impl EditRequest {
                 let (start, duration) = retimed(0, video.duration(), Some(from_ms), Some(to_ms))?;
                 ensure!(
                     start >= 0 && start + duration <= video.duration(),
-                    "the effect range is outside the video"
+                    "the effect range is outside the video: keep it within length_ms"
                 );
                 let layer = EffectLayer {
                     effect_id: EffectId::new(),
@@ -1177,7 +1192,7 @@ impl EditRequest {
                 let (start, duration) = retimed(layer.start, layer.duration, from_ms, to_ms)?;
                 ensure!(
                     start >= 0 && start + duration <= video.duration(),
-                    "the effect range is outside the video"
+                    "the effect range is outside the video: keep it within length_ms"
                 );
                 let head = if to_ms.is_none() {
                     start - layer.start
@@ -1205,7 +1220,7 @@ impl EditRequest {
                     .context("give exactly one of library_id and media_id")?;
                 let media = project
                     .media(media_id)
-                    .context("media is not in the project")?;
+                    .context("media is not in the project: get_project lists the media")?;
                 clip_of(video, media, request)?
             }
             Self::SplitClip(SplitClip { clip_id, at_ms }) => Operation::SplitClip {
@@ -1232,9 +1247,12 @@ impl EditRequest {
                 let clip = placed(video, clip_id)?.clip;
                 ensure!(
                     clip.speed_percent == 100,
-                    "set the speed of the clip to 100 before its sound is detached"
+                    "a sound has no speed: set_speed the clip to 100, then detach its sound"
                 );
-                ensure!(!clip.is_muted, "the clip has no sound to detach");
+                ensure!(
+                    !clip.is_muted,
+                    "the clip is muted, maybe detached already: get_project shows its sounds"
+                );
                 Operation::DetachSound {
                     video_id,
                     clip_id,
@@ -1257,10 +1275,14 @@ impl EditRequest {
                 fit,
                 platform,
             }) => {
-                ensure!(!video.tracks.main.is_locked, "the main track is locked");
+                ensure!(
+                    !video.tracks.main.is_locked,
+                    OperationError::LockedTrack(TrackKind::Main, 0)
+                );
                 ensure!(
                     platform.is_none() || format == FrameFormat::Tall,
-                    "Reels, TikTok, Stories and Shorts need the 9:16 format; nothing was changed"
+                    "Reels, TikTok, Stories and Shorts need 9:16, so nothing was changed: give \
+                     format 9:16 or leave out platform"
                 );
                 let (width, height) = match format {
                     FrameFormat::Tall => TALL_FRAME,
@@ -1285,14 +1307,14 @@ impl EditRequest {
                 for clip in &video.clips {
                     let media = project
                         .media(clip.media_id)
-                        .context("clip media is missing")?;
+                        .context("the file of a clip is missing: tell the person")?;
                     let placement = framed(
                         framing,
                         clip.placement.unwrap_or_default(),
                         (media.width, media.height),
                         (width, height),
                     )
-                    .context("the crop cannot fill the frame within the placement limits")?;
+                    .context("the crop cannot fill the frame: leave out fit or crop less")?;
                     operations.push(Operation::SetPlacement {
                         video_id,
                         target: Target::ClipId(clip.clip_id),
@@ -1309,7 +1331,7 @@ impl EditRequest {
                 at_ms: None,
                 media_id: Some(media_id),
             }) => Operation::SetCoverImage { video_id, media_id },
-            Self::SetCover(_) => bail!("supply either at_ms or media_id"),
+            Self::SetCover(_) => bail!("give one of at_ms and media_id, not both or neither"),
             Self::WritePost(ref request) => Operation::WritePost {
                 video_id,
                 text: request.text.clone(),
@@ -1401,7 +1423,10 @@ impl EditRequest {
             }) => {
                 let sound = sound
                     .as_deref()
-                    .map(|name| TransitionSound::parse(name).context("there is no such sound"))
+                    .map(|name| {
+                        TransitionSound::parse(name)
+                            .context("there is no such sound: take one of the values of sound")
+                    })
                     .transpose()?;
                 let duration = frame(duration_ms)?;
                 Operation::SetClipTransition {
@@ -1458,7 +1483,7 @@ impl EditRequest {
                     .titles
                     .iter()
                     .find(|title| title.title_id == request.title_id)
-                    .context("title is not in the project")?
+                    .context("title is not in the project: get_project lists the titles")?
                     .clone();
                 (title.start, title.duration) =
                     retimed(title.start, title.duration, request.from_ms, request.to_ms)?;
@@ -1529,7 +1554,7 @@ impl EditRequest {
                     .captions
                     .iter()
                     .find(|caption| caption.caption_id == request.caption_id)
-                    .context("caption is not in the project")?
+                    .context("caption is not in the project: get_project lists the captions")?
                     .clone();
                 let (start, duration) = retimed(
                     caption.start,
@@ -1558,7 +1583,8 @@ impl EditRequest {
                     let count = caption.text.split_whitespace().count();
                     ensure!(
                         keys.iter().all(|&key| key < count),
-                        "the caption has {count} words, numbered from 0"
+                        "a key word index is too high: the caption has {count} words, numbered \
+                         from 0"
                     );
                     caption = caption.with_key_words(keys);
                 }
@@ -1587,7 +1613,7 @@ impl EditRequest {
                     caption.anchor_music_id = sound_of_caption(project, video, &caption);
                     ensure_no_phrase(&rewritten, (caption.start, caption.duration), None)
                         .ok()
-                        .context("overlaps an earlier item of the list")
+                        .context("overlaps an earlier item of the list: give it its own time")
                         .with_context(item)?;
                     rewritten.captions.push(caption);
                 }
@@ -1763,11 +1789,11 @@ fn text_track(video: &Video, wanted: Option<u32>) -> Result<Option<u32>> {
     if let Some(index) = wanted {
         ensure!(
             index < video.track_count(TrackKind::Text),
-            "the video has no such track"
+            "the video has no text track at that index: leave out track or use add_track"
         );
         ensure!(
             !video.tracks.get(TrackKind::Text, index).is_locked,
-            "the track is locked"
+            OperationError::LockedTrack(TrackKind::Text, index)
         );
     }
 
@@ -1825,18 +1851,19 @@ fn set_placement(project: &Project, video: &Video, request: &SetPlacement) -> Re
     let mut background = None;
     if let Some(is_fitted) = request.is_fitted {
         let Target::ClipId(clip_id) = target else {
-            bail!("is_fitted belongs to a clip");
+            bail!("is_fitted belongs to a clip: leave it out for an overlay");
         };
         ensure!(
             request.center_x.is_none()
                 && request.center_y.is_none()
                 && request.scale_percent.is_none(),
-            "is_fitted sets the center and the scale itself"
+            "is_fitted sets the center and the scale itself: leave out center_x, center_y and \
+             scale_percent"
         );
         let clip = placed(video, clip_id)?.clip;
         let media = project
             .media(clip.media_id)
-            .context("clip media is missing")?;
+            .context("the file of the clip is missing: tell the person")?;
         let framing = if is_fitted {
             Framing::Fit
         } else {
@@ -1848,7 +1875,7 @@ fn set_placement(project: &Project, video: &Video, request: &SetPlacement) -> Re
             (media.width, media.height),
             (video.width, video.height),
         )
-        .context("the crop cannot fill the frame within the placement limits")?;
+        .context("the crop cannot fill the frame: crop less or leave out is_fitted")?;
         if clip.background == Some(ClipBackground::Blur) {
             background = Some(Operation::SetClipBackground {
                 video_id,
@@ -1885,7 +1912,7 @@ fn set_background(video: &Video, request: &SetBackground) -> Result<Operation> {
     }
     if let Some(background) = request.background {
         let Target::ClipId(clip_id) = target else {
-            bail!("only a clip has a background");
+            bail!("only a clip has a background: leave out background for an overlay");
         };
         operations.push(Operation::SetClipBackground {
             video_id,
@@ -1938,10 +1965,13 @@ fn set_audio(
         request.from_ms.is_some() || request.to_ms.is_some() || request.source_from_ms.is_some();
     if is_retimed || request.is_ducked.is_some() || request.is_voice.is_some() {
         let SoundItem::MusicId(music_id) = item else {
-            bail!("from_ms, to_ms, source_from_ms, is_ducked and is_voice belong to music");
+            bail!(
+                "from_ms, to_ms, source_from_ms, is_ducked and is_voice belong to music: give \
+                 music_id or leave them out; set_overlay times an overlay"
+            );
         };
         let music = video.music.iter().find(|music| music.music_id == music_id);
-        let music = music.context("there is no such music")?;
+        let music = music.context("there is no such music: get_project lists the music")?;
         let mut changed = MusicClip {
             is_ducked: request.is_ducked.unwrap_or(music.is_ducked),
             is_voice: request.is_voice.unwrap_or(music.is_voice),
@@ -1958,7 +1988,7 @@ fn set_audio(
             };
             let media = project
                 .media(music.media_id)
-                .context("the music has no media")?;
+                .context("the file of the music is missing: tell the person")?;
             let ticks = |micros| media.time_base.micros_to_ticks(micros);
             changed.source_start = match request.source_from_ms {
                 Some(ms) => ticks(checked_micros(ms)?),
@@ -1966,14 +1996,17 @@ fn set_audio(
             };
             ensure!(
                 changed.source_start >= 0,
-                "the sound has nothing before the start of its file"
+                "the file of the sound has nothing before its start: give a later time"
             );
             let rest = media.duration - changed.source_start;
             let rest = video
                 .frame_rate
                 .micros_to_frames(media.time_base.ticks_to_micros(rest));
             // One frame of play for the rounding of ms.
-            ensure!(duration <= rest + 1, "the file of the sound ends sooner");
+            ensure!(
+                duration <= rest + 1,
+                "the file of the sound ends sooner: give an earlier to_ms or source_from_ms"
+            );
             changed.keyframes = music.keyframes_from(head);
             changed.start = start;
             changed.duration = duration;
@@ -1993,7 +2026,7 @@ fn set_audio(
     }
     if let Some(is_muted) = request.is_muted {
         let SoundItem::ClipId(clip_id) = item else {
-            bail!("is_muted belongs to a clip");
+            bail!("is_muted belongs to a clip: give clip_id, or volume_percent 0");
         };
         operations.push(Operation::SetClipMuted {
             video_id,
@@ -2063,7 +2096,9 @@ pub struct AddEffectLayer {
     pub strength_percent: Option<u32>,
     pub filter: Option<FilterChoice>,
     pub color: Option<ColorValues>,
+    #[schemars(description = "Starts at, ms from the start of the video")]
     pub from_ms: i64,
+    #[schemars(description = "Ends at, ms from the start of the video")]
     pub to_ms: i64,
 }
 
@@ -2077,7 +2112,9 @@ pub struct SetEffectLayer {
     pub strength_percent: Option<u32>,
     pub filter: Option<FilterChoice>,
     pub color: Option<ColorValues>,
+    #[schemars(description = "Starts at, ms from the start of the video")]
     pub from_ms: Option<i64>,
+    #[schemars(description = "Ends at, ms from the start of the video")]
     pub to_ms: Option<i64>,
 }
 
@@ -2093,7 +2130,7 @@ fn effect_layer(video: &Video, effect_id: EffectId) -> Result<&EffectLayer> {
         .effects
         .iter()
         .find(|layer| layer.effect_id == effect_id)
-        .context("effect layer is not in the video")
+        .context("effect layer is not in the video: get_project lists the effects")
 }
 
 fn animate(
@@ -2130,11 +2167,11 @@ fn animate(
     if let Some(music_id) = request.music_id {
         ensure!(
             request.clip_id.is_none() && request.overlay_id.is_none() && request.camera.is_none(),
-            "music has keyframes of its volume only"
+            "music has keyframes of its volume only: give just music_id and keyframes"
         );
         let keyframes = request.keyframes.as_deref().context("give keyframes")?;
         let music = video.music.iter().find(|music| music.music_id == music_id);
-        let music = music.context("there is no such music")?;
+        let music = music.context("there is no such music: get_project lists the music")?;
 
         return Ok(Operation::UpdateMusic {
             video_id,
@@ -2156,7 +2193,7 @@ fn animate(
     }
     if let Some(camera) = &request.camera {
         let Target::ClipId(clip_id) = target else {
-            bail!("only a clip has a camera");
+            bail!("only a clip has a camera: give clip_id or leave out camera");
         };
         operations.push(Operation::SetClipCamera {
             video_id,
@@ -2181,12 +2218,12 @@ pub fn freeze_frame(
     let into = at - placed.start;
     ensure!(
         (0..clip.duration).contains(&into),
-        "at_ms is outside the clip"
+        "at_ms is outside the clip: give a time of the video while the clip is shown"
     );
-    ensure!(duration >= 1, "duration_ms is too short");
+    ensure!(duration >= 1, "duration_ms is under one frame: give more");
     let media = project
         .media(clip.media_id)
-        .context("the clip has no media")?;
+        .context("the file of the clip is missing: tell the person")?;
 
     // The still keeps each animated value as it was at that picture.
     let mut keyframes: Vec<Keyframe> = Vec::new();
@@ -2253,7 +2290,7 @@ fn overlaid(video: &Video, overlay_id: OverlayId) -> Result<&Overlay> {
         .overlays
         .iter()
         .find(|overlay| overlay.overlay_id == overlay_id)
-        .context("overlay is not in the project")
+        .context("overlay is not in the project: get_project lists the overlays")
 }
 
 /// `media` is the source of the project, or the library file just copied into it.
@@ -2283,7 +2320,7 @@ pub(crate) fn clip_of(video: &Video, media: &Media, request: &AddClip) -> Result
 fn placed(video: &Video, clip_id: ClipId) -> Result<PlacedClip<'_>> {
     video
         .placed_clip(clip_id)
-        .context("clip is not in the project")
+        .context("clip is not in the project: get_project lists the clips")
 }
 
 /// The operation checks every value; an unknown font also gets the list to choose from.
@@ -2307,7 +2344,7 @@ fn checked_look(look: &TextLook) -> Result<&TextLook> {
 pub(crate) fn checked_micros(ms: i64) -> Result<i64> {
     ensure!(
         (-MAX_TIME_MS..=MAX_TIME_MS).contains(&ms),
-        "the time is too large"
+        "the time is too large: give ms within 24 hours"
     );
     Ok(ms * MICROS_PER_MS)
 }

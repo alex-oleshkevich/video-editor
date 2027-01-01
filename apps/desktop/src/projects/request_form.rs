@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use editor_agent::{Catalog, read_key};
+use editor_agent::read_key;
 use editor_core::{MediaKind, PORTRAIT_FRAME, Platform, SQUARE_FRAME, TALL_FRAME, WIDE_FRAME};
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -18,11 +18,12 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Sizable, Size, VirtualListScrollHandle, h_virtual_list};
 
 use super::plural;
-use crate::account::{self, KEY_CHANGES};
+use crate::account::KEY_CHANGES;
 use crate::app::Workspace;
-use crate::editor::chat::{chosen_agent, mode_menu, model_button};
+use crate::editor::chat::{chat_model_menu, chosen_agent, mode_menu};
 use crate::files;
 use crate::language::{Label, Language, tr};
+use crate::model_menu::{ModelMenu, OpenProviders};
 use crate::parts::{
     field_ring, icon, length_badge, plain_button, primary_button, quiet_button, window_room,
 };
@@ -108,9 +109,8 @@ pub struct RequestForm {
     /// `None` until the keychain answered, and when it cannot say.
     has_key: Option<bool>,
     key_changes: u64,
-    /// Only for the name of the chosen model.
-    catalog: Option<Catalog>,
-    _subscriptions: [Subscription; 2],
+    model_menu: Entity<ModelMenu>,
+    _subscriptions: [Subscription; 3],
 }
 
 struct PickedFile {
@@ -339,6 +339,17 @@ impl RequestForm {
             cx.notify();
         });
 
+        let model_menu = chat_model_menu(window, cx);
+        let asked = cx.subscribe_in(
+            &model_menu,
+            window,
+            |form, _, _: &OpenProviders, window, cx| {
+                let _ = form.workspace.update(cx, |workspace, cx| {
+                    workspace.show_settings_page(Page::Agent, window, cx);
+                });
+            },
+        );
+
         Self {
             workspace,
             text,
@@ -349,8 +360,8 @@ impl RequestForm {
             refreshing: Task::ready(()),
             has_key: None,
             key_changes: 0,
-            catalog: None,
-            _subscriptions: [typed, settings],
+            model_menu,
+            _subscriptions: [typed, settings, asked],
         }
     }
 
@@ -362,15 +373,12 @@ impl RequestForm {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.key_changes = KEY_CHANGES.load(Ordering::Relaxed);
         self.has_key = None;
+        self.model_menu.update(cx, |menu, cx| menu.read_sources(cx));
         self.refreshing = cx.spawn(async move |form, cx| {
-            let read = cx.background_spawn(async {
-                let has_key = read_key().ok().map(|key| key.is_some());
-                (has_key, account::saved_catalog())
-            });
-            let (has_key, catalog) = read.await;
+            let read = cx.background_spawn(async { read_key().ok().map(|key| key.is_some()) });
+            let has_key = read.await;
             let _ = form.update(cx, |form, cx| {
                 form.has_key = has_key;
-                form.catalog = catalog;
                 cx.notify();
             });
         });
@@ -665,11 +673,13 @@ impl RequestForm {
             .child(files)
             .child(self.destination_menu(cx))
             .child(div().flex_none().child(mode_menu(cx)))
-            .child(div().flex_1().min_w_0().flex().child(model_button(
-                &self.workspace,
-                self.catalog.as_ref(),
-                cx,
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .child(self.model_menu.clone()),
+            )
             .child(send);
 
         div()

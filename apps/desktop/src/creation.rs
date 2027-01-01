@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::account;
 use crate::assistant::{frames_png, raise};
+use crate::editor::chat::Making;
 use crate::files;
 use crate::session::Session;
 use crate::settings::{self, Settings, settings_folder};
@@ -91,6 +92,10 @@ impl Kind {
 pub struct Order {
     pub kind: Kind,
     pub prompt: String,
+    /// The request with what the app adds for the model, when it adds something. The person
+    /// reads `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<String>,
     /// The length of a video, or the stated length of a sound; 0 when none is stated.
     pub seconds: u32,
     pub aspect_ratio: String,
@@ -193,6 +198,7 @@ impl Order {
         Self {
             kind,
             prompt,
+            told: None,
             seconds: 0,
             aspect_ratio: aspect_ratio.to_owned(),
             first_frame: None,
@@ -207,6 +213,10 @@ impl Order {
             Some(_) => Work::EditVideo,
             None => self.kind.work(),
         }
+    }
+
+    fn told(&self) -> &str {
+        self.told.as_deref().unwrap_or(&self.prompt)
     }
 
     fn video_request<'a>(&'a self, model: &'a Model) -> VideoRequest<'a> {
@@ -247,7 +257,10 @@ impl Order {
         };
 
         VideoRequest {
-            prompt: self.change.as_ref().map_or(&self.prompt, |c| &c.told),
+            prompt: self
+                .change
+                .as_ref()
+                .map_or_else(|| self.told(), |c| c.told.as_str()),
             seconds,
             resolution,
             aspect_ratio: Some(&self.aspect_ratio),
@@ -260,7 +273,7 @@ impl Order {
 
     fn sound_request(&self) -> SoundRequest<'_> {
         SoundRequest {
-            prompt: &self.prompt,
+            prompt: self.told(),
             seconds: (self.seconds > 0).then_some(self.seconds),
         }
     }
@@ -275,7 +288,7 @@ impl Order {
 
     fn image_request<'a>(&'a self, references_png: &'a [&'a [u8]]) -> ImageRequest<'a> {
         ImageRequest {
-            prompt: &self.prompt,
+            prompt: self.told(),
             references_png,
             aspect_ratio: Some(&self.aspect_ratio),
         }
@@ -283,14 +296,18 @@ impl Order {
 
     /// The price on the button; `None` when the model names no price for this.
     pub fn estimate(&self, model: &Model) -> Option<i64> {
-        let prompt = &self.prompt;
         match self.kind {
             Kind::Video => model.estimate(self.video_request(model).usage()),
             Kind::Image => model.estimate(
                 self.image_request(self.image_reference().as_slice())
                     .usage(),
             ),
-            Kind::Music => model.estimate(MusicRequest { prompt }.usage()),
+            Kind::Music => model.estimate(
+                MusicRequest {
+                    prompt: self.told(),
+                }
+                .usage(),
+            ),
             Kind::Effect => model.estimate(self.sound_request().usage()),
         }
     }
@@ -339,19 +356,40 @@ pub enum Problem {
 
 impl Problem {
     fn told(self) -> String {
-        match self {
-            Self::NoKey | Self::NoKeychain => "The person has not set up an OpenRouter key".into(),
-            Self::Offline => "There is no network".into(),
+        let told = match self {
+            Self::NoKey | Self::NoKeychain => {
+                "The person has not set up an OpenRouter key: ask them to, in Settings"
+            }
+            Self::KeyRefused => "OpenRouter refused the key: ask the person to check it",
+            Self::Offline => "There is no network: tell the person",
+            Self::Timeout => "The provider took too long and may charge: tell the person",
+            Self::RateLimit => "OpenRouter asks to wait: try again later",
+            Self::NoMoney => "There is no money on the OpenRouter key: tell the person",
+            Self::Refused => "The model or the provider refused: tell the person",
+            Self::NoPrice => "No price is known for this, so it is not bought: tell the person",
+            Self::NoBudget => "The budget could not be checked: tell the person",
+            Self::UnconfirmedPayment => {
+                "A previous payment is unconfirmed, so spending is paused: tell the person"
+            }
+            Self::BadFile => "A file could not be read or written: tell the person",
+            Self::Busy => "This job is already under way: do not order it again",
+            Self::RecoveryUnreadable | Self::SaveFailed | Self::RemoveFailed => {
+                "The app could not keep the record of this job: tell the person"
+            }
             Self::AdviceOnly => {
-                "The person wants advice only: nothing was bought. Do not try another way.".into()
+                "The person wants advice only: nothing was bought. Do not try another way, offer \
+                 it with suggest"
             }
-            Self::Lost => "The result is unavailable and may have been charged".into(),
+            Self::Lost => {
+                "The result is unavailable and may have been charged: tell the person, do not \
+                 order it again"
+            }
             Self::NoFrames => {
-                "The video model does not take these frames: nothing was bought. Tell the person."
-                    .into()
+                "The video model does not take these frames: nothing was bought. Tell the person"
             }
-            _ => "This cannot be done now".into(),
-        }
+        };
+
+        told.into()
     }
 }
 
@@ -863,7 +901,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
                 SOURCE_EDGE,
                 clean_video_pictures,
             )
-            .map_err(|_| "Could not take the frame")?
+            .map_err(|_| "Could not take the frame of from_media_id: check from_ms and to_ms")?
             .into_iter()
             .map(Arc::new);
             order.first_frame = pictures.next();
@@ -877,11 +915,11 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
     if kind == Kind::Video && order.change.is_none() {
         order.seconds = duration_ms.map_or(DEFAULT_VIDEO_SECONDS, seconds_of);
     } else if let Some(duration_ms) = duration_ms.filter(|_| kind != Kind::Video) {
-        order.prompt = format!(
+        order.told = Some(format!(
             "{}. About {} seconds long.",
             order.prompt,
             seconds_of(duration_ms)
-        );
+        ));
         if kind == Kind::Effect {
             order.seconds = seconds_of(duration_ms).min(MAX_SOUND_SECONDS);
         }
@@ -889,7 +927,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
 
     let catalog = prepare_catalog().map_err(|problem| problem.told())?;
     let model = model_for(&catalog, &chosen, &order, Thoroughness::Normal)
-        .ok_or("No model can make this")?;
+        .ok_or("No model can make this: tell the person")?;
     let is_listed_length = order.change.as_ref().is_none_or(|c| c.is_extension);
     if kind == Kind::Video && is_listed_length {
         let wanted = order.seconds;
@@ -905,7 +943,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
     }
     let quote = order
         .quote(model)
-        .ok_or("No price is known for this, or the clip is too long for the model")?;
+        .ok_or("No price is known for this, or the clip is too long for the model: shorten it")?;
 
     Ok((order, quote))
 }
@@ -1441,12 +1479,14 @@ impl Jobs {
         let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
         match failed.first() {
             None if count == 0 => Some(Err(
-                "The person said no or the job was stopped. Nothing was made".into(),
+                "The person said no or the job was stopped. Nothing was made: do not order it \
+                 again"
+                    .into(),
             )),
             None => Some(Ok(String::new())),
             Some(why) if failed.len() == count => Some(Err(why.clone())),
             Some(why) => Some(Ok(format!(
-                " {} of {count} variants were not made: {why} The others were sent: do not \
+                " {} of {count} variants were not made: {why}. The others were sent: do not \
                  order them again.",
                 failed.len()
             ))),
@@ -2191,7 +2231,7 @@ impl Jobs {
             .find(|job| job.job_id == job_id && job.folder == folder)
             .ok_or("This project has no such job; get_project lists them")?;
         if job.is_over() && !job.is_kept() {
-            return Err("The job is over already; nothing was changed");
+            return Err("The job is over already, so there is nothing to stop");
         }
         let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
         let is_sent = self.list.iter().any(|job| job.job_id == job_id);
@@ -2462,7 +2502,6 @@ impl Call {
         let mut unasked = self.unasked();
         let (task_id, project_id) = (&self.task_id, &self.project_id);
         let mut confirmation = unasked.as_mut().or(self.confirmation.as_mut());
-        let prompt = &self.order.prompt;
         let call_id;
         let download;
 
@@ -2503,7 +2542,9 @@ impl Call {
                 client.image(reserved, &download).await
             }
             Kind::Music => {
-                let request = MusicRequest { prompt };
+                let request = MusicRequest {
+                    prompt: self.order.told(),
+                };
                 let reserved = ledger
                     .after_sounds(|| {
                         let yes = confirmation.as_deref_mut();
@@ -2821,7 +2862,11 @@ fn import(made: &Made) -> Result<Imported> {
     let named = made.download.with_extension(extension);
     std::fs::copy(&made.download, &named)?;
 
-    let name: String = made.order.prompt.chars().take(MAX_NAME_CHARS).collect();
+    // A sound is only its name in Media: it says what the sound is, as the chat does.
+    let name = match made.order.kind {
+        Kind::Music | Kind::Effect => sound_name(&made.folder, &made.order),
+        Kind::Video | Kind::Image => made.order.prompt.chars().take(MAX_NAME_CHARS).collect(),
+    };
     let imported = files::import_media_as(&made.folder, &named, name.clone(), |_| {});
     let kept = imported.and_then(|media| {
         if media.kind != made.order.kind.media_kind() {
@@ -2839,6 +2884,20 @@ fn import(made: &Made) -> Result<Imported> {
     let _ = std::fs::remove_file(&named);
 
     kept.context("the created file cannot be used")
+}
+
+/// "Voiceover 2": the first number that no file of the project has.
+fn sound_name(folder: &Path, order: &Order) -> String {
+    let media = load_project(folder).map_or_else(|_| Vec::new(), |project| project.media);
+    let kind = Making::name_of(order);
+    let mut number = 1;
+    loop {
+        let name = format!("{kind} {number}");
+        if media.iter().all(|media| media.name != name) {
+            return name;
+        }
+        number += 1;
+    }
 }
 
 fn extension_of(kind: Kind, start: &[u8]) -> &'static str {

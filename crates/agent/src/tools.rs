@@ -194,10 +194,13 @@ struct Estimate {
     #[schemars(description = "What would be made")]
     what: Creation,
     prompt: String,
+    #[schemars(description = "Length of the result, ms")]
     duration_ms: Option<i64>,
     #[schemars(with = "Option<String>")]
     from_media_id: Option<MediaId>,
+    #[schemars(description = "Start in the source, ms")]
     from_ms: Option<i64>,
+    #[schemars(description = "End in the source, ms")]
     to_ms: Option<i64>,
     #[schemars(description = "Videos to price at once, 1 to 3")]
     variant_count: Option<u32>,
@@ -221,7 +224,9 @@ struct ListCatalog {
 struct GetTranscript {
     #[schemars(with = "String")]
     media_id: MediaId,
+    #[schemars(description = "Ms in the source file")]
     from_ms: Option<i64>,
+    #[schemars(description = "Ms in the source file")]
     to_ms: Option<i64>,
 }
 
@@ -318,7 +323,7 @@ enum ExportTarget {
 pub struct Shot {
     #[schemars(length(min = 1, max = 80), description = "What to film")]
     pub what: String,
-    #[schemars(range(min = 1, max = 30))]
+    #[schemars(range(min = 1, max = 30), description = "Length of the shot")]
     pub seconds: u32,
     #[schemars(length(min = 1, max = 160), description = "Why the video needs it")]
     pub why: String,
@@ -451,8 +456,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<SetMarkers>(
             "set_markers",
-            "Replaces all timeline markers with these times in ms. get_project shows the markers \
-             there are now.",
+            "Replaces all timeline markers with these. get_project shows the ones there are.",
         ),
         tool::<SetTrack>(
             "set_track",
@@ -490,7 +494,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<GetTranscript>(
             "get_transcript",
-            "Returns timed speech and word IDs, optionally within a source range in ms.",
+            "Returns timed speech and word IDs of a source file, or of a range of it.",
         ),
         tool::<CutSilence>(
             "cut_silence",
@@ -666,8 +670,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool::<DeleteOverlay>("delete_overlay", "Removes an overlay."),
         tool::<Animate>(
             "animate",
-            "Moves position, size, turn, opacity, volume or color over time with keyframes, \
-             or puts a camera move on a clip. Music takes keyframes of its volume.",
+            "Moves position, size, turn, opacity, volume or color of a clip, overlay, music or \
+             effect layer (effect_id) with keyframes that replace all its old ones, or puts a \
+             camera move on a clip.",
         ),
         tool::<FreezeFrame>(
             "freeze_frame",
@@ -679,8 +684,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<CreateRequest>(
             "generate_video",
-            "Starts making a video with a paid model and returns at once. duration_ms is its \
-             length; from_media_id with from_ms and to_ms gives its first and last frame.",
+            "Starts making a video with a paid model and returns at once. from_media_id with \
+             from_ms and to_ms gives its first and last frame.",
         ),
         single_result(
             "edit_video",
@@ -694,15 +699,12 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Starts making a picture with a paid model. from_media_id with from_ms gives a frame \
              to start from.",
         ),
-        single_result(
-            "generate_music",
-            "Starts making music with a paid model; duration_ms is its length.",
-        ),
+        single_result("generate_music", "Starts making music with a paid model."),
         single_result(
             "generate_sound",
-            "Starts making a voiceover or a sound with a paid model; duration_ms is its length. Put \
-             the words of a voiceover in quotes after a colon: the money held then follows their \
-             length. It lands at the playhead: to start it elsewhere, call show with at_ms first.",
+            "Starts making a voiceover or a sound with a paid model. Put the words of a \
+             voiceover in quotes after a colon: the money held then follows their length. It \
+             lands at the playhead: to start it elsewhere, call show with at_ms first.",
         ),
         tool::<SetFormat>(
             "set_format",
@@ -761,7 +763,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool::<SetCover>(
             "set_cover",
-            "Chooses a cover. Give at_ms for a frame of the video or media_id for a picture from the project sources.",
+            "Chooses a cover: a frame of the video or a picture of the project.",
         ),
         tool::<WritePost>(
             "write_post",
@@ -967,7 +969,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             );
             ensure!(
                 at_ms.iter().all(|ms| (0..=MAX_TIME_MS).contains(ms)),
-                "a time is outside the video"
+                "a time is negative or over 24 hours: give times of the video"
             );
             Ok(Some(ToolAction::ViewFrames { at_ms }))
         }
@@ -983,7 +985,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
                 (0..to).contains(&from)
                     && from <= MAX_TIME_MS
                     && to_ms.is_none_or(|to| to <= MAX_TIME_MS),
-                "give a valid source time range"
+                "give a range of the source file: from_ms 0 or more and before to_ms"
             );
             Ok(Some(ToolAction::GetTranscript {
                 media_id,
@@ -1006,7 +1008,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             );
             ensure!(
                 at_ms.iter().all(|ms| (0..=MAX_TIME_MS).contains(ms)),
-                "a time is outside the file"
+                "a time is negative or over 24 hours: give times of the source file"
             );
             Ok(Some(ToolAction::ViewMedia { media_id, at_ms }))
         }
@@ -1014,7 +1016,7 @@ pub(crate) fn action(name: &str, arguments: Map<String, Value>) -> Result<Option
             let SearchMedia { query } = parsed(arguments)?;
             ensure!(
                 (1..=100).contains(&query.chars().count()),
-                "give a short query"
+                "give a query of 1 to 100 characters"
             );
             Ok(Some(ToolAction::SearchMedia { query }))
         }
@@ -1270,7 +1272,7 @@ impl EditorTools {
         let call = ToolCall { action, reply };
         let _waiting = Waiting::new(&self.waits);
         if self.events.send(AgentEvent::Tool(Box::new(call))).is_err() {
-            return refused("the editor is closed");
+            return refused("the editor is closed: stop now");
         }
 
         match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
@@ -1287,7 +1289,7 @@ impl EditorTools {
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             Ok(Ok(ToolReply::Refused(reason))) => self.failed(reason),
-            _ => self.failed("the editor did not answer"),
+            _ => self.failed("the editor did not answer: check get_project before you try again"),
         }
     }
 
@@ -1321,9 +1323,8 @@ impl ServerHandler for EditorTools {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if !self.is_open.load(Ordering::Acquire) {
-            return Ok(
-                refused("the editor tools answer only during a turn the person allowed").into(),
-            );
+            let why = "the editor tools answer only during a turn the person allowed: wait for one";
+            return Ok(refused(why).into());
         }
 
         let arguments = request.arguments.unwrap_or_default();

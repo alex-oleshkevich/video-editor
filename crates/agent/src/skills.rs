@@ -97,7 +97,10 @@ impl OpenSkill {
             .map(|(_, text)| *text)
             .with_context(|| {
                 let names: Vec<_> = references.iter().map(|(name, _)| *name).collect();
-                format!("This skill has these files: [{}]", names.join(", "))
+                format!(
+                    "No such file. This skill has these files: [{}]",
+                    names.join(", ")
+                )
             })
     }
 }

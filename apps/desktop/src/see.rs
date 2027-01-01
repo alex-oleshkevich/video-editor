@@ -411,7 +411,9 @@ pub fn view(
     media_id: MediaId,
     at_ms: &[i64],
 ) -> Result<Look> {
-    let media = project.media(media_id).context("there is no such media")?;
+    let media = project
+        .media(media_id)
+        .context("there is no such media: get_project lists the media")?;
     let analysis = analysis(folder, media)?;
     let notes = load_notes(folder, media_id);
     let mut report = json!({
@@ -439,7 +441,9 @@ pub fn view(
 
 /// The answer to `get_scenes`: what `view` says of the scenes, without pictures.
 pub fn scenes(folder: &Path, project: &Project, media_id: MediaId) -> Result<Look> {
-    let media = project.media(media_id).context("there is no such media")?;
+    let media = project
+        .media(media_id)
+        .context("there is no such media: get_project lists the media")?;
     let analysis = analysis(folder, media)?;
     let notes = load_notes(folder, media_id);
     let report = json!({
@@ -527,7 +531,8 @@ fn words(folder: &Path, media_id: MediaId) -> Vec<(i64, i64, String)> {
 }
 
 fn file(folder: &Path, media: &Media) -> Result<std::path::PathBuf> {
-    media_path(folder, &media.file).context("the media file is outside the project")
+    media_path(folder, &media.file)
+        .context("the media file is outside the project: tell the person")
 }
 
 /// The stored analysis, else a new one without speech. It is free and stays on this computer.

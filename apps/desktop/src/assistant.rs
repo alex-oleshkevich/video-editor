@@ -21,8 +21,8 @@ use editor_agent::{
     removes_material,
 };
 use editor_core::{
-    Author, ChatMessage, Finding, HistoryEntry, Item, MediaId, MessageId, Operation, PlatformTable,
-    Project, ReplySteps, VideoId,
+    Author, ChatMessage, Finding, HistoryEntry, Item, MediaId, MessageId, Operation, OperationError,
+    PlatformTable, Project, ReplySteps, TrackKind, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
@@ -58,7 +58,7 @@ const KEEPS_MATERIAL: &str = "The person has not agreed that the cheaper model r
                               another way. Finish the rest of the request. If it asks for this \
                               change, offer it with suggest, naming what goes and its time. undo \
                               still takes back an edit of this reply.";
-const STOPPED: &str = "The person stopped the turn";
+const STOPPED: &str = "The person stopped the turn: stop now";
 const SOUND_PLACED_BY_ITSELF: &str = " When ready, it goes to the timeline as voice at the playhead by itself: do not add it. If it \
      is longer than the video has left there, it stays in the media and get_project says so.";
 const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do not try another \
@@ -87,7 +87,7 @@ const PLAN_ALREADY_AGREED: &str = "The person already approved the plan. Do not 
 const EDITED_BEFORE_PLAN: &str = "You already changed the video in this reply. Call undo, then \
                                   propose_plan with every step, the undone ones too.";
 const PERSONS_STEP: &str = "The last change is the person's own and was left as it is. They can \
-                            undo it themselves.";
+                            undo it themselves: tell them.";
 const GO_ON: &str = "Go on with the request below: you were stopped before it was done. What you \
     did is still there unless the person changed it: read get_project again, keep the person's \
     edits and do only what is left. It also lists the paid creations already ordered: do not \
@@ -293,6 +293,8 @@ pub struct Exchange {
     outside_cost: i64,
     pub video_id: VideoId,
     pub agent: AgentKind,
+    /// The agent that last began to answer. A start that failed and a restored reply have none.
+    pub answered_by: Option<AgentKind>,
     pub question: SharedString,
     /// What the agent got, when it names more than the person reads.
     unseen: Option<String>,
@@ -990,6 +992,7 @@ impl Assistant {
             outside_cost,
             video_id,
             agent: kind,
+            answered_by: None,
             unseen: (agreed.is_none() && text != question).then(|| text.clone()),
             request: text.clone(),
             thoroughness: agreed,
@@ -1148,7 +1151,13 @@ impl Assistant {
             AgentKind::BuiltIn => Config::BuiltIn {
                 project_id: self.session.read(cx).project().project_id.to_string(),
                 key_changes: account::KEY_CHANGES.load(Ordering::Relaxed),
-                models: settings.models.clone(),
+                // A change of another model must not restart the chat agent.
+                models: settings
+                    .models
+                    .iter()
+                    .filter(|(work, _)| *work == Work::Chat.name())
+                    .map(|(work, model_id)| (work.clone(), model_id.clone()))
+                    .collect(),
                 thoroughness: thoroughness.unwrap_or(Thoroughness::Normal),
             },
             AgentKind::ClaudeCode
@@ -1805,6 +1814,7 @@ impl Assistant {
                         .reply
                         .push_str(if is_start { text.trim_start() } else { &text });
                     exchange.is_writing = true;
+                    exchange.answered_by = Some(exchange.agent);
                     cx.notify();
                 }
             }
@@ -1812,10 +1822,16 @@ impl Assistant {
             AgentEvent::ToolStarted => {
                 if let Some(exchange) = self.exchange_in(TurnState::Running) {
                     exchange.is_writing = false;
+                    exchange.answered_by = Some(exchange.agent);
                     cx.notify();
                 }
             }
-            AgentEvent::Tool(call) => self.run_tool(*call, window, cx),
+            AgentEvent::Tool(call) => {
+                if let Some(exchange) = self.exchange_in(TurnState::Running) {
+                    exchange.answered_by = Some(exchange.agent);
+                }
+                self.run_tool(*call, window, cx);
+            }
             AgentEvent::ToolFailed => self.tool_failed(cx),
             // Starting an agent changes nothing, so advice may still be asked of it.
             AgentEvent::Permission(request)
@@ -2056,13 +2072,12 @@ impl Assistant {
             ToolAction::SelectVideo { video_id: chosen } => {
                 if project.video(chosen).is_none() {
                     let _ = reply.send(ToolReply::Refused(
-                        "The video is not in this project".into(),
+                        "The video is not in this project: list_videos lists the videos".into(),
                     ));
                     return;
                 }
                 if session.read(cx).video_id() != video_id {
-                    let _ =
-                        reply.send(ToolReply::Refused("The person opened another video".into()));
+                    let _ = reply.send(ToolReply::Refused(OTHER_VIDEO.into()));
                     return;
                 }
                 // The card of a plan is for the open video: it must not move to another one.
@@ -2101,8 +2116,7 @@ impl Assistant {
             ToolAction::Show(show) => {
                 let open = session.read(cx);
                 if open.video_id() != video_id {
-                    let _ =
-                        reply.send(ToolReply::Refused("The person opened another video".into()));
+                    let _ = reply.send(ToolReply::Refused(OTHER_VIDEO.into()));
                     return;
                 }
                 let playhead = open.playback.read(cx).frame();
@@ -2227,7 +2241,8 @@ impl Assistant {
             ToolAction::ViewFrames { at_ms } => {
                 let Some(video) = project.video(video_id).filter(|video| video.duration() > 0)
                 else {
-                    let _ = reply.send(ToolReply::Refused("The video is empty".into()));
+                    let why = "The video is empty: add_clip first";
+                    let _ = reply.send(ToolReply::Refused(why.into()));
                     return;
                 };
                 let last = video.duration() - 1;
@@ -2375,15 +2390,18 @@ impl Assistant {
                 });
             }
             ToolAction::AutoColor { clip_id } => {
-                let Some(clip) = project
-                    .video(video_id)
-                    .filter(|video| !video.tracks.main.is_locked)
+                let video = project.video(video_id);
+                if video.is_some_and(|video| video.tracks.main.is_locked) {
+                    let why = OperationError::LockedTrack(TrackKind::Main, 0).to_string();
+                    let _ = reply.send(ToolReply::Refused(why));
+                    return;
+                }
+                let Some(clip) = video
                     .and_then(|video| video.placed_clip(clip_id))
                     .map(|placed| placed.clip.clone())
                 else {
-                    let _ = reply.send(ToolReply::Refused(
-                        "The clip is missing or its track is locked".into(),
-                    ));
+                    let why = "The clip is not in the video: get_project lists the clips";
+                    let _ = reply.send(ToolReply::Refused(why.into()));
                     return;
                 };
                 let folder = session.read(cx).folder().to_owned();
@@ -2405,7 +2423,8 @@ impl Assistant {
                             assistant.insert(turn, video_id, prepared, reply, window, cx);
                         } else {
                             let _ = reply.send(ToolReply::Refused(
-                                "The clip changed during measurement".into(),
+                                "The clip changed during measurement: read get_project, try again"
+                                    .into(),
                             ));
                         }
                     });
@@ -2438,7 +2457,8 @@ impl Assistant {
                     exchange.plan_waits = true;
                 }
                 let chosen = cx.global::<Settings>().models.clone();
-                let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
+                let is_paid = (self.exchanges.last())
+                    .is_some_and(|exchange| exchange.agent == AgentKind::BuiltIn);
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -2578,8 +2598,9 @@ impl Assistant {
             }
             ToolAction::SearchLibrary(search) => {
                 self.look(StepKind::Media, project, reply, cx, move || {
-                    let text = insert::search_library(&search)
-                        .map_err(|_| anyhow::anyhow!("The media library could not be searched"))?;
+                    let text = insert::search_library(&search).map_err(|_| {
+                        anyhow::anyhow!("The media library could not be searched: tell the person")
+                    })?;
                     Ok((text, Vec::new(), Vec::new()))
                 });
             }
@@ -2664,7 +2685,7 @@ impl Assistant {
                         && saved.await.is_err()
                     {
                         let why = "The job was stopped, but this could not be saved: after a \
-                                   restart its result may still go into the video";
+                                   restart its result may still go into the video. Tell the person";
                         let _ = reply.send(ToolReply::Refused(why.into()));
                         return;
                     }
@@ -2682,10 +2703,11 @@ impl Assistant {
                 let found = project
                     .media(media_id)
                     .filter(|media| !media.is_sticker_canvas())
-                    .context("the project has no such file")
+                    .context("the project has no such file: get_project lists the media")
                     .and_then(|media| {
                         let path = session.read(cx).media_file(media);
-                        Ok((media, path.context("the file is outside the project")?))
+                        let why = "the file is outside the project: tell the person";
+                        Ok((media, path.context(why)?))
                     });
                 let (media, path) = match found {
                     Ok(found) => found,
@@ -2701,7 +2723,7 @@ impl Assistant {
                         let text = "It is in the library already".into();
                         self.answer(StepKind::SaveToLibrary, text, Vec::new(), reply, cx);
                     } else {
-                        let why = "It is being saved to the library now";
+                        let why = "It is being saved to the library now: do not call again";
                         let _ = reply.send(ToolReply::Refused(why.into()));
                     }
                     return;
@@ -2709,7 +2731,7 @@ impl Assistant {
                 cx.spawn(async move |assistant, cx| {
                     if !saving.await {
                         let why = "Could not save to the library: the file may be missing or the \
-                                   disk full";
+                                   disk full. Tell the person";
                         let _ = reply.send(ToolReply::Refused(why.into()));
                         return;
                     }
@@ -2797,7 +2819,8 @@ impl Assistant {
             }
             ToolAction::Undo => {
                 if !session.read(cx).editor().can_undo(video_id) {
-                    let _ = reply.send(ToolReply::Refused("There is nothing to undo".into()));
+                    let why = "There is nothing to undo: go on";
+                    let _ = reply.send(ToolReply::Refused(why.into()));
                     return;
                 }
                 if !session.read(cx).editor().last_step_is_agents(video_id) {
@@ -2841,7 +2864,7 @@ impl Assistant {
                 };
                 if project.video(video_id) == Some(video) {
                     let _ = reply.send(ToolReply::Refused(
-                        "The video is already in that state.".into(),
+                        "The video is already in that state: go on.".into(),
                     ));
                     return;
                 }
@@ -3629,7 +3652,9 @@ impl Assistant {
                 Ok(frames_png) => ToolReply::Done { text, frames_png },
                 Err(error) => {
                     tracing::warn!(error = format!("{error:#}"), "cannot draw for the agent");
-                    ToolReply::Refused(format!("{text}. The frames could not be drawn"))
+                    ToolReply::Refused(format!(
+                        "{text}. The frames could not be drawn: call view_frames again"
+                    ))
                 }
             };
 
@@ -4040,7 +4065,9 @@ pub(crate) fn raise(ledger: &Ledger, offer: &AllowanceOffer) -> Result<Option<i6
 
 fn start_agent(config: Config, earlier_chat: Vec<ChatMessage>) -> Result<Running, NotStarted> {
     let (backend, events) = match &config {
-        Config::Program(command) => start_program(command.clone()).map_err(NotStarted::Program)?,
+        Config::Program(command) => {
+            start_program(command.clone(), &earlier_chat).map_err(NotStarted::Program)?
+        }
         Config::BuiltIn {
             project_id,
             models,
@@ -4098,6 +4125,7 @@ fn start_built_in(
 
 fn start_program(
     command: Option<AgentCommand>,
+    earlier_chat: &[ChatMessage],
 ) -> Result<(Backend, Receiver<AgentEvent>), AgentFailure> {
     let command = command.ok_or(AgentFailure::ProgramNotFound)?;
     let folder = settings_folder()
@@ -4106,7 +4134,7 @@ fn start_program(
     let started = std::fs::create_dir_all(&folder)
         .and_then(|()| std::env::current_exe())
         .map_err(anyhow::Error::from)
-        .and_then(|editor| Agent::start(command, folder, editor));
+        .and_then(|editor| Agent::start(command, folder, editor, earlier_chat));
 
     match started {
         Ok((agent, events)) => Ok((Backend::Program(agent), events)),

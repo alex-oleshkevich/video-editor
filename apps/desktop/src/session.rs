@@ -1118,12 +1118,7 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        result.map_err(|error| match error {
-            OperationError::LockedTrack(kind, index) => {
-                anyhow::Error::msg(self.locked_message(kind, index))
-            }
-            error => error.into(),
-        })?;
+        result?;
         self.finish_edit(Ok(()), window, cx);
         self.show_agent_edit(message_id, before, cx);
 

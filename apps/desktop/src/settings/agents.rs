@@ -6,17 +6,15 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, FontWeight, Global, IntoElement,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::ActiveTheme;
 use gpui_component::input::Input;
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::{ActiveTheme, Sizable, Size};
 
-use super::{AgentKind, Settings, SettingsView, page_title, radio_row};
+use super::{AgentKind, Settings, SettingsView, page_title};
 use crate::language::{Language, tr};
-use crate::parts::{field_ring, plain_button, primary_button, switch};
+use crate::parts::{field_ring, icon, plain_button, primary_button, switch};
 use crate::theme;
 
-const KINDS: [AgentKind; 10] = [
+pub const KINDS: [AgentKind; 10] = [
     AgentKind::BuiltIn,
     AgentKind::ClaudeCode,
     AgentKind::Codex,
@@ -28,9 +26,8 @@ const KINDS: [AgentKind; 10] = [
     AgentKind::Grok,
     AgentKind::Other,
 ];
-/// Where the text of a row starts: past its ring.
-const INDENT: f32 = 44.0;
-const MODEL_MENU_HEIGHT: f32 = 320.0;
+/// The padding of an agent card.
+const INDENT: f32 = 16.0;
 const NODE_DOWNLOAD: &str = "https://nodejs.org/en/download";
 
 /// How to get an outside agent and sign in to it, from the documentation of its maker.
@@ -187,6 +184,12 @@ impl Found {
         }
     }
 
+    fn remember(&self, cx: &mut App) {
+        let agent = &mut cx.global_mut::<Settings>().agent;
+        agent.installed = self.default_agent();
+        agent.found.clone_from(&self.agents);
+    }
+
     /// For a person who has not picked an agent.
     fn default_agent(&self) -> AgentKind {
         [AgentKind::ClaudeCode, AgentKind::Codex]
@@ -199,7 +202,7 @@ impl Found {
 pub fn find_installed_agent(cx: &mut App) {
     cx.spawn(async move |cx| {
         let found = cx.background_spawn(async { Found::look() }).await;
-        cx.update(|cx| cx.global_mut::<Settings>().agent.installed = found.default_agent());
+        cx.update(|cx| found.remember(cx));
     })
     .detach();
 }
@@ -208,7 +211,7 @@ pub fn look_for_programs(cx: &mut Context<SettingsView>) {
     cx.spawn(async move |view, cx| {
         let found = cx.background_spawn(async { Found::look() }).await;
         let _ = view.update(cx, |view, cx| {
-            cx.global_mut::<Settings>().agent.installed = found.default_agent();
+            found.remember(cx);
             view.found = Some(found);
             cx.notify();
         });
@@ -216,58 +219,14 @@ pub fn look_for_programs(cx: &mut Context<SettingsView>) {
     .detach();
 }
 
-/// Only for an agent that offered a choice of models over ACP.
-pub fn model_picker(kind: AgentKind, size: Size, cx: &App) -> Option<impl IntoElement> {
-    let models = cx.global::<Settings>().agent.models.get(&kind)?.clone();
-    if models.offered.is_empty() {
-        return None;
-    }
+/// The choice that leaves the model to the agent.
+pub fn own_model_label(kind: AgentKind) -> String {
     // A product's name fits "as in"; a person's own command has no such name.
-    let own = match (kind, Language::current()) {
+    match (kind, Language::current()) {
         (AgentKind::Other, _) => tr("The agent's own", "Как у агента").to_owned(),
         (_, Language::English) => format!("As in {}", kind.name()),
         (_, Language::Russian) => format!("Как в {}", kind.name()),
-    };
-    let chosen = models
-        .offered
-        .iter()
-        .find(|model| Some(&model.model_id) == models.chosen.as_ref());
-    let value = chosen.map_or_else(|| own.clone(), |model| model.name.clone());
-    let chosen_id = chosen.map(|model| model.model_id.clone());
-
-    Some(
-        Button::new("agent-model")
-            .ghost()
-            .with_size(size)
-            .label(value)
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                let automatic = (None, own.clone());
-                let offered = models
-                    .offered
-                    .iter()
-                    .map(|model| (Some(model.model_id.clone()), model.name.clone()));
-                let menu = menu.scrollable(true).max_h(px(MODEL_MENU_HEIGHT));
-
-                std::iter::once(automatic)
-                    .chain(offered)
-                    .fold(menu, |menu, (model_id, name)| {
-                        let item = PopupMenuItem::new(name).checked(model_id == chosen_id);
-
-                        menu.item(item.on_click(move |_, window, cx| {
-                            choose_model(kind, model_id.clone(), cx);
-                            window.refresh();
-                        }))
-                    })
-            }),
-    )
-}
-
-fn choose_model(kind: AgentKind, model_id: Option<String>, cx: &mut App) {
-    Settings::change(
-        |settings| settings.agent.models.entry(kind).or_default().chosen = model_id,
-        cx,
-    );
+    }
 }
 
 fn find_program(program: &str) -> bool {
@@ -340,9 +299,10 @@ impl SettingsView {
                 || is_found(kind)
         };
         let (listed, missing): (Vec<_>, Vec<_>) = KINDS.into_iter().partition(is_listed);
+        let limits = self.limits_note(&listed);
         let rows: Vec<AnyElement> = listed
             .into_iter()
-            .map(|kind| self.agent_row(kind, kind == current, cx))
+            .map(|kind| self.agent_row(kind, cx))
             .collect();
         let missing = self
             .found
@@ -365,7 +325,7 @@ impl SettingsView {
         });
 
         div()
-            .child(page_title(tr("Who edits", "Кто монтирует")).mb(px(6.0)))
+            .child(page_title(tr("Providers", "Провайдеры")).mb(px(6.0)))
             .child(
                 div()
                     .mx(px(-16.0))
@@ -374,6 +334,7 @@ impl SettingsView {
                     .gap(px(4.0))
                     .children(rows),
             )
+            .children(limits)
             // Creating needs this key whatever agent edits.
             .child(div().mt(px(16.0)).pr(px(12.0)).child(self.key.clone()))
             .children(can_add)
@@ -404,7 +365,49 @@ impl SettingsView {
             )
     }
 
-    fn agent_row(&self, kind: AgentKind, is_current: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Said once for all the listed agents whose tools the editor cannot limit.
+    fn limits_note(&self, listed: &[AgentKind]) -> Option<Div> {
+        let unlimited: Vec<&str> = listed
+            .iter()
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    AgentKind::Gemini
+                        | AgentKind::OpenCode
+                        | AgentKind::Goose
+                        | AgentKind::Cursor
+                        | AgentKind::Antigravity
+                        | AgentKind::Grok
+                )
+            })
+            .map(|kind| kind.name())
+            .collect();
+        if unlimited.is_empty() {
+            return None;
+        }
+        let names = unlimited.join(", ");
+        let note = match Language::current() {
+            Language::English => format!(
+                "The editor cannot limit the tools of {names}: such an agent may read files and run commands from its own settings. Use it only if you trust it."
+            ),
+            Language::Russian => format!(
+                "Редактор не может ограничить инструменты агентов {names}: такой агент может читать файлы и запускать команды из своих настроек. Используйте его, только если доверяете ему."
+            ),
+        };
+
+        Some(
+            div()
+                .mt(px(8.0))
+                .flex()
+                .gap(px(8.0))
+                .line_height(px(18.0))
+                .text_color(theme::muted())
+                .child(icon("warning", px(16.0), theme::text()))
+                .child(div().flex_1().min_w_0().child(note)),
+        )
+    }
+
+    fn agent_row(&self, kind: AgentKind, cx: &mut Context<Self>) -> AnyElement {
         let name = match kind {
             AgentKind::Other => tr("Own command", "Своя команда"),
             _ => kind.name(),
@@ -422,100 +425,50 @@ impl SettingsView {
             gray_button(("agent-setup", kind as usize), label)
                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_setup(kind, cx)))
         });
-        let radio = radio_row(name, format!("{name}. {note}"), is_current)
+        let text = div()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .on_click(cx.listener(move |_, _, _, cx| {
-                Settings::change(|settings| settings.agent.chosen = Some(kind), cx);
-                cx.notify();
-            }))
+            .child(div().text_size(px(12.0)).line_height(px(20.0)).child(name))
             .child(
                 div()
-                    .min_w_0()
-                    .child(div().text_size(px(12.0)).line_height(px(20.0)).child(name))
-                    .child(
-                        div()
-                            .mt(px(2.0))
-                            .line_height(px(18.0))
-                            .text_color(theme::muted())
-                            .child(note),
-                    ),
+                    .mt(px(2.0))
+                    .line_height(px(18.0))
+                    .text_color(theme::muted())
+                    .child(note),
             );
 
         div()
-            .rounded(px(12.0))
-            .when(is_current, |card| card.bg(theme::raised()))
             .child(
                 div()
                     .h(px(64.0))
-                    .pl(px(16.0))
+                    .pl(px(INDENT))
                     .pr(px(12.0))
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .child(radio)
+                    .child(text)
                     .children(action),
             )
             .children(
                 self.setup_panel(kind, cx)
                     .map(|panel| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(panel)),
             )
-            .children(is_current.then(|| self.chosen_part(kind, cx)).flatten())
+            .children((kind == AgentKind::Other).then(|| self.command_field()))
             .into_any_element()
     }
 
-    fn chosen_part(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
-        match kind {
-            AgentKind::BuiltIn => None,
-            AgentKind::Other => {
-                let label = tr("Agent command", "Команда агента");
-                let command = Input::new(&self.command)
-                    .appearance(false)
-                    .px_0()
-                    .aria_label(label);
+    fn command_field(&self) -> Div {
+        let label = tr("Agent command", "Команда агента");
+        let command = Input::new(&self.command)
+            .appearance(false)
+            .px_0()
+            .aria_label(label);
 
-                let field = under_row().py(px(12.0)).flex().child(
-                    inset()
-                        .child(command)
-                        .relative()
-                        .child(field_ring(&self.command, 8.0)),
-                );
-
-                Some(div().child(field).children(self.model_row(kind, cx)))
-            }
-            AgentKind::ClaudeCode | AgentKind::Codex => self.model_row(kind, cx),
-            AgentKind::Gemini
-            | AgentKind::OpenCode
-            | AgentKind::Goose
-            | AgentKind::Cursor
-            | AgentKind::Antigravity
-            | AgentKind::Grok => {
-                let limits = tr(
-                    "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings. Use it only if you trust it.",
-                    "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек. Используйте его, только если доверяете ему.",
-                );
-                let note = under_row()
-                    .py(px(12.0))
-                    .text_color(theme::muted())
-                    .child(limits);
-
-                Some(div().child(note).children(self.model_row(kind, cx)))
-            }
-        }
-    }
-
-    fn model_row(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
-        let trigger = model_picker(kind, Size::default(), cx)?;
-
-        Some(
-            under_row()
-                .h(px(48.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(tr("Model", "Модель"))
-                .child(trigger),
+        under_row().py(px(12.0)).flex().child(
+            inset()
+                .child(command)
+                .relative()
+                .child(field_ring(&self.command, 8.0)),
         )
     }
 
@@ -556,9 +509,7 @@ impl SettingsView {
     }
 
     fn last_start(&self, kind: AgentKind, cx: &Context<Self>) -> Option<LastStart> {
-        let mut agent = cx.global::<Settings>().agent.clone();
-        agent.chosen = Some(kind);
-        let command = agent.command()?;
+        let command = cx.global::<Settings>().agent.command_of(kind)?;
 
         cx.try_global::<AgentStarts>()?.0.get(&command).copied()
     }
@@ -700,9 +651,8 @@ impl SettingsView {
 
     /// Forgets how the last start ended and looks for the programs once more.
     fn check_again(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
-        let mut agent = cx.global::<Settings>().agent.clone();
-        agent.chosen = Some(kind);
-        if let Some(command) = agent.command() {
+        let command = cx.global::<Settings>().agent.command_of(kind);
+        if let Some(command) = command {
             cx.default_global::<AgentStarts>().0.remove(&command);
         }
         self.checked = Some(kind);
