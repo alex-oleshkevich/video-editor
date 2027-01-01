@@ -89,6 +89,9 @@ struct Piece {
     index: usize,
     /// How far into the old clip it starts. Less than zero when the start was moved out.
     offset: i64,
+    /// How long it was in the old clip, and how many frames of that its own speed rounds away.
+    length: i64,
+    rounding: i64,
 }
 
 impl Video {
@@ -392,23 +395,32 @@ impl Sources<'_> {
         (clip.source_start, end)
     }
 
-    /// Whether `part` shows a part of what `whole` shows, in the same way.
+    /// Each split rounds to a tick, and ticks can be coarse: less than half a frame is no distance.
+    fn slack(&self, clip: &Clip) -> i64 {
+        self.time_base(clip).map_or(0, |time_base| {
+            (time_base.ticks_of_frames(1, self.frame_rate, clip.speed_percent) - 1) / 2
+        })
+    }
+
+    /// Whether `part` shows a part of what `whole` shows.
     fn holds(&self, whole: &Clip, part: &Clip) -> bool {
         let ((from, to), (start, end)) = (self.range(whole), self.range(part));
-        let look = |clip: &Clip| (clip.media_id, clip.speed_percent, clip.is_frozen);
+        let slack = self.slack(whole).max(self.slack(part));
+        let source = |clip: &Clip| (clip.media_id, clip.is_frozen);
 
-        look(whole) == look(part) && from <= start && end <= to
+        source(whole) == source(part) && from <= start + slack && end <= to + slack
     }
 
     fn overlap(&self, one: &Clip, other: &Clip) -> bool {
         let ((from, to), (start, end)) = (self.range(one), self.range(other));
-        one.media_id == other.media_id && start < to && from < end
+        let slack = self.slack(one).min(self.slack(other));
+        one.media_id == other.media_id && to.min(end) - from.max(start) > slack
     }
 
-    /// How many frames after the start of `whole` its source is at the start of `part`.
-    fn offset(&self, whole: &Clip, part: &Clip) -> Option<i64> {
+    /// How many frames after the start of `whole` its source is at this tick.
+    fn offset(&self, whole: &Clip, tick: i64) -> Option<i64> {
         let time_base = self.time_base(whole)?;
-        let ticks = part.source_start - whole.source_start;
+        let ticks = tick - whole.source_start;
         let micros = time_base.ticks_to_micros(ticks.abs()) * 100;
         let frames = self
             .frame_rate
@@ -467,14 +479,35 @@ fn pieces_of(old: &[PlacedClip], new: &[PlacedClip], sources: &Sources) -> Vec<V
             .into_iter()
             .map(|index| {
                 let clip = new[index].clip;
-                let is_same_source = clip.media_id == whole.media_id;
-                let offset = sources.offset(whole, clip).filter(|_| is_same_source);
-                let offset = offset.unwrap_or(passed);
+                let at = |tick| {
+                    let offset = sources.offset(whole, tick);
+                    offset.filter(|_| clip.media_id == whole.media_id)
+                };
+                let (from, to) = sources.range(clip);
+                let offset = at(from).unwrap_or(passed);
                 if passed == 0 {
                     passed = (whole.duration - shown).max(0);
                 }
                 passed += clip.duration;
-                Piece { index, offset }
+
+                let is_same_speed = clip.speed_percent == whole.speed_percent;
+                let length = match at(to) {
+                    Some(end) if !is_same_speed => end - offset,
+                    None if clip.media_id != whole.media_id => whole.duration,
+                    _ => clip.duration,
+                };
+                // The length of a clip is in whole frames of the video, at any speed.
+                let rounding = if is_same_speed {
+                    0
+                } else {
+                    i64::from(clip.speed_percent / whole.speed_percent.max(1)) + 1
+                };
+                Piece {
+                    index,
+                    offset,
+                    length: length.max(1),
+                    rounding,
+                }
             })
             .collect();
         pieces.sort_by_key(|piece| piece.offset);
@@ -523,24 +556,16 @@ fn landed(
     for (old_index, was) in old.iter().enumerate() {
         for piece in &pieces[old_index] {
             let now = &new[piece.index];
-            let (from, to) = if now.clip.speed_percent == was.clip.speed_percent {
-                let end = piece.offset + now.clip.duration;
-                (piece.offset.max(0), end.min(was.clip.duration))
-            } else {
-                (0, was.clip.duration)
-            };
-            let is_stretched = now.clip.speed_percent != was.clip.speed_percent;
+            let from = piece.offset.max(0);
+            let to = (piece.offset + piece.length).min(was.clip.duration);
+            let now_long = |frames: i64| frames * now.clip.duration / piece.length;
             if from < to {
                 kept.push(Kept {
                     old_index,
                     old_start: was.start + from,
                     old_duration: to - from,
-                    start: now.start + if is_stretched { 0 } else { from - piece.offset },
-                    duration: if is_stretched {
-                        now.clip.duration
-                    } else {
-                        to - from
-                    },
+                    start: now.start + now_long(from - piece.offset),
+                    duration: now_long(to - from),
                 });
             }
         }
@@ -550,7 +575,7 @@ fn landed(
                 old_index,
                 old_start: was.start,
                 old_duration: was.clip.duration,
-                start: now.start + sources.offset(now.clip, was.clip).unwrap_or(0),
+                start: now.start + sources.offset(now.clip, was.clip.source_start).unwrap_or(0),
                 duration: was.clip.duration,
             });
         }
@@ -566,20 +591,22 @@ fn landed(
 /// Pieces that something else now stands between only show what is gone.
 fn seams(clip: &Clip, pieces: &[Piece], new: &[PlacedClip]) -> Vec<(usize, i64, i64)> {
     let mut seams = Vec::new();
-    let mut shown_to = 0;
+    let gap = |from: i64, to: i64, rounding| Some(to - from).filter(|gap| *gap > rounding);
+    let (mut shown_to, mut rounding) = (0, 0);
     let mut previous = None;
     for piece in pieces {
         let now = &new[piece.index];
-        let length = (piece.offset - shown_to).max(0);
+        let length = gap(shown_to, piece.offset, rounding).unwrap_or(0);
         let is_next = previous.is_some_and(|index: usize| index + 1 == piece.index);
         if is_next || length > 0 {
             seams.push((piece.index, now.start, length));
         }
-        shown_to = piece.offset + now.clip.duration;
+        shown_to = piece.offset + piece.length;
+        rounding = piece.rounding;
         previous = Some(piece.index);
     }
-    if let Some(last) = previous.filter(|_| shown_to < clip.duration) {
-        seams.push((last, new[last].end(), clip.duration - shown_to));
+    if let Some((last, length)) = previous.zip(gap(shown_to, clip.duration, rounding)) {
+        seams.push((last, new[last].end(), length));
     }
 
     seams
