@@ -2639,6 +2639,7 @@ impl Session {
                         let rendered = job.path.clone();
                         export.render_path = Some(rendered.clone());
                         self.prepare_delivery(index, rendered, cx);
+                        cx.notify();
                     }
                     ExportStatus::Failed(cause) => {
                         self.fail_exports(index, None, Some(cause), cx);
