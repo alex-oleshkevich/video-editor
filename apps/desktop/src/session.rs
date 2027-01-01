@@ -1070,11 +1070,6 @@ impl Session {
         }
     }
 
-    /// Whether nothing came between the last step of a drag, which left `base`, and now.
-    pub fn is_drag_open(&self, base: &Arc<Project>) -> bool {
-        Arc::ptr_eq(base, self.project()) && self.editor.has_open_step(self.video_id)
-    }
-
     /// The next steps of a drag that started with `apply`.
     pub fn apply_drag(
         &mut self,
@@ -2534,6 +2529,7 @@ impl Session {
             name: project.name.clone(),
             media: project.media.clone(),
             videos: project.video(video_id).cloned().into_iter().collect(),
+            brief: project.brief.clone(),
         });
         let project = project.with_frame_rate(video_id, settings.frame_rate);
         let project = Arc::new(project);

@@ -77,6 +77,7 @@ impl Exchange {
             is_agreed: false,
             is_restored: true,
             yes: None,
+            is_answer: false,
             is_on_cheaper_model: false,
             screen: Screen {
                 selected: Selected::Items(Vec::new()),
@@ -121,6 +122,17 @@ impl Assistant {
                 let plan = exchange.plan.as_ref().map(|plan| plan.state);
                 (exchange.state, plan)
             })
+            .collect()
+    }
+
+    /// The chat for an agent that starts now. A new message is not in it; one that goes on is,
+    /// with what was answered before the stop.
+    pub(super) fn earlier_chat(&self) -> Vec<ChatMessage> {
+        self.exchanges
+            .iter()
+            .enumerate()
+            .filter(|(index, exchange)| index + 1 < self.exchanges.len() || exchange.run > 0)
+            .map(|(_, exchange)| exchange.saved())
             .collect()
     }
 

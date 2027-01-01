@@ -580,7 +580,7 @@ impl SpeechTab {
 }
 
 /// "0,9 с": tenths of a second, with the comma Russian writes.
-fn seconds_text(millis: i64) -> String {
+pub(super) fn seconds_text(millis: i64) -> String {
     let tenths = (millis + 50) / 100;
     spelled(tenths / 10, (tenths % 10).to_string())
 }

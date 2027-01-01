@@ -718,7 +718,7 @@ impl ChatView {
             .children(self.turned_down(index, exchange, cx))
             .children(self.permissions(exchange, cx))
             .children(self.stopped(index, exchange, cx))
-            .children(problem(exchange))
+            .children(problem(exchange, cx))
             .children(self.settings_link(index, exchange, cx))
             .children(self.watching(index, exchange, cx))
             .children(self.plan(index, exchange, cx))
@@ -1115,7 +1115,7 @@ impl ChatView {
                             .child(label)
                     });
 
-                let text = problem_text(problem, watching_hold_meaning());
+                let text = shown_problem_text(problem, watching_hold_meaning(), cx);
 
                 Some(card.child(text).children(models))
             }
@@ -1334,7 +1334,7 @@ impl ChatView {
         };
         let is_last = index + 1 == self.assistant.read(cx).exchanges.len();
         let is_about_hold = matches!(problem, Problem::OverLimit { .. } | Problem::Ask { .. });
-        let mut text = shown_problem_text(problem, cx);
+        let mut text = shown_problem_text(problem, step_hold_meaning(), cx);
         if is_about_hold && exchange.spent_micro_dollars > 0 {
             let spent = tr(
                 "Spent on this request, including money still held:",
@@ -1705,8 +1705,8 @@ pub(super) fn price_up(micro_dollars: i64) -> String {
 }
 
 // While spending is paused "Send again" is hidden, so the sentence that asks for it goes too.
-fn shown_problem_text(problem: &Problem, cx: &App) -> String {
-    let mut text = problem_text(problem, step_hold_meaning());
+fn shown_problem_text(problem: &Problem, hold_meaning: &str, cx: &App) -> String {
+    let mut text = problem_text(problem, hold_meaning);
     let asks_to_send = matches!(
         problem,
         Problem::Model
@@ -1714,26 +1714,36 @@ fn shown_problem_text(problem: &Problem, cx: &App) -> String {
             | Problem::Timeout
             | Problem::RateLimit
             | Problem::NoModels
-            | Problem::Unfinished(Shortfall::Silent | Shortfall::Failed)
+            | Problem::Unfinished(_)
             | Problem::BrokenStream
+            | Problem::BadRequest
+            | Problem::Blocked
+            | Problem::TooLarge
             | Problem::ServerError
     );
-    if asks_to_send
-        && crate::creation::jobs(cx).read(cx).unanswered.is_some()
-        && let Some(end) = text.find(". ")
-    {
-        text.truncate(end);
+    if asks_to_send {
+        drop_advice_while_paused(&mut text, cx);
     }
 
     text
 }
 
+fn drop_advice_while_paused(text: &mut String, cx: &App) {
+    if crate::creation::jobs(cx).read(cx).unanswered.is_some()
+        && let Some(end) = text.rfind(". ")
+    {
+        text.truncate(end);
+    }
+}
+
 fn step_hold_meaning() -> &'static str {
     tr(
-        "The hold is close to the usual price of a step and is not a ceiling: a long answer can \
-         cost more and go a little over the limit. The real price is recorded after it.",
-        "Резерв близок к обычной цене шага, но это не потолок: длинный ответ может стоить дороже \
-         и немного превысить лимит. Настоящая цена записывается после шага.",
+        "A step usually costs less than its hold, often several times less. The first step or one \
+         after a pause can cost about as much, and a long answer can go a little over the limit. \
+         The real price is recorded after the step.",
+        "Шаг обычно стоит меньше резерва, часто в несколько раз. Первый шаг или шаг после паузы \
+         может стоить почти столько же, а длинный ответ — немного превысить лимит. Настоящая цена \
+         записывается после шага.",
     )
 }
 
@@ -1835,8 +1845,8 @@ fn problem_text(problem: &Problem, hold_meaning: &str) -> String {
             "Ответ остановил фильтр содержимого. Попробуйте другими словами",
         ),
         Problem::Unfinished(Shortfall::Refused) => tr(
-            "The model refused to answer. Try other words or another model",
-            "Модель отказалась отвечать. Попробуйте другими словами или другую модель",
+            "The model refused to answer. Choose another model. Or try other words",
+            "Модель отказалась отвечать. Выберите другую модель. Или попробуйте другими словами",
         ),
         Problem::Unfinished(Shortfall::Failed) => tr(
             "The answer stopped with an error. Send again",
@@ -1847,16 +1857,16 @@ fn problem_text(problem: &Problem, hold_meaning: &str) -> String {
             "Ответ оборвался на середине. Отправьте ещё раз",
         ),
         Problem::BadRequest => tr(
-            "The model did not accept the request. Send again or choose another model",
-            "Модель не приняла запрос. Отправьте ещё раз или выберите другую модель",
+            "The model did not accept the request. Choose another model. Or send again",
+            "Модель не приняла запрос. Выберите другую модель. Или отправьте ещё раз",
         ),
         Problem::Blocked => tr(
-            "OpenRouter blocked the request. Try other words or another model",
-            "OpenRouter заблокировал запрос. Попробуйте другими словами или другую модель",
+            "OpenRouter blocked the request. Choose another model. Or try other words",
+            "OpenRouter заблокировал запрос. Выберите другую модель. Или попробуйте другими словами",
         ),
         Problem::TooLarge => tr(
-            "The request is too large for the model. Select less and send again",
-            "Запрос слишком большой для модели. Выделите меньше и отправьте ещё раз",
+            "The request is too large for the model. Select less. Then send again",
+            "Запрос слишком большой для модели. Выделите меньше. Потом отправьте ещё раз",
         ),
         Problem::ServerError => tr(
             "OpenRouter or the model has a fault now. Send again in a minute",
@@ -2115,7 +2125,7 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
     if is_running { present } else { past }
 }
 
-fn problem(exchange: &Exchange) -> Option<Div> {
+fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
     if exchange.problem.is_some() {
         return None;
     }
@@ -2143,8 +2153,8 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "Помощник остановился. Отправьте запрос ещё раз",
         ),
         TurnState::Stopped(AgentFailure::UnsafeConfiguration) => tr(
-            "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP and try again.",
-            "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP и попробуйте ещё раз.",
+            "The editor could not limit Codex access to files, commands, and personal services. Update Codex ACP. Then try again.",
+            "Редактор не смог ограничить доступ Codex к файлам, командам и личным сервисам. Обновите Codex ACP. Потом попробуйте ещё раз.",
         ),
         TurnState::Stopped(AgentFailure::SlowConfiguration) => tr(
             "Checking the limits of Codex took too long, so it was not started. Try again.",
@@ -2171,6 +2181,21 @@ fn problem(exchange: &Exchange) -> Option<Div> {
             "Войдите в агента в терминале",
         ),
     };
+    let mut text = text.to_owned();
+    // The other failures say what to change in the settings, which still helps while paused.
+    if matches!(
+        exchange.state,
+        TurnState::Failed
+            | TurnState::Stopped(
+                AgentFailure::SlowStart
+                    | AgentFailure::Quiet
+                    | AgentFailure::Crashed
+                    | AgentFailure::SlowConfiguration
+                    | AgentFailure::UnsafeConfiguration
+            )
+    ) {
+        drop_advice_while_paused(&mut text, cx);
+    }
 
     Some(
         div()
