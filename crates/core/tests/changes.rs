@@ -229,6 +229,54 @@ fn a_cut_does_not_hide_a_title_moved_with_it() {
     );
 }
 
+// Ticks round at each split, so the parts of a clip can end a tick after it.
+// GIVEN a clip of 100 frames, whose frame 50 is between two ticks
+// WHEN frames 40..50 are cut out
+// THEN the only change is a seam of 10 frames at frame 40
+#[test]
+fn a_cut_between_two_ticks_is_still_a_cut() {
+    let (mut editor, video_id, _) = project_with_clips(&[100]);
+
+    let changes = changes_of(
+        &mut editor,
+        Operation::CutRanges {
+            video_id,
+            ranges: vec![(40, 50)],
+        },
+    );
+
+    let kinds: Vec<ChangeKind> = changes.iter().map(|change| change.kind).collect();
+    assert_eq!(kinds, [ChangeKind::Cut { at: 40, length: 10 }]);
+}
+
+// Speeding up a part takes no frames out.
+// GIVEN a clip of 90 frames split at frame 60
+// WHEN the first part is set to double speed
+// THEN there is a split at frame 30 with nothing gone, and a changed first part
+#[test]
+fn a_split_and_a_faster_part_cut_nothing() {
+    let (mut editor, video_id, clips) = project_with_clips(&[90]);
+    let before = editor.project().clone();
+    split(&mut editor, video_id, clips[0], 60);
+
+    editor
+        .apply(Operation::SetClipSpeed {
+            video_id,
+            clip_id: clips[0],
+            speed_percent: 200,
+        })
+        .unwrap();
+
+    let kinds: Vec<ChangeKind> = all_changes(&before, &editor)
+        .iter()
+        .map(|change| change.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [ChangeKind::Cut { at: 30, length: 0 }, ChangeKind::Changed]
+    );
+}
+
 // The end of a clip put first is a move, not a cut that took frames out.
 // GIVEN a clip of 90 frames
 // WHEN it is split at frame 60 and the second part is put first
