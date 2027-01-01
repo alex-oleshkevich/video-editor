@@ -859,7 +859,10 @@ impl CaptionsPanel {
                 row.child(save("export-srt", tr("Save SRT", "Сохранить SRT"), false))
                     .child(save("export-vtt", tr("Save VTT", "Сохранить VTT"), true))
                     .when(trimming, |row| {
-                        row.child(tr("Wait for the trim to finish", "Дождитесь окончания обрезки"))
+                        row.child(tr(
+                            "Wait for the trim to finish",
+                            "Дождитесь окончания обрезки",
+                        ))
                     })
             })
             .into_any_element()
