@@ -455,9 +455,10 @@ fn pieces_of(old: &[PlacedClip], new: &[PlacedClip], sources: &Sources) -> Vec<V
         let mut clips = by_source.get(&piece.media_id)?.iter().copied();
         clips.find(|&index| {
             let whole = old[index].clip;
-            let is_taken = kept.get(&index).is_some_and(|clip| {
-                clip.duration >= whole.duration || sources.overlap(clip, piece)
-            });
+            let shown = |clip: &Clip| clip.duration * i64::from(clip.speed_percent);
+            let is_taken = kept
+                .get(&index)
+                .is_some_and(|clip| shown(clip) >= shown(whole) || sources.overlap(clip, piece));
             !is_taken && sources.holds(whole, piece)
         })
     };
