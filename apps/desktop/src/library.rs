@@ -16,8 +16,8 @@ use crate::editor::{DragGhost, Dragged, LibraryFile};
 use crate::files;
 use crate::language::tr;
 use crate::parts::{
-    TILE_HEIGHT, TILE_WIDTH, button, clock_text, field_ring, icon, length_badge, plain_button,
-    primary_button, quiet_button,
+    TILE_HEIGHT, TILE_WIDTH, button, clock_text, field_ring, icon, length_badge, opener,
+    plain_button, primary_button, quiet_button,
 };
 use crate::playback::Listening;
 use crate::session::{Session, refused_text};
@@ -82,6 +82,11 @@ pub struct LibraryView {
     list: ListState,
     selected: Option<LibraryId>,
     footer: Footer,
+    edit_focus: FocusHandle,
+    delete_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    /// Set when the keyboard opened the form or the question: the keys go in and come back.
+    form_opener: Option<FocusHandle>,
     thumbnails: HashMap<LibraryId, Thumbnail>,
     focus: HashMap<LibraryId, (FocusHandle, Subscription)>,
     is_adding: bool,
@@ -105,9 +110,9 @@ impl LibraryView {
                 view.reload(cx);
             }
         });
-        let named = cx.subscribe(&name, |view, _, event, cx| {
+        let named = cx.subscribe_in(&name, window, |view, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                view.save_changes(cx);
+                view.save_changes(window, cx);
             }
         });
 
@@ -122,6 +127,10 @@ impl LibraryView {
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             selected: None,
             footer: Footer::Actions,
+            edit_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            delete_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            cancel_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            form_opener: None,
             thumbnails: HashMap::new(),
             focus: HashMap::new(),
             listening: Listening::default(),
@@ -354,6 +363,7 @@ impl LibraryView {
         };
         let name = entry.item.name.clone();
         let description = entry.item.description.clone();
+        self.form_opener = opener(window, cx);
 
         self.name.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -365,7 +375,7 @@ impl LibraryView {
         cx.notify();
     }
 
-    fn save_changes(&mut self, cx: &mut Context<Self>) {
+    fn save_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.selected_entry() else {
             return;
         };
@@ -377,6 +387,7 @@ impl LibraryView {
             return;
         }
 
+        self.leave_form(window, cx);
         self.change(
             move |library| library.update(library_id, &name, &description, is_meme),
             cx,
@@ -829,6 +840,7 @@ impl LibraryView {
                     }));
 
                 let edit = quiet_button("edit-item", tr("Edit", "Изменить"))
+                    .track_focus(&self.edit_focus)
                     .on_click(cx.listener(|view, _, window, cx| view.start_editing(window, cx)));
                 let meme = quiet_button(
                     "toggle-meme",
@@ -839,12 +851,16 @@ impl LibraryView {
                     },
                 )
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_meme(cx)));
-                let delete = quiet_button("delete-item", tr("Delete", "Удалить")).on_click(
-                    cx.listener(|view, _, _, cx| {
+                let delete = quiet_button("delete-item", tr("Delete", "Удалить"))
+                    .track_focus(&self.delete_focus)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.form_opener = opener(window, cx);
+                        if view.form_opener.is_some() {
+                            window.focus(&view.cancel_focus, cx);
+                        }
                         view.footer = Footer::ConfirmDelete;
                         cx.notify();
-                    }),
-                );
+                    }));
 
                 let description = (!item.description.is_empty()).then(|| {
                     div()
@@ -876,7 +892,7 @@ impl LibraryView {
             }
             Footer::Editing => {
                 let save = primary_button("save-item", tr("Save", "Сохранить"))
-                    .on_click(cx.listener(|view, _, _, cx| view.save_changes(cx)));
+                    .on_click(cx.listener(|view, _, window, cx| view.save_changes(window, cx)));
 
                 footer
                     .child(
@@ -912,13 +928,20 @@ impl LibraryView {
         })
     }
 
+    fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(opener) = self.form_opener.take() {
+            window.focus(&opener, cx);
+        }
+    }
+
     fn cancel(&self, cx: &mut Context<Self>) -> Div {
-        let cancel = quiet_button("cancel-change", tr("Cancel", "Отмена")).on_click(cx.listener(
-            |view, _, _, cx| {
+        let cancel = quiet_button("cancel-change", tr("Cancel", "Отмена"))
+            .track_focus(&self.cancel_focus)
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.leave_form(window, cx);
                 view.footer = Footer::Actions;
                 cx.notify();
-            },
-        ));
+            }));
 
         div().flex().justify_center().child(cancel)
     }

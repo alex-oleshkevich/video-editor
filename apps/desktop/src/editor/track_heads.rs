@@ -4,7 +4,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Escape, Input, InputState};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 
@@ -186,6 +186,9 @@ pub fn head(
             div()
                 .relative()
                 .flex_1()
+                .on_action(cx.listener(|timeline, _: &Escape, window, cx| {
+                    timeline.end_rename(window, cx);
+                }))
                 .child(Input::new(input).appearance(false))
                 .child(field_ring(input, 4.0)),
         ),
@@ -228,8 +231,12 @@ pub fn head(
             let renamed = timeline.clone();
             let mut menu = menu.item(PopupMenuItem::new(tr("Rename", "Переименовать")).on_click(
                 move |_, window, cx| {
-                    let _ = renamed.update(cx, |timeline, cx| {
-                        timeline.rename_track(kind, index, window, cx);
+                    let renamed = renamed.clone();
+                    // After the menu has given the focus back.
+                    window.defer(cx, move |window, cx| {
+                        let _ = renamed.update(cx, |timeline, cx| {
+                            timeline.rename_track(kind, index, window, cx);
+                        });
                     });
                 },
             ));
