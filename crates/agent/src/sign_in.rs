@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -161,11 +162,13 @@ async fn run(
     };
 
     let mut programs = Vec::new();
+    let is_logged_in = AtomicBool::new(false);
     let work = async {
         if is_claude_code {
-            claude(&mut programs, folder, &launch, task).await
+            claude(&mut programs, folder, &launch, task, &is_logged_in).await
         } else {
-            over_acp(start(&mut programs, &launch, folder)?, task).await
+            let process = start(&mut programs, &launch, folder)?;
+            over_acp(process, task, &is_logged_in).await
         }
     };
     let state = tokio::select! {
@@ -173,8 +176,13 @@ async fn run(
         _ = stopped => None,
     };
 
+    // Windows can only end a whole tree, with a browser the agent opened in it: not after the
+    // person got through.
+    let keeps_tree = cfg!(windows) && is_logged_in.load(Ordering::Relaxed);
     for program in &mut programs {
-        stop_all_but_the_browser(program).await;
+        if !keeps_tree {
+            stop_all_but_the_browser(program).await;
+        }
         let _ = program.process.kill().await;
     }
 
@@ -233,6 +241,7 @@ async fn claude(
     folder: &Path,
     launch: &AcpAgentConfig,
     task: Task,
+    is_logged_in: &AtomicBool,
 ) -> Option<SignInState> {
     let Task::SignIn(events) = task else {
         return claude_answer(start(programs, launch, folder)?).await;
@@ -246,6 +255,7 @@ async fn claude(
     if !process.wait().await.ok()?.success() {
         return None;
     }
+    is_logged_in.store(true, Ordering::Relaxed);
     let _ = events.send(SignInEvent::LoggedIn);
 
     // The same command line, with "status" for what follows "auth".
@@ -301,7 +311,11 @@ fn claude_state(printed: &[u8]) -> Option<SignInState> {
     })
 }
 
-async fn over_acp(process: &mut Child, task: Task) -> Option<SignInState> {
+async fn over_acp(
+    process: &mut Child,
+    task: Task,
+    is_logged_in: &AtomicBool,
+) -> Option<SignInState> {
     let input = process.stdin.take()?;
     let output = process.stdout.take()?.take(MAX_OUTPUT_BYTES);
     let outgoing = futures_util::sink::unfold(input, |mut input, line: String| async move {
@@ -364,6 +378,7 @@ async fn over_acp(process: &mut Child, task: Task) -> Option<SignInState> {
                         .ok_or_else(Error::method_not_found)?;
                     let request = AuthenticateRequest::new(method);
                     connection.send_request(request).block_task().await?;
+                    is_logged_in.store(true, Ordering::Relaxed);
                     let _ = events.send(SignInEvent::LoggedIn);
                 } else if !names_account {
                     // Grok offers its saved sign in only while it has one.
