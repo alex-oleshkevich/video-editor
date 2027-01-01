@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use editor_core::{
-    Clip, ClipId, Edge, MediaKind, Operation, OperationError, PlacedClip, Project, VideoId,
-    trimmed_clip,
+    Clip, ClipId, Edge, MediaKind, Operation, OperationError, PlacedClip, PreparedEdit, Project,
+    VideoId, trimmed_clip,
 };
 use gpui::{AppContext as _, Context, Task, Window};
 
@@ -20,9 +20,10 @@ pub(super) struct Trim {
     /// How far the pointer asks the edge to go, `None` until it leaves its place.
     wanted: Option<i64>,
     /// How far core lets it go, as last answered. The edge is drawn there.
-    by: Option<i64>,
+    checked: Option<(i64, Box<PreparedEdit>)>,
     /// The `wanted` that core was last asked about.
     asked: Option<i64>,
+    request: Option<Arc<()>>,
     answer: Option<Task<()>>,
 }
 
@@ -31,12 +32,18 @@ impl Trim {
         self.video_id != session.video_id() || !Arc::ptr_eq(&self.grabbed, session.project())
     }
 
+    pub(super) fn owns(&self, request: &Arc<()>) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, request))
+    }
+
     /// The clip as it is drawn while its handle is held, with where it starts.
     pub(super) fn drawn(&self, session: &Session) -> Option<(i64, Clip)> {
         if self.is_stale(session) {
             return None;
         }
-        let by = self.by?;
+        let by = self.checked.as_ref()?.0;
         let video = session.video();
         let placed = video.placed_clip(self.clip_id)?;
         let media = session.project().media(placed.clip.media_id)?;
@@ -73,10 +80,6 @@ impl TimelineView {
         from_x: f32,
         cx: &mut Context<Self>,
     ) {
-        // The trim that is on its way changes the project: one grabbed now would do nothing.
-        if self.released.is_some() {
-            return;
-        }
         // A picture of a source file would lie over the frame at the edge.
         self.session
             .update(cx, |session, cx| session.close_source_preview(cx));
@@ -89,8 +92,9 @@ impl TimelineView {
             from_x,
             grabbed: session.project().clone(),
             wanted: None,
-            by: None,
+            checked: None,
             asked: None,
+            request: None,
             answer: None,
         }));
     }
@@ -140,42 +144,63 @@ impl TimelineView {
         if trim.answer.is_some() || trim.asked == Some(wanted) {
             return;
         }
+        Self::ask_trim(trim, wanted, window, cx);
+    }
+
+    fn ask_trim(trim: &mut Trim, wanted: i64, window: &mut Window, cx: &mut Context<Self>) {
         trim.asked = Some(wanted);
+        let request = Arc::new(());
+        trim.request = Some(request.clone());
 
         let (video_id, clip_id, edge) = (trim.video_id, trim.clip_id, trim.edge);
         let grabbed = trim.grabbed.clone();
-        let found = cx.background_spawn(async move {
-            let (by, trimmed) = accepted(&grabbed, video_id, clip_id, edge, wanted);
-            let frame = edge_frame(trimmed.video(video_id)?.placed_clip(clip_id)?, edge);
-
-            Some((by, Arc::new(trimmed), frame))
-        });
+        let found =
+            cx.background_spawn(async move { accepted(grabbed, video_id, clip_id, edge, wanted) });
         trim.answer = Some(cx.spawn_in(window, async move |timeline, cx| {
-            let found = found.await;
+            let (by, edit) = found.await;
             let _ = timeline.update_in(cx, |timeline, window, cx| {
-                if let Some(trim) = timeline.released.take() {
-                    let by = found.map_or(0, |(by, _, _)| by);
-                    timeline.apply_trim(&trim, (wanted, by), window, cx);
+                let session = timeline.session.read(cx);
+                if timeline
+                    .released
+                    .as_ref()
+                    .is_some_and(|trim| trim.owns(&request))
+                {
+                    if let Some(trim) = timeline.released.take()
+                        && session
+                            .pending_trim
+                            .as_ref()
+                            .is_some_and(|pending| Arc::ptr_eq(pending, &request))
+                    {
+                        timeline.apply_trim(&trim, edit, window, cx);
+                    }
                     cx.notify();
                     return;
                 }
 
-                let session = timeline.session.read(cx);
                 let playback = session.playback.clone();
                 let Some(Drag::Trim(trim)) = &mut timeline.drag else {
                     return;
                 };
-                trim.answer = None;
-                if trim.is_stale(session) {
+                if !trim.owns(&request) || trim.is_stale(session) {
                     return;
                 }
-                if let Some((by, project, frame)) = found {
-                    trim.by = Some(by);
+                trim.answer = None;
+                let project = if by == 0 {
+                    &trim.grabbed
+                } else {
+                    edit.result().unwrap_or(&trim.grabbed)
+                };
+                if let Some(placed) = project
+                    .video(video_id)
+                    .and_then(|video| video.placed_clip(clip_id))
+                {
+                    let frame = edge_frame(placed, edge);
                     playback.update(cx, |playback, cx| {
-                        playback.draw_held(project, video_id, frame, window, cx);
+                        playback.draw_held(project.clone(), video_id, frame, window, cx);
                     });
-                    cx.notify();
                 }
+                trim.checked = Some((by, Box::new(edit)));
+                cx.notify();
                 timeline.preview_trim(window, cx);
             });
         }));
@@ -183,7 +208,14 @@ impl TimelineView {
 
     /// Lets go of a held handle without a trim, as when the timeline is hidden under it.
     pub fn cancel_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.drag, Some(Drag::Trim(_))) {
+        let was_released = self.released.take().is_some();
+        if was_released {
+            self.session.update(cx, |session, cx| {
+                session.pending_trim = None;
+                cx.notify();
+            });
+        }
+        if was_released || matches!(self.drag, Some(Drag::Trim(_))) {
             self.drag = None;
             self.show_project(window, cx);
             cx.notify();
@@ -213,58 +245,45 @@ impl TimelineView {
             return;
         }
         // The last answer stands only for what it was asked: the pointer may be ahead of it.
-        if trim.asked == Some(wanted) {
-            if trim.answer.is_some() {
-                self.released = Some(trim);
-                return;
-            }
-            if let Some(by) = trim.by {
-                self.apply_trim(&trim, (wanted, by), window, cx);
-                return;
-            }
+        if trim.asked == Some(wanted)
+            && trim.answer.is_none()
+            && let Some((_, edit)) = trim.checked.take()
+        {
+            self.apply_trim(&trim, *edit, window, cx);
+            return;
         }
-
-        let (grabbed, video_id, clip_id, edge) =
-            (trim.grabbed.clone(), trim.video_id, trim.clip_id, trim.edge);
-        let found = cx
-            .background_spawn(async move { accepted(&grabbed, video_id, clip_id, edge, wanted).0 });
-        // It takes the place of the question in flight, whose answer nobody draws any more.
-        trim.answer = Some(cx.spawn_in(window, async move |timeline, cx| {
-            let by = found.await;
-            let _ = timeline.update_in(cx, |timeline, window, cx| {
-                if let Some(trim) = timeline.released.take() {
-                    timeline.apply_trim(&trim, (wanted, by), window, cx);
-                    cx.notify();
-                }
-            });
-        }));
+        if trim.asked != Some(wanted) || trim.answer.is_none() {
+            Self::ask_trim(&mut trim, wanted, window, cx);
+        }
+        let request = trim.request.clone();
         self.released = Some(trim);
+        self.session.update(cx, |session, cx| {
+            session.pending_trim = request;
+            cx.notify();
+        });
     }
 
     fn apply_trim(
         &mut self,
         trim: &Trim,
-        (wanted, by): (i64, i64),
+        edit: PreparedEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.session.update(cx, |session, cx| {
+            session.pending_trim = None;
+            cx.notify();
+        });
         if trim.is_stale(self.session.read(cx)) {
             return;
         }
-        self.show_project(window, cx);
         let (clip_id, edge) = (trim.clip_id, trim.edge);
-        // Where nothing can move, core is asked for what the pointer asked, so that it says why.
-        let operation = Operation::TrimClip {
-            video_id: trim.video_id,
-            clip_id,
-            edge,
-            by: if by == 0 { wanted } else { by },
-        };
         self.session
-            .update(cx, |session, cx| session.apply(operation, window, cx));
+            .update(cx, |session, cx| session.commit_trim(edit, window, cx));
 
         let session = self.session.read(cx);
         if Arc::ptr_eq(&trim.grabbed, session.project()) {
+            self.show_project(window, cx);
             return;
         }
         let playback = session.playback.clone();
@@ -286,13 +305,25 @@ fn edge_frame(placed: PlacedClip, edge: Edge) -> i64 {
 /// The trim core takes that is nearest to `wanted`, with the project it makes. Rounding of
 /// source ticks can leave holes in both the clip and project checks.
 fn accepted(
-    project: &Project,
+    project: Arc<Project>,
     video_id: VideoId,
     clip_id: ClipId,
     edge: Edge,
     wanted: i64,
-) -> (i64, Project) {
-    let untrimmed = || (0, project.clone());
+) -> (i64, PreparedEdit) {
+    let prepare = |by| {
+        PreparedEdit::new(
+            project.clone(),
+            Operation::TrimClip {
+                video_id,
+                clip_id,
+                edge,
+                by,
+            },
+        )
+    };
+    // When no candidate passes, the requested edit supplies core's refusal.
+    let untrimmed = || (0, prepare(wanted));
     let Some(video) = project.video(video_id) else {
         return untrimmed();
     };
@@ -319,14 +350,7 @@ fn accepted(
     let fits = |frames: &i64| trimmed_clip(video, media, clip, edge, step * frames).is_some();
     let applied = |frames: i64| {
         let by = step * frames;
-        let operation = Operation::TrimClip {
-            video_id,
-            clip_id,
-            edge,
-            by,
-        };
-        let mut trimmed = project.clone();
-        operation.apply(&mut trimmed).map(|()| (by, trimmed))
+        (by, prepare(by))
     };
     let locks_are_ordered = || {
         let sound_can_move_locks = !video.music.is_empty()
@@ -341,19 +365,24 @@ fn accepted(
 
     let mut candidates = (1..=reach).filter(fits).rev();
     while let Some(frames) = candidates.next() {
-        match applied(frames) {
-            Ok(found) => return found,
+        let found = applied(frames);
+        match found.1.result() {
+            Ok(_) => return found,
             Err(OperationError::LockedTrack(..)) if locks_are_ordered() => {
                 // Picture spans stay put, move away from their original position, or get cut.
                 // Sound retiming and effect keyframes can change that, so only skip this case.
                 let shorter: Vec<_> = candidates.rev().collect();
                 let count = shorter.partition_point(|&frames| {
-                    !matches!(applied(frames), Err(OperationError::LockedTrack(..)))
+                    !matches!(
+                        applied(frames).1.result(),
+                        Err(OperationError::LockedTrack(..))
+                    )
                 });
                 return shorter[..count]
                     .iter()
                     .rev()
-                    .find_map(|&frames| applied(frames).ok())
+                    .map(|&frames| applied(frames))
+                    .find(|(_, edit)| edit.result().is_ok())
                     .unwrap_or_else(untrimmed);
             }
             Err(_) => {}

@@ -45,7 +45,7 @@ use super::{
 use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
 use crate::playback::Playback;
-use crate::session::{Filmstrip, Panel, Session, loudest};
+use crate::session::{Filmstrip, Panel, Session, VideoSwitched, loudest};
 use crate::settings::Settings;
 use crate::theme;
 use beats::BeatMarks;
@@ -98,8 +98,8 @@ const THUMBNAIL_WIDTH: f32 = 40.5;
 const NAME_FROM: f32 = 72.0;
 const SILENT_WORD_FROM: f32 = 96.0;
 const LABEL_HEIGHT: f32 = 16.0;
-/// What the new length of a trimmed clip needs, beside a clip too narrow to hold it.
-const DURATION_ROOM: f32 = 40.0;
+const LABEL_TEXT_SIZE: f32 = 11.0;
+const LABEL_PADDING: f32 = 4.0;
 const LABEL_INSET: f32 = 4.0;
 const PICKED_INSET: f32 = 18.0;
 const HANDLE_WIDTH: f32 = 10.0;
@@ -298,6 +298,8 @@ pub struct TimelineView {
     /// Whether the split button was drawn as ready.
     offers_split: bool,
     _session_changed: Subscription,
+    _trim_changed: Subscription,
+    _video_switched: Subscription,
     _playhead_moved: Subscription,
 }
 
@@ -321,6 +323,25 @@ impl TimelineView {
                 }
                 timeline.drag_blocks = None;
                 timeline.read_beats(cx);
+                cx.notify();
+            }),
+            _trim_changed: cx.observe(&session, |timeline, session, cx| {
+                if timeline.released.as_ref().is_some_and(|trim| {
+                    !session
+                        .read(cx)
+                        .pending_trim
+                        .as_ref()
+                        .is_some_and(|request| trim.owns(request))
+                }) {
+                    timeline.released = None;
+                    cx.notify();
+                }
+            }),
+            _video_switched: cx.subscribe(&session, |timeline, _, _: &VideoSwitched, cx| {
+                if matches!(timeline.drag, Some(Drag::Trim(_))) {
+                    timeline.drag = None;
+                }
+                timeline.released = None;
                 cx.notify();
             }),
             drag_blocks: None,
@@ -615,6 +636,9 @@ impl TimelineView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.released.is_some() {
+            self.cancel_trim(window, cx);
+        }
         if self.selected_keyframe.take().is_some() {
             cx.notify();
         }
@@ -1932,6 +1956,7 @@ impl ClipPicture {
         film_top: f32,
         view_width: f32,
         trimmed: Option<(f32, f32)>,
+        window: &Window,
     ) -> impl Iterator<Item = Div> {
         let shift = self.shift.unwrap_or(0.0);
         let left = (self.left + shift).max(HEADS_WIDTH);
@@ -1949,13 +1974,13 @@ impl ClipPicture {
                 .left(px(left + inset))
                 .top(px(top))
                 .h(px(LABEL_HEIGHT))
-                .px(px(4.0))
+                .px(px(LABEL_PADDING))
                 .flex()
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
                 .rounded(px(4.0))
-                .text_size(px(11.0))
+                .text_size(px(LABEL_TEXT_SIZE))
                 .line_height(px(LABEL_HEIGHT))
         };
 
@@ -1969,9 +1994,18 @@ impl ClipPicture {
             Some((duration, (from, to))) => {
                 let from = from.min(self.left).max(HEADS_WIDTH);
                 let to = to.max(self.right).min(view_width);
-                (to - from >= DURATION_ROOM).then(|| {
-                    let x = (left + inset).min(to - DURATION_ROOM).max(from);
-                    let tag = top_tag().left(px(x)).max_w(px(to - x));
+                let run = window.text_style().to_run(duration.len());
+                let line = window.text_system().shape_line(
+                    duration.clone(),
+                    px(LABEL_TEXT_SIZE),
+                    &[run],
+                    None,
+                );
+                let tag_width = f32::from(line.width).ceil() + 2.0 * LABEL_PADDING;
+                let last = to - tag_width;
+                (last >= from).then(|| {
+                    let x = (left + inset).clamp(from, last);
+                    let tag = top_tag().left(px(x)).w(px(tag_width));
                     tag.whitespace_nowrap().child(duration.clone())
                 })
             }
@@ -2326,12 +2360,12 @@ impl Render for TimelineView {
         let labels_of_clips: Vec<_> = picture
             .clips
             .iter()
-            .flat_map(|clip| clip.labels(film_top, self.width, trimmed))
+            .flat_map(|clip| clip.labels(film_top, self.width, trimmed, window))
             .chain(
                 picture
                     .trimmed
                     .iter()
-                    .flat_map(|clip| clip.labels(film_top, self.width, None)),
+                    .flat_map(|clip| clip.labels(film_top, self.width, None, window)),
             )
             .collect();
         let height = self.height - ROWS_TOP;

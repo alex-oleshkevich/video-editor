@@ -594,6 +594,8 @@ impl EditorView {
     }
 
     pub fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline
+            .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
         self.overlay = None;
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| {
@@ -635,6 +637,8 @@ impl EditorView {
                 }
             }
             None => {
+                self.timeline
+                    .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
                 let has_taken_the_window = !window.is_fullscreen();
                 if has_taken_the_window {
                     window.toggle_fullscreen();
@@ -1289,6 +1293,9 @@ impl Render for EditorView {
                 let was_shown = is_timeline_shown(cx);
                 // What opened it would open it again.
                 if was_shown {
+                    editor
+                        .timeline
+                        .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
                     cx.stop_active_drag(window);
                 }
                 editor.set_opened_for_drag(OpenedForDrag::No, cx);
