@@ -30,7 +30,7 @@ const NEAR_LOWEST_DB: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 pub struct CutSilence {
-    /// Pauses at least this long are cut, ms. A short gap stays on each side.
+    /// Pauses at least this long are cut, ms of the source file. A short gap stays on each side.
     pub min_ms: i64,
 }
 
@@ -197,7 +197,10 @@ pub fn silence_cut(
          then try again"
     );
     let ranges = without_jumps(project, video, heard, ranges, &[])?;
-    ensure!(!ranges.is_empty(), "there is no pause that long to cut");
+    ensure!(
+        !ranges.is_empty(),
+        "there is no pause that long to cut: give a smaller min_ms or leave the pauses"
+    );
 
     let note = (skipped > 0)
         .then(|| format!("{skipped} clips without heard speech were left as they are"));
@@ -234,8 +237,9 @@ pub fn word_cut(
             (index < said.words.len() && word_id(media_id, index) == *id)
                 .then_some((media_id, index))
         });
-        let (media_id, index) =
-            found.with_context(|| format!("word {id:?} is not in a clip of this video"))?;
+        let (media_id, index) = found.with_context(|| {
+            format!("word {id:?} is not in a clip of this video: take ids from get_transcript")
+        })?;
         wanted.entry(media_id).or_default().push(index);
     }
 
@@ -266,7 +270,7 @@ pub fn word_cut(
 
     ensure!(
         !ranges.is_empty(),
-        "these words are not in the video any more"
+        "these words are not in the video any more: nothing is left to cut"
     );
     let ranges = without_scraps(project, video, heard, ranges)?;
     Ok((cut(video, ranges)?, None))
@@ -291,15 +295,18 @@ pub fn beat_cut(
         .music
         .iter()
         .find(|music| music.music_id == request.music_id)
-        .context("the video has no such music")?;
+        .context("the video has no such music: get_project lists the music")?;
     let media = project
         .media(music.media_id)
-        .context("the music has no media")?;
-    ensure!(!beats.is_empty(), "this music has no beat to cut to");
+        .context("the file of the music is missing: tell the person")?;
+    ensure!(
+        !beats.is_empty(),
+        "this music has no beat to cut to: use other music"
+    );
     for clip_id in &request.clip_ids {
         ensure!(
             video.placed_clip(*clip_id).is_some(),
-            "a clip is not in this video"
+            "a clip is not in this video: get_project lists the clips"
         );
     }
 
@@ -356,7 +363,7 @@ pub fn beat_cut(
     ensure!(
         !ranges.is_empty(),
         "no clip can be shortened to a beat: they end on one already, or none fits before the \
-         words end"
+         words end. Leave them or choose other clips"
     );
     let note = (left_alone > 0)
         .then(|| format!("{left_alone} clips had no beat to end on and were left as they are"));

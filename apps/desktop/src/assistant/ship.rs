@@ -54,7 +54,7 @@ impl Assistant {
             .filter(|media| media.has_audio)
         else {
             let _ = reply.send(ToolReply::Refused(
-                "Pass the media_id of an imported file with sound".into(),
+                "No file with sound has this media_id: pass one from get_project".into(),
             ));
             return;
         };
@@ -76,9 +76,12 @@ impl Assistant {
                         return Ok((Some(text), None));
                     }
                     let model = installed_model()
-                        .ok_or("Download a local speech model in Captions, then try again")?;
+                        .ok_or(
+                            "There is no speech model: ask the person to download one in Captions, \
+                             then try again",
+                        )?;
                     let path = media_path(&folder, &file)
-                        .ok_or("The media file is outside the project")?;
+                        .ok_or("The media file is outside the project: tell the person")?;
                     let job = recognise_with(
                         folder,
                         vec![(media_id, path)],
@@ -109,12 +112,14 @@ impl Assistant {
                     }
                     if let Some(result) = job.result() {
                         break result
-                            .map_err(|_| "The speech of this file could not be recognised")
+                            .map_err(|_| "The speech of this file could not be recognised: \
+                                 tell the person")
                             .and_then(|mut heard| {
                                 heard
                                     .remove(&media_id)
                                     .flatten()
-                                    .ok_or("No speech was heard in this file")
+                                    .ok_or("No speech was heard in this file: go on without \
+                                     its words")
                             });
                     }
                     if !replied && Instant::now() >= deadline {
@@ -137,7 +142,8 @@ impl Assistant {
                     }
                     cx.background_executor().timer(SPEECH_POLL).await;
                 },
-                Ok((None, None)) => Err("No speech was heard in this file"),
+                Ok((None, None)) => Err("No speech was heard in this file: go on without \
+                                     its words"),
                 Err(reason) => Err(reason),
             };
             let _ = assistant.update(cx, |assistant, cx| {
@@ -182,7 +188,8 @@ impl Assistant {
             return;
         }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
-            let _ = reply.send(ToolReply::Refused("The video is empty".into()));
+            let why = "The video is empty: add_clip first";
+            let _ = reply.send(ToolReply::Refused(why.into()));
             return;
         };
         if is_youtube && !video.is_wide() {
@@ -192,11 +199,13 @@ impl Assistant {
         }
         let limits = &cx.global::<Settings>().platforms;
         if let Some(reason) = export_refusal(video, &platforms, limits) {
-            let _ = reply.send(ToolReply::Refused(reason));
+            let why = format!("{reason}: shorten it or leave out that platform");
+            let _ = reply.send(ToolReply::Refused(why));
             return;
         }
         if options.subtitles.is_some() && video.captions.is_empty() {
-            let why = "The video has no captions for a subtitle file; nothing was queued";
+            let why = "The video has no captions for a subtitle file; nothing was queued: \
+                       make_captions first or leave out subtitles";
             let _ = reply.send(ToolReply::Refused(why.into()));
             return;
         }
@@ -252,7 +261,8 @@ impl Assistant {
                 .background_spawn(async move { files::renders_folder(&checked) })
                 .await
             {
-                let _ = reply.send(ToolReply::Refused(error.to_string()));
+                let why = format!("Nothing was queued: {error}. Tell the person");
+                let _ = reply.send(ToolReply::Refused(why));
                 return;
             }
             let mut parts = VideoParts::default();
@@ -274,7 +284,8 @@ impl Assistant {
                         })
                         .await;
                     let Ok(path) = written else {
-                        let why = "The subtitle file could not be written; nothing was queued";
+                        let why = "The subtitle file could not be written; nothing was queued: \
+                                   tell the person or leave out subtitles";
                         let _ = reply.send(ToolReply::Refused(why.into()));
                         return;
                     };
@@ -402,7 +413,7 @@ impl Assistant {
                         .into_iter()
                         .map(|(media_id, file)| Some((media_id, media_path(&folder, &file)?)))
                         .collect::<Option<Vec<_>>>()
-                        .ok_or("A media file is outside the project")?;
+                        .ok_or("A media file is outside the project: tell the person")?;
                     let language = language.map(SpeechLanguage::code);
                     Ok::<_, &'static str>(recognise(folder, sources, model, language))
                 })
@@ -450,14 +461,19 @@ impl Assistant {
                     }
                     let prepared = result
                         // The error names a file with its path.
-                        .map_err(|_| anyhow!("The speech of a file could not be recognised"))
+                        .map_err(|_| {
+                            anyhow!("The speech of a file could not be recognised: tell the person")
+                        })
                         .and_then(|heard| {
                             let project = assistant.session.read(cx).project();
                             let video = project
                                 .video(video_id)
                                 .ok_or_else(|| anyhow!("The video is not in the project"))?;
                             let captions = captions_from_speech(project, video, &heard);
-                            ensure!(!captions.is_empty(), "No speech was heard in these files");
+                            ensure!(
+                                !captions.is_empty(),
+                                "No speech was heard in these files: do not caption them"
+                            );
                             let note = format!(
                                 "{} captions are on the video; they replaced {}. Mark their key words with set_caption key_word_indices",
                                 captions.len(),
@@ -566,7 +582,8 @@ impl Assistant {
                     }
                     _ => {
                         let _ = reply.send(ToolReply::Refused(
-                            "The video could not be checked. It is empty, or a file is missing"
+                            "The video could not be checked. It is empty, or a file is missing: add \
+                             clips or tell the person"
                                 .into(),
                         ));
                     }
