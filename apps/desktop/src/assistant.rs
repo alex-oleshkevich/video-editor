@@ -3619,6 +3619,10 @@ impl Assistant {
         let folder = session.folder().to_owned();
         let project = session.project().clone();
         let video_id = self.exchanges[exchange_index].video_id;
+        let layer = session.agent_layer.clone();
+        if video_id == session.video_id() {
+            layer.update(cx, |layer, cx| layer.look(frames.clone(), cx));
+        }
 
         cx.spawn(async move |assistant, cx| {
             let drawn = cx
@@ -3648,6 +3652,7 @@ impl Assistant {
                 if matches!(answer, ToolReply::Refused(_)) {
                     assistant.fail_step(exchange_index, step_index, cx);
                 }
+                layer.update(cx, |layer, cx| layer.looked(cx));
                 cx.notify();
             });
             let _ = reply.send(answer);

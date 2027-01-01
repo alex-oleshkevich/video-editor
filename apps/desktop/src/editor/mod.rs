@@ -85,7 +85,7 @@ use export_result::ExportResult;
 use media_panel::MediaPanel;
 use palette::{Chosen, Palette};
 use platform_view::FormatBar;
-use preview::PreviewView;
+use preview::{AgentOutline, PreviewView};
 use project_files::ProjectFiles;
 use properties_panel::PropertiesPanel;
 use rail::RailView;
@@ -282,6 +282,7 @@ pub struct EditorView {
     title_bar: Entity<TitleBarView>,
     rail: Entity<RailView>,
     preview: Entity<PreviewView>,
+    agent_outline: Entity<AgentOutline>,
     format_bar: Entity<FormatBar>,
     timeline: Entity<TimelineView>,
     chat: Entity<ChatView>,
@@ -433,6 +434,8 @@ impl EditorView {
         let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), chat.clone(), cx));
         let assistant = chat.read(cx).assistant().clone();
+        let preview = cx.new(|cx| PreviewView::new(session.clone(), cx));
+        let layer = session.read(cx).agent_layer.clone();
 
         Self {
             workspace: workspace.clone(),
@@ -441,7 +444,8 @@ impl EditorView {
             clicked_focus: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
-            preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
+            agent_outline: cx.new(|cx| AgentOutline::new(layer, preview.clone(), cx)),
+            preview,
             format_bar: cx.new(|cx| FormatBar::new(session.clone(), window, cx)),
             timeline: cx.new(|cx| TimelineView::new(session.clone(), cx)),
             chat,
@@ -1597,7 +1601,15 @@ impl Render for EditorView {
                                 .left_0()
                                 .right_0()
                                 .bottom(playback_height)
-                                .child(self.preview.clone().cached(fill.clone())),
+                                .child(self.preview.clone().cached(fill.clone()))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .child(self.agent_outline.clone().cached(fill.clone())),
+                                ),
                         )
                         .child(
                             div()
