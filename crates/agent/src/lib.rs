@@ -30,7 +30,7 @@ use editor_core::{ClipId, MediaId, MusicId, Platform, VideoId};
 
 pub use builtin::{BuiltinAgent, BuiltinSettings, Halt};
 pub use catalog::{CatalogKind, describe_catalog};
-pub use client::Agent;
+pub use client::{Agent, MUSE_FOLDER};
 pub use create::{CreateRequest, Creation};
 pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,

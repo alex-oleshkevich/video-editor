@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +57,9 @@ const ASKING_MODES: [&str; 3] = ["default", "approve", "promptUnmatched"];
 const MUSE_ARGUMENTS: [&str; 4] = ["acp", "--trust-workspace", "--preset", "empty"];
 // Codex's other modes let it write, or have a second model answer in the person's place.
 const CODEX_ASKING_MODE: &str = "read-only";
+/// The name of the folder Muse runs in. Muse trusts what is there, hooks and servers too, so the
+/// folder is emptied before each start and no other agent gets it.
+pub const MUSE_FOLDER: &str = "muse-agent";
 
 enum Command {
     Prompt(Message),
@@ -212,6 +216,22 @@ struct CodexServer {
 }
 
 /// The program is looked for in the PATH of the person, and it finds its own programs there.
+pub(crate) async fn prepare_folder(command: &AgentCommand, folder: &Path) -> std::io::Result<()> {
+    if matches!(command, AgentCommand::Muse { .. }) {
+        // Emptying takes all that is there, so only a folder made for it is emptied.
+        if !folder.ends_with(MUSE_FOLDER) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if let Err(error) = tokio::fs::remove_dir_all(folder).await
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+
+    tokio::fs::create_dir_all(folder).await
+}
+
 pub(crate) async fn launch(program: String) -> AcpAgentConfig {
     // The first look asks a shell, and a stopped agent must not wait for it.
     let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
@@ -335,6 +355,9 @@ async fn session(
         AgentCommand::Outside { naming, .. } => *naming,
         _ => None,
     };
+    prepare_folder(&command, &folder)
+        .await
+        .map_err(|error| Error::internal_error().data(error.to_string()))?;
     let process = AcpAgent::new(program_config(command, &folder).await?);
     let server = ToolServer::start(events.clone())
         .await

@@ -7,9 +7,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, Message, Naming,
-    PermissionKind, Refused, Shortfall, SignIn, SignInEvent, SignInState, TOOLS_ARGUMENT,
-    ToolAction, ToolReply, TurnEnd, run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, MUSE_FOLDER,
+    Message, Naming, PermissionKind, Refused, Shortfall, SignIn, SignInEvent, SignInState,
+    TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
 use editor_core::{ChatMessage, ChatTurn, VideoId};
 use serde_json::{Value, json};
@@ -538,6 +538,7 @@ fn an_agent_is_made_to_ask_before_its_first_message() {
 // GIVEN the editor's Muse option
 // WHEN a message is sent
 // THEN Muse was started without its tools and its approval judge
+// AND nothing that was left in its folder is there any more
 // AND it was put in the mode that asks before an action, after a warning at the start
 fn muse_starts_with_only_editor_tools_and_asks() {
     let command = AgentCommand::Muse {
@@ -548,11 +549,19 @@ fn muse_starts_with_only_editor_tools_and_asks() {
     };
     assert!(command.needs_start_warning());
 
+    let root = std::env::temp_dir().join(format!("editor-muse-{}", std::process::id()));
+    let folder = root.join(MUSE_FOLDER);
+    let planted = folder.join("hooks.json");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&planted, "{}").unwrap();
     let this_program = std::env::current_exe().unwrap();
-    let (agent, events) = Agent::start(command, std::env::temp_dir(), this_program, &[]).unwrap();
+    let (agent, events) = Agent::start(command, folder, this_program, &[]).unwrap();
     agent.send(message("cut the pauses"));
 
     assert_eq!(next_text(&events), "\"promptUnmatched\"");
+    assert!(!planted.exists());
+    drop(agent);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn fake_command(arguments: &[&str]) -> AgentCommand {

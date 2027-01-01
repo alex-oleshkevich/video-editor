@@ -141,7 +141,8 @@ fn is_running(kind: AgentKind, cx: &mut App) -> bool {
 
 fn run(kind: AgentKind, begin: Begin, cx: &mut App) -> Option<Run> {
     let command = cx.global::<Settings>().agent.command_of(kind)?;
-    let (process, events) = begin(command, agent_folder()?).ok()?;
+    let folder = agent_folder(&command)?;
+    let (process, events) = begin(command, folder).ok()?;
 
     Some(Run {
         process,

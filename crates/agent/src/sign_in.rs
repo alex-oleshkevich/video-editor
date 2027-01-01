@@ -20,7 +20,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use crate::AgentCommand;
-use crate::client::{SAVED_SIGN_IN, launch};
+use crate::client::{SAVED_SIGN_IN, launch, prepare_folder};
 
 // The ways to sign in that open a browser, as Codex, Antigravity, Grok and Muse name theirs.
 const BROWSER_SIGN_INS: [&str; 4] = ["chat-gpt", "oauth-personal", "grok.com", "muse-login"];
@@ -129,6 +129,7 @@ async fn run(
     task: Task,
     stopped: oneshot::Receiver<()>,
 ) -> Option<SignInState> {
+    prepare_folder(&command, folder).await.ok()?;
     let is_claude_code = matches!(command, AgentCommand::ClaudeCode { .. });
     let launch = match command {
         AgentCommand::ClaudeCode { program, arguments } => {
@@ -150,7 +151,6 @@ async fn run(
             program, arguments, ..
         } => launch(program).await.args(arguments),
     };
-    tokio::fs::create_dir_all(folder).await.ok()?;
     let mut process = spawn(&launch, folder).ok()?;
     // Gone from the handle once the process is waited for.
     let group = process.id()?;

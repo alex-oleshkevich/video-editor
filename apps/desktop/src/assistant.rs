@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, bail};
 use editor_agent::{
     Agent, AgentCommand, AgentEvent, AgentFailure, AllowanceOffer, ApiError, AttachedFrame,
     BuiltinAgent, BuiltinSettings, CREATION_TIMEOUT, Changes, ChangesByVideo, Confirmation,
-    CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MatchColor, Message,
+    CreateRequest, Creation, EditRequest, Halt, Ledger, LedgerError, MUSE_FOLDER, MatchColor, Message,
     PermissionKind, PermissionRequest, PlanStep, Refused, Scope, Screen, Selected, Shortfall,
     Submission, Suggestion, Thoroughness, ToolAction, ToolCall, ToolReply, TurnEnd, Usage, Work,
     Yes, describe_catalog, describe_changes, describe_project, describe_view, read_key,
@@ -4110,8 +4110,13 @@ fn start_built_in(
 }
 
 /// The empty folder an outside agent is started in.
-pub fn agent_folder() -> Option<PathBuf> {
-    settings_folder().map(|folder| folder.join(AGENT_FOLDER))
+pub fn agent_folder(command: &AgentCommand) -> Option<PathBuf> {
+    let name = if matches!(command, AgentCommand::Muse { .. }) {
+        MUSE_FOLDER
+    } else {
+        AGENT_FOLDER
+    };
+    settings_folder().map(|folder| folder.join(name))
 }
 
 fn start_program(
@@ -4119,7 +4124,7 @@ fn start_program(
     earlier_chat: &[ChatMessage],
 ) -> Result<(Backend, Receiver<AgentEvent>), AgentFailure> {
     let command = command.ok_or(AgentFailure::ProgramNotFound)?;
-    let folder = agent_folder().ok_or(AgentFailure::Crashed)?;
+    let folder = agent_folder(&command).ok_or(AgentFailure::Crashed)?;
     let started = std::fs::create_dir_all(&folder)
         .and_then(|()| std::env::current_exe())
         .map_err(anyhow::Error::from)
