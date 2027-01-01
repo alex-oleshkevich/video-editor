@@ -44,6 +44,7 @@ use super::{
     NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, chat_width,
     toggle_playback,
 };
+use crate::agent_layer::changed_part;
 use crate::language::tr;
 use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
 use crate::playback::Playback;
@@ -2917,7 +2918,7 @@ impl PlayControls {
             .into_iter()
             .flatten()
             .map(|change| {
-                let (start, end) = change.span;
+                let (start, end) = changed_part(change);
                 div()
                     .absolute()
                     .top_0()
