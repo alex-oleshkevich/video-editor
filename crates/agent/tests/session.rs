@@ -540,7 +540,7 @@ fn an_agent_is_made_to_ask_before_its_first_message() {
 // GIVEN the editor's Muse option
 // WHEN a message is sent
 // THEN Muse was started without its tools and its approval judge
-// AND nothing that was left in its folder is there any more
+// AND two sessions each start in their own empty folder and remove only that folder on exit
 // AND it was put in the mode that asks before an action, after a warning at the start
 fn muse_starts_with_only_editor_tools_and_asks() {
     let command = AgentCommand::Muse {
@@ -557,12 +557,29 @@ fn muse_starts_with_only_editor_tools_and_asks() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(&planted, "{}").unwrap();
     let this_program = std::env::current_exe().unwrap();
-    let (agent, events) = Agent::start(command, folder, this_program, &[]).unwrap();
+    let (agent, events) =
+        Agent::start(command.clone(), folder.clone(), this_program.clone(), &[]).unwrap();
+    let (other, other_events) = Agent::start(command, folder.clone(), this_program, &[]).unwrap();
     agent.send(message("cut the pauses"));
+    other.send(message("cut the pauses"));
 
-    assert_eq!(next_text(&events), "\"promptUnmatched\"");
-    assert!(!planted.exists());
+    let read_folder = |events| {
+        let value: Value = serde_json::from_str(&next_text(events)).unwrap();
+        assert_eq!(value["mode"], "promptUnmatched");
+        PathBuf::from(value["folder"].as_str().unwrap())
+    };
+    let first = read_folder(&events);
+    let second = read_folder(&other_events);
+    assert_ne!(first, second);
+    let canonical = folder.canonicalize().unwrap();
+    assert_eq!(first.parent(), Some(canonical.as_path()));
+    assert_eq!(second.parent(), Some(canonical.as_path()));
+    assert!(planted.is_file());
     drop(agent);
+    assert!(!first.exists());
+    assert!(second.is_dir());
+    drop(other);
+    assert!(!second.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1494,7 +1511,22 @@ fn fake_agent(mode: Option<&str>) {
                     }));
                     continue;
                 }
-                if matches!(mode, Some("goose" | "config-mode" | "muse")) {
+                if mode == Some("muse") {
+                    let folder = std::env::current_dir().unwrap();
+                    let session_folder = PathBuf::from(session["cwd"].as_str().unwrap());
+                    assert_eq!(
+                        session_folder.canonicalize().unwrap(),
+                        folder.canonicalize().unwrap()
+                    );
+                    assert!(!folder.join("hooks.json").exists());
+                    say(&json!({"folder": folder, "mode": asking_mode}).to_string());
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if matches!(mode, Some("goose" | "config-mode")) {
                     say(&asking_mode.to_string());
                     write(
                         &mut output,
