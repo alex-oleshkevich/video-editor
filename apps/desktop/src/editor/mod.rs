@@ -85,7 +85,7 @@ use export_result::ExportResult;
 use media_panel::MediaPanel;
 use palette::{Chosen, Palette};
 use platform_view::FormatBar;
-use preview::PreviewView;
+use preview::{AgentOutline, PreviewView};
 use project_files::ProjectFiles;
 use properties_panel::PropertiesPanel;
 use rail::RailView;
@@ -95,6 +95,7 @@ use status_bar::StatusBar;
 use text_panel::TextPanel;
 use timeline::{TimelineView, Toward};
 use title_bar::TitleBarView;
+pub use transitions_panel::TRANSITIONS;
 use transitions_panel::TransitionsPanel;
 
 pub const TITLE_HEIGHT: Pixels = px(40.0);
@@ -281,6 +282,7 @@ pub struct EditorView {
     title_bar: Entity<TitleBarView>,
     rail: Entity<RailView>,
     preview: Entity<PreviewView>,
+    agent_outline: Entity<AgentOutline>,
     format_bar: Entity<FormatBar>,
     timeline: Entity<TimelineView>,
     chat: Entity<ChatView>,
@@ -308,6 +310,7 @@ pub struct EditorView {
     full_screen: Option<FullScreen>,
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
+    _turn_changed: [Subscription; 2],
     _focus_lost: Subscription,
     _focus_moved: Subscription,
     _window_back: Subscription,
@@ -430,6 +433,9 @@ impl EditorView {
         let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), chat.clone(), cx));
+        let assistant = chat.read(cx).assistant().clone();
+        let preview = cx.new(|cx| PreviewView::new(session.clone(), cx));
+        let layer = session.read(cx).agent_layer.clone();
 
         Self {
             workspace: workspace.clone(),
@@ -438,7 +444,8 @@ impl EditorView {
             clicked_focus: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
-            preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
+            agent_outline: cx.new(|cx| AgentOutline::new(layer, preview.clone(), cx)),
+            preview,
             format_bar: cx.new(|cx| FormatBar::new(session.clone(), window, cx)),
             timeline: cx.new(|cx| TimelineView::new(session.clone(), cx)),
             chat,
@@ -462,6 +469,12 @@ impl EditorView {
             full_screen: None,
             measured: None,
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            _turn_changed: [
+                cx.observe(&assistant, |editor, _, cx| editor.tell_turn(cx)),
+                cx.observe(&crate::creation::jobs(cx), |editor, _, cx| {
+                    editor.tell_turn(cx)
+                }),
+            ],
             // The person may have put a missing file back while the window was away.
             _window_back: cx.observe_window_activation(window, |editor, window, cx| {
                 if window.is_window_active() {
@@ -906,6 +919,18 @@ impl EditorView {
         }
     }
 
+    /// The marks of the agent over the editor follow its turn.
+    fn tell_turn(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let assistant = self.chat.read(cx).assistant().read(cx);
+        let turn = status_bar::turn(assistant, session.folder(), cx);
+        let (project, video_id) = (session.project().clone(), session.video_id());
+        session
+            .agent_layer
+            .clone()
+            .update(cx, |layer, cx| layer.set_turn(turn, &project, video_id, cx));
+    }
+
     fn toggle_left(&mut self, toggle: fn(LeftArea) -> LeftArea, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             session.arrange_left(toggle(session.left()), cx);
@@ -1215,6 +1240,7 @@ impl Render for EditorView {
         let overlay = self.overlay(cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
+        let agent_parts = self.timeline.read(cx).agent_parts();
 
         div()
             .id("editor")
@@ -1583,7 +1609,15 @@ impl Render for EditorView {
                                 .left_0()
                                 .right_0()
                                 .bottom(playback_height)
-                                .child(self.preview.clone().cached(fill.clone())),
+                                .child(self.preview.clone().cached(fill.clone()))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .child(self.agent_outline.clone().cached(fill.clone())),
+                                ),
                         )
                         .child(
                             div()
@@ -1643,6 +1677,8 @@ impl Render for EditorView {
                         .border_t_1()
                         .border_color(theme::line())
                         .child(self.timeline.clone().cached(fill.clone()))
+                        // Under the playhead, which stays readable over a change.
+                        .child(agent_parts)
                         .child(moving_parts)
                         .children(timeline_veil)
                 }))

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod agent_layer;
 mod app;
 mod assets;
 mod assistant;
@@ -139,6 +140,7 @@ fn start(project: Option<PathBuf>, cx: &mut App) -> Result<()> {
     projects::init(cx);
     // Its own handler: the time GPUI gives to quit must not run out on a large project first.
     cx.on_app_quit(|cx| {
+        settings::sign_in::end_all(cx);
         cx.background_spawn(async {
             settings::flush();
             creation::flush_waiting();
