@@ -481,12 +481,13 @@ impl TimelineView {
         cx.notify();
     }
 
-    /// Scrolls so that this row and frame are in view.
+    /// Scrolls so that this row and frame are in view, with what is around them.
     fn reveal(&mut self, row: Option<Row>, start: i64, cx: &mut Context<Self>) {
         let video = self.session.read(cx).video();
         let x = self.scale(video).x(start);
         if !(START..self.width - GUTTER).contains(&x) {
-            self.scroll = (self.scroll + x - START).clamp(0.0, self.max_scroll(video));
+            let middle = (START + self.width) / 2.0;
+            self.scroll = (self.scroll + x - middle).clamp(0.0, self.max_scroll(video));
         }
         if let Some(row) = row {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
