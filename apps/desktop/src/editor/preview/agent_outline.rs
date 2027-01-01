@@ -103,12 +103,12 @@ impl Render for AgentOutline {
         };
 
         // With the timeline shown the cursor is there.
-        if turn == Turn::Halted || is_glow || is_timeline_shown(cx) {
+        if matches!(turn, Turn::Halted(_)) || is_glow || is_timeline_shown(cx) {
             self.cursor = None;
         } else if let Some(frame) = frames.first() {
             self.cursor = Some(frame[2]);
         }
-        let is_resting = is_over && turn == Turn::Working;
+        let is_resting = is_over && matches!(turn, Turn::Working(_));
         let preview = self.preview.read(cx);
         let pointer = self
             .cursor

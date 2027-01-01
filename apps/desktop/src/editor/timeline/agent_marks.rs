@@ -406,7 +406,7 @@ impl Pointer {
         turn: Turn,
         is_still: bool,
     ) -> Option<((f32, f32), Option<SharedString>, f32)> {
-        if turn == Turn::Halted {
+        if matches!(turn, Turn::Halted(_)) {
             self.at = None;
             return None;
         }
@@ -415,7 +415,10 @@ impl Pointer {
             |(micros, y): (i64, f32)| (ground.scale.x_of_micros(micros), y - ground.scroll_y);
         // Between two edits of a turn it rests where it was, or out of sight with that place.
         let Some(aim) = aim else {
-            let resting = self.at.filter(|_| turn == Turn::Working).map(shown)?;
+            let resting = self
+                .at
+                .filter(|_| matches!(turn, Turn::Working(_)))
+                .map(shown)?;
             let is_seen = (HEADS_WIDTH..ground.width).contains(&resting.0)
                 && (ROWS_TOP..ground.height).contains(&resting.1);
             return is_seen.then_some((resting, None, RESTING_OPACITY));

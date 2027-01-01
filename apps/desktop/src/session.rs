@@ -1967,10 +1967,8 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
-        if asked_by.is_some() {
-            let (after, video_id) = (self.project(), self.video_id);
-            self.agent_layer
-                .update(cx, |layer, cx| layer.replay(before, after, video_id, cx));
+        if let Some(message_id) = asked_by {
+            self.show_agent_edit(message_id, before, cx);
         }
 
         aside

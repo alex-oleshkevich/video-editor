@@ -150,9 +150,10 @@ impl Show {
 /// How far the running turn of the agent is.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Turn {
-    Working,
+    /// On the answer to this message.
+    Working(MessageId),
     /// It waits for the person, was stopped or failed.
-    Halted,
+    Halted(MessageId),
     /// The answer to this message ended well.
     Done(MessageId),
     #[default]
@@ -186,19 +187,16 @@ impl AgentLayer {
         video_id: VideoId,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .turn_base
-            .as_ref()
-            .is_none_or(|(of, _)| *of != message_id)
-        {
-            self.turn_base = Some((message_id, before.clone()));
+        // A file that an earlier turn asked for is shown, but is no work of the running one.
+        if [Turn::Working(message_id), Turn::Halted(message_id)].contains(&self.turn) {
+            let base = self.turn_base.take().filter(|(of, _)| *of == message_id);
+            self.turn_base = Some(base.unwrap_or_else(|| (message_id, before.clone())));
+            self.glow_start = None;
         }
-        self.glow_start = None;
         self.replay(before, after, video_id, cx);
     }
 
-    /// Shows an edit that is not one of the running turn, such as a file it asked for earlier.
-    pub fn replay(
+    fn replay(
         &mut self,
         before: Arc<Project>,
         after: &Project,
@@ -300,7 +298,7 @@ impl AgentLayer {
     }
 
     fn end_pill_later(&mut self, cx: &mut Context<Self>) {
-        let is_over = self.turn != Turn::Working && self.show.is_some();
+        let is_over = !matches!(self.turn, Turn::Working(_)) && self.show.is_some();
         self.pill_end = is_over.then(|| later(PILL_STAYS, Self::close_pill, cx));
     }
 
