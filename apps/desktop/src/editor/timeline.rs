@@ -98,6 +98,8 @@ const THUMBNAIL_WIDTH: f32 = 40.5;
 const NAME_FROM: f32 = 72.0;
 const SILENT_WORD_FROM: f32 = 96.0;
 const LABEL_HEIGHT: f32 = 16.0;
+/// What the new length of a trimmed clip needs, beside a clip too narrow to hold it.
+const DURATION_ROOM: f32 = 40.0;
 const LABEL_INSET: f32 = 4.0;
 const PICKED_INSET: f32 = 18.0;
 const HANDLE_WIDTH: f32 = 10.0;
@@ -273,6 +275,8 @@ pub struct TimelineView {
     renaming: Option<Renaming>,
     origin: Point<Pixels>,
     drag: Option<Drag>,
+    /// A trim that was let go before core answered how far it goes.
+    released: Option<Trim>,
     selected_keyframe: Option<(Target, i64)>,
     /// A press on one of several selected, with where it was.
     pressed: Option<(Item, f32)>,
@@ -336,6 +340,7 @@ impl TimelineView {
             renaming: None,
             origin: Point::default(),
             drag: None,
+            released: None,
             selected_keyframe: None,
             pressed: None,
             dropping: None,
@@ -1446,10 +1451,11 @@ impl TimelineView {
             }
             _ => None,
         };
-        let trimmed = match &self.drag {
-            Some(Drag::Trim(trim)) => trim.drawn(session),
-            _ => None,
+        let held = match &self.drag {
+            Some(Drag::Trim(trim)) => Some(trim),
+            _ => self.released.as_ref(),
         };
+        let trimmed = held.and_then(|trim| trim.drawn(session));
         let last = video.clips.len().saturating_sub(1);
         let film_top = rows
             .get(TrackKind::Main, 0)
@@ -1462,15 +1468,23 @@ impl TimelineView {
         let mut clips: Vec<_> = video
             .placed_clips()
             .take(if film_visible { video.clips.len() } else { 0 })
-            .filter_map(|placed| {
-                let placed = as_drawn(placed, trimmed.as_ref());
+            .filter_map(|lying| {
+                let placed = as_drawn(lying, trimmed.as_ref());
                 let clip = placed.clip;
                 let trimmed_duration = trimmed
                     .as_ref()
                     .filter(|(_, trimmed)| trimmed.clip_id == clip.clip_id)
                     .map(|(_, trimmed)| {
                         let micros = video.frame_rate.frames_to_micros(trimmed.duration);
-                        SharedString::from(seconds_text((micros / 1_000).max(MIN_SHOWN_MILLIS)))
+                        let text = seconds_text((micros / 1_000).max(MIN_SHOWN_MILLIS)).into();
+                        // Between the neighbors, which stay where they are.
+                        let from = scale.x(lying.start) - HALF_GAP;
+                        let to = if lying.index < last {
+                            scale.x(lying.end()) + HALF_GAP
+                        } else {
+                            self.width
+                        };
+                        (text, (from, to))
                     });
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
@@ -1565,7 +1579,12 @@ impl TimelineView {
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
                     scale.x(placed.end()) - if placed.index < last { HALF_GAP } else { 0.0 };
-                (left, right)
+                // A held edge stays in sight: it does not go under the track heads.
+                if trimmed.is_some() {
+                    (left.max(START), right.max(START))
+                } else {
+                    (left, right)
+                }
             });
 
         let (sounds, bars, beats) = self.waves(session, scale, rows);
@@ -1812,8 +1831,8 @@ struct ClipPicture {
     shift: Option<f32>,
     has_sound: bool,
     wave: Vec<WavePicture>,
-    /// The new length of a clip whose handle is held.
-    trimmed_duration: Option<SharedString>,
+    /// The new length of a clip whose handle is held, with the room its words may take beside it.
+    trimmed_duration: Option<(SharedString, (f32, f32))>,
 }
 
 impl Picture {
@@ -1946,8 +1965,16 @@ impl ClipPicture {
                 .text_color(theme::white())
         };
         let name = match &self.trimmed_duration {
-            // Also on a clip too narrow for its name, over its neighbor if need be.
-            Some(duration) => Some(top_tag().whitespace_nowrap().child(duration.clone())),
+            // Also on a clip too narrow for its name: then in the room beside it, if there is any.
+            Some((duration, (from, to))) => {
+                let from = from.min(self.left).max(HEADS_WIDTH);
+                let to = to.max(self.right).min(view_width);
+                (to - from >= DURATION_ROOM).then(|| {
+                    let x = (left + inset).min(to - DURATION_ROOM).max(from);
+                    let tag = top_tag().left(px(x)).max_w(px(to - x));
+                    tag.whitespace_nowrap().child(duration.clone())
+                })
+            }
             None => self
                 .name
                 .clone()

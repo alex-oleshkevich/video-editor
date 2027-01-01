@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use editor_core::{
-    Clip, ClipId, Edge, MediaKind, Operation, PlacedClip, Project, VideoId, trimmed_clip,
+    Clip, ClipId, Edge, MediaKind, Operation, OperationError, PlacedClip, Project, VideoId,
+    trimmed_clip,
 };
 use gpui::{AppContext as _, Context, Task, Window};
 
@@ -10,6 +11,7 @@ use crate::session::Session;
 
 /// A handle of a clip being dragged. The project does not change until it is let go.
 pub(super) struct Trim {
+    video_id: VideoId,
     clip_id: ClipId,
     edge: Edge,
     from_x: f32,
@@ -26,7 +28,7 @@ pub(super) struct Trim {
 
 impl Trim {
     fn is_stale(&self, session: &Session) -> bool {
-        !Arc::ptr_eq(&self.grabbed, session.project())
+        self.video_id != session.video_id() || !Arc::ptr_eq(&self.grabbed, session.project())
     }
 
     /// The clip as it is drawn while its handle is held, with where it starts.
@@ -71,15 +73,21 @@ impl TimelineView {
         from_x: f32,
         cx: &mut Context<Self>,
     ) {
+        // The trim that is on its way changes the project: one grabbed now would do nothing.
+        if self.released.is_some() {
+            return;
+        }
         // A picture of a source file would lie over the frame at the edge.
         self.session
             .update(cx, |session, cx| session.close_source_preview(cx));
 
+        let session = self.session.read(cx);
         self.drag = Some(Drag::Trim(Trim {
+            video_id: session.video_id(),
             clip_id,
             edge,
             from_x,
-            grabbed: self.session.read(cx).project().clone(),
+            grabbed: session.project().clone(),
             wanted: None,
             by: None,
             asked: None,
@@ -134,9 +142,8 @@ impl TimelineView {
         }
         trim.asked = Some(wanted);
 
-        let (clip_id, edge) = (trim.clip_id, trim.edge);
+        let (video_id, clip_id, edge) = (trim.video_id, trim.clip_id, trim.edge);
         let grabbed = trim.grabbed.clone();
-        let video_id = self.session.read(cx).video_id();
         let found = cx.background_spawn(async move {
             let (by, trimmed) = accepted(&grabbed, video_id, clip_id, edge, wanted);
             let frame = edge_frame(trimmed.video(video_id)?.placed_clip(clip_id)?, edge);
@@ -146,6 +153,13 @@ impl TimelineView {
         trim.answer = Some(cx.spawn_in(window, async move |timeline, cx| {
             let found = found.await;
             let _ = timeline.update_in(cx, |timeline, window, cx| {
+                if let Some(trim) = timeline.released.take() {
+                    let by = found.map_or(0, |(by, _, _)| by);
+                    timeline.apply_trim(&trim, (wanted, by), window, cx);
+                    cx.notify();
+                    return;
+                }
+
                 let session = timeline.session.read(cx);
                 let playback = session.playback.clone();
                 let Some(Drag::Trim(trim)) = &mut timeline.drag else {
@@ -186,7 +200,7 @@ impl TimelineView {
         });
     }
 
-    pub(super) fn end_trim(&mut self, trim: Trim, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_trim(&mut self, mut trim: Trim, window: &mut Window, cx: &mut Context<Self>) {
         // A click on a handle changes nothing, and an edit made meanwhile wins over the drag.
         let Some(wanted) = trim.wanted else {
             return;
@@ -194,29 +208,54 @@ impl TimelineView {
         if trim.is_stale(self.session.read(cx)) {
             return;
         }
-        self.show_project(window, cx);
         if wanted == 0 {
+            self.show_project(window, cx);
             return;
         }
-        let Trim {
-            clip_id,
-            edge,
-            grabbed,
-            by,
-            asked,
-            answer,
-            ..
-        } = trim;
-        let session = self.session.read(cx);
-        let (playback, video_id) = (session.playback.clone(), session.video_id());
         // The last answer stands only for what it was asked: the pointer may be ahead of it.
-        let by = match by {
-            Some(by) if asked == Some(wanted) && answer.is_none() => by,
-            _ => accepted(&grabbed, video_id, clip_id, edge, wanted).0,
-        };
+        if trim.asked == Some(wanted) {
+            if trim.answer.is_some() {
+                self.released = Some(trim);
+                return;
+            }
+            if let Some(by) = trim.by {
+                self.apply_trim(&trim, (wanted, by), window, cx);
+                return;
+            }
+        }
+
+        let (grabbed, video_id, clip_id, edge) =
+            (trim.grabbed.clone(), trim.video_id, trim.clip_id, trim.edge);
+        let found = cx
+            .background_spawn(async move { accepted(&grabbed, video_id, clip_id, edge, wanted).0 });
+        // It takes the place of the question in flight, whose answer nobody draws any more.
+        trim.answer = Some(cx.spawn_in(window, async move |timeline, cx| {
+            let by = found.await;
+            let _ = timeline.update_in(cx, |timeline, window, cx| {
+                if let Some(trim) = timeline.released.take() {
+                    timeline.apply_trim(&trim, (wanted, by), window, cx);
+                    cx.notify();
+                }
+            });
+        }));
+        self.released = Some(trim);
+    }
+
+    fn apply_trim(
+        &mut self,
+        trim: &Trim,
+        (wanted, by): (i64, i64),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if trim.is_stale(self.session.read(cx)) {
+            return;
+        }
+        self.show_project(window, cx);
+        let (clip_id, edge) = (trim.clip_id, trim.edge);
         // Where nothing can move, core is asked for what the pointer asked, so that it says why.
         let operation = Operation::TrimClip {
-            video_id,
+            video_id: trim.video_id,
             clip_id,
             edge,
             by: if by == 0 { wanted } else { by },
@@ -225,9 +264,10 @@ impl TimelineView {
             .update(cx, |session, cx| session.apply(operation, window, cx));
 
         let session = self.session.read(cx);
-        if Arc::ptr_eq(&grabbed, session.project()) {
+        if Arc::ptr_eq(&trim.grabbed, session.project()) {
             return;
         }
+        let playback = session.playback.clone();
         if let Some(placed) = session.video().placed_clip(clip_id) {
             let frame = edge_frame(placed, edge);
             playback.update(cx, |playback, cx| playback.seek(frame, window, cx));
@@ -244,7 +284,7 @@ fn edge_frame(placed: PlacedClip, edge: Edge) -> i64 {
 }
 
 /// The trim core takes that is nearest to `wanted`, with the project it makes. Rounding of
-/// source ticks leaves holes of any width among the taken ones, so every frame is tried.
+/// source ticks can leave holes in both the clip and project checks.
 fn accepted(
     project: &Project,
     video_id: VideoId,
@@ -286,18 +326,39 @@ fn accepted(
             by,
         };
         let mut trimmed = project.clone();
-        operation.apply(&mut trimmed).ok().map(|()| (by, trimmed))
+        operation.apply(&mut trimmed).map(|()| (by, trimmed))
+    };
+    let locks_are_ordered = || {
+        let sound_can_move_locks = !video.music.is_empty()
+            && (video.tracks.music.iter().any(|track| track.is_locked)
+                || video.tracks.captions.is_locked
+                    && video
+                        .captions
+                        .iter()
+                        .any(|caption| caption.anchor_music_id.is_some()));
+        !sound_can_move_locks && (!video.tracks.effects.is_locked || video.effects.is_empty())
     };
 
-    // A locked track that refuses the shortest trim refuses every longer one: without this look,
-    // each of their frames would be applied in turn.
-    if (1..=reach).find(fits).and_then(applied).is_none() {
-        return untrimmed();
+    let mut candidates = (1..=reach).filter(fits).rev();
+    while let Some(frames) = candidates.next() {
+        match applied(frames) {
+            Ok(found) => return found,
+            Err(OperationError::LockedTrack(..)) if locks_are_ordered() => {
+                // Picture spans stay put, move away from their original position, or get cut.
+                // Sound retiming and effect keyframes can change that, so only skip this case.
+                let shorter: Vec<_> = candidates.rev().collect();
+                let count = shorter.partition_point(|&frames| {
+                    !matches!(applied(frames), Err(OperationError::LockedTrack(..)))
+                });
+                return shorter[..count]
+                    .iter()
+                    .rev()
+                    .find_map(|&frames| applied(frames).ok())
+                    .unwrap_or_else(untrimmed);
+            }
+            Err(_) => {}
+        }
     }
 
-    (1..=reach)
-        .rev()
-        .filter(fits)
-        .find_map(applied)
-        .unwrap_or_else(untrimmed)
+    untrimmed()
 }
