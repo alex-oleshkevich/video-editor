@@ -2872,6 +2872,22 @@ impl Session {
             .any(|export| export.message_id == Some(message_id))
     }
 
+    pub fn agent_export_progress(&self) -> Option<(&str, u32)> {
+        let video_id = self.video_id();
+        self.exports.iter().find_map(|export| {
+            if export.video_id == video_id
+                && export.message_id.is_some()
+                && let ExportState::Running(job) = &export.state
+                && let ExportStatus::Running { percent } = job.status()
+                && percent > 0
+            {
+                Some((export.name.as_str(), percent))
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
         let before = self.exports.len();
         // From the end, so that what is removed moves nothing still to be looked at.
