@@ -9,12 +9,13 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use gpui_component::input::Input;
 
+use super::sign_in::{self, signs_in};
 use super::{AgentKind, Settings, SettingsView, page_title};
 use crate::language::{Language, tr};
 use crate::parts::{field_ring, icon, plain_button, primary_button, switch};
 use crate::theme;
 
-pub const KINDS: [AgentKind; 10] = [
+pub const KINDS: [AgentKind; 11] = [
     AgentKind::BuiltIn,
     AgentKind::ClaudeCode,
     AgentKind::Codex,
@@ -24,6 +25,7 @@ pub const KINDS: [AgentKind; 10] = [
     AgentKind::Cursor,
     AgentKind::Antigravity,
     AgentKind::Grok,
+    AgentKind::Muse,
     AgentKind::Other,
 ];
 /// The padding of an agent card.
@@ -38,7 +40,8 @@ pub struct Setup {
     pub arguments: &'static str,
     unix_install: &'static str,
     windows_install: &'static str,
-    sign_in: &'static str,
+    /// None where the app signs in by itself.
+    sign_in: Option<&'static str>,
 }
 
 impl Setup {
@@ -77,28 +80,28 @@ impl AgentKind {
                     "curl -fsSL https://claude.ai/install.sh | bash",
                     "irm https://claude.ai/install.ps1 | iex",
                 ],
-                "claude auth login",
+                None,
             ),
             Self::Codex => setup(
                 "codex-acp",
                 ".cmd",
                 "",
                 ["npm install -g @agentclientprotocol/codex-acp"; 2],
-                "npx -y @openai/codex login",
+                None,
             ),
             Self::Gemini => setup(
                 "gemini",
                 ".cmd",
                 "--acp",
                 ["npm install -g @google/gemini-cli"; 2],
-                "gemini",
+                Some("gemini"),
             ),
             Self::OpenCode => setup(
                 "opencode",
                 ".cmd",
                 "acp",
                 ["npm install -g @opencode/cli"; 2],
-                "opencode auth login",
+                Some("opencode auth login"),
             ),
             Self::Goose => setup(
                 "goose",
@@ -108,7 +111,7 @@ impl AgentKind {
                     "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
                     "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
                 ],
-                "goose configure",
+                Some("goose configure"),
             ),
             Self::Cursor => setup(
                 "cursor-agent",
@@ -118,7 +121,7 @@ impl AgentKind {
                     "curl https://cursor.com/install -fsS | bash",
                     "irm 'https://cursor.com/install?win32=true' | iex",
                 ],
-                "cursor-agent login",
+                Some("cursor-agent login"),
             ),
             Self::Antigravity => setup(
                 "agy",
@@ -128,7 +131,7 @@ impl AgentKind {
                     "curl -fsSL https://antigravity.google/cli/install.sh | bash",
                     "irm https://antigravity.google/cli/install.ps1 | iex",
                 ],
-                "agy login",
+                None,
             ),
             Self::Grok => setup(
                 "grok",
@@ -138,7 +141,17 @@ impl AgentKind {
                     "curl -fsSL https://x.ai/cli/install.sh | bash",
                     "irm https://x.ai/cli/install.ps1 | iex",
                 ],
-                "grok login",
+                None,
+            ),
+            Self::Muse => setup(
+                "muse",
+                ".exe",
+                "",
+                [
+                    "curl -fsSL https://dev.meta.ai/install.sh | bash",
+                    "irm https://dev.meta.ai/install.ps1 | iex",
+                ],
+                None,
             ),
         }
     }
@@ -156,6 +169,48 @@ pub enum LastStart {
 pub struct AgentStarts(pub HashMap<AgentCommand, LastStart>);
 
 impl Global for AgentStarts {}
+
+pub fn last_start(kind: AgentKind, cx: &App) -> Option<LastStart> {
+    let agent = &cx.global::<Settings>().agent;
+    let command = agent.command_of(kind)?;
+    let seen = cx
+        .try_global::<AgentStarts>()
+        .and_then(|starts| starts.0.get(&command).copied());
+
+    seen.or_else(|| {
+        agent
+            .signed_out
+            .contains(&kind)
+            .then_some(LastStart::SignInNeeded)
+    })
+}
+
+/// Takes what a start said, or None to forget it. That an agent needs a sign in is also kept over
+/// a restart: the app does not start an agent just to learn it again.
+pub fn record_start(command: &AgentCommand, start: Option<LastStart>, cx: &mut App) {
+    let starts = &mut cx.default_global::<AgentStarts>().0;
+    match start {
+        Some(start) => starts.insert(command.clone(), start),
+        None => starts.remove(command),
+    };
+    // A program that is not there says nothing about the sign in.
+    if start == Some(LastStart::NotFound) {
+        return;
+    }
+
+    let agent = &cx.global::<Settings>().agent;
+    // An own command can be rewritten, so what the old one said does not stay with it.
+    let kinds: Vec<AgentKind> = KINDS
+        .into_iter()
+        .filter(|&kind| {
+            kind != AgentKind::Other && agent.command_of(kind).as_ref() == Some(command)
+        })
+        .collect();
+    let is_signed_out = start == Some(LastStart::SignInNeeded);
+    for kind in kinds {
+        Settings::set_signed_out(kind, is_signed_out, cx);
+    }
+}
 
 /// What a look through the PATH found.
 pub struct Found {
@@ -212,6 +267,9 @@ pub fn look_for_programs(cx: &mut Context<SettingsView>) {
         let found = cx.background_spawn(async { Found::look() }).await;
         let _ = view.update(cx, |view, cx| {
             found.remember(cx);
+            for &kind in &found.agents {
+                sign_in::check(kind, cx);
+            }
             view.found = Some(found);
             cx.notify();
         });
@@ -378,6 +436,7 @@ impl SettingsView {
                         | AgentKind::Cursor
                         | AgentKind::Antigravity
                         | AgentKind::Grok
+                        | AgentKind::Muse
                 )
             })
             .map(|kind| kind.name())
@@ -408,15 +467,16 @@ impl SettingsView {
     }
 
     fn agent_row(&self, kind: AgentKind, cx: &mut Context<Self>) -> AnyElement {
-        let name = match kind {
-            AgentKind::Other => tr("Own command", "Своя команда"),
-            _ => kind.name(),
-        };
+        let name = kind.provider_name();
         let note = self.note(kind, cx);
-        let action = self.setup_of(kind, cx).map(|_| {
+        let is_found = self
+            .found
+            .as_ref()
+            .is_some_and(|found| found.agents.contains(&kind));
+        let setup = self.setup_of(kind, cx).map(|_| {
             let label = if self.open_setup == Some(kind) {
                 tr("Hide", "Свернуть")
-            } else if self.last_start(kind, cx) == Some(LastStart::SignInNeeded) {
+            } else if last_start(kind, cx) == Some(LastStart::SignInNeeded) {
                 tr("How to sign in", "Как войти")
             } else {
                 tr("How to install", "Как установить")
@@ -424,7 +484,14 @@ impl SettingsView {
 
             gray_button(("agent-setup", kind as usize), label)
                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_setup(kind, cx)))
+                .into_any_element()
         });
+        let (note, action, page) = if is_found && signs_in(kind) {
+            let shown = self.sign_in_shown(kind, note, cx);
+            (shown.note, shown.action, shown.page)
+        } else {
+            (note.into_any_element(), setup, None)
+        };
         let text = div()
             .flex_1()
             .min_w_0()
@@ -449,6 +516,7 @@ impl SettingsView {
                     .child(text)
                     .children(action),
             )
+            .children(page.map(|page| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(page)))
             .children(
                 self.setup_panel(kind, cx)
                     .map(|panel| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(panel)),
@@ -508,17 +576,11 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn last_start(&self, kind: AgentKind, cx: &Context<Self>) -> Option<LastStart> {
-        let command = cx.global::<Settings>().agent.command_of(kind)?;
-
-        cx.try_global::<AgentStarts>()?.0.get(&command).copied()
-    }
-
     fn note(&self, kind: AgentKind, cx: &Context<Self>) -> SharedString {
         if kind == AgentKind::BuiltIn {
             return self.key.read(cx).summary().into();
         }
-        let last = self.last_start(kind, cx);
+        let last = last_start(kind, cx);
         if kind != AgentKind::Other {
             let Some(found) = &self.found else {
                 return tr("Looking for it…", "Ищу…").into();
@@ -592,8 +654,9 @@ impl SettingsView {
             return Some((note, install));
         }
 
-        (self.last_start(kind, cx) == Some(LastStart::SignInNeeded))
-            .then_some((run_then_check, setup.sign_in))
+        let command = setup.sign_in?;
+
+        (last_start(kind, cx) == Some(LastStart::SignInNeeded)).then_some((run_then_check, command))
     }
 
     fn setup_panel(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
@@ -653,7 +716,7 @@ impl SettingsView {
     fn check_again(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
         let command = cx.global::<Settings>().agent.command_of(kind);
         if let Some(command) = command {
-            cx.default_global::<AgentStarts>().0.remove(&command);
+            record_start(&command, None, cx);
         }
         self.checked = Some(kind);
         look_for_programs(cx);

@@ -2181,12 +2181,12 @@ fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
             "Программа агента не найдена. Проверьте команду в настройках",
         ),
         TurnState::Stopped(AgentFailure::SignInNeeded) if is_claude => tr(
-            "Sign in to Claude Code in a terminal: run claude",
-            "Войдите в Claude Code в терминале: запустите claude",
+            "Sign in to Claude Code in Settings, under Agent",
+            "Войдите в Claude Code в настройках, в разделе «Агент»",
         ),
         TurnState::Stopped(AgentFailure::SignInNeeded) => tr(
-            "Sign in to the agent in a terminal",
-            "Войдите в агента в терминале",
+            "Sign in to the agent: see Settings, Agent",
+            "Войдите в агента: см. настройки, раздел «Агент»",
         ),
     };
     let mut text = text.to_owned();
