@@ -157,41 +157,43 @@ impl ChatView {
                 continue;
             }
             let place = self.order_places.get(&job.task_id);
-            let before = place.map_or(self.opened_with, |(before, _)| *before);
+            let before = place.copied().unwrap_or(self.opened_with);
             orders.push((before.min(exchanges.len()), job.task_id.clone()));
         }
 
         orders
     }
 
-    /// The bubble of one order with what its jobs did.
+    /// What the jobs of one order did, under the request when the person made it here.
     pub(super) fn order(&self, task_id: &str, cx: &Context<Self>) -> Option<Div> {
         let job = self.project_jobs(cx).find(|job| job.task_id == task_id)?;
-        let making = Making::of(&job.order);
-        // The description of music is rewritten in the order: the person reads what they typed.
-        let typed = self.order_places.get(task_id).map_or_else(
-            || SharedString::from(job.order.prompt.clone()),
-            |(_, typed)| typed.clone(),
-        );
-        let bubble = div().flex().justify_end().child(
-            div()
-                .min_w_0()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
-                .bg(theme::raised())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(11.0))
-                        .text_color(theme::muted())
-                        .child(icon(making.mark(), px(14.0), theme::muted()))
-                        .child(Making::name_of(&job.order)),
-                )
-                .child(typed),
-        );
+        // A chat read back from the project does not know the tasks of its replies, so an order
+        // of the agent ends up here too: it is not drawn as a request of the person.
+        let bubble = (!job.is_asked_by_agent()).then(|| {
+            div().flex().justify_end().child(
+                div()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(theme::raised())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::muted())
+                            .child(icon(
+                                Making::of(&job.order).mark(),
+                                px(14.0),
+                                theme::muted(),
+                            ))
+                            .child(Making::name_of(&job.order)),
+                    )
+                    .child(job.order.prompt.clone()),
+            )
+        });
 
         Some(
             div()
@@ -199,7 +201,7 @@ impl ChatView {
                 .flex_col()
                 .flex_none()
                 .gap(px(8.0))
-                .child(bubble)
+                .children(bubble)
                 .children(self.made(task_id, cx)),
         )
     }
@@ -612,16 +614,7 @@ impl ChatView {
         let session = self.session.read(cx);
         let media = session.project().media(media_id)?;
         let micros = media.time_base.ticks_to_micros(media.duration);
-        let kind_name = Making::name_of(&job.order);
-        let number = self
-            .project_jobs(cx)
-            .filter(|other| {
-                Making::name_of(&other.order) == kind_name
-                    && other.job_id <= job.job_id
-                    && matches!(other.state, State::Done { .. })
-            })
-            .count();
-        let name = format!("{kind_name} {number}");
+        let name = media.name.clone();
         let is_playing = self
             .listening_to
             .as_ref()
