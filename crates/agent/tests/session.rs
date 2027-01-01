@@ -17,7 +17,7 @@ const FAKE_AGENT: &str = "fake-agent";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The calls of `work` that the tools turn down: frames, finishing tools, a media id and exports.
 const REFUSED_CALLS: usize = 1 + 8 + 1 + 4;
-const TOOL_NAMES: [&str; 87] = [
+const TOOL_NAMES: [&str; 88] = [
     "search_library",
     "add_overlay",
     "replace_clip_source",
@@ -100,6 +100,7 @@ const TOOL_NAMES: [&str; 87] = [
     "suggest_shots",
     "set_cover",
     "write_post",
+    "set_brief",
     "propose_plan",
     "open_skill",
     "undo",

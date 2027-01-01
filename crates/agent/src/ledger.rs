@@ -474,6 +474,8 @@ struct Store {
     /// Writes that found the file busy, the newest one of each kind for each call.
     pending: BTreeMap<(String, &'static str), Vec<Value>>,
     is_retrying: bool,
+    /// Told of every write of what is spent or allowed.
+    changed: Arc<Notify>,
 }
 
 impl Store {
@@ -494,6 +496,7 @@ impl Store {
                 params![call_id, kind, job, cost, units],
             )
         })?;
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -570,6 +573,7 @@ impl Store {
                 break;
             }
             entry.remove();
+            self.changed.notify_waiters();
         }
         self.connection.busy_timeout(BUSY_TIMEOUT)?;
 
@@ -625,6 +629,7 @@ pub struct Ledger {
     /// The live speech sessions that are not paid yet, by call id.
     pub(crate) dictations: Arc<Mutex<BTreeMap<String, OpenSession>>>,
     pub(crate) price_asked: Arc<Notify>,
+    changed: Arc<Notify>,
 }
 
 impl Ledger {
@@ -703,6 +708,7 @@ impl Ledger {
              FROM main.calls c LEFT JOIN settlement.receipts r
               ON c.call_id = r.call_id AND r.kind = 'cost';",
         )?;
+        let changed = Arc::new(Notify::new());
         Ok(Self {
             store: Arc::new(Mutex::new(Store {
                 connection,
@@ -711,11 +717,13 @@ impl Ledger {
                 pending_receipts: BTreeMap::new(),
                 pending: BTreeMap::new(),
                 is_retrying: false,
+                changed: changed.clone(),
             })),
             file: file.into(),
             wait: WRITE_WAIT,
             dictations: Arc::default(),
             price_asked: Arc::default(),
+            changed,
         })
     }
 
@@ -771,7 +779,11 @@ impl Ledger {
                     );
                     store.connection.busy_timeout(BUSY_TIMEOUT)?;
                     match begun {
-                        Ok(change) => return write(change),
+                        Ok(change) => {
+                            let written = write(change);
+                            store.changed.notify_waiters();
+                            return written;
+                        }
                         Err(error) => error.into(),
                     }
                 }
@@ -1504,6 +1516,7 @@ impl Ledger {
             &format!("INSERT INTO allowances VALUES (?1, COALESCE(?2, {THIS_MONTH}), ?3)"),
             params![scope.name(), key, micro_dollars],
         )?;
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -1590,6 +1603,28 @@ impl Ledger {
         let more = allowance(&store.connection, Scope::Task, task_id)?;
 
         Ok(limit.map(|limit| limit.saturating_add(more)))
+    }
+
+    /// Resolves after the next write of what is spent or allowed. Take it before a read, so that
+    /// a write made during the read is not missed.
+    pub fn next_change(&self) -> impl Future<Output = ()> + '_ {
+        self.changed.notified()
+    }
+
+    /// What the project has spent, and its limit with what the person added to it.
+    pub fn project_spending(&self, project_id: &str) -> Result<(i64, Option<i64>), LedgerError> {
+        let spent = self.read_spending(|spending| {
+            spending.query_row(
+                &format!("SELECT {SPENT} FROM spending WHERE project_id = ?1"),
+                [project_id],
+                |row| row.get(0),
+            )
+        })?;
+        let store = self.store();
+        let limit = read_limits(&store.connection)?.project;
+        let more = allowance(&store.connection, Scope::Project, project_id)?;
+
+        Ok((spent, limit.map(|limit| limit.saturating_add(more))))
     }
 
     /// What the strictest limit still allows. `None` when there is no limit.

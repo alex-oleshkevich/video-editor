@@ -546,6 +546,9 @@ fn project_value(project: &Project, video_id: VideoId) -> Value {
     if let Some(style) = video.style {
         described["style"] = json!(style);
     }
+    if let Some(brief) = &project.brief {
+        described["brief"] = json!(brief);
+    }
     if let Some(bar) = video.progress_bar {
         described["progress_bar"] = json!(bar);
     }
@@ -737,9 +740,16 @@ pub fn describe_view(
         .and_then(file)
         .map_or_else(String::new, |file| format!("\nChosen in Media: {file}"));
 
-    // The names are quoted so that each stays one line of data.
+    let brief = project.brief.as_ref().map_or_else(String::new, |brief| {
+        format!(
+            "\nProject brief: audience {:?}, goal {:?}, tone {:?}",
+            brief.audience, brief.goal, brief.tone
+        )
+    });
+
+    // The names and the brief are quoted so that each stays one line of data.
     format!(
-        "Video: {:?}, {} ms long\nPlatform: {platform}\nSize: {}x{}\nClips: {}, starting at {} ms\nSelected: {selected}\nPlayhead: {} ms\nUnder the playhead: {}\nOpen: left panel {}{open}{previewed}{chosen}{sticker_place}",
+        "Video: {:?}, {} ms long\nPlatform: {platform}\nSize: {}x{}\nClips: {}, starting at {} ms\nSelected: {selected}\nPlayhead: {} ms\nUnder the playhead: {}\nOpen: left panel {}{open}{previewed}{chosen}{sticker_place}{brief}",
         video.name,
         millis(video, video.duration()),
         video.width,

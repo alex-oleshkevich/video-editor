@@ -247,6 +247,7 @@ impl AgentMarks {
             shift: None,
             has_sound: false,
             wave: Vec::new(),
+            trimmed_duration: None,
         };
         let top = place.top;
 

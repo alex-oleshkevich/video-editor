@@ -1,3 +1,4 @@
+mod brief_fields;
 mod captions_panel;
 pub(crate) mod chat;
 mod clip_properties;
@@ -573,7 +574,10 @@ impl EditorView {
         cx.notify();
     }
 
-    pub fn save_export_post(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Saves what the person typed and has not left yet. False when the export post is refused.
+    pub fn save_typed(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.properties_panel
+            .update(cx, |panel, cx| panel.save_brief(window, cx));
         match &self.overlay {
             Some(Overlay::Result(dialog)) => {
                 dialog.update(cx, |dialog, cx| dialog.save(false, window, cx))
@@ -585,7 +589,7 @@ impl EditorView {
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_video_rename(window, cx);
         // A refused post must not hold the dialog open.
-        self.save_export_post(window, cx);
+        self.save_typed(window, cx);
         self.dismiss_overlay(window, cx);
     }
 
@@ -1106,6 +1110,12 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A timeline that is not drawn never hears the button come up.
+        if self.files.is_some() || self.full_screen.is_some() || !is_timeline_shown(cx) {
+            self.timeline
+                .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+        }
+
         if let Some(files) = &self.files {
             return files.clone().into_any_element();
         }

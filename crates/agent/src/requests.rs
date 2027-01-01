@@ -7,7 +7,10 @@ use crate::ledger::Reservation;
 use crate::models::{Model, Usage, Work};
 
 // The longest clip a sound model returns; the API names no length to ask for.
-const MAX_SOUND_SECONDS: u32 = 360;
+pub const MAX_SOUND_SECONDS: u32 = 360;
+// What a voiceover is held at: half the usual pace of speech, and some room for pauses.
+const SLOW_CHARS_PER_SECOND: usize = 8;
+const SPARE_SECONDS: u32 = 10;
 // A guess on the high side: the model list names no price of one picture.
 const IMAGE_TOKENS: u64 = 3_000;
 // What a step of the agent is held at. Text and JSON take 3 to 4 bytes a token, a frame of 512
@@ -225,6 +228,44 @@ pub struct MusicRequest<'a> {
 #[derive(Clone, Copy)]
 pub struct SoundRequest<'a> {
     pub prompt: &'a str,
+    /// The length the request states, if it does.
+    pub seconds: Option<u32>,
+}
+
+impl SoundRequest<'_> {
+    /// A voiceover quotes two or more words to say, at the start or after a colon. A quote in any
+    /// other place is mostly a name in the description of a noise.
+    pub fn is_voiceover(&self) -> bool {
+        let parts: Vec<&str> = self.prompt.split(['"', '“', '”', '„', '«', '»']).collect();
+
+        // Each pair is the text before a quote and the text inside it.
+        let (pairs, _) = parts.as_chunks::<2>();
+
+        pairs.iter().enumerate().any(|(index, [before, quoted])| {
+            let before = before.trim_end();
+            let is_said = before.ends_with(':') || (index == 0 && before.is_empty());
+            is_said && quoted.split_whitespace().nth(1).is_some()
+        })
+    }
+
+    // The model chooses the length: this is a likely most, not a ceiling.
+    fn held_seconds(&self) -> u32 {
+        if !self.is_voiceover() {
+            return MAX_SOUND_SECONDS;
+        }
+
+        // All of the prompt is counted, not only the quoted words: a part of the margin.
+        let spoken = self.prompt.chars().count().div_ceil(SLOW_CHARS_PER_SECOND);
+        let spoken = u32::try_from(spoken).unwrap_or(MAX_SOUND_SECONDS);
+        // The agent states the length: it can only raise the hold.
+        let stated = self.seconds.unwrap_or(0);
+        let stated = stated.saturating_add(stated / 2);
+
+        spoken
+            .max(stated)
+            .saturating_add(SPARE_SECONDS)
+            .min(MAX_SOUND_SECONDS)
+    }
 }
 
 /// The speech of the person, and nothing else.
@@ -250,8 +291,8 @@ impl PaidRequest for ChatRequest<'_> {
         }
     }
 
-    // A step of the agent is held near its real price and can cost more: at the ceiling the
-    // agent would stop long before the limit.
+    // A step of the agent is held at its likely price without the cache and can cost more: at the
+    // ceiling the agent would stop long before the limit.
     fn held_price(&self, model: &Model) -> Option<i64> {
         if self.is_watching {
             return model.estimate(self.usage());
@@ -320,7 +361,7 @@ impl PaidRequest for SoundRequest<'_> {
 
     fn usage(&self) -> Usage<'_> {
         Usage::Sound {
-            seconds: MAX_SOUND_SECONDS,
+            seconds: self.held_seconds(),
         }
     }
 }

@@ -65,9 +65,17 @@ const ADVICE_ONLY: &str = "The person wants advice only: nothing was changed. Do
                            way. Name each edit, its time and the reason, and offer it with \
                            suggest.";
 const ADVICE_NOTE: &str = "\nAdvice only is on: the editor refuses every change. Offer each edit \
-                           with suggest, with its time and the reason.";
+                           with suggest, with its time and the reason. A press there agrees to \
+                           edits, so ask a question in plain text, without suggest.";
 const ACTS_AT_ONCE_NOTE: &str = "\nNo approval is needed: apply the edits, and call propose_plan \
-                                 only if the person asks for a plan.";
+                                 only if the person asks for a plan. A question you must ask about \
+                                 a vague request still comes first.";
+const FIRST_REQUEST_NOTE: &str = "\nThis is the first request and the project has no brief. \
+                                  If it names no edit, no audience and no goal (\"make something \
+                                  cool for Instagram\"), make no edit and no plan in this reply: \
+                                  look at the footage, ask ONE short question with two or three \
+                                  likely answers in suggest, and stop. The subject of the footage, \
+                                  the platform and a word of praise do not answer it.";
 const SPENDS_UNASKED_NOTE: &str = "\nThe person is not asked about prices: start a paid \
                                    creation only when they asked in this request to create \
                                    something. Put your own idea in suggest, with its price in \
@@ -337,6 +345,8 @@ pub struct Exchange {
     pub is_restored: bool,
     /// The person pressed the button of a plan or a suggestion: advice only lets it through.
     yes: Option<Yes>,
+    /// The press may only answer a question of the agent: no yes to removals.
+    is_answer: bool,
     /// The person took the cheaper model in the middle: a yes to its price, not to removals.
     is_on_cheaper_model: bool,
     screen: Screen,
@@ -452,6 +462,8 @@ impl Change {
 enum Consent {
     Unasked,
     Suggestion,
+    /// A suggestion under a reply that asked something: a press, but no yes to removals.
+    Answer,
     Plan(Thoroughness),
     /// "Repeat with questions": no consent, and this message asks whatever the switch says.
     AsksQuestions,
@@ -513,9 +525,11 @@ pub struct Assistant {
     session: Entity<Session>,
     pub exchanges: Vec<Exchange>,
     running: Option<Running>,
-    spent_before: i64,
     /// The task limit of the built-in agent, for the line under the input.
     pub task_limit: Option<i64>,
+    /// What the whole project spent and its limit, as the ledger last had them.
+    pub project_spending: Option<(i64, Option<i64>)>,
+    _project_spending: Task<()>,
     heard_at: Instant,
     preparing: Option<Task<()>>,
     polling: Option<Task<()>>,
@@ -585,12 +599,36 @@ impl Assistant {
             .into_iter()
             .map(|message| Exchange::restored(message, agent))
             .collect();
+        // Every payment of the project moves its sum, also one the chat knows nothing of.
+        let project_id = session.read(cx).project().project_id.to_string();
+        let project_reads = cx.spawn(async move |assistant, cx| {
+            let opened = cx.background_spawn(async { account::ledger() }).await;
+            let Ok(ledger) = opened else {
+                return;
+            };
+            loop {
+                let changed = ledger.next_change();
+                let (reader, project_id) = (ledger.clone(), project_id.clone());
+                let read = cx
+                    .background_spawn(async move { reader.project_spending(&project_id) })
+                    .await;
+                let shown = assistant.update(cx, |assistant, cx| {
+                    assistant.project_spending = read.ok();
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+                changed.await;
+            }
+        });
         let mut assistant = Self {
             session,
             exchanges,
             running: None,
-            spent_before: 0,
             task_limit: None,
+            project_spending: None,
+            _project_spending: project_reads,
             heard_at: Instant::now(),
             preparing: None,
             polling: None,
@@ -634,12 +672,6 @@ impl Assistant {
                 .any(|exchange| matches!(exchange.watching, Some(Watching::Looking(_))))
     }
 
-    pub fn spent_micro_dollars(&self) -> i64 {
-        let running = self.running.as_ref();
-        let paid = running.filter(|running| !running.is_on_subscription);
-        self.spent_before + paid.map_or(0, |running| running.cost_micro_dollars)
-    }
-
     pub fn is_on_subscription(&self) -> bool {
         self.running
             .as_ref()
@@ -662,7 +694,7 @@ impl Assistant {
         self.send_as(question, text, Consent::Unasked, None, window, cx);
     }
 
-    /// Only the press on a suggestion gets here.
+    /// Only the press on a suggestion or on "Fix" gets here.
     pub fn apply_suggestion(
         &mut self,
         question: String,
@@ -670,7 +702,17 @@ impl Assistant {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.send_as(question, text, Consent::Suggestion, None, window, cx);
+        // shortcut: a question is known by its mark; the suggest tool would have to say it to be sure.
+        let is_answer = self.exchanges.last().is_some_and(|asked| {
+            asked.reply.contains(['?', '？', '؟'])
+                && asked.suggestions.iter().any(|offered| offered.text == text)
+        });
+        let consent = if is_answer {
+            Consent::Answer
+        } else {
+            Consent::Suggestion
+        };
+        self.send_as(question, text, consent, None, window, cx);
     }
 
     fn is_advice_only(&self) -> bool {
@@ -704,9 +746,9 @@ impl Assistant {
 
     /// Whether the cheaper model works on without a yes of the person to what it removes.
     fn keeps_material(&self) -> bool {
-        self.exchanges
-            .last()
-            .is_some_and(|exchange| exchange.is_on_cheaper_model && exchange.yes.is_none())
+        self.exchanges.last().is_some_and(|exchange| {
+            exchange.is_on_cheaper_model && (exchange.is_answer || exchange.yes.is_none())
+        })
     }
 
     fn removes_unasked(&self, project: &Project, video_id: VideoId, operation: &Operation) -> bool {
@@ -888,7 +930,9 @@ impl Assistant {
         self.handle_events(window, cx);
         let agreed = match consent {
             Consent::Plan(thoroughness) => Some(thoroughness),
-            Consent::Unasked | Consent::Suggestion | Consent::AsksQuestions => None,
+            Consent::Unasked | Consent::Suggestion | Consent::Answer | Consent::AsksQuestions => {
+                None
+            }
         };
 
         // Only words of the person go back: not a suggestion, a plan or a repeat.
@@ -982,8 +1026,12 @@ impl Assistant {
             plan_waits: false,
             is_agreed: agreed.is_some(),
             is_restored: false,
-            yes: matches!(consent, Consent::Suggestion | Consent::Plan(_))
-                .then(|| settings::advice().yes()),
+            yes: matches!(
+                consent,
+                Consent::Suggestion | Consent::Answer | Consent::Plan(_)
+            )
+            .then(|| settings::advice().yes()),
+            is_answer: matches!(consent, Consent::Answer),
             is_on_cheaper_model: false,
             screen,
         });
@@ -1120,7 +1168,7 @@ impl Assistant {
             })
         {
             // Dropping an outside agent waits for its thread.
-            let old = self.drop_agent();
+            let old = self.running.take();
             cx.background_spawn(async move { drop(old) }).detach();
         }
         let cost_now = self
@@ -1148,7 +1196,18 @@ impl Assistant {
         cx.notify();
 
         let needs_start = self.running.is_none();
+        let earlier_chat = if needs_start {
+            self.earlier_chat()
+        } else {
+            Vec::new()
+        };
         let advises_only = self.is_advice_only();
+        // Only the app knows that nobody was asked yet: the agent has not said or done a thing.
+        let is_first_request = project.brief.is_none()
+            && self
+                .exchanges
+                .iter()
+                .all(|exchange| exchange.reply.is_empty() && exchange.edited.is_empty());
         let needs_approval = cx.global::<Settings>().plans_first
             && !self
                 .exchanges
@@ -1196,10 +1255,14 @@ impl Assistant {
                 if spends_unasked {
                     view.push_str(SPENDS_UNASKED_NOTE);
                 }
+                // Its buttons are no question under advice only, and nothing is edited there.
+                if is_first_request && !advises_only {
+                    view.push_str(FIRST_REQUEST_NOTE);
+                }
                 let task_limit = matches!(config, Config::BuiltIn { .. })
                     .then(|| account::ledger().ok()?.task_limit(&task_id).ok()?)
                     .flatten();
-                let started = needs_start.then(|| start_agent(config));
+                let started = needs_start.then(|| start_agent(config, earlier_chat));
                 let message = Message {
                     task_id,
                     text,
@@ -1331,7 +1394,7 @@ impl Assistant {
                     exchange.end(TurnState::Cancelled);
                 }
                 self.stop_reported = self.saving_stop;
-                self.drop_agent();
+                self.running.take();
             }
             _ => {}
         }
@@ -1596,11 +1659,6 @@ impl Assistant {
         cx.notify();
     }
 
-    fn drop_agent(&mut self) -> Option<Running> {
-        self.spent_before = self.spent_micro_dollars();
-        self.running.take()
-    }
-
     fn stop(&mut self, failure: AgentFailure, cx: &mut Context<Self>) {
         tracing::warn!(?failure, "the agent stopped");
         match failure {
@@ -1613,7 +1671,7 @@ impl Assistant {
             | AgentFailure::Quiet
             | AgentFailure::Crashed => {}
         }
-        self.drop_agent();
+        self.running.take();
         if let Some(exchange) = self.exchanges.last_mut()
             && exchange.is_busy()
         {
@@ -1715,7 +1773,7 @@ impl Assistant {
                 ) =>
             {
                 self.fail(Problem::KeyRefused, cx);
-                self.drop_agent();
+                self.running.take();
             }
             AgentEvent::Stopped(failure) => self.stop(failure, cx),
             AgentEvent::TaskSpent { task_id } => {
@@ -1834,6 +1892,7 @@ impl Assistant {
                     });
                     cx.notify();
                 }
+                self.refresh_review(cx);
             }
         }
     }
@@ -3320,7 +3379,7 @@ impl Assistant {
         cx.notify();
 
         cx.spawn(async move |assistant, cx| {
-            let (spent, looked) = see::watch(
+            let looked = see::watch(
                 offer.clone(),
                 folder,
                 project_id,
@@ -3330,7 +3389,6 @@ impl Assistant {
             )
             .await;
             let _ = assistant.update(cx, |assistant, cx| {
-                assistant.spent_before = assistant.spent_before.saturating_add(spent);
                 if let Some(exchange) = assistant.exchanges.get_mut(exchange_index) {
                     // The line under the input counts the whole task, so the look too.
                     let task_id = exchange.task_id();
@@ -3964,7 +4022,7 @@ pub(crate) fn raise(ledger: &Ledger, offer: &AllowanceOffer) -> Result<Option<i6
     ledger.task_limit(&offer.task_id)
 }
 
-fn start_agent(config: Config) -> Result<Running, NotStarted> {
+fn start_agent(config: Config, earlier_chat: Vec<ChatMessage>) -> Result<Running, NotStarted> {
     let (backend, events) = match &config {
         Config::Program(command) => start_program(command.clone()).map_err(NotStarted::Program)?,
         Config::BuiltIn {
@@ -3972,7 +4030,7 @@ fn start_agent(config: Config) -> Result<Running, NotStarted> {
             models,
             thoroughness,
             ..
-        } => start_built_in(project_id.clone(), models, *thoroughness)
+        } => start_built_in(project_id.clone(), models, *thoroughness, earlier_chat)
             .map_err(NotStarted::BuiltIn)?,
     };
 
@@ -3989,6 +4047,7 @@ fn start_built_in(
     project_id: String,
     models: &BTreeMap<String, String>,
     thoroughness: Thoroughness,
+    earlier_chat: Vec<ChatMessage>,
 ) -> Result<(Backend, Receiver<AgentEvent>), Problem> {
     let key = read_key()
         .map_err(|_| Problem::NoKeychain)?
@@ -4008,6 +4067,7 @@ fn start_built_in(
         cheaper: cheaper.filter(|cheaper| cheaper.model_id != model.model_id),
         model,
         project_id,
+        earlier_chat,
     };
     let (agent, events) = BuiltinAgent::start(settings).map_err(|error| {
         tracing::warn!(

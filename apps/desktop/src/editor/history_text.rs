@@ -68,6 +68,7 @@ pub fn edit_kind(operation: &Operation) -> EditKind {
         | Operation::SetCover { .. }
         | Operation::SetCoverImage { .. }
         | Operation::WritePost { .. }
+        | Operation::SetBrief { .. }
         | Operation::AddOverlay { .. }
         | Operation::UpdateOverlay { .. }
         | Operation::DeleteOverlay { .. }
@@ -114,6 +115,7 @@ pub fn sentence(operation: &Operation) -> String {
             tr("Changed the cover", "Изменена обложка")
         }
         Operation::WritePost { .. } => tr("Changed the post", "Изменён текст поста"),
+        Operation::SetBrief { .. } => tr("Changed the brief", "Изменён бриф"),
         Operation::InsertClip { .. } => tr("Added a clip", "Добавлен клип"),
         Operation::SplitClip { .. } => tr("Split a clip in two", "Клип разрезан на два"),
         Operation::TrimClip {

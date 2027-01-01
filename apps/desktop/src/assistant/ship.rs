@@ -16,7 +16,10 @@ use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
 use gpui::{AppContext, AsyncApp, Context, WeakEntity, Window};
 
-use super::{ADVICE_ONLY, Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
+use super::{
+    ADVICE_ONLY, Assistant, CREATION_POLL, MAX_LISTED_VIDEOS, MAX_VIDEO_NAME_CHARS, REPORT_MARGIN,
+    STOPPED, StepKind, TurnId, TurnState,
+};
 use crate::cut;
 use crate::editor::speech_job::{audible, installed_model, recognise, recognise_with};
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
@@ -326,9 +329,25 @@ impl Assistant {
                 } else {
                     ""
                 };
+                let others: Vec<String> = project
+                    .videos
+                    .iter()
+                    .filter(|other| other.video_id != video_id && other.duration() > 0)
+                    .take(MAX_LISTED_VIDEOS)
+                    .map(|other| {
+                        let name = other.name.chars().take(MAX_VIDEO_NAME_CHARS);
+                        format!("{:?}", name.collect::<String>())
+                    })
+                    .collect();
+                let left_out = if others.is_empty() {
+                    String::new()
+                } else {
+                    let others = others.join(", ");
+                    format!(" Only the open video is in this export, not {others}: say so.")
+                };
                 let _ = reply.send(ToolReply::Done {
                     text: format!(
-                        "Queued {names}. The chat will show the result.{held}{subtitled}"
+                        "Queued {names}. The chat will show the result.{held}{subtitled}{left_out}"
                     ),
                     frames_png: Vec::new(),
                 });
@@ -469,6 +488,47 @@ impl Assistant {
                     return;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Checks the video again when it changed after the agent's last check, so that the card
+    /// under a finished reply never lists what the reply already fixed.
+    pub(super) fn refresh_review(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(exchange) = self.exchanges.last() else {
+            return;
+        };
+        let Some((checked, _)) = &exchange.review else {
+            return;
+        };
+        let (turn, video_id) = (exchange.turn(), exchange.video_id);
+        if exchange.state != TurnState::Done
+            || session.video_id() != video_id
+            || Arc::ptr_eq(checked, session.project())
+        {
+            return;
+        }
+        let (folder, project) = (session.folder().to_owned(), session.project().clone());
+        let platforms = cx.global::<Settings>().platforms.clone();
+        cx.spawn(async move |assistant, cx| {
+            let checked = project.clone();
+            let found = cx
+                .background_spawn(
+                    async move { review::check(&folder, &checked, video_id, &platforms) },
+                )
+                .await;
+            // A failed check leaves the old list, which says to run it again.
+            let Ok(findings) = found else {
+                return;
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                let last = assistant.exchanges.last_mut();
+                if let Some(exchange) = last.filter(|exchange| exchange.turn() == turn) {
+                    exchange.review = Some((project, findings));
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
