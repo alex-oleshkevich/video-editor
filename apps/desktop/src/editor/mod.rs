@@ -587,13 +587,20 @@ impl EditorView {
         self.dismiss_overlay(window, cx);
     }
 
+    fn owns_keys(&self, focused: &FocusHandle, window: &Window) -> bool {
+        self.clicked_focus.as_ref() != Some(focused)
+            || window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("Input"))
+    }
+
     /// Call before an overlay takes the focus. One that replaces another keeps the first opener,
     /// but the queue takes no focus and so has none.
     fn remember_opener(&mut self, window: &Window, cx: &App) {
         if matches!(self.overlay, None | Some(Overlay::Queue(_))) {
             // A button the mouse has pressed keeps the focus, but the keys are not its own.
-            self.opener =
-                opener(window, cx).filter(|focused| self.clicked_focus.as_ref() != Some(focused));
+            self.opener = opener(window, cx).filter(|focused| self.owns_keys(focused, window));
         }
     }
 
@@ -603,7 +610,7 @@ impl EditorView {
         let has_own_keys = matches!(self.overlay.take(), Some(Overlay::Queue(_)))
             && window
                 .focused(cx)
-                .is_some_and(|focused| self.clicked_focus.as_ref() != Some(&focused));
+                .is_some_and(|focused| self.owns_keys(&focused, window));
         if !has_own_keys {
             window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
         }
@@ -1248,7 +1255,7 @@ impl Render for EditorView {
                 let is_on_a_control = window.focused(cx).is_some_and(|focused| {
                     focused != editor.focus
                         && focused != editor.chat_focus
-                        && editor.clicked_focus.as_ref() != Some(&focused)
+                        && editor.owns_keys(&focused, window)
                 });
                 if is_on_a_control {
                     cx.propagate();
