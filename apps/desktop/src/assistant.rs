@@ -21,8 +21,8 @@ use editor_agent::{
     removes_material,
 };
 use editor_core::{
-    Author, ChatMessage, Finding, HistoryEntry, Item, MediaId, MessageId, Operation, OperationError,
-    PlatformTable, Project, ReplySteps, TrackKind, VideoId,
+    Author, ChatMessage, Finding, HistoryEntry, Item, MediaId, MessageId, Operation,
+    OperationError, PlatformTable, Project, ReplySteps, TrackKind, VideoId,
 };
 use editor_engine::{ExportStatus, PreviewFrame, video_pictures};
 use editor_media::{Evened, even_loudness};
