@@ -48,6 +48,7 @@ impl EditorView {
             return;
         }
 
+        self.remember_opener(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.overlay = Some(Overlay::Videos(focus));

@@ -3,7 +3,7 @@ use std::f32::consts::TAU;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, MouseButton,
+    Anchor, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, PathBuilder, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, canvas, div, point,
     prelude::*, px,
@@ -31,6 +31,7 @@ pub struct TitleBarView {
     session: Entity<Session>,
     history: Entity<HistoryTab>,
     editor: WeakEntity<EditorView>,
+    videos_focus: FocusHandle,
     pub export_status_place: Rc<Cell<Bounds<Pixels>>>,
     _session_changed: Subscription,
 }
@@ -62,6 +63,7 @@ impl TitleBarView {
             }),
             session,
             editor,
+            videos_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             export_status_place: Rc::default(),
         }
     }
@@ -153,6 +155,7 @@ impl Render for TitleBarView {
                     .child(history_view.clone())
             });
         let videos = button("videos", format!("{}: {name}", tr("Videos", "Видео")))
+            .track_focus(&self.videos_focus)
             .h(BUTTON_SIZE)
             .ml(px(-3.0))
             .px(px(4.0))

@@ -22,10 +22,11 @@ use editor_core::{
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent,
-    Entity, ExternalPaths, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
-    RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px, relative, size,
+    Entity, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels,
+    Point, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px,
+    relative, size,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -46,7 +47,9 @@ use super::{
 };
 use crate::agent_layer::{Reveal, changed_part};
 use crate::language::tr;
-use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
+use crate::parts::{
+    Slider, button, clock_text, icon, icon_button, opener, plain_button, window_room,
+};
 use crate::playback::Playback;
 use crate::session::{Filmstrip, Panel, Session, VideoSwitched, loudest};
 use crate::settings::Settings;
@@ -250,6 +253,8 @@ struct Renaming {
     kind: TrackKind,
     track: u32,
     input: Entity<InputState>,
+    /// What had the focus when the name field opened.
+    opener: Option<FocusHandle>,
     _typed: Subscription,
 }
 
@@ -413,20 +418,28 @@ impl TimelineView {
                 timeline.end_rename(window, cx);
             }
         });
+        let opener = opener(window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         self.renaming = Some(Renaming {
             kind,
             track,
             input,
+            opener,
             _typed: typed,
         });
         cx.notify();
     }
 
-    fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(renaming) = self.renaming.take() else {
             return;
         };
+        // After a click elsewhere the keys stay where the person put them.
+        if renaming.input.focus_handle(cx).is_focused(window)
+            && let Some(opener) = &renaming.opener
+        {
+            window.focus(opener, cx);
+        }
         let written = renaming.input.read(cx).value();
         self.session.update(cx, |session, cx| {
             let video = session.video();

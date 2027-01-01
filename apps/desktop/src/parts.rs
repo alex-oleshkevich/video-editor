@@ -225,6 +225,14 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> State
     plain_button(id, label).hover(|style| style.bg(theme::raised()))
 }
 
+/// What to give the keys back to when the thing now opening closes. Nothing after a mouse press:
+/// the keys then go to the default of the screen.
+pub fn opener(window: &Window, cx: &App) -> Option<FocusHandle> {
+    window
+        .focused(cx)
+        .filter(|_| window.last_input_was_keyboard())
+}
+
 /// For a caller with a hover of its own: an element takes one hover style only.
 pub fn plain_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
