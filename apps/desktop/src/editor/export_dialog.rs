@@ -625,7 +625,8 @@ impl ExportDialog {
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
-                if Arc::ptr_eq(&source, dialog.session.read(cx).project()) {
+                let session = dialog.session.read(cx);
+                if session.video_id() == video_id && Arc::ptr_eq(&source, session.project()) {
                     dialog.stories = Some(parts);
                     cx.notify();
                 }

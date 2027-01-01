@@ -66,7 +66,7 @@ use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::window_room;
 use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
-use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session};
+use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session, VideoSwitched};
 use crate::settings::Settings;
 use crate::theme;
 use gpui_component::window_paddings;
@@ -310,6 +310,7 @@ pub struct EditorView {
     full_screen: Option<FullScreen>,
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
+    _video_switched: Subscription,
     _turn_changed: [Subscription; 2],
     _focus_lost: Subscription,
     _focus_moved: Subscription,
@@ -469,6 +470,15 @@ impl EditorView {
             full_screen: None,
             measured: None,
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            _video_switched: cx.subscribe_in(
+                &session,
+                window,
+                |editor, _, _: &VideoSwitched, window, cx| {
+                    if matches!(editor.overlay, Some(Overlay::Export(_))) {
+                        editor.dismiss_overlay(window, cx);
+                    }
+                },
+            ),
             _turn_changed: [
                 cx.observe(&assistant, |editor, _, cx| editor.tell_turn(cx)),
                 cx.observe(&crate::creation::jobs(cx), |editor, _, cx| {
