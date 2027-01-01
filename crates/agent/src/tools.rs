@@ -194,7 +194,7 @@ struct Estimate {
     #[schemars(description = "What would be made")]
     what: Creation,
     prompt: String,
-    #[schemars(description = "Length of what is made, ms")]
+    #[schemars(description = "Length of the result, ms")]
     duration_ms: Option<i64>,
     #[schemars(with = "Option<String>")]
     from_media_id: Option<MediaId>,

@@ -379,9 +379,10 @@ pub enum OperationError {
     #[error("one batch can change only one video")]
     SeveralVideos,
     #[error(
-        "the {} track at index {1} is locked, and only the person can unlock it: leave it and tell \
+        "the {} track at index {} is locked, and only the person can unlock it: leave it and tell \
          them",
-        .0.name()
+        .0.name(),
+        .1
     )]
     LockedTrack(TrackKind, u32),
     #[error("too many returns in this reply: stop and tell the person what you tried")]

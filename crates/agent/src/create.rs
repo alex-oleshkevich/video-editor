@@ -25,7 +25,7 @@ pub enum Creation {
 pub struct CreateRequest {
     #[schemars(description = "What to make, or what to change")]
     pub prompt: String,
-    #[schemars(description = "Length of the new file, ms")]
+    #[schemars(description = "Length of the result, ms")]
     pub duration_ms: Option<i64>,
     #[schemars(with = "Option<String>", description = "Media to start from")]
     pub from_media_id: Option<MediaId>,
