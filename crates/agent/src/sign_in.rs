@@ -511,9 +511,10 @@ function Stop-LoginChildren($parent) {{
     foreach ($child in $own) {{
         if ($child.ParentProcessId -ne $parent.ProcessId -or
             $child.CreationDate -le $parent.CreationDate) {{ continue }}
-        if ($child.Name -notmatch '^(cmd|node|claude|codex|codex-acp|agy|grok|muse)\.exe$' -or
-            !$child.CommandLine -or $child.CommandLine -match '(?:^|\s)"?https?://') {{ continue }}
+        if (!$child.CommandLine -or $child.CommandLine -match '(?:^|\s)"?https?://' -or
+            $child.Name -match '^(chrome|msedge|firefox|brave|opera|vivaldi|iexplore)\.exe$') {{ continue }}
         Stop-LoginChildren $child
+        if ($child.Name -notmatch '^(cmd|powershell|pwsh|node|claude|codex|codex-acp|agy|grok|muse)\.exe$') {{ continue }}
         try {{
             $process = Get-Process -Id $child.ProcessId
             $null = $process.Handle
