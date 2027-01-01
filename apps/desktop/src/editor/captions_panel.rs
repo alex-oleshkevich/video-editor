@@ -96,7 +96,7 @@ pub struct CaptionsPanel {
     model: Option<&'static Model>,
     language: usize,
     polling: Option<Task<()>>,
-    _changed: [Subscription; 3],
+    _changed: [Subscription; 4],
 }
 
 enum Speech {
@@ -120,9 +120,17 @@ impl CaptionsPanel {
         let words = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4));
         let playback = session.read(cx).playback.clone();
         let speech_video = session.read(cx).video_id();
+        let mut trimming = session.read(cx).pending_trim.is_some();
 
         Self {
             _changed: [
+                cx.observe(&session, move |_, session, cx| {
+                    let pending = session.read(cx).pending_trim.is_some();
+                    if pending != trimming {
+                        trimming = pending;
+                        cx.notify();
+                    }
+                }),
                 cx.observe_in(
                     &session.read(cx).echo.clone(),
                     window,
@@ -470,6 +478,9 @@ impl CaptionsPanel {
     fn export_subtitles(&self, is_vtt: bool, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let current = session.read(cx);
+        if current.pending_trim.is_some() {
+            return;
+        }
         let video = current.video();
         let project_folder = current.folder().to_owned();
         let (captions, rate) = (video.captions.clone(), video.frame_rate);
@@ -819,6 +830,17 @@ impl CaptionsPanel {
     fn file_buttons(&self, has_phrases: bool, cx: &mut Context<Self>) -> AnyElement {
         let button =
             |id: &'static str, label: &'static str| raised_button(id, label).whitespace_nowrap();
+        let trimming = self.session.read(cx).pending_trim.is_some();
+        let save = |id, label, is_vtt| {
+            let button = button(id, label);
+            if trimming {
+                button.tab_stop(false).cursor_default().opacity(0.5)
+            } else {
+                button.on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.export_subtitles(is_vtt, window, cx);
+                }))
+            }
+        };
 
         div()
             .flex()
@@ -834,18 +856,11 @@ impl CaptionsPanel {
                     })),
             )
             .when(has_phrases, |row| {
-                row.child(
-                    button("export-srt", tr("Save SRT", "Сохранить SRT")).on_click(cx.listener(
-                        |panel, _, window, cx| panel.export_subtitles(false, window, cx),
-                    )),
-                )
-                .child(
-                    button("export-vtt", tr("Save VTT", "Сохранить VTT")).on_click(
-                        cx.listener(|panel, _, window, cx| {
-                            panel.export_subtitles(true, window, cx)
-                        }),
-                    ),
-                )
+                row.child(save("export-srt", tr("Save SRT", "Сохранить SRT"), false))
+                    .child(save("export-vtt", tr("Save VTT", "Сохранить VTT"), true))
+                    .when(trimming, |row| {
+                        row.child(tr("Wait for the trim to finish", "Дождитесь окончания обрезки"))
+                    })
             })
             .into_any_element()
     }

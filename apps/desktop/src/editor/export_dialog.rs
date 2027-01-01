@@ -257,7 +257,6 @@ impl ExportDialog {
         };
         editor_media::forget_failed_trials();
         dialog.try_encoders(cx);
-        dialog.load_cover(cx);
         dialog.check_folder(false, window, cx);
         dialog.find_stories_parts(cx);
         dialog.check(cx);
@@ -265,6 +264,7 @@ impl ExportDialog {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
+        self.load_cover(cx);
         let session = self.session.read(cx);
         let folder = session.folder().to_owned();
         let (project, video_id) = (session.project().clone(), session.video_id());
@@ -438,6 +438,8 @@ impl ExportDialog {
     }
 
     fn load_cover(&mut self, cx: &mut Context<Self>) {
+        self.cover = None;
+        self.cover_job = None;
         let session = self.session.read(cx);
         let video = session.video();
         let duration = video.duration();
@@ -454,6 +456,7 @@ impl ExportDialog {
         let folder = session.folder().to_owned();
         let (project, video_id) = (session.project().clone(), session.video_id());
         let media_id = video.cover_media_id;
+        let source = project.clone();
         self.cover_job = Some(cx.spawn(async move |dialog, cx| {
             let cover = cx
                 .background_spawn(async move {
@@ -468,8 +471,11 @@ impl ExportDialog {
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
-                dialog.cover = cover;
-                cx.notify();
+                let session = dialog.session.read(cx);
+                if session.video_id() == video_id && Arc::ptr_eq(&source, session.project()) {
+                    dialog.cover = cover;
+                    cx.notify();
+                }
             });
         }));
     }
@@ -481,7 +487,6 @@ impl ExportDialog {
         });
         self.choosing_cover = false;
         self.cover_refused = false;
-        self.load_cover(cx);
         cx.notify();
     }
 
@@ -527,7 +532,6 @@ impl ExportDialog {
                 });
                 dialog.choosing_cover = false;
                 dialog.cover_refused = false;
-                dialog.load_cover(cx);
                 cx.notify();
             });
         })
@@ -575,7 +579,6 @@ impl ExportDialog {
                             });
                             dialog.choosing_cover = false;
                             dialog.cover_refused = false;
-                            dialog.load_cover(cx);
                             cx.notify();
                         })),
                     )
