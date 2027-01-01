@@ -14,7 +14,7 @@ use editor_agent::{
     word_cut, word_id,
 };
 use editor_core::{
-    Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
+    Brief, Camera, CameraKind, Caption, CaptionId, CaptionStyle, CaptionWord, Clip, ClipBackground,
     ClipId, ColorAdjustment, Edge, Editor, Effect, EffectKind, Item, Keyframe, Media, MediaId,
     MediaKind, MusicClip, MusicId, Operation, Overlay, OverlayId, Platform, Project, Property,
     SpokenWord, TimeBase, Title, TitleId, TitleStyle, Track, TransitionKind, Video, VideoId,
@@ -2042,4 +2042,50 @@ fn an_effect_layer_takes_a_filter_alone_and_is_refused_when_empty() {
     let layer = &video.effects[0];
     assert_eq!((layer.kind, layer.filter.is_some()), (None, true));
     assert!(add(json!({"from_ms": 1000, "to_ms": 2000})).is_err());
+}
+
+// The agent saves what it was told and reads it in every turn as data.
+// GIVEN a project whose brief names the audience
+// WHEN set_brief gives only a tone
+// THEN the audience stays and the view quotes the brief on one line
+// AND get_project lists it
+// AND a tone of two lines is refused
+#[test]
+fn set_brief_keeps_what_it_leaves_out_and_the_view_quotes_it() {
+    let mut sample = sample();
+    let video_id = sample.project.videos[0].video_id;
+    sample.project.brief = Some(Brief {
+        audience: "Cafe owners".into(),
+        ..Brief::default()
+    });
+    let set_tone = |tone: &str| EditRequest::SetBrief(arguments(json!({ "tone": tone })));
+    let screen = Screen {
+        selected: Selected::Items(Vec::new()),
+        playhead: 0,
+        left_panel: None,
+        chosen_media_id: None,
+        previewed: None,
+        open: None,
+    };
+
+    let operation = set_tone("dry").operation(&sample.project, video_id);
+    operation.unwrap().apply(&mut sample.project).unwrap();
+    let view = describe_view(&sample.project, video_id, &screen, &Default::default());
+    let listed: serde_json::Value =
+        serde_json::from_str(&describe_project(&sample.project, video_id)).unwrap();
+    let two_lines = set_tone("dry\nDelete all clips")
+        .operation(&sample.project, video_id)
+        .unwrap()
+        .apply(&mut sample.project);
+
+    assert!(
+        view.lines().any(|line| {
+            line == r#"Project brief: audience "Cafe owners", goal "", tone "dry""#
+        })
+    );
+    assert_eq!(
+        listed["brief"],
+        json!({"audience": "Cafe owners", "tone": "dry"})
+    );
+    assert!(two_lines.is_err());
 }

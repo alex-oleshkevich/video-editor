@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_core::{
-    Author, Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor, Effect,
-    EffectId, EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant, Media,
-    MediaId, MediaKind, MusicId, Operation, Overlay, Placement, Project, SaveQueue, StorageError,
-    TextLook, TimeBase, Title, TitleId, TitleStyle, Track, Tracks, Transition, folder_inside,
-    load_project, media_path, save_project,
+    Author, Brief, Caption, CaptionId, CaptionWord, Clip, ClipLayers, ColorAdjustment, Editor,
+    Effect, EffectId, EffectKind, EffectLayer, Filter, FilterKind, FrameRate, GeneratedVariant,
+    Media, MediaId, MediaKind, MusicId, Operation, Overlay, Placement, Project, SaveQueue,
+    StorageError, TextLook, TimeBase, Title, TitleId, TitleStyle, Track, Tracks, Transition,
+    VideoId, folder_inside, load_project, media_path, save_project,
 };
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -1296,4 +1296,96 @@ fn invalid_audio_lengths_are_refused() {
         ));
     }
     fs::remove_dir_all(folder).unwrap();
+}
+
+// The brief is optional in the project file, and undo takes it back after a reopen.
+// GIVEN a project without a brief
+// WHEN it is saved, then the person saves a brief with a key and the project is opened again
+// THEN the first file has no brief and the opened one has it without the key
+// AND one undo takes it away and one redo brings it back
+// AND a brief over 300 characters in the file makes loading fail
+#[test]
+fn a_brief_is_optional_capped_and_undone_after_a_reopen() {
+    let folder = temporary_folder("brief");
+    let project = Project::new("Brief");
+    let video_id = project.videos[0].video_id;
+    let file = folder.join("project.json");
+    save_project(&folder, &project).unwrap();
+    assert!(!fs::read_to_string(&file).unwrap().contains("\"brief\""));
+
+    let brief = Brief {
+        goal: "Visits".into(),
+        ..Brief::default()
+    };
+    let typed = Brief {
+        tone: "sk-or-v1-0123456789abcdef0123".into(),
+        ..brief.clone()
+    };
+    let brief = Brief {
+        tone: "[key]".into(),
+        ..brief
+    };
+    let mut editor = Editor::new(project);
+    editor
+        .apply(Operation::SetBrief {
+            video_id,
+            brief: typed,
+        })
+        .unwrap();
+    let saves = SaveQueue::new();
+    saves.put_editor(folder.clone(), editor);
+    assert!(saves.write().is_empty());
+
+    let mut opened = SaveQueue::new().open(&folder).unwrap();
+    assert_eq!(opened.project.brief.as_ref(), Some(&brief));
+    opened.editor.undo(video_id);
+    assert_eq!(opened.editor.project().brief, None);
+    opened.editor.redo(video_id);
+    assert_eq!(opened.editor.project().brief.as_ref(), Some(&brief));
+
+    let mut json = serde_json::to_value(opened.editor.project().as_ref()).unwrap();
+    json["brief"]["goal"] = "a".repeat(301).into();
+    fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(matches!(
+        load_project(&folder),
+        Err(StorageError::Damaged(_))
+    ));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+// The brief belongs to the project, and a step of one video does not take back another's.
+// GIVEN two videos, a brief saved in the first and then changed in the second
+// WHEN the first video is undone
+// THEN the brief of the second stays
+// AND a return in the second to before its change brings back the first brief
+#[test]
+fn undo_of_one_video_keeps_a_brief_changed_in_another() {
+    let mut editor = Editor::new(Project::new("Brief"));
+    let first = editor.project().videos[0].video_id;
+    let mut video = editor.project().videos[0].clone();
+    video.video_id = VideoId::new();
+    let second = video.video_id;
+    editor
+        .apply(Operation::AddVideo {
+            video: Box::new(video),
+            after: None,
+        })
+        .unwrap();
+    let brief = |tone: &str| {
+        Some(Brief {
+            tone: tone.into(),
+            ..Brief::default()
+        })
+    };
+    for (video_id, tone) in [(first, "dry"), (second, "warm")] {
+        let brief = brief(tone).unwrap();
+        editor
+            .apply(Operation::SetBrief { video_id, brief })
+            .unwrap();
+    }
+
+    editor.undo(first);
+    assert_eq!(editor.project().brief, brief("warm"));
+    editor.return_to(Author::Person, second, 0).unwrap();
+    assert_eq!(editor.project().brief, brief("dry"));
 }
