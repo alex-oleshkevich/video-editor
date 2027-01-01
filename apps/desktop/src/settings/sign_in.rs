@@ -8,8 +8,9 @@ use std::time::Duration;
 use anyhow::Result;
 use editor_agent::{Account, AgentCommand, SignIn, SignInEvent, SignInState};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Global, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, BorrowAppContext, ClipboardItem, Context, Div, Global, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, prelude::*, px,
 };
 use gpui_component::ActiveTheme;
 
@@ -164,6 +165,26 @@ pub(super) fn check(kind: AgentKind, cx: &mut App) {
     if let Some(run) = run(kind, SignIn::ask, cx) {
         replace(kind, Some(Attempt::Asking { run, ended }), cx);
     }
+}
+
+/// A start of the agent worked, so how an earlier sign in ended says nothing any more.
+pub fn forget_ended(command: &AgentCommand, cx: &mut App) {
+    if !cx.has_global::<SignIns>() {
+        return;
+    }
+    cx.update_global::<SignIns, _>(|sign_ins, cx| {
+        let agent = &cx.global::<Settings>().agent;
+        for (kind, row) in &mut sign_ins.0 {
+            if agent.command_of(*kind).as_ref() != Some(command) {
+                continue;
+            }
+            match &mut row.attempt {
+                Some(Attempt::Ended(_)) => row.attempt = None,
+                Some(Attempt::Asking { ended, .. }) => *ended = None,
+                _ => {}
+            }
+        }
+    });
 }
 
 /// Ends every sign in before the app quits, and waits for it: no process of one stays.
