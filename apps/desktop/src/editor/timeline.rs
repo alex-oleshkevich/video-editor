@@ -474,20 +474,24 @@ impl TimelineView {
         };
 
         if let Some((start, _)) = video.span(item) {
-            self.reveal(self.rows(cx).of_item(video, item), start, cx);
+            self.reveal(self.rows(cx).of_item(video, item), start, START, cx);
         }
         self.session
             .update(cx, |session, cx| session.select_item(item, cx));
         cx.notify();
     }
 
-    /// Scrolls so that this row and frame are in view, with what is around them.
-    fn reveal(&mut self, row: Option<Row>, start: i64, cx: &mut Context<Self>) {
+    /// The middle of the room for clips.
+    fn middle(&self) -> f32 {
+        (START + self.width) / 2.0
+    }
+
+    /// Scrolls so that this row and frame are in view: a frame that was not comes to `place`.
+    fn reveal(&mut self, row: Option<Row>, start: i64, place: f32, cx: &mut Context<Self>) {
         let video = self.session.read(cx).video();
         let x = self.scale(video).x(start);
         if !(START..self.width - GUTTER).contains(&x) {
-            let middle = (START + self.width) / 2.0;
-            self.scroll = (self.scroll + x - middle).clamp(0.0, self.max_scroll(video));
+            self.scroll = (self.scroll + x - place).clamp(0.0, self.max_scroll(video));
         }
         if let Some(row) = row {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);

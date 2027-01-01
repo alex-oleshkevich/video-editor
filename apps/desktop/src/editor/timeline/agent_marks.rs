@@ -476,9 +476,9 @@ impl AgentMarks {
     }
 
     fn show_change(&mut self, row: Row, start: i64, cx: &mut Context<Self>) {
-        let _ = self
-            .timeline
-            .update(cx, |timeline, cx| timeline.reveal(Some(row), start, cx));
+        let _ = self.timeline.update(cx, |timeline, cx| {
+            timeline.reveal(Some(row), start, timeline.middle(), cx)
+        });
         let layer = self.session.read(cx).agent_layer.clone();
         layer.update(cx, |layer, cx| layer.close_pill(cx));
     }
