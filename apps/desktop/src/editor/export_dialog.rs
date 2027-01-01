@@ -203,12 +203,14 @@ impl ExportDialog {
 
         let _session_changed = cx.observe(&session, |dialog, session, cx| {
             let revision = session.read(cx).analysis_revision;
-            if dialog.analysis_revision != revision {
+            let changed = !Arc::ptr_eq(&dialog.checked, session.read(cx).project());
+            if changed {
+                dialog.stories = None;
+                dialog.check(cx);
+            }
+            if changed || dialog.analysis_revision != revision {
                 dialog.analysis_revision = revision;
                 dialog.find_stories_parts(cx);
-            }
-            if !Arc::ptr_eq(&dialog.checked, session.read(cx).project()) {
-                dialog.check(cx);
             }
             cx.notify();
         });
@@ -612,6 +614,7 @@ impl ExportDialog {
 
         let folder = session.folder().to_owned();
         let (project, video_id) = (session.project().clone(), session.video_id());
+        let source = project.clone();
         cx.spawn(async move |dialog, cx| {
             let parts = cx
                 .background_spawn(async move {
@@ -619,8 +622,10 @@ impl ExportDialog {
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
-                dialog.stories = Some(parts);
-                cx.notify();
+                if Arc::ptr_eq(&source, dialog.session.read(cx).project()) {
+                    dialog.stories = Some(parts);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1116,6 +1121,9 @@ impl ExportDialog {
 
     /// Why the export cannot start.
     fn blocker(&self, cx: &App) -> Option<SharedString> {
+        if self.session.read(cx).pending_trim.is_some() {
+            return Some(tr("Wait for the trim to finish", "Дождитесь окончания обрезки").into());
+        }
         if let Some((_, name)) = &self.lost {
             let lost = tr("A file is missing:", "Пропал файл:");
             let next = tr("Restore or remove it", "Верните или уберите его");

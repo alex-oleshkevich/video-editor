@@ -25,6 +25,7 @@ pub(super) struct Trim {
     asked: Option<i64>,
     request: Option<Arc<()>>,
     answer: Option<Task<()>>,
+    released_at: Option<u64>,
 }
 
 impl Trim {
@@ -96,6 +97,7 @@ impl TimelineView {
             asked: None,
             request: None,
             answer: None,
+            released_at: None,
         }));
     }
 
@@ -255,6 +257,10 @@ impl TimelineView {
         if trim.asked != Some(wanted) || trim.answer.is_none() {
             Self::ask_trim(&mut trim, wanted, window, cx);
         }
+        if trim.checked.take().is_some() {
+            self.show_project(window, cx);
+        }
+        trim.released_at = Some(self.session.read(cx).playback.read(cx).seek_revision);
         let request = trim.request.clone();
         self.released = Some(trim);
         self.session.update(cx, |session, cx| {
@@ -277,16 +283,23 @@ impl TimelineView {
         if trim.is_stale(self.session.read(cx)) {
             return;
         }
+        // Committing resets playback, so check for a later seek before the commit.
+        let playback = self.session.read(cx).playback.clone();
+        let moved = trim
+            .released_at
+            .is_some_and(|revision| revision != playback.read(cx).seek_revision);
         let (clip_id, edge) = (trim.clip_id, trim.edge);
         self.session
             .update(cx, |session, cx| session.commit_trim(edit, window, cx));
 
+        if moved {
+            return;
+        }
         let session = self.session.read(cx);
         if Arc::ptr_eq(&trim.grabbed, session.project()) {
             self.show_project(window, cx);
             return;
         }
-        let playback = session.playback.clone();
         if let Some(placed) = session.video().placed_clip(clip_id) {
             let frame = edge_frame(placed, edge);
             playback.update(cx, |playback, cx| playback.seek(frame, window, cx));

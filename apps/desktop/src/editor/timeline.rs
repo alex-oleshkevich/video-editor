@@ -636,9 +636,6 @@ impl TimelineView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.released.is_some() {
-            self.cancel_trim(window, cx);
-        }
         if self.selected_keyframe.take().is_some() {
             cx.notify();
         }
@@ -680,7 +677,7 @@ impl TimelineView {
             playback.update(cx, |playback, cx| playback.toggle(window, cx));
         }
         match item {
-            Item::Clip(clip_id) => self.press_clip(clip_id, x, cx),
+            Item::Clip(clip_id) => self.press_clip(clip_id, x, window, cx),
             Item::Overlay(_) => {
                 self.grab_overlay(x, cx);
             }
@@ -720,7 +717,7 @@ impl TimelineView {
             .update(cx, |session, cx| session.select_item(item, cx));
     }
 
-    fn press_clip(&mut self, clip_id: ClipId, x: f32, cx: &mut Context<Self>) {
+    fn press_clip(&mut self, clip_id: ClipId, x: f32, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
@@ -739,6 +736,7 @@ impl TimelineView {
             };
             Some((placed.clip.clip_id, edge))
         }) {
+            self.cancel_trim(window, cx);
             self.start_trim(clip_id, edge, x, cx);
             return;
         }
@@ -1475,11 +1473,10 @@ impl TimelineView {
             }
             _ => None,
         };
-        let held = match &self.drag {
-            Some(Drag::Trim(trim)) => Some(trim),
-            _ => self.released.as_ref(),
+        let trimmed = match &self.drag {
+            Some(Drag::Trim(trim)) => trim.drawn(session),
+            _ => None,
         };
-        let trimmed = held.and_then(|trim| trim.drawn(session));
         let last = video.clips.len().saturating_sub(1);
         let film_top = rows
             .get(TrackKind::Main, 0)
