@@ -21,7 +21,10 @@ use gpui::{
 };
 use gpui_component::menu::ContextMenuExt;
 
+mod agent_outline;
 mod in_place;
+
+pub(super) use agent_outline::AgentOutline;
 
 use super::compare::Compare;
 use super::crop;
