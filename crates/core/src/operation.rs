@@ -361,15 +361,15 @@ pub enum Operation {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum OperationError {
-    #[error("{0} is not in the project")]
+    #[error("{0} is not in the project: read the project again for its ids")]
     NotFound(&'static str),
-    #[error("{0} is outside the allowed range")]
+    #[error("{0} is outside the allowed range, so nothing was changed: give another value")]
     OutOfRange(&'static str),
-    #[error("the edit would make the project unreadable: {0}")]
+    #[error("the edit would make the project unreadable, so try it another way: {0}")]
     InvalidProject(String),
     #[error("the new source is shorter than the clip: trim the clip first")]
     SourceTooShort,
-    #[error("the media kind does not fit here")]
+    #[error("the media kind does not fit here: use media of a fitting kind")]
     WrongMediaKind,
     #[error(
         "the sound of this clip is detached and plays at normal speed only: delete that sound and \
@@ -378,7 +378,11 @@ pub enum OperationError {
     DetachedSound,
     #[error("one batch can change only one video")]
     SeveralVideos,
-    #[error("the {} track number {} is locked, and only the person can unlock it", .0.name(), .1 + 1)]
+    #[error(
+        "the {} track at index {1} is locked, and only the person can unlock it: leave it and tell \
+         them",
+        .0.name()
+    )]
     LockedTrack(TrackKind, u32),
     #[error("too many returns in this reply: stop and tell the person what you tried")]
     TooManyReturns,

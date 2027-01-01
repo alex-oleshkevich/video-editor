@@ -697,7 +697,7 @@ impl Session {
         let call = ToolCall { action, reply };
         self.events
             .send(AgentEvent::Tool(Box::new(call)))
-            .map_err(|_| "the editor is closed")?;
+            .map_err(|_| "the editor is closed: stop now")?;
         match tokio::task::spawn_blocking(move || answer.recv_timeout(timeout)).await {
             Ok(Ok(ToolReply::Done { text, frames_png })) => {
                 task.video_id = chosen_video_id.or(task.video_id);
@@ -714,7 +714,9 @@ impl Session {
                 Ok((text, Vec::new()))
             }
             Ok(Ok(ToolReply::Refused(reason))) => Err(self.failed(reason)),
-            _ => Err(self.failed("the editor did not answer".to_owned())),
+            _ => Err(self.failed(
+                "the editor did not answer: check get_project before you try again".to_owned(),
+            )),
         }
     }
 

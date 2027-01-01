@@ -25,6 +25,7 @@ pub enum Creation {
 pub struct CreateRequest {
     #[schemars(description = "What to make, or what to change")]
     pub prompt: String,
+    #[schemars(description = "Length of the new file, ms")]
     pub duration_ms: Option<i64>,
     #[schemars(with = "Option<String>", description = "Media to start from")]
     pub from_media_id: Option<MediaId>,
@@ -47,8 +48,13 @@ impl CreateRequest {
         let Some(media_id) = self.from_media_id else {
             return Ok(None);
         };
-        let media = project.media(media_id).context("there is no such media")?;
-        ensure!(media.kind != MediaKind::Audio, "this media has no picture");
+        let media = project
+            .media(media_id)
+            .context("there is no such media: get_project lists the media")?;
+        ensure!(
+            media.kind != MediaKind::Audio,
+            "this media has no picture: give a video or a photo"
+        );
         let length_ms = media.time_base.ticks_to_micros(media.duration) / MICROS_PER_MS;
         let from_ms = self.from_ms.unwrap_or(0);
         let to_ms = self.to_ms.unwrap_or(length_ms);
@@ -77,11 +83,11 @@ impl CreateRequest {
                 .iter()
                 .flatten()
                 .all(|ms| (0..=MAX_TIME_MS).contains(ms)),
-            "a time is outside the video"
+            "a time is negative or over 24 hours: check duration_ms, from_ms and to_ms"
         );
         ensure!(
             self.from_media_id.is_some() || (self.from_ms.is_none() && self.to_ms.is_none()),
-            "a range needs from_media_id"
+            "a range needs from_media_id: give it, or leave out from_ms and to_ms"
         );
         ensure!(
             what != Creation::VideoEdit || self.from_media_id.is_some() && self.to_ms.is_some(),
@@ -89,7 +95,7 @@ impl CreateRequest {
         );
         ensure!(
             !matches!(what, Creation::Music | Creation::Sound) || self.from_media_id.is_none(),
-            "music and sounds are made from words only"
+            "music and sounds are made from words only: leave out from_media_id"
         );
 
         Ok(())
