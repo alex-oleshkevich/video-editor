@@ -160,6 +160,11 @@ fn main() {
         }
         return;
     }
+    if arguments == ["acp", "--trust-workspace", "--preset", "empty"] {
+        assert_eq!(std::env::var("MUSE_DISABLE_APPROVAL_JUDGE").unwrap(), "1");
+        fake_agent(Some("muse"));
+        return;
+    }
     match arguments.first().map(String::as_str) {
         Some(FAKE_AGENT) => fake_agent(arguments.get(1).map(String::as_str)),
         // An error is what a refused bridge ends with.
@@ -170,6 +175,7 @@ fn main() {
             a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes();
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
+            muse_starts_with_only_editor_tools_and_asks();
             the_line_about_the_frame_goes_only_with_the_picture();
             an_outside_turn_without_an_answer_says_why();
             a_question_about_an_edit_names_its_files_and_their_change();
@@ -522,6 +528,27 @@ fn an_agent_is_made_to_ask_before_its_first_message() {
         }
         assert_eq!(next_text(&events), "\"approve\"");
     }
+}
+
+// Muse gets no tool of its own and asks the person, not a model of its own.
+// GIVEN the editor's Muse option
+// WHEN a message is sent
+// THEN Muse was started without its tools and its approval judge
+// AND it was put in the mode that asks before an action, after a warning at the start
+fn muse_starts_with_only_editor_tools_and_asks() {
+    let command = AgentCommand::Muse {
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    };
+    assert!(command.needs_start_warning());
+
+    let this_program = std::env::current_exe().unwrap();
+    let (agent, events) = Agent::start(command, std::env::temp_dir(), this_program, &[]).unwrap();
+    agent.send(message("cut the pauses"));
+
+    assert_eq!(next_text(&events), "\"promptUnmatched\"");
 }
 
 // The app can tell the person what to do when the agent cannot run.
@@ -1120,6 +1147,7 @@ fn fake_agent(mode: Option<&str>) {
                 let mut result = json!({ "sessionId": "session" });
                 let (current, offered): (&str, &[&str]) = match mode {
                     Some("goose") => ("auto", &["auto", "approve"]),
+                    Some("muse") => ("onRequest", &["allowAll", "promptUnmatched", "onRequest"]),
                     Some("never-asks" | "config-mode" | "keeps-auto" | "leaves-in-reply") => {
                         ("", &[])
                     }
@@ -1222,7 +1250,7 @@ fn fake_agent(mode: Option<&str>) {
                     }));
                     continue;
                 }
-                if mode == Some("goose") || mode == Some("config-mode") {
+                if matches!(mode, Some("goose" | "config-mode" | "muse")) {
                     say(&asking_mode.to_string());
                     write(
                         &mut output,

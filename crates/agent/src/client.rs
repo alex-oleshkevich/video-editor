@@ -50,8 +50,10 @@ const QUIET_TIMEOUT: Duration = Duration::from_secs(600);
 const WENT_QUIET: &str = "the agent went quiet";
 const MAX_MODELS: usize = 100;
 const MAX_MODEL_TEXT: usize = 100;
-// The modes in which Claude Code and Gemini CLI ("default") and Goose ("approve") ask the person.
-const ASKING_MODES: [&str; 2] = ["default", "approve"];
+// The modes in which Claude Code and Gemini CLI ("default"), Goose ("approve") and Muse ask.
+const ASKING_MODES: [&str; 3] = ["default", "approve", "promptUnmatched"];
+// "empty" leaves no tool of Muse's own, and only a trusted folder starts the editor's tools.
+const MUSE_ARGUMENTS: [&str; 4] = ["acp", "--trust-workspace", "--preset", "empty"];
 // Codex's other modes let it write, or have a second model answer in the person's place.
 const CODEX_ASKING_MODE: &str = "read-only";
 
@@ -222,6 +224,13 @@ async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgent
     };
     let program = match command {
         AgentCommand::Codex { program } => program,
+        AgentCommand::Muse { program } => {
+            return Ok(launch_of(program)
+                .args(MUSE_ARGUMENTS)
+                .env("MUSE_EXPERIMENTAL_ACP", "on")
+                // Else a second model answers what Muse asks, in the person's place.
+                .env("MUSE_DISABLE_APPROVAL_JUDGE", "1"));
+        }
         AgentCommand::ClaudeCode { program, arguments }
         | AgentCommand::Outside {
             program, arguments, ..

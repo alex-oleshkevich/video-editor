@@ -14,7 +14,7 @@ use crate::language::{Language, tr};
 use crate::parts::{field_ring, icon, plain_button, primary_button, switch};
 use crate::theme;
 
-pub const KINDS: [AgentKind; 10] = [
+pub const KINDS: [AgentKind; 11] = [
     AgentKind::BuiltIn,
     AgentKind::ClaudeCode,
     AgentKind::Codex,
@@ -24,6 +24,7 @@ pub const KINDS: [AgentKind; 10] = [
     AgentKind::Cursor,
     AgentKind::Antigravity,
     AgentKind::Grok,
+    AgentKind::Muse,
     AgentKind::Other,
 ];
 /// The padding of an agent card.
@@ -139,6 +140,16 @@ impl AgentKind {
                     "irm https://x.ai/cli/install.ps1 | iex",
                 ],
                 "grok login",
+            ),
+            Self::Muse => setup(
+                "muse",
+                ".exe",
+                "",
+                [
+                    "curl -fsSL https://dev.meta.ai/install.sh | bash",
+                    "irm https://dev.meta.ai/install.ps1 | iex",
+                ],
+                "muse login",
             ),
         }
     }
@@ -378,6 +389,7 @@ impl SettingsView {
                         | AgentKind::Cursor
                         | AgentKind::Antigravity
                         | AgentKind::Grok
+                        | AgentKind::Muse
                 )
             })
             .map(|kind| kind.name())

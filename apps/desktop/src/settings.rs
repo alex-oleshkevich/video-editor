@@ -158,6 +158,7 @@ pub enum AgentKind {
     Cursor,
     Antigravity,
     Grok,
+    Muse,
     Other,
 }
 
@@ -173,6 +174,7 @@ impl AgentKind {
             Self::Cursor => "Cursor",
             Self::Antigravity => "Antigravity",
             Self::Grok => "Grok",
+            Self::Muse => "Muse",
             Self::Other => tr("Own agent", "Свой агент"),
         }
     }
@@ -229,6 +231,9 @@ impl AgentChoice {
                     arguments: vec!["-y".into(), CLAUDE_PACKAGE.into()],
                 })
             }
+            AgentKind::Muse => Some(AgentCommand::Muse {
+                program: kind.setup()?.program_file(),
+            }),
             AgentKind::Gemini
             | AgentKind::OpenCode
             | AgentKind::Goose

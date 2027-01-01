@@ -96,6 +96,9 @@ pub enum AgentCommand {
     Codex {
         program: String,
     },
+    Muse {
+        program: String,
+    },
     Outside {
         program: String,
         arguments: Vec<String>,
@@ -106,7 +109,10 @@ pub enum AgentCommand {
 
 impl AgentCommand {
     pub fn needs_start_warning(&self) -> bool {
-        matches!(self, Self::Codex { .. } | Self::Outside { .. })
+        matches!(
+            self,
+            Self::Codex { .. } | Self::Muse { .. } | Self::Outside { .. }
+        )
     }
 }
 
