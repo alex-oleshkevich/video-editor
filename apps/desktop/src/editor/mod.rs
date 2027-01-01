@@ -507,6 +507,11 @@ impl EditorView {
         self.chat.update(cx, |chat, cx| chat.read_catalog(cx));
     }
 
+    pub fn cancel_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline
+            .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+    }
+
     /// The microphone must not stay on while its button is out of sight.
     pub fn drop_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat.update(cx, |chat, cx| {
@@ -594,8 +599,7 @@ impl EditorView {
     }
 
     pub fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.timeline
-            .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+        self.cancel_trim(window, cx);
         self.overlay = None;
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| {
@@ -637,8 +641,7 @@ impl EditorView {
                 }
             }
             None => {
-                self.timeline
-                    .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+                self.cancel_trim(window, cx);
                 let has_taken_the_window = !window.is_fullscreen();
                 if has_taken_the_window {
                     window.toggle_fullscreen();
@@ -1096,8 +1099,7 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A timeline that is not drawn never hears the button come up.
         if self.files.is_some() || self.full_screen.is_some() || !is_timeline_shown(cx) {
-            self.timeline
-                .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+            self.cancel_trim(window, cx);
         }
 
         if let Some(files) = &self.files {
@@ -1293,9 +1295,7 @@ impl Render for EditorView {
                 let was_shown = is_timeline_shown(cx);
                 // What opened it would open it again.
                 if was_shown {
-                    editor
-                        .timeline
-                        .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+                    editor.cancel_trim(window, cx);
                     cx.stop_active_drag(window);
                 }
                 editor.set_opened_for_drag(OpenedForDrag::No, cx);

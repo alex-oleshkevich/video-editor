@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use editor_core::{
     Clip, ClipId, Edge, MediaKind, Operation, OperationError, PlacedClip, PreparedEdit, Project,
-    VideoId, trimmed_clip,
+    TrackKind, VideoId, trimmed_clip,
 };
 use gpui::{AppContext as _, Context, Task, Window};
 
@@ -352,40 +352,43 @@ fn accepted(
         let by = step * frames;
         (by, prepare(by))
     };
-    let locks_are_ordered = || {
-        let sound_can_move_locks = !video.music.is_empty()
-            && (video.tracks.music.iter().any(|track| track.is_locked)
-                || video.tracks.captions.is_locked
-                    && video
-                        .captions
-                        .iter()
-                        .any(|caption| caption.anchor_music_id.is_some()));
-        !sound_can_move_locks && (!video.tracks.effects.is_locked || video.effects.is_empty())
+    let captions_are_ordered = !video.tracks.captions.is_locked
+        || video.music.is_empty()
+        || !video
+            .captions
+            .iter()
+            .any(|caption| caption.anchor_music_id.is_some());
+    let locks_are_ordered = captions_are_ordered
+        && (video.music.is_empty() || !video.tracks.music.iter().any(|track| track.is_locked))
+        && (!video.tracks.effects.is_locked || video.effects.is_empty());
+    // Core reports changed captions before overlays, effects, text and music.
+    let past_lock_limit = |edit: &PreparedEdit| match edit.result() {
+        Err(OperationError::LockedTrack(TrackKind::Captions, 0)) => captions_are_ordered,
+        Err(OperationError::LockedTrack(..)) => locks_are_ordered,
+        _ => false,
     };
 
     let mut candidates = (1..=reach).filter(fits).rev();
     while let Some(frames) = candidates.next() {
         let found = applied(frames);
-        match found.1.result() {
-            Ok(_) => return found,
-            Err(OperationError::LockedTrack(..)) if locks_are_ordered() => {
-                // Picture spans stay put, move away from their original position, or get cut.
-                // Sound retiming and effect keyframes can change that, so only skip this case.
-                let shorter: Vec<_> = candidates.rev().collect();
-                let count = shorter.partition_point(|&frames| {
-                    !matches!(
-                        applied(frames).1.result(),
-                        Err(OperationError::LockedTrack(..))
-                    )
-                });
-                return shorter[..count]
-                    .iter()
-                    .rev()
-                    .map(|&frames| applied(frames))
-                    .find(|(_, edit)| edit.result().is_ok())
-                    .unwrap_or_else(untrimmed);
+        if found.1.result().is_ok() {
+            return found;
+        }
+        if past_lock_limit(&found.1) {
+            if !locks_are_ordered
+                && let Some(shortest) = candidates.clone().next_back()
+                && past_lock_limit(&applied(shortest).1)
+            {
+                return untrimmed();
             }
-            Err(_) => {}
+            let shorter: Vec<_> = candidates.rev().collect();
+            let count = shorter.partition_point(|&frames| !past_lock_limit(&applied(frames).1));
+            return shorter[..count]
+                .iter()
+                .rev()
+                .map(|&frames| applied(frames))
+                .find(|(_, edit)| edit.result().is_ok())
+                .unwrap_or_else(untrimmed);
         }
     }
 
