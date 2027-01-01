@@ -807,7 +807,7 @@ fn an_agent_that_never_asks_waits_for_the_persons_yes() {
         next(&events),
         AgentEvent::TurnEnded(TurnEnd::Cancelled)
     ));
-    let refusal = "the editor tools answer only during a turn the person allowed";
+    let refusal = "the editor tools answer only during a turn the person allowed: wait for one";
     let give_the_project = || {
         let AgentEvent::Tool(call) = next(&events) else {
             panic!("expected a tool call");

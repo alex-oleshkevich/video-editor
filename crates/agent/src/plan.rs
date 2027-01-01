@@ -53,7 +53,7 @@ impl ProposePlan {
         );
         ensure!(
             self.estimated_cost.unwrap_or(0) <= MAX_STATED_CENTS,
-            "the cost is out of range"
+            "estimated_cost is too high: give US cents, at most {MAX_STATED_CENTS}"
         );
 
         Ok(())

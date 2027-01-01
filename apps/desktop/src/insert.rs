@@ -110,11 +110,12 @@ pub fn prepare(
         let media = request
             .media_id()
             .and_then(|media_id| project.media(media_id))
-            .context("the project has no such media")?;
+            .context("the project has no such media: get_project lists the media")?;
         let has_screen =
             if matches!(request, InsertRequest::Overlay(_)) && media.kind != MediaKind::Audio {
-                let path = media_path(folder, &media.file).context("cannot read the source")?;
-                has_green_screen(&path).context("cannot read the source")?
+                let path = media_path(folder, &media.file)
+                    .context("cannot read the source file: tell the person")?;
+                has_green_screen(&path).context("cannot read the source file: tell the person")?
             } else {
                 false
             };
@@ -125,7 +126,7 @@ pub fn prepare(
     let item = library
         .item(library_id)?
         .filter(|item| item.is_meme || !matches!(request, InsertRequest::Meme(_)))
-        .context("the library has no such item")?;
+        .context("the library has no such item: search it again")?;
     let source = library.path_of(&item)?;
     let (media, is_new) = files::take_from_library(
         folder,

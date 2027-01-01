@@ -104,7 +104,7 @@ impl Show {
                     .iter()
                     .copied()
                     .find(|&item| item_id(item) == *wanted)
-                    .context("an id is not of this video")
+                    .context("an id is not of this video: take ids from get_project")
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -112,7 +112,7 @@ impl Show {
             let frame = video.frame_rate.nearest_frame(checked_micros(at_ms)?);
             ensure!(
                 (0..=video.duration()).contains(&frame),
-                "at_ms is outside the video"
+                "at_ms is outside the video: give 0 to its length_ms"
             );
             Some(frame)
         } else {

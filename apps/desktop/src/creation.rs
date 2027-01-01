@@ -339,19 +339,40 @@ pub enum Problem {
 
 impl Problem {
     fn told(self) -> String {
-        match self {
-            Self::NoKey | Self::NoKeychain => "The person has not set up an OpenRouter key".into(),
-            Self::Offline => "There is no network".into(),
+        let told = match self {
+            Self::NoKey | Self::NoKeychain => {
+                "The person has not set up an OpenRouter key: ask them to, in Settings"
+            }
+            Self::KeyRefused => "OpenRouter refused the key: ask the person to check it",
+            Self::Offline => "There is no network: tell the person",
+            Self::Timeout => "The provider took too long and may charge: tell the person",
+            Self::RateLimit => "OpenRouter asks to wait: try again later",
+            Self::NoMoney => "There is no money on the OpenRouter key: tell the person",
+            Self::Refused => "The model or the provider refused: tell the person",
+            Self::NoPrice => "No price is known for this, so it is not bought: tell the person",
+            Self::NoBudget => "The budget could not be checked: tell the person",
+            Self::UnconfirmedPayment => {
+                "A previous payment is unconfirmed, so spending is paused: tell the person"
+            }
+            Self::BadFile => "A file could not be read or written: tell the person",
+            Self::Busy => "This job is already under way: do not order it again",
+            Self::RecoveryUnreadable | Self::SaveFailed | Self::RemoveFailed => {
+                "The app could not keep the record of this job: tell the person"
+            }
             Self::AdviceOnly => {
-                "The person wants advice only: nothing was bought. Do not try another way.".into()
+                "The person wants advice only: nothing was bought. Do not try another way, offer \
+                 it with suggest"
             }
-            Self::Lost => "The result is unavailable and may have been charged".into(),
+            Self::Lost => {
+                "The result is unavailable and may have been charged: tell the person, do not \
+                 order it again"
+            }
             Self::NoFrames => {
-                "The video model does not take these frames: nothing was bought. Tell the person."
-                    .into()
+                "The video model does not take these frames: nothing was bought. Tell the person"
             }
-            _ => "This cannot be done now".into(),
-        }
+        };
+
+        told.into()
     }
 }
 
@@ -863,7 +884,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
                 SOURCE_EDGE,
                 clean_video_pictures,
             )
-            .map_err(|_| "Could not take the frame")?
+            .map_err(|_| "Could not take the frame of from_media_id: check from_ms and to_ms")?
             .into_iter()
             .map(Arc::new);
             order.first_frame = pictures.next();
@@ -889,7 +910,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
 
     let catalog = prepare_catalog().map_err(|problem| problem.told())?;
     let model = model_for(&catalog, &chosen, &order, Thoroughness::Normal)
-        .ok_or("No model can make this")?;
+        .ok_or("No model can make this: tell the person")?;
     let is_listed_length = order.change.as_ref().is_none_or(|c| c.is_extension);
     if kind == Kind::Video && is_listed_length {
         let wanted = order.seconds;
@@ -905,7 +926,7 @@ pub fn order_of(asked: Asked) -> Result<(Order, Quote), String> {
     }
     let quote = order
         .quote(model)
-        .ok_or("No price is known for this, or the clip is too long for the model")?;
+        .ok_or("No price is known for this, or the clip is too long for the model: shorten it")?;
 
     Ok((order, quote))
 }
@@ -1441,12 +1462,14 @@ impl Jobs {
         let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
         match failed.first() {
             None if count == 0 => Some(Err(
-                "The person said no or the job was stopped. Nothing was made".into(),
+                "The person said no or the job was stopped. Nothing was made: do not order it \
+                 again"
+                    .into(),
             )),
             None => Some(Ok(String::new())),
             Some(why) if failed.len() == count => Some(Err(why.clone())),
             Some(why) => Some(Ok(format!(
-                " {} of {count} variants were not made: {why} The others were sent: do not \
+                " {} of {count} variants were not made: {why}. The others were sent: do not \
                  order them again.",
                 failed.len()
             ))),
@@ -2191,7 +2214,7 @@ impl Jobs {
             .find(|job| job.job_id == job_id && job.folder == folder)
             .ok_or("This project has no such job; get_project lists them")?;
         if job.is_over() && !job.is_kept() {
-            return Err("The job is over already; nothing was changed");
+            return Err("The job is over already, so there is nothing to stop");
         }
         let saved = self.stop_jobs(|job| job.job_id == job_id, cx);
         let is_sent = self.list.iter().any(|job| job.job_id == job_id);
