@@ -16,6 +16,7 @@ mod language;
 mod library;
 mod mac_menu;
 mod media_library;
+mod model_menu;
 mod parts;
 mod playback;
 mod previews;

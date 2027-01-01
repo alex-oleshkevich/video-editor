@@ -63,12 +63,12 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
 }
 
 /// What the last task and the whole project cost so far, each with its limit.
-fn spent_text(assistant: &Assistant, agent_kind: AgentKind) -> Option<String> {
+fn spent_text(assistant: &Assistant) -> Option<String> {
     let task = assistant
         .exchanges
         .last()
         .filter(|task| !task.is_restored)
-        .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
+        .filter(|task| task.agent == AgentKind::BuiltIn);
     let of_limit = |sum: i64, limit: Option<i64>| {
         let limit = limit.map(|limit| {
             let limit = dollars(limit);
@@ -213,7 +213,7 @@ impl Render for StatusBar {
                 )
         });
 
-        let money = spent_text(self.assistant.read(cx), settings.agent.kind());
+        let money = spent_text(self.assistant.read(cx));
 
         div()
             .size_full()
