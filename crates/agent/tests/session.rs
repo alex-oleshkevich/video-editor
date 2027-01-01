@@ -688,13 +688,13 @@ fn is_alive(process_id: &str) -> bool {
 
 // A cancelled sign in leaves no process of its own and does not close the browser.
 // GIVEN a sign in that started a helper and opened a browser
-// WHEN it is dropped
+// WHEN it is cancelled while the app still owns it
 // THEN the helper ends and the browser stays
 #[cfg(unix)]
 fn a_cancelled_sign_in_ends_its_processes_but_the_browser() {
     let started = std::env::temp_dir().join(format!("editor-sign-in-{}", std::process::id()));
     let command = fake_command(&["sign-in-hangs", started.to_str().unwrap()]);
-    let (sign_in, _events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+    let (mut sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
 
     let since = Instant::now();
     let (helper, browser) = loop {
@@ -705,7 +705,11 @@ fn a_cancelled_sign_in_ends_its_processes_but_the_browser() {
         assert!(since.elapsed() < EVENT_TIMEOUT);
         std::thread::sleep(Duration::from_millis(20));
     };
-    drop(sign_in);
+    sign_in.cancel();
+    assert!(matches!(
+        events.recv_timeout(EVENT_TIMEOUT),
+        Ok(SignInEvent::Failed)
+    ));
     std::fs::remove_file(&started).unwrap();
 
     while is_alive(&helper) {

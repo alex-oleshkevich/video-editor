@@ -10,7 +10,7 @@ use editor_agent::{Account, AgentCommand, SignIn, SignInEvent, SignInState};
 use gpui::{
     AnyElement, App, BorrowAppContext, ClipboardItem, Context, Div, Global, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    div, prelude::*, px,
+    div, px,
 };
 use gpui_component::ActiveTheme;
 
@@ -26,7 +26,10 @@ const CODE_TEXT: f32 = 16.0;
 
 /// What is known of the sign in to each agent. It names accounts: never saved, never logged.
 #[derive(Default)]
-struct SignIns(BTreeMap<AgentKind, Row>);
+struct SignIns {
+    rows: BTreeMap<AgentKind, Row>,
+    finishing: Vec<SignIn>,
+}
 
 impl Global for SignIns {}
 
@@ -107,7 +110,7 @@ pub fn signs_in(kind: AgentKind) -> bool {
 pub fn state_of(kind: AgentKind, cx: &App) -> SignInState {
     let asked = cx
         .try_global::<SignIns>()
-        .and_then(|sign_ins| sign_ins.0.get(&kind))
+        .and_then(|sign_ins| sign_ins.rows.get(&kind))
         .map_or_else(SignInState::default, |row| row.state.clone());
     match (last_start(kind, cx), asked) {
         (Some(LastStart::SignInNeeded), _) => SignInState::SignedOut,
@@ -171,7 +174,7 @@ pub fn forget_ended(command: &AgentCommand, cx: &mut App) {
     }
     cx.update_global::<SignIns, _>(|sign_ins, cx| {
         let agent = &cx.global::<Settings>().agent;
-        for (kind, row) in &mut sign_ins.0 {
+        for (kind, row) in &mut sign_ins.rows {
             if agent.command_of(*kind).as_ref() != Some(command) {
                 continue;
             }
@@ -187,12 +190,22 @@ pub fn forget_ended(command: &AgentCommand, cx: &mut App) {
 /// Ends every sign in before the app quits, and waits for it: no process of one stays.
 pub fn end_all(cx: &mut App) {
     if cx.has_global::<SignIns>() {
-        cx.global_mut::<SignIns>().0.clear();
+        let mut sign_ins = std::mem::take(cx.global_mut::<SignIns>());
+        for row in sign_ins.rows.values_mut() {
+            if let Some(Attempt::Asking { run, .. } | Attempt::Running { run, .. }) =
+                row.attempt.take()
+            {
+                sign_ins.finishing.push(run.process);
+            }
+        }
+        for process in &mut sign_ins.finishing {
+            process.cancel();
+        }
     }
 }
 
 fn row(kind: AgentKind, cx: &mut App) -> &mut Row {
-    cx.default_global::<SignIns>().0.entry(kind).or_default()
+    cx.default_global::<SignIns>().rows.entry(kind).or_default()
 }
 
 fn is_running(kind: AgentKind, cx: &mut App) -> bool {
@@ -210,12 +223,15 @@ fn run(kind: AgentKind, begin: Begin, cx: &mut App) -> Option<Run> {
     })
 }
 
-/// Ends what the old attempt runs, off the UI thread: ending processes takes a moment.
+/// Signals the old attempt and keeps it until its process exits or the app quits.
 fn replace(kind: AgentKind, attempt: Option<Attempt>, cx: &mut App) {
     let old = std::mem::replace(&mut row(kind, cx).attempt, attempt);
     if let Some(Attempt::Asking { run, .. } | Attempt::Running { run, .. }) = old {
-        let process = run.process;
-        cx.background_spawn(async move { drop(process) }).detach();
+        let mut process = run.process;
+        process.cancel();
+        let finishing = &mut cx.global_mut::<SignIns>().finishing;
+        finishing.retain(|process| !process.is_finished());
+        finishing.push(process);
     }
 }
 
@@ -376,7 +392,7 @@ impl SettingsView {
         let state = state_of(kind, cx);
         let attempt = cx
             .try_global::<SignIns>()
-            .and_then(|sign_ins| sign_ins.0.get(&kind))
+            .and_then(|sign_ins| sign_ins.rows.get(&kind))
             .and_then(|row| row.attempt.as_ref());
         let waiting = |text: &'static str| line(spinner(("signing-in", kind as usize)), text);
         let is_running = matches!(attempt, Some(Attempt::Running { .. }));

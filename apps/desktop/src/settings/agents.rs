@@ -207,18 +207,9 @@ pub fn record_start(command: &AgentCommand, start: Option<LastStart>, cx: &mut A
         })
         .collect();
     let is_signed_out = start == Some(LastStart::SignInNeeded);
-    Settings::change(
-        |settings| {
-            for kind in kinds {
-                if is_signed_out {
-                    settings.agent.signed_out.insert(kind);
-                } else {
-                    settings.agent.signed_out.remove(&kind);
-                }
-            }
-        },
-        cx,
-    );
+    for kind in kinds {
+        Settings::set_signed_out(kind, is_signed_out, cx);
+    }
 }
 
 /// What a look through the PATH found.

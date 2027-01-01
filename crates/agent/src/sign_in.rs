@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -13,11 +12,11 @@ use agent_client_protocol::v1::schema::{
     ElicitationAction, ElicitationCapabilities, ElicitationMode, ElicitationUrlCapabilities,
     InitializeRequest,
 };
-use agent_client_protocol::{AcpAgentConfig, Agent as AcpRole, Client, Error, Lines};
+use agent_client_protocol::{AcpAgentConfig, Agent as AcpRole, Client, ConnectTo, Error, Lines};
 use anyhow::Result;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 
 use crate::AgentCommand;
@@ -75,6 +74,14 @@ pub struct SignIn {
 }
 
 impl SignIn {
+    pub fn cancel(&mut self) {
+        drop(self.stop.take());
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// Signs the person in: the agent opens the browser, or gives a page to open.
     pub fn start(command: AgentCommand, folder: PathBuf) -> Result<(Self, Receiver<SignInEvent>)> {
         Self::spawn(command, folder, Task::SignIn)
@@ -115,7 +122,7 @@ impl SignIn {
 
 impl Drop for SignIn {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        self.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -163,13 +170,12 @@ async fn run(
     };
 
     let mut programs = Vec::new();
-    let is_logged_in = AtomicBool::new(false);
     let work = async {
         if is_claude_code {
-            claude(&mut programs, folder, &launch, task, &is_logged_in).await
+            claude(&mut programs, folder, &launch, task).await
         } else {
             let process = start(&mut programs, &launch, folder)?;
-            over_acp(process, task, &is_logged_in).await
+            over_acp(process, task).await
         }
     };
     let state = tokio::select! {
@@ -177,13 +183,8 @@ async fn run(
         _ = stopped => None,
     };
 
-    // Windows can only end a whole tree, with a browser the agent opened in it: not after the
-    // person got through.
-    let keeps_tree = cfg!(windows) && is_logged_in.load(Ordering::Relaxed);
     for program in &mut programs {
-        if !keeps_tree {
-            stop_all_but_the_browser(program).await;
-        }
+        stop_all_but_the_browser(program).await;
         let _ = program.process.kill().await;
     }
 
@@ -192,7 +193,7 @@ async fn run(
 
 struct Program {
     process: Child,
-    /// Taken at the start: the handle forgets it once the process is waited for.
+    #[cfg(unix)]
     group: u32,
 }
 
@@ -203,13 +204,16 @@ fn start<'a>(
     folder: &Path,
 ) -> Option<&'a mut Child> {
     let process = spawn(launch, folder).ok()?;
-    let group = process.id()?;
-    programs.push(Program { process, group });
+    programs.push(Program {
+        #[cfg(unix)]
+        group: process.id()?,
+        process,
+    });
 
     programs.last_mut().map(|program| &mut program.process)
 }
 
-fn spawn(launch: &AcpAgentConfig, folder: &Path) -> std::io::Result<Child> {
+pub(crate) fn spawn(launch: &AcpAgentConfig, folder: &Path) -> std::io::Result<Child> {
     let mut command = Command::new(launch.command());
     command
         .args(launch.arguments())
@@ -242,7 +246,6 @@ async fn claude(
     folder: &Path,
     launch: &AcpAgentConfig,
     task: Task,
-    is_logged_in: &AtomicBool,
 ) -> Option<SignInState> {
     let Task::SignIn(events) = task else {
         return claude_answer(start(programs, launch, folder)?).await;
@@ -256,7 +259,6 @@ async fn claude(
     if !process.wait().await.ok()?.success() {
         return None;
     }
-    is_logged_in.store(true, Ordering::Relaxed);
     let _ = events.send(SignInEvent::LoggedIn);
 
     // The same command line, with "status" for what follows "auth".
@@ -312,13 +314,10 @@ fn claude_state(printed: &[u8]) -> Option<SignInState> {
     })
 }
 
-async fn over_acp(
-    process: &mut Child,
-    task: Task,
-    is_logged_in: &AtomicBool,
-) -> Option<SignInState> {
-    let input = process.stdin.take()?;
-    let output = process.stdout.take()?.take(MAX_OUTPUT_BYTES);
+pub(crate) fn process_lines(
+    input: ChildStdin,
+    output: impl AsyncRead + Unpin + Send + 'static,
+) -> impl ConnectTo<Client> {
     let outgoing = futures_util::sink::unfold(input, |mut input, line: String| async move {
         input.write_all(line.as_bytes()).await?;
         input.write_all(b"\n").await?;
@@ -333,6 +332,12 @@ async fn over_acp(
                 .transpose()
                 .map(|line| (line, lines))
         });
+    Lines::new(outgoing, incoming)
+}
+
+async fn over_acp(process: &mut Child, task: Task) -> Option<SignInState> {
+    let input = process.stdin.take()?;
+    let output = process.stdout.take()?.take(MAX_OUTPUT_BYTES);
     // Taken by the first page: one sign in opens one, and a question about it none.
     let mut pages = match &task {
         Task::State => None,
@@ -357,7 +362,7 @@ async fn over_acp(
         )
         .on_close(async |_connection| Err(Error::internal_error()))
         .connect_with(
-            Lines::new(outgoing, incoming),
+            process_lines(input, output),
             async |connection: ConnectionTo<AcpRole>| {
                 // Without this Muse does not offer a page to sign in on.
                 let pages = ElicitationCapabilities::new().url(ElicitationUrlCapabilities::new());
@@ -379,7 +384,6 @@ async fn over_acp(
                         .ok_or_else(Error::method_not_found)?;
                     let request = AuthenticateRequest::new(method);
                     connection.send_request(request).block_task().await?;
-                    is_logged_in.store(true, Ordering::Relaxed);
                     let _ = events.send(SignInEvent::LoggedIn);
                 } else if !names_account {
                     // Grok offers its saved sign in only while it has one.
@@ -490,21 +494,56 @@ async fn stop_all_but_the_browser(program: &Program) {
     }
 }
 
-// Ends the whole tree. Not tried on Windows: a browser that the program had to start may be in
-// the tree and end with it.
 #[cfg(windows)]
 async fn stop_all_but_the_browser(program: &Program) {
-    // A process that was waited for may have handed its id to another one.
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
     let Some(process_id) = program.process.id() else {
         return;
     };
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &process_id.to_string()])
+    // shortcut: stops known launcher and agent executables, extend when a provider adds a helper.
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$own = @(Get-CimInstance Win32_Process)
+$root = $own | Where-Object ProcessId -eq {process_id}
+if (!$root) {{ exit }}
+function Stop-LoginChildren($parent) {{
+    foreach ($child in $own) {{
+        if ($child.ParentProcessId -ne $parent.ProcessId -or
+            $child.CreationDate -le $parent.CreationDate) {{ continue }}
+        if ($child.Name -notmatch '^(cmd|node|claude|codex|codex-acp|agy|grok|muse)\.exe$' -or
+            !$child.CommandLine -or $child.CommandLine -match '(?:^|\s)"?https?://') {{ continue }}
+        Stop-LoginChildren $child
+        try {{
+            $process = Get-Process -Id $child.ProcessId
+            $null = $process.Handle
+            if ([Math]::Abs(($process.StartTime - $child.CreationDate).Ticks) -lt 10) {{
+                $process.Kill()
+                $process.WaitForExit(500) | Out-Null
+            }}
+        }} catch {{ }}
+    }}
+}}
+Stop-LoginChildren $root
+"#,
+    );
+    let mut cleanup = Command::new("powershell.exe");
+    cleanup
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .await;
+        .kill_on_drop(true);
+    if let Ok(mut cleanup) = cleanup.spawn() {
+        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, cleanup.wait()).await;
+    }
 }
 
 /// The processes of the group, but those that have the address of a page as an argument,
