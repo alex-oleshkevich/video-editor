@@ -58,7 +58,7 @@ const MUSE_ARGUMENTS: [&str; 4] = ["acp", "--trust-workspace", "--preset", "empt
 // Codex's other modes let it write, or have a second model answer in the person's place.
 const CODEX_ASKING_MODE: &str = "read-only";
 /// The name of the folder Muse runs in. Muse trusts what is there, hooks and servers too, so the
-/// folder is emptied before each start and no other agent gets it.
+/// folder is emptied before each chat session and no other agent gets it.
 pub const MUSE_FOLDER: &str = "muse-agent";
 
 enum Command {
@@ -216,7 +216,7 @@ struct CodexServer {
 }
 
 /// The program is looked for in the PATH of the person, and it finds its own programs there.
-pub(crate) async fn prepare_folder(command: &AgentCommand, folder: &Path) -> std::io::Result<()> {
+async fn prepare_folder(command: &AgentCommand, folder: &Path) -> std::io::Result<()> {
     if matches!(command, AgentCommand::Muse { .. }) {
         // Emptying takes all that is there, so only a folder made for it is emptied.
         if !folder.ends_with(MUSE_FOLDER) {
