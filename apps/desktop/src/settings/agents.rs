@@ -9,6 +9,7 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use gpui_component::input::Input;
 
+use super::sign_in::{self, signs_in};
 use super::{AgentKind, Settings, SettingsView, page_title};
 use crate::language::{Language, tr};
 use crate::parts::{field_ring, icon, plain_button, primary_button, switch};
@@ -39,7 +40,8 @@ pub struct Setup {
     pub arguments: &'static str,
     unix_install: &'static str,
     windows_install: &'static str,
-    sign_in: &'static str,
+    /// None where the app signs in by itself.
+    sign_in: Option<&'static str>,
 }
 
 impl Setup {
@@ -78,28 +80,28 @@ impl AgentKind {
                     "curl -fsSL https://claude.ai/install.sh | bash",
                     "irm https://claude.ai/install.ps1 | iex",
                 ],
-                "claude auth login",
+                None,
             ),
             Self::Codex => setup(
                 "codex-acp",
                 ".cmd",
                 "",
                 ["npm install -g @agentclientprotocol/codex-acp"; 2],
-                "npx -y @openai/codex login",
+                None,
             ),
             Self::Gemini => setup(
                 "gemini",
                 ".cmd",
                 "--acp",
                 ["npm install -g @google/gemini-cli"; 2],
-                "gemini",
+                Some("gemini"),
             ),
             Self::OpenCode => setup(
                 "opencode",
                 ".cmd",
                 "acp",
                 ["npm install -g @opencode/cli"; 2],
-                "opencode auth login",
+                Some("opencode auth login"),
             ),
             Self::Goose => setup(
                 "goose",
@@ -109,7 +111,7 @@ impl AgentKind {
                     "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
                     "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
                 ],
-                "goose configure",
+                Some("goose configure"),
             ),
             Self::Cursor => setup(
                 "cursor-agent",
@@ -119,7 +121,7 @@ impl AgentKind {
                     "curl https://cursor.com/install -fsS | bash",
                     "irm 'https://cursor.com/install?win32=true' | iex",
                 ],
-                "cursor-agent login",
+                Some("cursor-agent login"),
             ),
             Self::Antigravity => setup(
                 "agy",
@@ -129,7 +131,7 @@ impl AgentKind {
                     "curl -fsSL https://antigravity.google/cli/install.sh | bash",
                     "irm https://antigravity.google/cli/install.ps1 | iex",
                 ],
-                "agy login",
+                None,
             ),
             Self::Grok => setup(
                 "grok",
@@ -139,7 +141,7 @@ impl AgentKind {
                     "curl -fsSL https://x.ai/cli/install.sh | bash",
                     "irm https://x.ai/cli/install.ps1 | iex",
                 ],
-                "grok login",
+                None,
             ),
             Self::Muse => setup(
                 "muse",
@@ -149,7 +151,7 @@ impl AgentKind {
                     "curl -fsSL https://dev.meta.ai/install.sh | bash",
                     "irm https://dev.meta.ai/install.ps1 | iex",
                 ],
-                "muse login",
+                None,
             ),
         }
     }
@@ -223,6 +225,9 @@ pub fn look_for_programs(cx: &mut Context<SettingsView>) {
         let found = cx.background_spawn(async { Found::look() }).await;
         let _ = view.update(cx, |view, cx| {
             found.remember(cx);
+            for &kind in &found.agents {
+                sign_in::check(kind, cx);
+            }
             view.found = Some(found);
             cx.notify();
         });
@@ -425,7 +430,11 @@ impl SettingsView {
             _ => kind.name(),
         };
         let note = self.note(kind, cx);
-        let action = self.setup_of(kind, cx).map(|_| {
+        let is_found = self
+            .found
+            .as_ref()
+            .is_some_and(|found| found.agents.contains(&kind));
+        let setup = self.setup_of(kind, cx).map(|_| {
             let label = if self.open_setup == Some(kind) {
                 tr("Hide", "Свернуть")
             } else if self.last_start(kind, cx) == Some(LastStart::SignInNeeded) {
@@ -436,7 +445,14 @@ impl SettingsView {
 
             gray_button(("agent-setup", kind as usize), label)
                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_setup(kind, cx)))
+                .into_any_element()
         });
+        let (note, action, page) = if is_found && signs_in(kind) {
+            let shown = self.sign_in_shown(kind, note, cx);
+            (shown.note, shown.action, shown.page)
+        } else {
+            (note.into_any_element(), setup, None)
+        };
         let text = div()
             .flex_1()
             .min_w_0()
@@ -461,6 +477,7 @@ impl SettingsView {
                     .child(text)
                     .children(action),
             )
+            .children(page.map(|page| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(page)))
             .children(
                 self.setup_panel(kind, cx)
                     .map(|panel| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(panel)),
@@ -604,8 +621,10 @@ impl SettingsView {
             return Some((note, install));
         }
 
+        let command = setup.sign_in?;
+
         (self.last_start(kind, cx) == Some(LastStart::SignInNeeded))
-            .then_some((run_then_check, setup.sign_in))
+            .then_some((run_then_check, command))
     }
 
     fn setup_panel(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {

@@ -18,6 +18,7 @@ mod plan;
 mod requests;
 mod review;
 mod see;
+mod sign_in;
 mod skills;
 mod tools;
 mod transcript;
@@ -78,6 +79,7 @@ pub use see::{
     MAX_WATCHED_SCENES, SceneNote, Searchable, correct_note, load_notes, notes_from_reply,
     save_notes, search, watch_messages,
 };
+pub use sign_in::{Account, SignIn, SignInEvent, SignInState};
 pub use skills::OpenSkill;
 pub use tools::CREATION_TIMEOUT;
 pub use tools::{ReturnToStep, Shot, SpeechLanguage, Suggestion};

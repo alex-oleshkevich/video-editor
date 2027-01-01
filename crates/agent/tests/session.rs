@@ -4,12 +4,12 @@ use std::io::{BufRead, BufReader, Lines, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use editor_agent::{
     Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, Message, Naming,
-    PermissionKind, Refused, Shortfall, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd,
-    run_tools_bridge,
+    PermissionKind, Refused, Shortfall, SignIn, SignInEvent, SignInState, TOOLS_ARGUMENT,
+    ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
 use editor_core::{ChatMessage, ChatTurn, VideoId};
 use serde_json::{Value, json};
@@ -176,6 +176,10 @@ fn main() {
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
             muse_starts_with_only_editor_tools_and_asks();
+            a_sign_in_opens_only_a_web_page_and_ends_signed_in();
+            the_account_is_read_from_claude_code_and_from_an_agent_that_names_it();
+            #[cfg(unix)]
+            a_cancelled_sign_in_ends_its_processes_but_the_browser();
             the_line_about_the_frame_goes_only_with_the_picture();
             an_outside_turn_without_an_answer_says_why();
             a_question_about_an_edit_names_its_files_and_their_change();
@@ -549,6 +553,110 @@ fn muse_starts_with_only_editor_tools_and_asks() {
     agent.send(message("cut the pauses"));
 
     assert_eq!(next_text(&events), "\"promptUnmatched\"");
+}
+
+fn fake_command(arguments: &[&str]) -> AgentCommand {
+    AgentCommand::Outside {
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        arguments: std::iter::once(&FAKE_AGENT)
+            .chain(arguments)
+            .map(|&argument| argument.to_owned())
+            .collect(),
+        naming: None,
+    }
+}
+
+fn signed_in_account(events: &Receiver<SignInEvent>) -> (Option<String>, Option<String>) {
+    let Ok(SignInEvent::Done(SignInState::SignedIn(account))) = events.recv_timeout(EVENT_TIMEOUT)
+    else {
+        panic!("not signed in");
+    };
+    (account.address, account.plan)
+}
+
+// The app signs in through the agent and opens nothing but a web page.
+// GIVEN an agent that asks to open a file and then its sign-in page with a code
+// WHEN the person signs in
+// THEN the file is declined, and the page and its code reach the app
+// AND the sign in ends signed in
+fn a_sign_in_opens_only_a_web_page_and_ends_signed_in() {
+    let command = fake_command(&["sign-in"]);
+    let (_sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+
+    let Ok(SignInEvent::Page { url, code }) = events.recv_timeout(EVENT_TIMEOUT) else {
+        panic!("no page");
+    };
+    assert_eq!(url, "https://example.invalid/device?code=ABCD-EFGH");
+    assert_eq!(code.as_deref(), Some("ABCD-EFGH"));
+    signed_in_account(&events);
+}
+
+// GIVEN Claude Code, and an agent that names its account
+// WHEN each is asked who is signed in, and the person signs in to Claude Code
+// THEN the address and the plan come back
+fn the_account_is_read_from_claude_code_and_from_an_agent_that_names_it() {
+    let claude = || AgentCommand::ClaudeCode {
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        arguments: vec![FAKE_AGENT.to_owned(), "claude-account".to_owned()],
+    };
+    let address = Some("someone@example.com".to_owned());
+    let account = (address.clone(), Some("max".to_owned()));
+    for begin in [SignIn::ask, SignIn::start] {
+        let (_sign_in, events) = begin(claude(), std::env::temp_dir()).unwrap();
+        assert_eq!(signed_in_account(&events), account);
+    }
+
+    let command = fake_command(&["sign-in-named"]);
+    let (_sign_in, events) = SignIn::ask(command, std::env::temp_dir()).unwrap();
+    let account = (address, Some("ChatGPT Plus".to_owned()));
+    assert_eq!(signed_in_account(&events), account);
+}
+
+// A cancelled sign in leaves no process of its own and does not close the browser.
+// GIVEN a sign in that started a helper and opened a browser
+// WHEN it is dropped
+// THEN the helper ends and the browser stays
+#[cfg(unix)]
+fn a_cancelled_sign_in_ends_its_processes_but_the_browser() {
+    let is_alive = |process_id: &str| {
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", process_id])
+            .output()
+            .unwrap()
+            .stdout;
+        !matches!(state.trim_ascii().first(), None | Some(b'Z'))
+    };
+    let started = std::env::temp_dir().join(format!("editor-sign-in-{}", std::process::id()));
+    let command = fake_command(&["sign-in-hangs", started.to_str().unwrap()]);
+    let (sign_in, _events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+
+    let since = Instant::now();
+    let (helper, browser) = loop {
+        let written = std::fs::read_to_string(&started).unwrap_or_default();
+        if let Some((helper, browser)) = written.split_once(' ') {
+            break (helper.to_owned(), browser.to_owned());
+        }
+        assert!(since.elapsed() < EVENT_TIMEOUT);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(sign_in);
+    std::fs::remove_file(&started).unwrap();
+
+    while is_alive(&helper) {
+        assert!(since.elapsed() < EVENT_TIMEOUT, "the helper still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(is_alive(&browser), "the browser was closed");
+    Command::new("kill")
+        .args(["-KILL", &browser])
+        .status()
+        .unwrap();
 }
 
 // The app can tell the person what to do when the agent cannot run.
@@ -1095,6 +1203,18 @@ fn notify(update: Value) {
 }
 
 fn fake_agent(mode: Option<&str>) {
+    // Stands for `claude auth status` and `claude auth login`.
+    if mode == Some("claude-account") {
+        if std::env::args().any(|argument| argument == "status") {
+            let status = json!({
+                "loggedIn": true,
+                "email": "someone@example.com",
+                "subscriptionType": "max",
+            });
+            println!("{status}");
+        }
+        return;
+    }
     let stdin: Box<dyn std::io::Read> = Box::new(std::io::stdin());
     let mut input = BufReader::new(stdin).lines();
     let mut output = std::io::stdout();
@@ -1123,6 +1243,12 @@ fn fake_agent(mode: Option<&str>) {
                     result["agentInfo"] = json!({ "name": name, "version": "1" });
                 }
 
+                if matches!(mode, Some("sign-in" | "sign-in-named" | "sign-in-hangs")) {
+                    result["authMethods"] = json!([{ "id": "muse-login", "name": "Browser" }]);
+                }
+                if mode == Some("sign-in-named") {
+                    result["agentCapabilities"]["auth"] = json!({ "status": {} });
+                }
                 if mode == Some("saved-sign-in") {
                     result["authMethods"] = json!([
                         { "id": "grok.com", "name": "Browser" },
@@ -1131,7 +1257,48 @@ fn fake_agent(mode: Option<&str>) {
                 }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
+            Some("auth/status") => {
+                let account = json!({
+                    "label": "ChatGPT Plus",
+                    "email": "someone@example.com",
+                    "active": true,
+                });
+                let result = json!({ "state": "authenticated", "accounts": [account] });
+                write(&mut output, json!({ "id": id, "result": result }));
+            }
+            // The two programs are left running on purpose: the sign in has to end the first.
+            #[allow(clippy::zombie_processes)]
+            Some("authenticate") if mode == Some("sign-in-hangs") => {
+                let helper = Command::new("sleep").arg("30").spawn().unwrap();
+                // A browser and its opener have the address of the page among their arguments.
+                let browser = Command::new("sh")
+                    .args(["-c", "sleep 30; true", "https://example.invalid/page"])
+                    .spawn()
+                    .unwrap();
+                let started = format!("{} {}", helper.id(), browser.id());
+                std::fs::write(std::env::args().nth(3).unwrap(), started).unwrap();
+            }
             Some("authenticate") => {
+                if mode == Some("sign-in") {
+                    let pages = [
+                        ("file:///etc/hosts", "decline"),
+                        ("https://example.invalid/device?code=ABCD-EFGH", "accept"),
+                    ];
+                    for (url, answer) in pages {
+                        // The shape that Muse 1.5.5 sends.
+                        let params = json!({
+                            "mode": "url",
+                            "elicitationId": "page",
+                            "requestId": id,
+                            "url": url,
+                            "message": "Open the link and enter the code there.",
+                        });
+                        let request =
+                            json!({ "id": 100, "method": "elicitation/create", "params": params });
+                        write(&mut output, request);
+                        assert_eq!(read(&mut input)["result"]["action"], answer);
+                    }
+                }
                 is_signed_in = params["methodId"] == "cached_token";
                 write(&mut output, json!({ "id": id, "result": {} }));
             }

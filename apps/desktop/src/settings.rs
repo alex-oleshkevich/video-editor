@@ -32,6 +32,7 @@ mod agents;
 mod budget;
 mod key;
 mod models;
+pub mod sign_in;
 
 pub use agents::{AgentStarts, LastStart, find_installed_agent, own_model_label};
 
@@ -521,7 +522,7 @@ pub struct SettingsView {
     /// The agent the person last asked to check again.
     checked: Option<AgentKind>,
     is_copied: bool,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl SettingsView {
@@ -555,6 +556,7 @@ impl SettingsView {
         let key = cx.new(|cx| KeyField::new(window, cx));
         let key_changed = cx.observe(&key, |_, _, cx| cx.notify());
         let started = cx.observe_global::<AgentStarts>(|_, cx| cx.notify());
+        let signed_in = sign_in::observe(cx);
         agents::look_for_programs(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -571,7 +573,7 @@ impl SettingsView {
             open_setup: None,
             checked: None,
             is_copied: false,
-            _subscriptions: [command_changed, key_changed, started],
+            _subscriptions: [command_changed, key_changed, started, signed_in],
         };
         // A page opened from outside has its parts only this way.
         view.show_page(page, window, cx);

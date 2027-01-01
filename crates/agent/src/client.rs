@@ -40,7 +40,7 @@ use crate::{
     Shortfall, TurnEnd,
 };
 
-const SAVED_SIGN_IN: &str = "cached_token";
+pub(crate) const SAVED_SIGN_IN: &str = "cached_token";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(60);
 // Long enough for a first start that downloads the adapter of the agent.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -211,21 +211,23 @@ struct CodexServer {
     name: String,
 }
 
-async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgentConfig, Error> {
+/// The program is looked for in the PATH of the person, and it finds its own programs there.
+pub(crate) async fn launch(program: String) -> AcpAgentConfig {
     // The first look asks a shell, and a stopped agent must not wait for it.
     let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
-    // The program is looked for in this PATH, and it finds its own programs there.
-    let launch_of = |program: String| {
-        let launch = AcpAgentConfig::new(program);
-        match path {
-            Some(path) => launch.env("PATH", path),
-            None => launch,
-        }
-    };
+    let launch = AcpAgentConfig::new(program);
+    match path {
+        Some(path) => launch.env("PATH", path),
+        None => launch,
+    }
+}
+
+async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgentConfig, Error> {
     let program = match command {
         AgentCommand::Codex { program } => program,
         AgentCommand::Muse { program } => {
-            return Ok(launch_of(program)
+            return Ok(launch(program)
+                .await
                 .args(MUSE_ARGUMENTS)
                 .env("MUSE_EXPERIMENTAL_ACP", "on")
                 // Else a second model answers what Muse asks, in the person's place.
@@ -235,12 +237,12 @@ async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgent
         | AgentCommand::Outside {
             program, arguments, ..
         } => {
-            return Ok(launch_of(program).args(arguments));
+            return Ok(launch(program).await.args(arguments));
         }
     };
 
     let failed = || Error::internal_error().data(CODEX_CONFIG_FAILURE);
-    let launch = launch_of(program).env("INITIAL_AGENT_MODE", "read-only");
+    let launch = launch(program).await.env("INITIAL_AGENT_MODE", "read-only");
     let launch_folder = std::env::current_dir().map_err(|_| failed())?;
     let mut servers = Map::new();
     let session_folder = (folder != launch_folder).then_some(folder);

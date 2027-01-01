@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use editor_agent::{Catalog, Model, Price, Usage, Work, read_key};
+use editor_agent::{Catalog, Model, Price, SignInState, Usage, Work, read_key};
 use gpui::{
     Anchor, AnyElement, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Render, ScrollStrategy, SharedString, Stateful,
@@ -16,7 +16,8 @@ use gpui_component::tooltip::Tooltip;
 use crate::account::{self, ModelList};
 use crate::language::{Language, tr};
 use crate::parts::{drop_in, field_ring, icon, plain_button, popover_surface};
-use crate::settings::{AgentKind, AgentStarts, LastStart, Settings, own_model_label};
+use crate::settings::sign_in::{self, signs_in};
+use crate::settings::{AgentKind, Settings, own_model_label};
 use crate::theme;
 
 const FIELD_WIDTH: f32 = 220.0;
@@ -77,6 +78,7 @@ enum Action {
     AllModels,
     Connect,
     AddProvider,
+    SignIn(AgentKind),
 }
 
 enum Row {
@@ -243,16 +245,17 @@ impl ModelMenu {
                 let is_whole = found(provider);
                 // An own command has no "Check again" in Settings, so only a message can tell.
                 let is_signed_out = kind != AgentKind::Other
-                    && agent.command_of(kind).is_some_and(|command| {
-                        cx.try_global::<AgentStarts>()
-                            .and_then(|starts| starts.0.get(&command))
-                            == Some(&LastStart::SignInNeeded)
-                    });
+                    && sign_in::state_of(kind, cx) == SignInState::SignedOut;
                 let mut group = Vec::new();
                 if is_signed_out {
                     let label = format!("{} {provider}…", tr("Sign in to", "Войти в"));
                     if is_whole || found(&label) {
-                        group.push(Row::Action(label.into(), Action::Connect));
+                        let action = if signs_in(kind) {
+                            Action::SignIn(kind)
+                        } else {
+                            Action::Connect
+                        };
+                        group.push(Row::Action(label.into(), action));
                     }
                 } else {
                     let offered = agent.models.get(&kind).map(|models| &models.offered);
@@ -446,7 +449,13 @@ impl ModelMenu {
                     self.scroll.scroll_to_item(index, ScrollStrategy::Center);
                 }
             }
-            Row::Action(_, Action::Connect | Action::AddProvider) => {
+            Row::Action(
+                _,
+                action @ (Action::Connect | Action::AddProvider | Action::SignIn(_)),
+            ) => {
+                if let Action::SignIn(kind) = *action {
+                    sign_in::start(kind, cx);
+                }
                 self.popup = None;
                 cx.emit(OpenProviders);
                 cx.notify();

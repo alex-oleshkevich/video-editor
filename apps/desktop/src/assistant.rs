@@ -4109,14 +4109,17 @@ fn start_built_in(
     Ok((Backend::BuiltIn { agent, ledger }, events))
 }
 
+/// The empty folder an outside agent is started in.
+pub fn agent_folder() -> Option<PathBuf> {
+    settings_folder().map(|folder| folder.join(AGENT_FOLDER))
+}
+
 fn start_program(
     command: Option<AgentCommand>,
     earlier_chat: &[ChatMessage],
 ) -> Result<(Backend, Receiver<AgentEvent>), AgentFailure> {
     let command = command.ok_or(AgentFailure::ProgramNotFound)?;
-    let folder = settings_folder()
-        .ok_or(AgentFailure::Crashed)?
-        .join(AGENT_FOLDER);
+    let folder = agent_folder().ok_or(AgentFailure::Crashed)?;
     let started = std::fs::create_dir_all(&folder)
         .and_then(|()| std::env::current_exe())
         .map_err(anyhow::Error::from)
