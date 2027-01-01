@@ -7,7 +7,7 @@ mod shot_card;
 mod voice;
 mod work;
 
-pub(super) use create_form::Making;
+pub(crate) use create_form::Making;
 pub(super) use work::stop_button;
 
 use create_form::{Closed, CreateForm, Ordered};
@@ -121,8 +121,8 @@ pub struct ChatView {
     create: Entity<CreateForm>,
     /// The "+" of the input, where the keyboard goes after an order.
     create_focus: FocusHandle,
-    /// By `task_id`: how many messages stand before an order, and what the person typed for it.
-    order_places: HashMap<String, (usize, SharedString)>,
+    /// By `task_id`: how many messages stand before an order.
+    order_places: HashMap<String, usize>,
     /// The messages that were there when the project opened.
     opened_with: usize,
     /// The job whose cancel waits for the person's yes.
@@ -290,8 +290,7 @@ impl ChatView {
         let job = jobs.list.iter().find(|job| job.job_id == ordered.job_id);
         if let Some(task_id) = job.map(|job| job.task_id.clone()) {
             let before = self.assistant.read(cx).exchanges.len();
-            self.order_places
-                .insert(task_id, (before, ordered.typed.clone()));
+            self.order_places.insert(task_id, before);
         }
         self.scroll.scroll_to_bottom();
         // Deferred: the dialog about the face gives the focus back to what it came from.

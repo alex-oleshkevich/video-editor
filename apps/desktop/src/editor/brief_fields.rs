@@ -1,23 +1,28 @@
-use editor_core::{Brief, MAX_BRIEF_CHARS, Operation};
+use editor_core::{Brief, MAX_BRIEF_CHARS, Operation, VideoId};
 use gpui::{
     AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{IndentInline, InputEvent, OutdentInline, Textarea, TextareaState};
 
-use super::property_parts::label;
+use super::property_parts::{History, label};
 use crate::language::tr;
 use crate::session::Session;
 use crate::theme;
+
+// A longer text scrolls in its field, so that the three of them stay in the panel.
+const FIELD_ROWS: usize = 4;
 
 /// The three fields of the project brief. A field is saved on Enter, when it is left, and before
 /// the project or the window closes.
 pub struct BriefFields {
     session: Entity<Session>,
-    inputs: [Entity<InputState>; 3],
+    inputs: [Entity<TextareaState>; 3],
     /// What the fields last took from the project. Only a field the person changed is saved, so
     /// one they did not touch never writes over a newer brief of the agent.
     shown: [String; 3],
+    /// Fields saved in a row make one step, so filling the brief is undone at once.
+    history: History<VideoId>,
     _changed: Vec<Subscription>,
 }
 
@@ -39,9 +44,11 @@ impl BriefFields {
             tr("What they should do", "Что зритель должен сделать"),
             tr("How you talk to them", "Как с ним говорить"),
         ];
-        let inputs: [Entity<InputState>; 3] = std::array::from_fn(|index| {
+        let inputs: [Entity<TextareaState>; 3] = std::array::from_fn(|index| {
             cx.new(|cx| {
-                InputState::new(window, cx)
+                TextareaState::new(window, cx)
+                    .auto_grow(1, FIELD_ROWS)
+                    .submit_on_enter(true)
                     .placeholder(placeholders[index])
                     .default_value(shown[index].clone())
             })
@@ -53,10 +60,12 @@ impl BriefFields {
                 input,
                 window,
                 |fields, _, event, window, cx| match event {
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => fields.save(window, cx),
+                    InputEvent::PressEnter { shift: false, .. } | InputEvent::Blur => {
+                        fields.save(window, cx);
+                    }
                     // For the warning about the length.
                     InputEvent::Change => cx.notify(),
-                    InputEvent::Focus => {}
+                    _ => {}
                 },
             ));
         }
@@ -65,6 +74,7 @@ impl BriefFields {
             session,
             inputs,
             shown,
+            history: History::default(),
             _changed: changed,
         }
     }
@@ -103,8 +113,8 @@ impl BriefFields {
 
         if brief != saved {
             let edit = Operation::SetBrief { video_id, brief };
-            self.session
-                .update(cx, |session, cx| session.apply(edit, window, cx));
+            self.history
+                .apply(&self.session, Some(video_id), edit, window, cx);
         }
         // The fields show what was stored: trimmed, cut, without keys and paths.
         self.show_stored(true, window, cx);
@@ -129,6 +139,15 @@ impl Render for BriefFields {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            // A text area takes Tab for indents: here it goes to the next field.
+            .capture_action(|_: &IndentInline, window, cx| {
+                window.focus_next(cx);
+                cx.stop_propagation();
+            })
+            .capture_action(|_: &OutdentInline, window, cx| {
+                window.focus_prev(cx);
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .text_size(px(14.0))
@@ -146,7 +165,7 @@ impl Render for BriefFields {
                         .flex_col()
                         .gap(px(4.0))
                         .child(label(name))
-                        .child(Input::new(input).aria_label(name))
+                        .child(Textarea::new(input).aria_label(name))
                         .when(is_too_long, |field| {
                             field.child(div().text_color(theme::muted()).child(tr(
                                 "Only the first 300 characters are kept",
