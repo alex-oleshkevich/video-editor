@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_agent::{
-    AgentCommand, AgentFailure, Catalog, MAX_REQUEST_FILES, Refused, Scope, Shortfall, dollars,
+    AgentCommand, AgentFailure, MAX_REQUEST_FILES, Refused, Scope, Shortfall, Work, dollars,
 };
 use editor_core::{MediaId, MediaKind, VideoId};
 use gpui::{
@@ -37,7 +37,6 @@ use gpui_component::{Icon, Sizable, Size};
 use super::created::{add_label, earlier_charge, may_stop_asking, show_clip, stop_asking_line};
 use super::history_text::EditKind;
 use super::status_bar::{Activity, activity};
-use crate::account;
 use crate::app::Workspace;
 use crate::assistant::{
     Assistant, Exchange, Pause, PlanState, Problem, Step, StepKind, THOROUGHNESS, TurnState,
@@ -45,13 +44,14 @@ use crate::assistant::{
 };
 use crate::creation::{self, Job, Jobs, State};
 use crate::language::{Language, spent_dollars, tr};
+use crate::model_menu::{Groups, ModelMenu, OpenProviders, Trigger};
 use crate::parts::{
     Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
 };
 use crate::playback::Listening;
 use crate::projects::plural;
 use crate::session::{RequestFiles, Session};
-use crate::settings::{AgentKind, Page, Settings, chat_model_name};
+use crate::settings::{AgentKind, Page, Settings};
 use crate::theme;
 
 const INPUT_LINES: usize = 6;
@@ -90,6 +90,21 @@ struct FirstRequest {
     video_id: VideoId,
 }
 
+/// The menu that picks who chats and edits, and with which model.
+pub fn chat_model_menu(window: &mut Window, cx: &mut App) -> Entity<ModelMenu> {
+    cx.new(|cx| {
+        let title = tr("Model", "Модель");
+        ModelMenu::new(
+            Work::Chat,
+            title,
+            Groups::Agents,
+            Trigger::Inline,
+            window,
+            cx,
+        )
+    })
+}
+
 pub fn chosen_agent(cx: &App) -> (AgentKind, Option<AgentCommand>) {
     let agent = &cx.global::<Settings>().agent;
     (agent.kind(), agent.command())
@@ -102,8 +117,7 @@ pub struct ChatView {
     message: Entity<TextareaState>,
     scroll: ScrollHandle,
     jobs: Entity<Jobs>,
-    /// Only for the name of the chosen model.
-    catalog: Option<Catalog>,
+    model_menu: Entity<ModelMenu>,
     waiting: Option<Waiting>,
     first: Option<FirstRequest>,
     /// The files the first request was sent with.
@@ -137,7 +151,7 @@ pub struct ChatView {
     /// The count of key changes that the last look at the key saw.
     key_changes: Option<u64>,
     dictation: voice::Dictation,
-    _subscriptions: [Subscription; 8],
+    _subscriptions: [Subscription; 9],
 }
 
 /// A message of the person, at the right edge.
@@ -193,7 +207,21 @@ impl ChatView {
         });
         let jobs = creation::jobs(cx);
         let create = cx.new(|cx| CreateForm::new(session.clone(), workspace.clone(), window, cx));
+        let model_menu = chat_model_menu(window, cx);
         let subscriptions = [
+            cx.subscribe_in(
+                &model_menu,
+                window,
+                |chat, _, _: &OpenProviders, window, cx| {
+                    let workspace = chat.workspace.clone();
+                    // Leaving the editor updates the chat, which is held here.
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |workspace, cx| {
+                            workspace.show_settings_page(Page::Agent, window, cx);
+                        });
+                    });
+                },
+            ),
             // The chat is drawn from its cache, so a change in the form has to reach it.
             cx.observe(&create, |_, _, cx| cx.notify()),
             cx.subscribe_in(&create, window, |chat, _, ordered: &Ordered, window, cx| {
@@ -231,8 +259,6 @@ impl ChatView {
             }),
         ];
 
-        Self::read_catalog(cx);
-
         let opened_with = assistant.read(cx).exchanges.len();
         let seen_done = jobs
             .read(cx)
@@ -255,7 +281,7 @@ impl ChatView {
             session,
             workspace,
             assistant,
-            catalog: None,
+            model_menu,
             message,
             scroll: ScrollHandle::new(),
             jobs,
@@ -315,17 +341,9 @@ impl ChatView {
         }
     }
 
-    /// Also after Settings, where a model is picked and the list is fetched.
-    pub fn read_catalog(cx: &mut Context<Self>) {
-        cx.spawn(async move |chat, cx| {
-            let saved = cx.background_spawn(async { account::saved_catalog() });
-            let catalog = saved.await;
-            let _ = chat.update(cx, |chat, cx| {
-                chat.catalog = catalog;
-                cx.notify();
-            });
-        })
-        .detach();
+    /// Also after Settings, where the key is entered and the list is fetched.
+    pub fn read_catalog(&mut self, cx: &mut Context<Self>) {
+        self.model_menu.update(cx, |menu, cx| menu.read_sources(cx));
     }
 
     /// A change of the agent shows before and after when it takes its place in front of the
@@ -473,7 +491,6 @@ impl ChatView {
             && assistant.exchanges.last().is_some_and(|last| {
                 last.state == TurnState::Done
                     && last.problem.is_none()
-                    && last.agent == chosen.0
                     && last.turned_down_count == 0
                     && last
                         .plan
@@ -683,6 +700,7 @@ impl ChatView {
             .flex_col()
             .flex_none()
             .children((index == 0).then(|| self.request_pictures(cx)).flatten())
+            .children(new_provider(index, exchanges).map(provider_divider))
             .child(question)
             .children(reply)
             .children((!made.is_empty()).then(|| {
@@ -1512,11 +1530,13 @@ impl ChatView {
                     .mb(px(6.0))
                     .child(div().flex_none().child(self.create_menu(cx)))
                     .child(div().flex_none().child(mode_menu(cx)))
-                    .child(div().flex_1().min_w_0().flex().child(model_button(
-                        &self.workspace,
-                        self.catalog.as_ref(),
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .child(self.model_menu.clone()),
+                    )
                     .child(self.dictation_button(cx))
                     .child(action),
             )
@@ -1585,48 +1605,6 @@ pub fn mode_menu(cx: &App) -> impl IntoElement + use<> {
                 }))
             })
         })
-}
-
-/// The model of the built-in agent, or the outside agent that answers instead.
-pub fn model_button(
-    workspace: &WeakEntity<Workspace>,
-    catalog: Option<&Catalog>,
-    cx: &App,
-) -> Stateful<Div> {
-    let settings = cx.global::<Settings>();
-    let (name, page) = match settings.agent.kind() {
-        AgentKind::BuiltIn => (chat_model_name(catalog, &settings.models), Page::Models),
-        outside => {
-            let chosen = settings.agent.models.get(&outside).and_then(|models| {
-                let chosen = models.chosen.as_ref()?;
-                models
-                    .offered
-                    .iter()
-                    .find(|model| &model.model_id == chosen)
-            });
-            let name = match chosen {
-                Some(model) => model.name.clone(),
-                None => outside.name().to_owned(),
-            };
-            (name, Page::Agent)
-        }
-    };
-    let workspace = workspace.clone();
-
-    plain_button("chat-model", name.clone())
-        .h(px(28.0))
-        .flex_shrink_1()
-        .min_w_0()
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .text_color(theme::muted())
-        .hover(|style| style.text_color(theme::text()))
-        .on_click(move |_, window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.show_settings_page(page, window, cx);
-            });
-        })
-        .child(div().min_w_0().truncate().child(name))
 }
 
 fn unread_settings_warning(cx: &App) -> Option<Div> {
@@ -1756,8 +1734,8 @@ fn problem_text(problem: &Problem, hold_meaning: &str) -> String {
             "Встроенному агенту нужен ваш ключ OpenRouter. Добавьте его в настройках",
         ),
         Problem::NoKeychain => tr(
-            "No keychain is available on this computer. Choose another agent in Settings",
-            "На этом компьютере нет связки ключей. Выберите другого агента в настройках",
+            "No keychain is available on this computer. Choose another agent in the model menu",
+            "На этом компьютере нет связки ключей. Выберите другого агента в меню моделей",
         ),
         Problem::KeyRefused => tr(
             "OpenRouter refused the key. Check it in Settings",
@@ -2084,6 +2062,37 @@ fn step_text(kind: StepKind, is_running: bool) -> &'static str {
     if is_running { present } else { past }
 }
 
+/// The provider of a reply when the last one that answered before it was another. A reply that
+/// never began names nobody, and neither does a restored one.
+fn new_provider(index: usize, exchanges: &[Exchange]) -> Option<AgentKind> {
+    let agent = exchanges[index].answered_by?;
+    let mut earlier = exchanges[..index].iter().rev();
+    let before = earlier.find_map(|exchange| exchange.answered_by)?;
+
+    (before != agent).then_some(agent)
+}
+
+fn provider_divider(agent: AgentKind) -> Div {
+    let provider = agent.provider_name();
+    let text = match Language::current() {
+        Language::English => format!("{provider} answers now and has the recent messages"),
+        Language::Russian => format!("Теперь отвечает {provider} и видит последние сообщения"),
+    };
+    let line = || div().flex_1().h(px(1.0)).bg(theme::line());
+
+    div()
+        .mt(px(8.0))
+        .mb(px(16.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(11.0))
+        .text_color(theme::muted())
+        .child(line())
+        .child(div().min_w_0().child(text))
+        .child(line())
+}
+
 fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
     if exchange.problem.is_some() {
         return None;
@@ -2120,12 +2129,12 @@ fn problem(exchange: &Exchange, cx: &App) -> Option<Div> {
             "Проверка ограничений Codex заняла слишком много времени, поэтому он не запущен. Попробуйте ещё раз.",
         ),
         TurnState::Stopped(AgentFailure::NotAsking) => tr(
-            "The agent is not in the mode in which it asks before it acts, so it was stopped. Check its own settings and the rules of your organization, or choose another agent in Settings",
-            "Агент не в том режиме, в котором он спрашивает перед действиями, поэтому он остановлен. Проверьте его настройки и правила вашей организации или выберите другого агента в настройках",
+            "The agent is not in the mode in which it asks before it acts, so it was stopped. Check its own settings and the rules of your organization, or choose another agent in the model menu",
+            "Агент не в том режиме, в котором он спрашивает перед действиями, поэтому он остановлен. Проверьте его настройки и правила вашей организации или выберите другого агента в меню моделей",
         ),
         TurnState::Stopped(AgentFailure::ProgramNotFound) if is_claude => tr(
-            "Claude Code needs Node.js. Install it, or choose another agent in Settings",
-            "Claude Code нужен Node.js. Установите его или выберите другого агента в настройках",
+            "Claude Code needs Node.js. Install it, or choose another agent in the model menu",
+            "Claude Code нужен Node.js. Установите его или выберите другого агента в меню моделей",
         ),
         TurnState::Stopped(AgentFailure::ProgramNotFound) => tr(
             "The agent program was not found. Check the command in Settings",

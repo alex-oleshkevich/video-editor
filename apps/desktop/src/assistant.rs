@@ -291,6 +291,8 @@ pub struct Exchange {
     outside_cost: i64,
     pub video_id: VideoId,
     pub agent: AgentKind,
+    /// The agent that last began to answer. A start that failed and a restored reply have none.
+    pub answered_by: Option<AgentKind>,
     pub question: SharedString,
     /// What the agent got, when it names more than the person reads.
     unseen: Option<String>,
@@ -988,6 +990,7 @@ impl Assistant {
             outside_cost,
             video_id,
             agent: kind,
+            answered_by: None,
             unseen: (agreed.is_none() && text != question).then(|| text.clone()),
             request: text.clone(),
             thoroughness: agreed,
@@ -1146,7 +1149,13 @@ impl Assistant {
             AgentKind::BuiltIn => Config::BuiltIn {
                 project_id: self.session.read(cx).project().project_id.to_string(),
                 key_changes: account::KEY_CHANGES.load(Ordering::Relaxed),
-                models: settings.models.clone(),
+                // A change of another model must not restart the chat agent.
+                models: settings
+                    .models
+                    .iter()
+                    .filter(|(work, _)| *work == Work::Chat.name())
+                    .map(|(work, model_id)| (work.clone(), model_id.clone()))
+                    .collect(),
                 thoroughness: thoroughness.unwrap_or(Thoroughness::Normal),
             },
             AgentKind::ClaudeCode
@@ -1803,6 +1812,7 @@ impl Assistant {
                         .reply
                         .push_str(if is_start { text.trim_start() } else { &text });
                     exchange.is_writing = true;
+                    exchange.answered_by = Some(exchange.agent);
                     cx.notify();
                 }
             }
@@ -1810,10 +1820,16 @@ impl Assistant {
             AgentEvent::ToolStarted => {
                 if let Some(exchange) = self.exchange_in(TurnState::Running) {
                     exchange.is_writing = false;
+                    exchange.answered_by = Some(exchange.agent);
                     cx.notify();
                 }
             }
-            AgentEvent::Tool(call) => self.run_tool(*call, window, cx),
+            AgentEvent::Tool(call) => {
+                if let Some(exchange) = self.exchange_in(TurnState::Running) {
+                    exchange.answered_by = Some(exchange.agent);
+                }
+                self.run_tool(*call, window, cx);
+            }
             AgentEvent::ToolFailed => self.tool_failed(cx),
             // Starting an agent changes nothing, so advice may still be asked of it.
             AgentEvent::Permission(request)
@@ -2439,7 +2455,8 @@ impl Assistant {
                     exchange.plan_waits = true;
                 }
                 let chosen = cx.global::<Settings>().models.clone();
-                let is_paid = cx.global::<Settings>().agent.kind() == AgentKind::BuiltIn;
+                let is_paid = (self.exchanges.last())
+                    .is_some_and(|exchange| exchange.agent == AgentKind::BuiltIn);
                 cx.spawn(async move |assistant, cx| {
                     let count = steps.len() as u64;
                     let prices = cx
@@ -4032,7 +4049,9 @@ pub(crate) fn raise(ledger: &Ledger, offer: &AllowanceOffer) -> Result<Option<i6
 
 fn start_agent(config: Config, earlier_chat: Vec<ChatMessage>) -> Result<Running, NotStarted> {
     let (backend, events) = match &config {
-        Config::Program(command) => start_program(command.clone()).map_err(NotStarted::Program)?,
+        Config::Program(command) => {
+            start_program(command.clone(), &earlier_chat).map_err(NotStarted::Program)?
+        }
         Config::BuiltIn {
             project_id,
             models,
@@ -4090,6 +4109,7 @@ fn start_built_in(
 
 fn start_program(
     command: Option<AgentCommand>,
+    earlier_chat: &[ChatMessage],
 ) -> Result<(Backend, Receiver<AgentEvent>), AgentFailure> {
     let command = command.ok_or(AgentFailure::ProgramNotFound)?;
     let folder = settings_folder()
@@ -4098,7 +4118,7 @@ fn start_program(
     let started = std::fs::create_dir_all(&folder)
         .and_then(|()| std::env::current_exe())
         .map_err(anyhow::Error::from)
-        .and_then(|editor| Agent::start(command, folder, editor));
+        .and_then(|editor| Agent::start(command, folder, editor, earlier_chat));
 
     match started {
         Ok((agent, events)) => Ok((Backend::Program(agent), events)),

@@ -504,7 +504,7 @@ impl EditorView {
     }
 
     pub fn came_back_from_settings(&self, cx: &mut App) {
-        self.chat.update(cx, |_, cx| ChatView::read_catalog(cx));
+        self.chat.update(cx, |chat, cx| chat.read_catalog(cx));
     }
 
     /// The microphone must not stay on while its button is out of sight.
