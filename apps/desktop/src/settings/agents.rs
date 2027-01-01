@@ -425,10 +425,7 @@ impl SettingsView {
     }
 
     fn agent_row(&self, kind: AgentKind, cx: &mut Context<Self>) -> AnyElement {
-        let name = match kind {
-            AgentKind::Other => tr("Own command", "Своя команда"),
-            _ => kind.name(),
-        };
+        let name = kind.provider_name();
         let note = self.note(kind, cx);
         let is_found = self
             .found
