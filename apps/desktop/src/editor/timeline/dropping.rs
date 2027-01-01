@@ -169,6 +169,8 @@ impl TimelineView {
             self.session
                 .update(cx, |session, cx| session.read_green_screen(file, cx));
         }
+        let layer = self.session.read(cx).agent_layer.clone();
+        layer.update(cx, |layer, cx| layer.hide(cx));
         if self.scroll_after_drag.is_none() {
             self.scroll_after_drag = Some(self.scroll_below_main(cx));
         }

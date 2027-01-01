@@ -11,7 +11,8 @@ use gpui_component::tooltip::Tooltip;
 use super::rows::{FILM_HEIGHT, Row, Rows};
 use super::{ClipPicture, HEADS_WIDTH, ROWS_TOP, Scale, TimelineView, slot_pictures};
 use crate::agent_layer::{
-    COME_IN, Look, STAGGER, TRAVEL, Turn, cursor, is_label_flipped, keep_inside,
+    COME_IN, Look, STAGGER, TRAVEL, Turn, changed_part, cursor, is_label_flipped, is_start_trimmed,
+    keep_inside,
 };
 use crate::language::tr;
 use crate::parts::{clock_text, icon, plain_button};
@@ -306,16 +307,18 @@ impl Render for AgentMarks {
                 let Some(row) = ground.row(video, change) else {
                     continue;
                 };
-                match ground.place(row, change.span) {
+                let part = changed_part(change);
+                let place = ground.place(row, part);
+                match place.and_then(|_| ground.place(row, change.span)) {
                     Some(place) => seen.push((place, *change)),
-                    None => hidden.push((row, *change)),
+                    None => hidden.push((row, part)),
                 }
             }
             let middle = ground.scale.frame((HEADS_WIDTH + width) / 2.0);
             pill = hidden
                 .into_iter()
                 .filter(|_| show.has_pill)
-                .min_by_key(|(_, change)| (change.span.0 - middle).abs())
+                .min_by_key(|(_, part)| (part.0 - middle).abs())
                 .map(|hidden| self.pill(ground, hidden, video, cx));
 
             seen.retain(|_| !is_over);
@@ -440,11 +443,10 @@ impl AgentMarks {
     fn pill(
         &self,
         ground: &Ground,
-        (row, change): (Row, ItemChange),
+        (row, (start, end)): (Row, (i64, i64)),
         video: &Video,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (start, end) = change.span;
         let is_before = ground.scale.x(end) < HEADS_WIDTH;
         let after = if ground.scale.x(start) >= ground.width {
             "chevron-right"
@@ -567,11 +569,6 @@ fn target(ground: &Ground, change: &ItemChange, place: Place, travel: f32) -> (f
     };
 
     (x, middle)
-}
-
-/// A clip keeps its place when its start is trimmed, so only the end of its block moves.
-fn is_start_trimmed(change: &ItemChange, from: (i64, i64)) -> bool {
-    !matches!(change.item, Item::Clip(_)) && change.span.0 != from.0
 }
 
 /// The edge of a trimmed item on its way from the old length to the new one.

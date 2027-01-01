@@ -424,6 +424,23 @@ pub fn is_label_flipped(label: &str, x: f32, width: f32) -> bool {
     x + LABEL_LEFT + label_width > width
 }
 
+/// The frames to look at for this change: the edge, seam or transition, or else the whole item.
+pub fn changed_part(change: &ItemChange) -> (i64, i64) {
+    match change.kind {
+        ChangeKind::Cut { at, .. } | ChangeKind::Transition { at, .. } => (at, at),
+        ChangeKind::Trimmed { from } if is_start_trimmed(change, from) => {
+            (change.span.0, change.span.0)
+        }
+        ChangeKind::Trimmed { .. } => (change.span.1, change.span.1),
+        _ => change.span,
+    }
+}
+
+/// A clip keeps its place when its start is trimmed, so only the end of its block moves.
+pub fn is_start_trimmed(change: &ItemChange, from: (i64, i64)) -> bool {
+    !matches!(change.item, Item::Clip(_)) && change.span.0 != from.0
+}
+
 /// What the changes are, in a few words.
 fn label(changes: &[ItemChange], edits: usize, before: &Video, video: &Video) -> SharedString {
     let shortened = before.duration() - video.duration();
