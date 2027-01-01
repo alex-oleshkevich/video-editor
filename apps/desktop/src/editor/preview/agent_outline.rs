@@ -1,7 +1,7 @@
 use editor_core::ItemChange;
 use gpui::{
-    App, Context, Div, Entity, IntoElement, ParentElement, PathBuilder, Pixels, Point, Render, Styled,
-    Subscription, Window, canvas, div, px,
+    App, Context, Div, Entity, IntoElement, ParentElement, PathBuilder, Pixels, Point, Render,
+    Styled, Subscription, Window, canvas, div, px,
 };
 
 use super::{FRAME_PADDING, HINT_PADDING, Item, PreviewView, corners};
