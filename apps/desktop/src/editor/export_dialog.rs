@@ -1223,12 +1223,16 @@ impl ExportDialog {
                     cx,
                 );
             }
+            let files = self.platform_files(cx);
+            let has_stories = files
+                .iter()
+                .any(|(name, _)| name.as_ref() == Platform::Stories.name());
             let held = self
                 .stories
                 .as_ref()
-                .filter(|_| self.waits_for_sound(cx))
+                .filter(|_| has_stories && self.waits_for_sound(cx))
                 .map(|parts| (stories_seconds(cx), parts.unheard.clone()));
-            (ExportFiles::Platforms(self.platform_files(cx)), held)
+            (ExportFiles::Platforms(files), held)
         };
         self.session.update(cx, |session, cx| {
             let project = session.project().clone();

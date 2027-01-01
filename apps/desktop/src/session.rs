@@ -2582,13 +2582,17 @@ impl Session {
         self.run_exports(cx);
     }
 
-    /// Holds the last queued export of this name until the pauses it is to be cut at are known.
+    /// Each call to start_exports gives its files a shared, fresh project snapshot.
     pub fn wait_for_sound(&mut self, name: &str, max_seconds: u32, unheard: Vec<MediaId>) {
+        let Some(batch) = self.exports.last().map(|export| export.project.clone()) else {
+            return;
+        };
         let export = self
             .exports
             .iter_mut()
             .rev()
-            .find(|export| export.name == name);
+            .take_while(|export| Arc::ptr_eq(&export.project, &batch))
+            .find(|export| export.name == name && matches!(export.state, ExportState::Queued));
         if let Some(export) = export {
             export.state = ExportState::WaitingForSound {
                 max_seconds,
