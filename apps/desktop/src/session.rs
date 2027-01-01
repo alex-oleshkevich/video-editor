@@ -2675,6 +2675,7 @@ impl Session {
                         let rendered = job.path.clone();
                         export.render_path = Some(rendered.clone());
                         self.prepare_delivery(index, rendered, cx);
+                        cx.notify();
                     }
                     ExportStatus::Failed(cause) => {
                         self.fail_exports(index, None, Some(cause), cx);
@@ -2906,6 +2907,22 @@ impl Session {
         self.exports
             .iter()
             .any(|export| export.message_id == Some(message_id))
+    }
+
+    pub fn agent_export_progress(&self) -> Option<(&str, u32)> {
+        let video_id = self.video_id();
+        self.exports.iter().find_map(|export| {
+            if export.video_id == video_id
+                && export.message_id.is_some()
+                && let ExportState::Running(job) = &export.state
+                && let ExportStatus::Running { percent } = job.status()
+                && percent > 0
+            {
+                Some((export.name.as_str(), percent))
+            } else {
+                None
+            }
+        })
     }
 
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {
