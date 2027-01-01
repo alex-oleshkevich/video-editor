@@ -237,6 +237,25 @@ impl Rows {
         })
     }
 
+    /// Where an item was that is not there any more. With its whole row gone, that is over the top of
+    /// the clips, and for a sound under them.
+    pub fn of_gone(&self, kind: TrackKind, track: u32) -> Row {
+        let kept = self.get(kind, track).or_else(|| self.get(kind, 0));
+        kept.unwrap_or_else(|| {
+            let is_sound = kind == TrackKind::Music;
+            Row {
+                kind,
+                track,
+                top: if is_sound {
+                    self.height
+                } else {
+                    self.main_top()
+                },
+                height: if is_sound { SOUND_HEIGHT } else { TEXT_HEIGHT },
+            }
+        })
+    }
+
     /// Where the item is: its track's row, and for an overlay its own lane of that row.
     pub fn of_item(&self, video: &Video, item: Item) -> Option<Row> {
         match item {

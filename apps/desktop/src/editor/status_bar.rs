@@ -11,7 +11,8 @@ use gpui_component::tooltip::Tooltip;
 use super::chat::{ChatView, stop_button};
 use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
 use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline, is_timeline_shown};
-use crate::assistant::{Assistant, Problem, Watching};
+use crate::agent_layer::Turn;
+use crate::assistant::{Assistant, Problem, TurnState, Watching};
 use crate::creation::{self, Job};
 use crate::language::{spent_dollars, tr};
 use crate::parts::{clock_text, icon, plain_button, spinner};
@@ -59,6 +60,20 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
         Some(Activity::Waiting)
     } else {
         assistant.is_busy().then_some(Activity::Working)
+    }
+}
+
+/// How far the newest turn is, for what is drawn of the agent over the editor.
+pub(super) fn turn(assistant: &Assistant, folder: &Path, cx: &App) -> Turn {
+    let state = assistant.exchanges.last().map(|exchange| &exchange.state);
+
+    match (activity(assistant, folder, cx), state) {
+        (Some(Activity::Working), _) => Turn::Working,
+        (Some(Activity::Waiting), _)
+        | (None, Some(TurnState::Cancelled | TurnState::Failed | TurnState::Stopped(_))) => {
+            Turn::Halted
+        }
+        (None, _) => Turn::Over,
     }
 }
 

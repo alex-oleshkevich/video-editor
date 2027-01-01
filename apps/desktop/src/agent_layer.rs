@@ -1,0 +1,456 @@
+use std::collections::HashSet;
+use std::mem::discriminant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use editor_core::{ChangeKind, FrameRate, Item, ItemChange, Project, Video, VideoId};
+use gpui::{Context, Div, FontWeight, SharedString, Task, div, prelude::*, px};
+
+use crate::editor::TRANSITIONS;
+use crate::language::{Language, decimal, tr};
+use crate::parts::icon;
+use crate::projects::plural;
+use crate::theme;
+
+/// Edits this soon after the first one of a show belong to it.
+const MERGE_WINDOW: Duration = Duration::from_millis(300);
+const COME_IN: Duration = Duration::from_millis(150);
+const HOLD: Duration = Duration::from_millis(900);
+const FADE: Duration = Duration::from_millis(300);
+/// How far apart the first and the last outline of one show start.
+pub const STAGGER: Duration = Duration::from_millis(300);
+/// How long a moved clip flies and a trimmed edge runs.
+pub const TRAVEL: Duration = Duration::from_millis(450);
+const LABEL_TEXT_CHARS: usize = 24;
+const CURSOR_SIZE: f32 = 22.0;
+/// The tip of the arrow inside its icon.
+const CURSOR_TIP: f32 = 2.0;
+const LABEL_LEFT: f32 = 13.0;
+const LABEL_TOP: f32 = 15.0;
+pub const LABEL_HEIGHT: f32 = 22.0;
+/// The room one letter of the label takes, on the high side.
+const LABEL_LETTER: f32 = 6.8;
+const LABEL_PADDING: f32 = 8.0;
+const MICROS_PER_TENTH: i64 = 100_000;
+
+/// What the last edits of the agent changed, while it is being shown.
+pub struct Show {
+    /// The project before the first of these edits.
+    base: Arc<Project>,
+    pub changes: Arc<[ItemChange]>,
+    edits: usize,
+    pub since: Instant,
+    pub label: SharedString,
+}
+
+impl Show {
+    fn of(
+        base: Arc<Project>,
+        after: &Project,
+        video_id: VideoId,
+        edits: usize,
+        since: Instant,
+    ) -> Option<Self> {
+        let (before, video) = (base.video(video_id)?, after.video(video_id)?);
+        let changes = video.changes_since(before, &after.media);
+        if changes.is_empty() {
+            return None;
+        }
+        let label = label(&changes, edits, before, video);
+
+        Some(Self {
+            base,
+            changes: changes.into(),
+            edits,
+            since,
+            label,
+        })
+    }
+
+    fn length(&self) -> Duration {
+        STAGGER + COME_IN + HOLD + FADE
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.since.elapsed() >= self.length()
+    }
+}
+
+/// How bright a mark is this long after it began: it comes, holds and fades.
+pub fn brightness(age: Duration) -> f32 {
+    let fading = age.saturating_sub(COME_IN + HOLD);
+    if fading.is_zero() {
+        (age.as_secs_f32() / COME_IN.as_secs_f32()).min(1.0)
+    } else {
+        (1.0 - fading.as_secs_f32() / FADE.as_secs_f32()).max(0.0)
+    }
+}
+
+/// How far the running turn of the agent is.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Turn {
+    Working,
+    /// It waits for the person, was stopped or failed.
+    Halted,
+    #[default]
+    Over,
+}
+
+/// What the agent does in the open video, for the views that draw it over the editor. It is never
+/// part of the picture, and no edit waits for it.
+#[derive(Default)]
+pub struct AgentLayer {
+    pub show: Option<Show>,
+    pub turn: Turn,
+    expiry: Option<Task<()>>,
+}
+
+impl AgentLayer {
+    /// An edit of the agent: `before` is the project without it.
+    pub fn edited(
+        &mut self,
+        before: Arc<Project>,
+        after: &Project,
+        video_id: VideoId,
+        cx: &mut Context<Self>,
+    ) {
+        let merged = self
+            .show
+            .as_ref()
+            .filter(|show| show.since.elapsed() < MERGE_WINDOW);
+        let is_merged = merged.is_some();
+        let (base, since, edits) = match merged {
+            Some(show) => (show.base.clone(), show.since, show.edits + 1),
+            None => (before, Instant::now(), 1),
+        };
+
+        match Show::of(base, after, video_id, edits, since) {
+            Some(show) => self.start(show, cx),
+            // The edits of one show took each other back.
+            None if is_merged => self.hide(cx),
+            None => {}
+        }
+    }
+
+    fn start(&mut self, show: Show, cx: &mut Context<Self>) {
+        let length = show.length();
+        self.show = Some(show);
+        // A view that does not animate learns the end from this.
+        self.expiry = Some(cx.spawn(async move |layer, cx| {
+            cx.background_executor().timer(length).await;
+            let _ = layer.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    pub fn set_turn(&mut self, turn: Turn, cx: &mut Context<Self>) {
+        if self.turn != turn {
+            self.turn = turn;
+            cx.notify();
+        }
+    }
+
+    /// The person took over, or what was shown is gone from the screen.
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        if self.show.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+/// The arrow of the agent with what it does. `is_flipped` puts the label on the left of the arrow.
+pub fn cursor(
+    (x, y): (f32, f32),
+    label: Option<SharedString>,
+    is_flipped: bool,
+    opacity: f32,
+) -> Div {
+    let arrow = |name, color| {
+        icon(name, px(CURSOR_SIZE), color)
+            .absolute()
+            .left(px(-CURSOR_TIP))
+            .top(px(-CURSOR_TIP))
+    };
+    let label = label.map(|label| {
+        div()
+            .absolute()
+            .top(px(LABEL_TOP))
+            .map(|tag| {
+                if is_flipped {
+                    tag.right(px(0.0)).rounded_tr(px(2.0))
+                } else {
+                    tag.left(px(LABEL_LEFT)).rounded_tl(px(2.0))
+                }
+            })
+            .h(px(LABEL_HEIGHT))
+            .px(px(LABEL_PADDING))
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            .rounded(px(8.0))
+            .bg(theme::agent())
+            .shadow_md()
+            .text_color(theme::background())
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+    });
+
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .opacity(opacity)
+        .child(arrow("cursor", theme::agent()))
+        .child(arrow("cursor-edge", theme::background()))
+        .children(label)
+}
+
+/// Whether a label right of the arrow would leave an area of this width.
+pub fn is_label_flipped(label: &str, x: f32, width: f32) -> bool {
+    let label_width = label.chars().count() as f32 * LABEL_LETTER + LABEL_PADDING * 2.0;
+
+    x + LABEL_LEFT + label_width > width
+}
+
+/// What the changes are, in a few words.
+fn label(changes: &[ItemChange], edits: usize, before: &Video, video: &Video) -> SharedString {
+    let shortened = before.duration() - video.duration();
+    let is_cut = |change: &ItemChange| matches!(change.kind, ChangeKind::Cut { .. });
+    // A cut takes words and titles with it: one edit with seams is named by them.
+    if edits == 1 && changes.iter().any(is_cut) {
+        return cut_label(changes, shortened, video.frame_rate).into();
+    }
+
+    let group = |change: &ItemChange| {
+        let kind = match (change.item, change.kind) {
+            // New words and changed words read as the same work.
+            (Item::Caption(_) | Item::Title(_), ChangeKind::New) => ChangeKind::Changed,
+            (_, kind) => kind,
+        };
+        (discriminant(&change.item), discriminant(&kind))
+    };
+    let first = changes[0];
+    let is_clip = |change: &&ItemChange| matches!(change.item, Item::Clip(_));
+    let clips = changes.iter().filter(is_clip).count();
+    // The clips are listed first. What one edit of them took along does not name it.
+    let changes = if edits == 1 && clips > 0 {
+        &changes[..clips]
+    } else {
+        changes
+    };
+    let count = changes.len();
+    if changes.iter().any(|change| group(change) != group(&first)) {
+        return if edits > 1 {
+            counted(
+                edits,
+                ["edit at once", "edits at once"],
+                ["правка сразу", "правки сразу", "правок сразу"],
+            )
+        } else {
+            counted(
+                count,
+                ["change", "changes"],
+                ["изменение", "изменения", "изменений"],
+            )
+        }
+        .into();
+    }
+
+    match (first.kind, first.item) {
+        (ChangeKind::Cut { .. }, _) => cut_label(changes, shortened, video.frame_rate).into(),
+        (ChangeKind::Trimmed { .. }, _) => {
+            let grown: i64 = changes.iter().map(grown).sum();
+            let sign = if grown < 0 { "−" } else { "+" };
+            let seconds = seconds_text(video.frame_rate.frames_to_micros(grown.abs()));
+            let trim = format!("{}, {sign}{seconds}", tr("Trim", "Обрезка"));
+            times(&trim, count)
+        }
+        (ChangeKind::Transition { kind, .. }, _) => {
+            let is_one_kind = changes.iter().all(|change| {
+                matches!(change.kind, ChangeKind::Transition { kind: other, .. } if other == kind)
+            });
+            let name = TRANSITIONS
+                .iter()
+                .find(|(listed, _)| Some(*listed) == kind)
+                .map(|(_, name)| name.text());
+            let label = match name {
+                _ if !is_one_kind => tr("Transitions", "Переходы").to_owned(),
+                Some(name) => match Language::current() {
+                    Language::English => format!("Transition “{name}”"),
+                    Language::Russian => format!("Переход «{name}»"),
+                },
+                None => tr("Transition removed", "Переход убран").to_owned(),
+            };
+            times(&label, count)
+        }
+        (ChangeKind::Moved { .. }, item) => times(
+            match item {
+                Item::Clip(_) => tr("Clip moved", "Перенос клипа"),
+                Item::Overlay(_) => tr("Overlay moved", "Перенос наложения"),
+                Item::Title(_) => tr("Text moved", "Перенос текста"),
+                Item::Caption(_) => tr("Captions moved", "Перенос субтитров"),
+                Item::Music(_) => tr("Sound moved", "Перенос звука"),
+                Item::Effect(_) => tr("Effect moved", "Перенос эффекта"),
+            },
+            count,
+        ),
+        (ChangeKind::Removed { .. }, item) => times(
+            match item {
+                Item::Clip(_) => tr("Clip removed", "Удаление клипа"),
+                Item::Overlay(_) => tr("Overlay removed", "Удаление наложения"),
+                Item::Title(_) => tr("Text removed", "Удаление текста"),
+                Item::Caption(_) => tr("Captions removed", "Удаление субтитров"),
+                Item::Music(_) => tr("Sound removed", "Удаление звука"),
+                Item::Effect(_) => tr("Effect removed", "Удаление эффекта"),
+            },
+            count,
+        ),
+        (ChangeKind::New | ChangeKind::Changed, Item::Caption(_)) => format!(
+            "{}, {}",
+            tr("Captions", "Субтитры"),
+            counted(count, ["phrase", "phrases"], ["фраза", "фразы", "фраз"])
+        )
+        .into(),
+        (ChangeKind::New | ChangeKind::Changed, Item::Title(title_id)) => {
+            let title = video.titles.iter().find(|title| title.title_id == title_id);
+            match title.filter(|_| count == 1) {
+                Some(title) => title_label(&title.text),
+                None => format!(
+                    "{}, {}",
+                    tr("Text", "Текст"),
+                    counted(
+                        count,
+                        ["title", "titles"],
+                        ["надпись", "надписи", "надписей"]
+                    )
+                )
+                .into(),
+            }
+        }
+        (ChangeKind::New, item) => times(
+            match item {
+                Item::Clip(_) => tr("New clip", "Новый клип"),
+                Item::Overlay(_) => tr("New overlay", "Новое наложение"),
+                Item::Music(_) => tr("New sound", "Новый звук"),
+                Item::Effect(_) => tr("New effect", "Новый эффект"),
+                Item::Title(_) | Item::Caption(_) => tr("New text", "Новый текст"),
+            },
+            count,
+        ),
+        (ChangeKind::Changed, item) => times(
+            match item {
+                Item::Clip(_) if is_recolored(changes, before, video) => {
+                    tr("Clip color", "Цвет клипа")
+                }
+                Item::Clip(_) => tr("Clip changed", "Клип изменён"),
+                Item::Overlay(_) => tr("Overlay changed", "Наложение изменено"),
+                Item::Music(_) => tr("Sound changed", "Звук изменён"),
+                Item::Effect(_) => tr("Effect changed", "Эффект изменён"),
+                Item::Title(_) | Item::Caption(_) => tr("Text changed", "Текст изменён"),
+            },
+            count,
+        ),
+    }
+}
+
+fn grown(change: &ItemChange) -> i64 {
+    match change.kind {
+        ChangeKind::Trimmed { from } => (change.span.1 - change.span.0) - (from.1 - from.0),
+        _ => 0,
+    }
+}
+
+/// How many of the same there are goes after the name.
+fn times(name: &str, count: usize) -> SharedString {
+    if count == 1 {
+        name.to_owned().into()
+    } else {
+        format!("{name} ×{count}").into()
+    }
+}
+
+/// `shortened` is by how many frames the video is shorter: a cut also takes the ends of clips and
+/// whole ones.
+fn cut_label(changes: &[ItemChange], shortened: i64, frame_rate: FrameRate) -> String {
+    let mut between = 0;
+    let mut places = HashSet::new();
+    for change in changes {
+        match (change.item, change.kind) {
+            (_, ChangeKind::Cut { at, length }) if length > 0 => {
+                between += length;
+                places.insert(at);
+            }
+            (Item::Clip(_), ChangeKind::Trimmed { from }) => {
+                let (start, end) = change.span;
+                places.extend((from.0 < start).then_some(start));
+                places.extend((from.1 > end).then_some(end));
+            }
+            (Item::Clip(_), ChangeKind::Removed { .. }) => {
+                places.insert(change.span.0);
+            }
+            _ => {}
+        }
+    }
+    if between == 0 {
+        return tr("Split", "Разрез").to_owned();
+    }
+    let gone = if shortened > 0 { shortened } else { between };
+    let seconds = seconds_text(frame_rate.frames_to_micros(gone));
+    if places.len() == 1 {
+        return format!("{}, −{seconds}", tr("Cut", "Вырезано"));
+    }
+    let places = counted(
+        places.len(),
+        ["place", "places"],
+        ["место", "места", "мест"],
+    );
+
+    format!("{}, {places}, −{seconds}", tr("Pauses", "Паузы"))
+}
+
+fn counted(count: usize, english: [&'static str; 2], russian: [&'static str; 3]) -> String {
+    let word = match Language::current() {
+        Language::English => english[usize::from(count != 1)],
+        Language::Russian => plural(count as u64, russian),
+    };
+
+    format!("{count} {word}")
+}
+
+fn seconds_text(micros: i64) -> String {
+    let tenths = (micros + MICROS_PER_TENTH / 2) / MICROS_PER_TENTH;
+
+    format!(
+        "{} {}",
+        decimal(format!("{}.{}", tenths / 10, tenths % 10)),
+        tr("s", "с")
+    )
+}
+
+fn title_label(text: &str) -> SharedString {
+    let text = text.replace('\n', " ");
+    let mut shown: String = text.chars().take(LABEL_TEXT_CHARS).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+
+    match Language::current() {
+        Language::English => format!("Text “{shown}”"),
+        Language::Russian => format!("Текст «{shown}»"),
+    }
+    .into()
+}
+
+fn is_recolored(changes: &[ItemChange], before: &Video, video: &Video) -> bool {
+    changes.iter().any(|change| {
+        let Item::Clip(clip_id) = change.item else {
+            return false;
+        };
+        let clip = |video: &Video| {
+            let clip = video.clips.iter().find(|clip| clip.clip_id == clip_id);
+            clip.map(|clip| (clip.color, clip.filter))
+        };
+        clip(before) != clip(video)
+    })
+}

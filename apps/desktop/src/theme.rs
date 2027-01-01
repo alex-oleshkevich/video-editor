@@ -38,6 +38,11 @@ pub fn accent() -> Hsla {
     rgb(0x4C8DFF).into()
 }
 
+/// What the agent touches in the editor, and nothing else.
+pub fn agent() -> Hsla {
+    rgb(0xB79CFF).into()
+}
+
 pub fn line() -> Hsla {
     rgba(0xFFFFFF12).into()
 }
