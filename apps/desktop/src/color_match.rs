@@ -57,7 +57,7 @@ pub fn like(
 fn placed(video: &Video, clip_id: ClipId) -> Result<PlacedClip<'_>> {
     video
         .placed_clip(clip_id)
-        .context("the clip is not in the video")
+        .context("the clip is not in the video: get_project lists the clips")
 }
 
 fn measures(
@@ -67,8 +67,11 @@ fn measures(
     placed: PlacedClip,
 ) -> Result<PictureMeasures> {
     let clip = placed.clip;
-    let media = project.media(clip.media_id).context("the file is gone")?;
-    let path = editor_core::media_path(folder, &media.file).context("the file is not safe")?;
+    let media = project
+        .media(clip.media_id)
+        .context("the file is gone: tell the person")?;
+    let path = editor_core::media_path(folder, &media.file)
+        .context("the file leads outside the project: tell the person")?;
     let ticks = MEASURED_QUARTERS.map(|quarter| {
         let frames = clip.duration * quarter / 4;
         clip.source_ticks_at(frames, video.frame_rate, media.time_base)

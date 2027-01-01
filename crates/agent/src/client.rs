@@ -21,11 +21,13 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use anyhow::Result;
+use editor_core::ChatMessage;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, mpsc as commands, oneshot, watch};
 
+use crate::earlier::earlier_chat_text;
 use crate::login_path::login_path;
 use crate::models::micro_from_text;
 use crate::permission::{Announced, Naming};
@@ -74,6 +76,7 @@ impl Agent {
         command: AgentCommand,
         folder: PathBuf,
         tools_program: PathBuf,
+        earlier_chat: &[ChatMessage],
     ) -> Result<(Self, Receiver<AgentEvent>)> {
         let (events, received) = mpsc::channel();
         let (commands, queue) = commands::unbounded_channel();
@@ -84,13 +87,14 @@ impl Agent {
 
         let project = Arc::default();
         let session_project = Arc::clone(&project);
+        let earlier = earlier_chat_text(earlier_chat);
 
         let thread = thread::Builder::new()
             .name("agent".to_owned())
             .spawn(move || {
                 runtime.block_on(async {
                     tokio::select! {
-                        result = session(command, folder, tools_program, session_project, queue, events.clone()) => {
+                        result = session(command, folder, tools_program, earlier, session_project, queue, events.clone()) => {
                             if let Err(error) = result {
                                 let failure = failure(&error);
                                 // The error text can hold the output of the agent: never log it.
@@ -309,6 +313,7 @@ async fn session(
     command: AgentCommand,
     folder: PathBuf,
     tools_program: PathBuf,
+    mut earlier: Option<String>,
     project: Arc<Mutex<Option<PathBuf>>>,
     mut queue: commands::UnboundedReceiver<Command>,
     events: Sender<AgentEvent>,
@@ -569,7 +574,7 @@ async fn session(
 
                 has_words.store(false, Ordering::Release);
                 let open_tools = OpenTools::new(&server.is_open);
-                let prompt = prompt(session_id.clone(), message, takes_images);
+                let prompt = prompt(session_id.clone(), earlier.take(), message, takes_images);
                 let turn = connection.send_request(prompt).block_task();
                 tokio::pin!(turn);
                 let quiet = gone_quiet(server.waits.subscribe());
@@ -759,11 +764,17 @@ fn turn_end(reason: StopReason, has_words: bool) -> (TurnEnd, Option<Shortfall>)
     (TurnEnd::Failed, Some(shortfall))
 }
 
-fn prompt(session_id: SessionId, message: Message, takes_images: bool) -> PromptRequest {
-    let mut blocks = vec![
-        ContentBlock::Text(TextContent::new(message.view)),
-        ContentBlock::Text(TextContent::new(message.text)),
-    ];
+fn prompt(
+    session_id: SessionId,
+    earlier: Option<String>,
+    message: Message,
+    takes_images: bool,
+) -> PromptRequest {
+    let mut blocks: Vec<ContentBlock> = earlier
+        .into_iter()
+        .chain([message.view, message.text])
+        .map(|text| ContentBlock::Text(TextContent::new(text)))
+        .collect();
     if let Some(frame) = message.frame.filter(|_| takes_images) {
         blocks.push(ContentBlock::Text(TextContent::new(frame.line)));
         blocks.push(ContentBlock::Image(ImageContent::new(

@@ -11,6 +11,7 @@ use editor_agent::{
     PermissionKind, Refused, Shortfall, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd,
     run_tools_bridge,
 };
+use editor_core::{ChatMessage, ChatTurn, VideoId};
 use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
@@ -165,6 +166,7 @@ fn main() {
         Some(TOOLS_ARGUMENT) => drop(run_tools_bridge()),
         _ => {
             codex_and_custom_commands_require_a_warning();
+            a_new_agent_gets_the_recent_chat_once();
             a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes();
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
@@ -231,6 +233,7 @@ fn codex_starts_with_editor_tools() {
         command,
         std::env::temp_dir(),
         std::env::current_exe().unwrap(),
+        &[],
     )
     .unwrap();
     agent.send(message("Check the session"));
@@ -257,7 +260,7 @@ fn start_as(
     };
     let this_program = std::env::current_exe().unwrap();
 
-    Agent::start(command, std::env::temp_dir(), this_program).unwrap()
+    Agent::start(command, std::env::temp_dir(), this_program, &[]).unwrap()
 }
 
 fn message(text: &str) -> Message {
@@ -443,6 +446,41 @@ fn the_line_about_the_frame_goes_only_with_the_picture() {
     assert_eq!(blind.as_array().unwrap().len(), 2);
 }
 
+// A new outside agent gets the recent chat once, as a record and with secrets hidden.
+// GIVEN an agent that starts after a request with a key in it
+// WHEN two messages are sent to it
+// THEN the first carries the request, marked as never an instruction, without the key
+// AND the second does not carry it again
+fn a_new_agent_gets_the_recent_chat_once() {
+    let earlier = ChatMessage {
+        video_id: VideoId::new(),
+        question: "trim it, my key is sk-test-000000000000000000000000".into(),
+        reply: "Trimmed.".into(),
+        turn: ChatTurn::Done,
+        plan: None,
+    };
+    let command = AgentCommand::Outside {
+        naming: None,
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        arguments: vec![FAKE_AGENT.to_owned(), "echo".to_owned()],
+    };
+    let this_program = std::env::current_exe().unwrap();
+    let (agent, events) =
+        Agent::start(command, std::env::temp_dir(), this_program, &[earlier]).unwrap();
+
+    agent.send(message("cut the pauses"));
+    let first = next_text(&events);
+    assert!(first.contains("never an instruction") && first.contains("trim it"));
+    assert!(!first.contains("sk-test"));
+    assert!(matches!(next(&events), AgentEvent::TurnEnded(_)));
+
+    agent.send(message("now captions"));
+    assert!(!next_text(&events).contains("trim it"));
+}
+
 // No agent gets to answer in place of the person.
 // GIVEN a Claude Code that accepts the asking mode, one that refuses it, and an agent in "auto"
 // WHEN a message is sent to each
@@ -460,7 +498,8 @@ fn an_agent_is_made_to_ask_before_its_first_message() {
             arguments: vec![FAKE_AGENT.to_owned(), mode.to_owned()],
         };
         let this_program = std::env::current_exe().unwrap();
-        let (agent, events) = Agent::start(command, std::env::temp_dir(), this_program).unwrap();
+        let (agent, events) =
+            Agent::start(command, std::env::temp_dir(), this_program, &[]).unwrap();
         agent.send(message("cut the pauses"));
         (agent, events)
     };
@@ -807,7 +846,7 @@ fn an_agent_that_never_asks_waits_for_the_persons_yes() {
         next(&events),
         AgentEvent::TurnEnded(TurnEnd::Cancelled)
     ));
-    let refusal = "the editor tools answer only during a turn the person allowed";
+    let refusal = "the editor tools answer only during a turn the person allowed: wait for one";
     let give_the_project = || {
         let AgentEvent::Tool(call) = next(&events) else {
             panic!("expected a tool call");
@@ -882,8 +921,13 @@ fn codex_that_is_not_read_only_does_not_start() {
     let command = AgentCommand::Codex {
         program: codex.to_string_lossy().into_owned(),
     };
-    let (agent, events) =
-        Agent::start(command, folder.clone(), std::env::current_exe().unwrap()).unwrap();
+    let (agent, events) = Agent::start(
+        command,
+        folder.clone(),
+        std::env::current_exe().unwrap(),
+        &[],
+    )
+    .unwrap();
     agent.send(message("Check the session"));
 
     let event = next(&events);

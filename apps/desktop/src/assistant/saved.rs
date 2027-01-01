@@ -35,6 +35,7 @@ impl Exchange {
             outside_cost: 0,
             video_id: saved.video_id,
             agent,
+            answered_by: None,
             question: saved.question.into(),
             unseen: None,
             request: String::new(),

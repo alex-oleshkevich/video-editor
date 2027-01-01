@@ -4,6 +4,7 @@ mod client;
 mod create;
 mod cut;
 mod describe;
+mod earlier;
 mod edit;
 mod insert;
 mod key;

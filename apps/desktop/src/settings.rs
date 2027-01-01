@@ -23,6 +23,7 @@ use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
 use crate::mac_menu;
+use crate::model_menu::OpenProviders;
 use crate::parts::{button, icon_button, plain_button, window_bar, window_bar_group};
 use crate::session::LeftArea;
 use crate::theme;
@@ -32,8 +33,7 @@ mod budget;
 mod key;
 mod models;
 
-pub use agents::{AgentStarts, LastStart, find_installed_agent};
-pub use models::chat_model_name;
+pub use agents::{AgentStarts, LastStart, find_installed_agent, own_model_label};
 
 use agents::Found;
 use budget::BudgetPage;
@@ -115,10 +115,13 @@ fn cap_last_videos(last_videos: &mut BTreeMap<ProjectId, VideoId>) {
 pub struct AgentChoice {
     /// None until the person picks one.
     #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
-    chosen: Option<AgentKind>,
+    pub chosen: Option<AgentKind>,
     /// The one to use until then, by what is on this computer.
     #[serde(skip)]
     installed: AgentKind,
+    /// The agents that were found on this computer.
+    #[serde(skip)]
+    pub found: Vec<AgentKind>,
     /// The command line of the person's own agent, kept while Claude Code is chosen.
     pub command: String,
     pub models: BTreeMap<AgentKind, AgentModels>,
@@ -131,6 +134,15 @@ pub struct AgentModels {
     pub offered: Vec<AgentModel>,
     /// None leaves the model to the agent.
     pub chosen: Option<String>,
+}
+
+impl AgentModels {
+    /// None while the chosen model is not offered: then the agent picks.
+    pub fn chosen_model(&self) -> Option<&AgentModel> {
+        let chosen = self.chosen.as_ref()?;
+
+        self.offered.iter().find(|model| &model.model_id == chosen)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -164,6 +176,15 @@ impl AgentKind {
             Self::Other => tr("Own agent", "Свой агент"),
         }
     }
+
+    /// The name of its group of models: the built-in agent is paid through OpenRouter.
+    pub fn provider_name(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "OpenRouter",
+            Self::Other => tr("Own command", "Своя команда"),
+            _ => self.name(),
+        }
+    }
 }
 
 impl AgentChoice {
@@ -171,9 +192,22 @@ impl AgentChoice {
         self.chosen.unwrap_or(self.installed)
     }
 
-    /// The program is started directly: no shell ever reads the command line.
+    /// The outside agents the person can pick: the found ones, the chosen one and their own
+    /// command once it is written.
+    pub fn listed(&self) -> impl Iterator<Item = AgentKind> {
+        agents::KINDS.into_iter().filter(|&kind| match kind {
+            AgentKind::BuiltIn => false,
+            AgentKind::Other => !self.command.trim().is_empty(),
+            _ => kind == self.kind() || self.found.contains(&kind),
+        })
+    }
+
     pub fn command(&self) -> Option<AgentCommand> {
-        let kind = self.kind();
+        self.command_of(self.kind())
+    }
+
+    /// The program is started directly: no shell ever reads the command line.
+    pub fn command_of(&self, kind: AgentKind) -> Option<AgentCommand> {
         match kind {
             AgentKind::BuiltIn => None,
             AgentKind::Codex => Some(AgentCommand::Codex {
@@ -588,7 +622,15 @@ impl SettingsView {
     /// The models and the budget are read anew each time their page opens.
     fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut ViewContext<Self>) {
         self.page = page;
-        self.models = (page == Page::Models).then(|| cx.new(|cx| ModelsPage::new(window, cx)));
+        self.models = (page == Page::Models).then(|| {
+            let models = cx.new(|cx| ModelsPage::new(window, cx));
+            cx.subscribe_in(&models, window, |view, _, _: &OpenProviders, window, cx| {
+                view.show_page(Page::Agent, window, cx);
+            })
+            .detach();
+
+            models
+        });
         self.budget = (page == Page::Budget).then(|| cx.new(|cx| BudgetPage::new(window, cx)));
         cx.notify();
     }
