@@ -41,7 +41,7 @@ impl Assistant {
             .filter_map(|shot| shot.after_clip_id)
             .all(is_clip)
         {
-            let why = "after_clip_id is not a clip of this video";
+            let why = "after_clip_id is not a clip of this video: get_project lists the clips";
             let _ = reply.send(ToolReply::Refused(why.into()));
             return;
         }

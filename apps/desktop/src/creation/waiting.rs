@@ -34,6 +34,8 @@ pub(super) struct Waiting {
     asked_by: Option<MessageId>,
     kind: Kind,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<String>,
     seconds: u32,
     aspect_ratio: String,
     is_cheaper: bool,
@@ -60,6 +62,7 @@ impl Waiting {
             asked_by: job.asked_by.map(|asked| asked.message_id),
             kind: job.order.kind,
             prompt: job.order.prompt.clone(),
+            told: job.order.told.clone(),
             seconds: job.order.seconds,
             aspect_ratio: job.order.aspect_ratio.clone(),
             is_cheaper: job.thoroughness == Thoroughness::Fast,
@@ -70,7 +73,10 @@ impl Waiting {
 
     fn is_valid(&self) -> bool {
         self.folder.is_absolute()
-            && self.prompt.chars().count() <= MAX_TEXT_CHARS
+            && [Some(&self.prompt), self.told.as_ref()]
+                .into_iter()
+                .flatten()
+                .all(|text| text.chars().count() <= MAX_TEXT_CHARS)
             && [&self.project_id, &self.task_id, &self.aspect_ratio]
                 .iter()
                 .all(|id| id.len() <= MAX_ID_CHARS)
@@ -155,6 +161,7 @@ impl Jobs {
 
     fn add_waiting(&mut self, entry: Waiting) {
         let order = Order {
+            told: entry.told,
             seconds: entry.seconds,
             ..Order::new(entry.kind, entry.prompt, &entry.aspect_ratio)
         };

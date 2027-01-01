@@ -783,6 +783,9 @@ impl Editor {
         operation.apply_checked(&mut project)?;
 
         entry.after = found(&project, entry.before.video_id)?.clone();
+        if let Some(brief) = &mut entry.brief {
+            brief.after.clone_from(&project.brief);
+        }
         entry.operation = operation;
         entry.at = entry.at.max(SystemTime::now());
         self.project = Arc::new(project);

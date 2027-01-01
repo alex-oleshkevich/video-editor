@@ -49,7 +49,7 @@ impl SearchMemes {
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.query.chars().count() <= MAX_QUERY_CHARS,
-            "give a short query"
+            "the query is too long: give at most {MAX_QUERY_CHARS} characters"
         );
         ensure!(
             (1..=MAX_MEMES).contains(&self.limit()),
@@ -92,7 +92,7 @@ pub struct AddSound {
     pub media_id: Option<MediaId>,
     #[schemars(description = "Starts at, ms from the start of the video")]
     pub from_ms: i64,
-    #[schemars(description = "Ends at, ms; the whole sound when left out")]
+    #[schemars(description = "Ends at, ms from the start of the video; left out, the sound's end")]
     pub to_ms: Option<i64>,
     #[schemars(description = "Where the sound file starts to play, ms; 0 when left out")]
     pub source_from_ms: Option<i64>,
@@ -106,11 +106,15 @@ pub struct AddSound {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddOverlay {
+    #[schemars(description = "From search_library; not with media_id")]
     pub library_id: Option<String>,
     #[schemars(with = "Option<String>")]
     pub media_id: Option<MediaId>,
+    #[schemars(description = "Appears at, ms from the start of the video")]
     pub at_ms: i64,
+    #[schemars(description = "Start in the source file, ms, not in the video; 0 for a picture")]
     pub from_ms: i64,
+    #[schemars(description = "How long it is shown, ms of the video")]
     pub duration_ms: i64,
     pub reason: String,
 }
@@ -174,7 +178,7 @@ impl InsertRequest {
                 let source_from = sound.source_from_ms.unwrap_or(0);
                 ensure!(
                     (0..=MAX_TIME_MS).contains(&source_from),
-                    "a time is outside the file"
+                    "source_from_ms is outside the file: give 0 or more"
                 );
                 ensure!(
                     sound.to_ms.is_none_or(|to| sound.from_ms < to),
@@ -199,11 +203,11 @@ impl InsertRequest {
                 );
                 ensure!(
                     (1..=MAX_TIME_MS).contains(&overlay.duration_ms),
-                    "give a positive duration"
+                    "give duration_ms above 0"
                 );
                 ensure!(
                     overlay.reason.chars().count() <= MAX_REASON_CHARS,
-                    "give a short reason"
+                    "the reason is too long: give at most {MAX_REASON_CHARS} characters"
                 );
                 (
                     overlay.library_id.as_ref(),
@@ -213,13 +217,13 @@ impl InsertRequest {
         };
         ensure!(
             times.iter().all(|ms| (0..=MAX_TIME_MS).contains(ms)),
-            "a time is outside the video"
+            "a time is negative or over 24 hours: check each ms value"
         );
         ensure!(
             library_id.is_none_or(|id| {
                 id.len() == ID_CHARS && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
             }),
-            "give a library id from search results"
+            "that is no library id: take one from search_library or search_memes"
         );
         Ok(())
     }
@@ -256,7 +260,7 @@ impl InsertRequest {
             .context("video is not in the project")?;
         ensure!(
             matches!(self, Self::Clip(_)) || video.duration() > 0,
-            "the video is empty"
+            "the video is empty: add_clip first"
         );
         let frame = |ms: i64| video.frame_rate.nearest_frame(ms * MICROS_PER_MS);
         let micros = match media.kind {
@@ -284,7 +288,7 @@ impl InsertRequest {
                 );
                 ensure!(
                     media.kind != MediaKind::Image || request.from_ms == 0,
-                    "a picture has no source time"
+                    "a picture has no source time: give from_ms 0"
                 );
                 let start = frame(request.at_ms);
                 let duration = frame(request.duration_ms).max(1);
@@ -321,7 +325,7 @@ impl InsertRequest {
                 let (start, end) = (frame(meme.from_ms), frame(meme.to_ms));
                 ensure!(
                     end <= video.duration(),
-                    "to_ms is after the end of the video"
+                    "to_ms is after the end of the video: give at most its length_ms"
                 );
                 let mut duration = end - start;
                 let mut note = None;
@@ -342,12 +346,18 @@ impl InsertRequest {
             }
             Self::Sound(sound) => {
                 let from = frame(sound.from_ms);
-                ensure!(from < video.duration(), "from_ms is outside the video");
+                ensure!(
+                    from < video.duration(),
+                    "from_ms is past the end of the video: give less than its length_ms"
+                );
                 let source_start = media
                     .time_base
                     .micros_to_ticks(sound.source_from_ms.unwrap_or(0) * MICROS_PER_MS);
                 let rest = media.duration - source_start;
-                ensure!(rest > 0, "source_from_ms is after the end of the sound");
+                ensure!(
+                    rest > 0,
+                    "source_from_ms is after the end of the sound: give a smaller one"
+                );
                 let rest = video
                     .frame_rate
                     .micros_to_frames(media.time_base.ticks_to_micros(rest))
