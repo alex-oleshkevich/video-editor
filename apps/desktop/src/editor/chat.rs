@@ -46,7 +46,8 @@ use crate::assistant::{
 use crate::creation::{self, Job, Jobs, State};
 use crate::language::{Language, spent_dollars, tr};
 use crate::parts::{
-    Segmented, clock_text, field_ring, icon, plain_button, primary_button, quiet_button, spinner,
+    Segmented, clock_text, field_ring, icon, opener, plain_button, primary_button, quiet_button,
+    spinner,
 };
 use crate::playback::Listening;
 use crate::projects::plural;
@@ -285,17 +286,17 @@ impl ChatView {
     ) {
         // A change of what is made keeps the first opener.
         if self.create.read(cx).making().is_none() {
-            self.form_opener = window.focused(cx);
+            self.form_opener = opener(window, cx);
         }
         self.create
             .update(cx, |create, cx| create.open(making, window, cx));
     }
 
-    /// Back to the opener of the closed form. After a mouse press the next letters are a message.
+    /// Back to the opener of the closed form, or else the next letters are a message.
     fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.form_opener.take() {
-            Some(opener) if window.last_input_was_keyboard() => window.focus(&opener, cx),
-            _ => self
+            Some(opener) => window.focus(&opener, cx),
+            None => self
                 .message
                 .update(cx, |message, cx| message.focus(window, cx)),
         }
@@ -311,8 +312,7 @@ impl ChatView {
         }
         self.scroll.scroll_to_bottom();
         // Deferred: the dialog about the face gives the focus back to what it came from.
-        let plus = self.create_focus.clone();
-        window.defer(cx, move |window, cx| plus.focus(window, cx));
+        cx.defer_in(window, Self::leave_form);
         cx.notify();
     }
 

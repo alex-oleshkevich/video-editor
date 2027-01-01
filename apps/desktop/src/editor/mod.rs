@@ -64,8 +64,8 @@ use gpui::{
 
 use crate::app::Workspace;
 use crate::language::tr;
-use crate::parts::window_room;
 use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
+use crate::parts::{opener, window_room};
 use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session};
 use crate::settings::Settings;
 use crate::theme;
@@ -279,7 +279,8 @@ pub struct EditorView {
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
     /// What the open overlay came from, and whether a mouse press had put the focus there.
-    opener: Option<(FocusHandle, bool)>,
+    opener: Option<FocusHandle>,
+    files_opener: Option<FocusHandle>,
     title_bar: Entity<TitleBarView>,
     rail: Entity<RailView>,
     preview: Entity<PreviewView>,
@@ -435,6 +436,7 @@ impl EditorView {
             chat_focus: cx.focus_handle(),
             clicked_focus: None,
             opener: None,
+            files_opener: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
             preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
@@ -585,32 +587,32 @@ impl EditorView {
         self.dismiss_overlay(window, cx);
     }
 
-    /// Call before an overlay takes the focus. One that replaces another keeps the first opener.
+    /// Call before an overlay takes the focus. One that replaces another keeps the first opener,
+    /// but the queue takes no focus and so has none.
     fn remember_opener(&mut self, window: &Window, cx: &App) {
-        if self.overlay.is_none() {
-            self.opener = window.focused(cx).map(|focused| {
-                let is_clicked = self.clicked_focus.as_ref() == Some(&focused);
-                (focused, is_clicked)
-            });
+        if matches!(self.overlay, None | Some(Overlay::Queue(_))) {
+            // A button the mouse has pressed keeps the focus, but the keys are not its own.
+            self.opener =
+                opener(window, cx).filter(|focused| self.clicked_focus.as_ref() != Some(focused));
         }
     }
 
     fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        match self.opener.take() {
-            Some((opener, is_clicked)) => {
-                // Or Space would press the opener again instead of playing.
-                if is_clicked {
-                    self.clicked_focus = Some(opener.clone());
-                }
-                window.focus(&opener, cx);
-            }
-            None => window.focus(&self.focus, cx),
+        let opener = self.opener.take();
+        // Under the queue the keyboard moves on, and stays where it got to.
+        let has_own_keys = matches!(self.overlay.take(), Some(Overlay::Queue(_)))
+            && window
+                .focused(cx)
+                .is_some_and(|focused| self.clicked_focus.as_ref() != Some(&focused));
+        if !has_own_keys {
+            window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
         }
         cx.notify();
     }
 
     pub fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_opener(window, cx);
+        self.files_opener = self.opener.take();
         self.overlay = None;
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| {
@@ -627,7 +629,8 @@ impl EditorView {
 
     pub fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.files = None;
-        window.focus(&self.focus, cx);
+        let opener = self.files_opener.take();
+        window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
         cx.notify();
     }
 

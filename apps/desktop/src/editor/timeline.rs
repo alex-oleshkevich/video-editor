@@ -44,7 +44,9 @@ use super::{
     toggle_playback,
 };
 use crate::language::tr;
-use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
+use crate::parts::{
+    Slider, button, clock_text, icon, icon_button, opener, plain_button, window_room,
+};
 use crate::playback::Playback;
 use crate::session::{Filmstrip, Panel, Session, loudest};
 use crate::settings::Settings;
@@ -369,7 +371,7 @@ impl TimelineView {
                 timeline.end_rename(window, cx);
             }
         });
-        let opener = window.focused(cx);
+        let opener = opener(window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         self.renaming = Some(Renaming {
             kind,
@@ -381,7 +383,7 @@ impl TimelineView {
         cx.notify();
     }
 
-    fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(renaming) = self.renaming.take() else {
             return;
         };

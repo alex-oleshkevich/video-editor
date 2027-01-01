@@ -5,7 +5,7 @@ use std::sync::Arc;
 use editor_core::MediaKind;
 use editor_library::{Filter, Item, Library, LibraryError, LibraryId, Origin, source_host};
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    AnyElement, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyboardButton, ListAlignment, ListState, ObjectFit,
     ParentElement, Render, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled,
     StyledImage, Subscription, Task, Window, div, img, list, prelude::*, px,
@@ -16,8 +16,8 @@ use crate::editor::{DragGhost, Dragged, LibraryFile};
 use crate::files;
 use crate::language::tr;
 use crate::parts::{
-    TILE_HEIGHT, TILE_WIDTH, button, clock_text, field_ring, icon, length_badge, plain_button,
-    primary_button, quiet_button,
+    TILE_HEIGHT, TILE_WIDTH, button, clock_text, field_ring, icon, length_badge, opener,
+    plain_button, primary_button, quiet_button,
 };
 use crate::playback::Listening;
 use crate::session::{Session, refused_text};
@@ -85,6 +85,8 @@ pub struct LibraryView {
     edit_focus: FocusHandle,
     delete_focus: FocusHandle,
     cancel_focus: FocusHandle,
+    /// Set when the keyboard opened the form or the question: the keys go in and come back.
+    form_opener: Option<FocusHandle>,
     thumbnails: HashMap<LibraryId, Thumbnail>,
     focus: HashMap<LibraryId, (FocusHandle, Subscription)>,
     is_adding: bool,
@@ -128,6 +130,7 @@ impl LibraryView {
             edit_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             delete_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             cancel_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            form_opener: None,
             thumbnails: HashMap::new(),
             focus: HashMap::new(),
             listening: Listening::default(),
@@ -360,6 +363,7 @@ impl LibraryView {
         };
         let name = entry.item.name.clone();
         let description = entry.item.description.clone();
+        self.form_opener = opener(window, cx);
 
         self.name.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -383,7 +387,7 @@ impl LibraryView {
             return;
         }
 
-        self.move_focus(&self.edit_focus, window, cx);
+        self.leave_form(window, cx);
         self.change(
             move |library| library.update(library_id, &name, &description, is_meme),
             cx,
@@ -850,7 +854,10 @@ impl LibraryView {
                 let delete = quiet_button("delete-item", tr("Delete", "Удалить"))
                     .track_focus(&self.delete_focus)
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.move_focus(&view.cancel_focus, window, cx);
+                        view.form_opener = opener(window, cx);
+                        if view.form_opener.is_some() {
+                            window.focus(&view.cancel_focus, cx);
+                        }
                         view.footer = Footer::ConfirmDelete;
                         cx.notify();
                     }));
@@ -921,10 +928,9 @@ impl LibraryView {
         })
     }
 
-    /// Follows the keyboard into and out of the forms. After a mouse press the keys stay put.
-    fn move_focus(&self, target: &FocusHandle, window: &mut Window, cx: &mut App) {
-        if window.last_input_was_keyboard() {
-            window.focus(target, cx);
+    fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(opener) = self.form_opener.take() {
+            window.focus(&opener, cx);
         }
     }
 
@@ -932,11 +938,7 @@ impl LibraryView {
         let cancel = quiet_button("cancel-change", tr("Cancel", "Отмена"))
             .track_focus(&self.cancel_focus)
             .on_click(cx.listener(|view, _, window, cx| {
-                let opener = match view.footer {
-                    Footer::ConfirmDelete => &view.delete_focus,
-                    _ => &view.edit_focus,
-                };
-                view.move_focus(opener, window, cx);
+                view.leave_form(window, cx);
                 view.footer = Footer::Actions;
                 cx.notify();
             }));
