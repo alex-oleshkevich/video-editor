@@ -453,12 +453,20 @@ impl ModelMenu {
                 _,
                 action @ (Action::Connect | Action::AddProvider | Action::SignIn(_)),
             ) => {
-                if let Action::SignIn(kind) = *action {
-                    sign_in::start(kind, window, cx);
-                }
+                let signs_in_to = match *action {
+                    Action::SignIn(kind) => Some(kind),
+                    _ => None,
+                };
                 self.popup = None;
                 cx.emit(OpenProviders);
                 cx.notify();
+                if let Some(kind) = signs_in_to {
+                    // Twice: the providers page opens first and takes the focus, so the question
+                    // before a start has to come after it.
+                    window.defer(cx, move |window, cx| {
+                        window.defer(cx, move |window, cx| sign_in::start(kind, window, cx));
+                    });
+                }
             }
         }
     }

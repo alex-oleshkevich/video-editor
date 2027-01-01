@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,9 @@ mod key;
 mod models;
 pub mod sign_in;
 
-pub use agents::{AgentStarts, LastStart, find_installed_agent, own_model_label};
+pub use agents::{
+    AgentStarts, LastStart, find_installed_agent, last_start, own_model_label, record_start,
+};
 
 use agents::Found;
 use budget::BudgetPage;
@@ -126,6 +128,8 @@ pub struct AgentChoice {
     /// The command line of the person's own agent, kept while Claude Code is chosen.
     pub command: String,
     pub models: BTreeMap<AgentKind, AgentModels>,
+    /// The agents that last said they need a sign in. Only their names: nothing of an account.
+    pub signed_out: BTreeSet<AgentKind>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

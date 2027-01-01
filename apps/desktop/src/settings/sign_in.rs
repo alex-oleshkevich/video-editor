@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::ActiveTheme;
 
 use super::agents::{gray_button, inset};
-use super::{AgentKind, AgentStarts, LastStart, Settings, SettingsView};
+use super::{AgentKind, LastStart, Settings, SettingsView, last_start, record_start};
 use crate::assistant::{agent_folder, allow_start, may_start, warn_before_start};
 use crate::language::{Language, tr};
 use crate::parts::{icon, primary_button, spinner};
@@ -109,10 +109,7 @@ pub fn state_of(kind: AgentKind, cx: &App) -> SignInState {
         .try_global::<SignIns>()
         .and_then(|sign_ins| sign_ins.0.get(&kind))
         .map_or_else(SignInState::default, |row| row.state.clone());
-    let command = cx.global::<Settings>().agent.command_of(kind);
-    let last = command.and_then(|command| cx.try_global::<AgentStarts>()?.0.get(&command).copied());
-
-    match (last, asked) {
+    match (last_start(kind, cx), asked) {
         (Some(LastStart::SignInNeeded), _) => SignInState::SignedOut,
         (Some(LastStart::Worked { .. }), SignInState::SignedOut | SignInState::Unknown) => {
             SignInState::SignedIn(Account::default())
@@ -287,10 +284,12 @@ fn hear(kind: AgentKind, events: &Receiver<SignInEvent>, cx: &mut App) -> bool {
 
 fn learn(kind: AgentKind, state: SignInState, cx: &mut App) {
     // What a start found before is no longer true.
-    if state != SignInState::Unknown
-        && let Some(command) = cx.global::<Settings>().agent.command_of(kind)
-    {
-        cx.default_global::<AgentStarts>().0.remove(&command);
+    if let Some(command) = cx.global::<Settings>().agent.command_of(kind) {
+        match state {
+            SignInState::SignedOut => record_start(&command, Some(LastStart::SignInNeeded), cx),
+            SignInState::SignedIn(_) => record_start(&command, None, cx),
+            SignInState::Unknown => {}
+        }
     }
     row(kind, cx).state = state;
 }

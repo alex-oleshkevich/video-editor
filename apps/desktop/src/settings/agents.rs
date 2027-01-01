@@ -170,6 +170,57 @@ pub struct AgentStarts(pub HashMap<AgentCommand, LastStart>);
 
 impl Global for AgentStarts {}
 
+pub fn last_start(kind: AgentKind, cx: &App) -> Option<LastStart> {
+    let agent = &cx.global::<Settings>().agent;
+    let command = agent.command_of(kind)?;
+    let seen = cx
+        .try_global::<AgentStarts>()
+        .and_then(|starts| starts.0.get(&command).copied());
+
+    seen.or_else(|| {
+        agent
+            .signed_out
+            .contains(&kind)
+            .then_some(LastStart::SignInNeeded)
+    })
+}
+
+/// Takes what a start said, or None to forget it. That an agent needs a sign in is also kept over
+/// a restart: the app does not start an agent just to learn it again.
+pub fn record_start(command: &AgentCommand, start: Option<LastStart>, cx: &mut App) {
+    let starts = &mut cx.default_global::<AgentStarts>().0;
+    match start {
+        Some(start) => starts.insert(command.clone(), start),
+        None => starts.remove(command),
+    };
+    // A program that is not there says nothing about the sign in.
+    if start == Some(LastStart::NotFound) {
+        return;
+    }
+
+    let agent = &cx.global::<Settings>().agent;
+    // An own command can be rewritten, so what the old one said does not stay with it.
+    let kinds: Vec<AgentKind> = KINDS
+        .into_iter()
+        .filter(|&kind| {
+            kind != AgentKind::Other && agent.command_of(kind).as_ref() == Some(command)
+        })
+        .collect();
+    let is_signed_out = start == Some(LastStart::SignInNeeded);
+    Settings::change(
+        |settings| {
+            for kind in kinds {
+                if is_signed_out {
+                    settings.agent.signed_out.insert(kind);
+                } else {
+                    settings.agent.signed_out.remove(&kind);
+                }
+            }
+        },
+        cx,
+    );
+}
+
 /// What a look through the PATH found.
 pub struct Found {
     agents: Vec<AgentKind>,
@@ -434,7 +485,7 @@ impl SettingsView {
         let setup = self.setup_of(kind, cx).map(|_| {
             let label = if self.open_setup == Some(kind) {
                 tr("Hide", "Свернуть")
-            } else if self.last_start(kind, cx) == Some(LastStart::SignInNeeded) {
+            } else if last_start(kind, cx) == Some(LastStart::SignInNeeded) {
                 tr("How to sign in", "Как войти")
             } else {
                 tr("How to install", "Как установить")
@@ -534,17 +585,11 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn last_start(&self, kind: AgentKind, cx: &Context<Self>) -> Option<LastStart> {
-        let command = cx.global::<Settings>().agent.command_of(kind)?;
-
-        cx.try_global::<AgentStarts>()?.0.get(&command).copied()
-    }
-
     fn note(&self, kind: AgentKind, cx: &Context<Self>) -> SharedString {
         if kind == AgentKind::BuiltIn {
             return self.key.read(cx).summary().into();
         }
-        let last = self.last_start(kind, cx);
+        let last = last_start(kind, cx);
         if kind != AgentKind::Other {
             let Some(found) = &self.found else {
                 return tr("Looking for it…", "Ищу…").into();
@@ -620,8 +665,7 @@ impl SettingsView {
 
         let command = setup.sign_in?;
 
-        (self.last_start(kind, cx) == Some(LastStart::SignInNeeded))
-            .then_some((run_then_check, command))
+        (last_start(kind, cx) == Some(LastStart::SignInNeeded)).then_some((run_then_check, command))
     }
 
     fn setup_panel(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
@@ -681,7 +725,7 @@ impl SettingsView {
     fn check_again(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
         let command = cx.global::<Settings>().agent.command_of(kind);
         if let Some(command) = command {
-            cx.default_global::<AgentStarts>().0.remove(&command);
+            record_start(&command, None, cx);
         }
         self.checked = Some(kind);
         look_for_programs(cx);

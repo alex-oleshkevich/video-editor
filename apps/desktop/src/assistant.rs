@@ -46,9 +46,7 @@ use crate::session::{
     CaptionSelection, ExportState, LibrarySave, Panel, PersonEdited, Session, VideoSwitched,
     write_canvas,
 };
-use crate::settings::{
-    self, AgentKind, AgentStarts, LastStart, Settings, settings_folder, sign_in,
-};
+use crate::settings::{self, AgentKind, LastStart, Settings, settings_folder, sign_in};
 
 pub use shots::ShotCard;
 
@@ -1737,7 +1735,7 @@ impl Assistant {
             if matches!(start, LastStart::Worked { .. }) {
                 sign_in::forget_ended(&command, cx);
             }
-            cx.default_global::<AgentStarts>().0.insert(command, start);
+            settings::record_start(&command, Some(start), cx);
         }
     }
 
