@@ -11,8 +11,8 @@ use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
     MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
-    Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, Project, ProjectHold, Refused,
-    SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
+    Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, PreparedEdit, Project, ProjectHold,
+    Refused, SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
     captions_off_voice, load_project, media_path,
 };
 use editor_engine::{
@@ -334,6 +334,7 @@ pub struct Session {
     source_picture_job: Option<Task<()>>,
     /// No video's history holds a removal: undo takes it from here until the project changes.
     removed_media: Option<(MediaId, Arc<Project>)>,
+    pub(crate) pending_trim: Option<Arc<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The wav of a voice take that is not on the timeline yet.
@@ -424,6 +425,7 @@ impl Session {
                 screen_pick: None,
                 source_picture_job: None,
                 removed_media: None,
+                pending_trim: None,
                 exports: Vec::new(),
                 message: None,
                 voice_take: None,
@@ -806,9 +808,6 @@ impl Session {
     }
 
     pub fn apply(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen_pick = None;
-        self.source_picture = None;
-        self.source_picture_job = None;
         let removed = match operation {
             Operation::SetMediaRemoved {
                 media_id,
@@ -819,13 +818,33 @@ impl Session {
         let before = self.project().clone();
         let result = self.editor.apply(operation);
         let removed = removed.filter(|_| result.is_ok());
+        self.finish_person_edit(before, result, window, cx);
+        if let Some(media_id) = removed {
+            self.removed_media = Some((media_id, self.project().clone()));
+        }
+    }
+
+    pub fn commit_trim(&mut self, edit: PreparedEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.project().clone();
+        if let Some(result) = self.editor.commit_prepared(edit) {
+            self.finish_person_edit(before, result, window, cx);
+        }
+    }
+
+    fn finish_person_edit(
+        &mut self,
+        before: Arc<Project>,
+        result: Result<(), OperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.screen_pick = None;
+        self.source_picture = None;
+        self.source_picture_job = None;
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
         if !self.is_joining {
             self.warn_captions_off_voice(before, self.video_id, cx);
-        }
-        if let Some(media_id) = removed {
-            self.removed_media = Some((media_id, self.project().clone()));
         }
     }
 
@@ -1138,10 +1157,21 @@ impl Session {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.removed_media.is_some() || self.editor.can_undo(self.video_id)
+        self.pending_trim.is_some()
+            || self.removed_media.is_some()
+            || self.editor.can_undo(self.video_id)
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_trim.take().is_some() {
+            let project = self.project().clone();
+            let video_id = self.video_id;
+            self.playback.update(cx, |playback, cx| {
+                playback.set_project(project, video_id, window, cx);
+            });
+            cx.notify();
+            return;
+        }
         let Some((media_id, _)) = self.removed_media.take() else {
             let before = self.project().clone();
             self.editor.undo(self.video_id);
@@ -1293,6 +1323,7 @@ impl Session {
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
         // Before and after belongs to the video it was started on.
         if self.video_id != video_id {
+            self.pending_trim = None;
             self.compare = None;
             self.agent_layer.update(cx, |layer, cx| layer.hide(cx));
             cx.emit(VideoSwitched);
@@ -1504,6 +1535,7 @@ impl Session {
         }
 
         self.done_message = None;
+        self.pending_trim = None;
         if let Some((_, project)) = &self.removed_media
             && project != self.project()
         {
@@ -2550,13 +2582,17 @@ impl Session {
         self.run_exports(cx);
     }
 
-    /// Holds the last queued export of this name until the pauses it is to be cut at are known.
+    /// Each call to start_exports gives its files a shared, fresh project snapshot.
     pub fn wait_for_sound(&mut self, name: &str, max_seconds: u32, unheard: Vec<MediaId>) {
+        let Some(batch) = self.exports.last().map(|export| export.project.clone()) else {
+            return;
+        };
         let export = self
             .exports
             .iter_mut()
             .rev()
-            .find(|export| export.name == name);
+            .take_while(|export| Arc::ptr_eq(&export.project, &batch))
+            .find(|export| export.name == name && matches!(export.state, ExportState::Queued));
         if let Some(export) = export {
             export.state = ExportState::WaitingForSound {
                 max_seconds,

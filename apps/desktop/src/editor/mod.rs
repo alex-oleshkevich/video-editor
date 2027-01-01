@@ -66,7 +66,7 @@ use crate::app::Workspace;
 use crate::language::tr;
 use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
 use crate::parts::{opener, window_room};
-use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session};
+use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session, VideoSwitched};
 use crate::settings::Settings;
 use crate::theme;
 use gpui_component::window_paddings;
@@ -313,6 +313,7 @@ pub struct EditorView {
     full_screen: Option<FullScreen>,
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
+    _video_switched: Subscription,
     _turn_changed: [Subscription; 2],
     _focus_lost: Subscription,
     _focus_moved: Subscription,
@@ -470,6 +471,15 @@ impl EditorView {
             full_screen: None,
             measured: None,
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            _video_switched: cx.subscribe_in(
+                &session,
+                window,
+                |editor, _, _: &VideoSwitched, window, cx| {
+                    if matches!(editor.overlay, Some(Overlay::Export(_))) {
+                        editor.dismiss_overlay(window, cx);
+                    }
+                },
+            ),
             _turn_changed: [
                 cx.observe(&assistant, |editor, _, cx| editor.tell_turn(cx)),
                 cx.observe(&crate::creation::jobs(cx), |editor, _, cx| {
@@ -519,6 +529,11 @@ impl EditorView {
 
     pub fn came_back_from_settings(&self, cx: &mut App) {
         self.chat.update(cx, |chat, cx| chat.read_catalog(cx));
+    }
+
+    pub fn cancel_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline
+            .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
     }
 
     /// The microphone must not stay on while its button is out of sight.
@@ -633,6 +648,7 @@ impl EditorView {
     pub fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_opener(window, cx);
         self.files_opener = self.opener.take();
+        self.cancel_trim(window, cx);
         self.overlay = None;
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| {
@@ -675,6 +691,7 @@ impl EditorView {
                 }
             }
             None => {
+                self.cancel_trim(window, cx);
                 let has_taken_the_window = !window.is_fullscreen();
                 if has_taken_the_window {
                     window.toggle_fullscreen();
@@ -1145,8 +1162,7 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A timeline that is not drawn never hears the button come up.
         if self.files.is_some() || self.full_screen.is_some() || !is_timeline_shown(cx) {
-            self.timeline
-                .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+            self.cancel_trim(window, cx);
         }
 
         if let Some(files) = &self.files {
@@ -1343,6 +1359,7 @@ impl Render for EditorView {
                 let was_shown = is_timeline_shown(cx);
                 // What opened it would open it again.
                 if was_shown {
+                    editor.cancel_trim(window, cx);
                     cx.stop_active_drag(window);
                 }
                 editor.set_opened_for_drag(OpenedForDrag::No, cx);

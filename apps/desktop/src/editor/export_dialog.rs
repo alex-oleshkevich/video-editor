@@ -203,12 +203,14 @@ impl ExportDialog {
 
         let _session_changed = cx.observe(&session, |dialog, session, cx| {
             let revision = session.read(cx).analysis_revision;
-            if dialog.analysis_revision != revision {
+            let changed = !Arc::ptr_eq(&dialog.checked, session.read(cx).project());
+            if changed {
+                dialog.stories = None;
+                dialog.check(cx);
+            }
+            if changed || dialog.analysis_revision != revision {
                 dialog.analysis_revision = revision;
                 dialog.find_stories_parts(cx);
-            }
-            if !Arc::ptr_eq(&dialog.checked, session.read(cx).project()) {
-                dialog.check(cx);
             }
             cx.notify();
         });
@@ -255,7 +257,6 @@ impl ExportDialog {
         };
         editor_media::forget_failed_trials();
         dialog.try_encoders(cx);
-        dialog.load_cover(cx);
         dialog.check_folder(false, window, cx);
         dialog.find_stories_parts(cx);
         dialog.check(cx);
@@ -263,6 +264,7 @@ impl ExportDialog {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
+        self.load_cover(cx);
         let session = self.session.read(cx);
         let folder = session.folder().to_owned();
         let (project, video_id) = (session.project().clone(), session.video_id());
@@ -436,6 +438,8 @@ impl ExportDialog {
     }
 
     fn load_cover(&mut self, cx: &mut Context<Self>) {
+        self.cover = None;
+        self.cover_job = None;
         let session = self.session.read(cx);
         let video = session.video();
         let duration = video.duration();
@@ -452,6 +456,7 @@ impl ExportDialog {
         let folder = session.folder().to_owned();
         let (project, video_id) = (session.project().clone(), session.video_id());
         let media_id = video.cover_media_id;
+        let source = project.clone();
         self.cover_job = Some(cx.spawn(async move |dialog, cx| {
             let cover = cx
                 .background_spawn(async move {
@@ -466,8 +471,11 @@ impl ExportDialog {
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
-                dialog.cover = cover;
-                cx.notify();
+                let session = dialog.session.read(cx);
+                if session.video_id() == video_id && Arc::ptr_eq(&source, session.project()) {
+                    dialog.cover = cover;
+                    cx.notify();
+                }
             });
         }));
     }
@@ -479,7 +487,6 @@ impl ExportDialog {
         });
         self.choosing_cover = false;
         self.cover_refused = false;
-        self.load_cover(cx);
         cx.notify();
     }
 
@@ -525,7 +532,6 @@ impl ExportDialog {
                 });
                 dialog.choosing_cover = false;
                 dialog.cover_refused = false;
-                dialog.load_cover(cx);
                 cx.notify();
             });
         })
@@ -573,7 +579,6 @@ impl ExportDialog {
                             });
                             dialog.choosing_cover = false;
                             dialog.cover_refused = false;
-                            dialog.load_cover(cx);
                             cx.notify();
                         })),
                     )
@@ -612,6 +617,7 @@ impl ExportDialog {
 
         let folder = session.folder().to_owned();
         let (project, video_id) = (session.project().clone(), session.video_id());
+        let source = project.clone();
         cx.spawn(async move |dialog, cx| {
             let parts = cx
                 .background_spawn(async move {
@@ -619,8 +625,11 @@ impl ExportDialog {
                 })
                 .await;
             let _ = dialog.update(cx, |dialog, cx| {
-                dialog.stories = Some(parts);
-                cx.notify();
+                let session = dialog.session.read(cx);
+                if session.video_id() == video_id && Arc::ptr_eq(&source, session.project()) {
+                    dialog.stories = Some(parts);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1116,6 +1125,9 @@ impl ExportDialog {
 
     /// Why the export cannot start.
     fn blocker(&self, cx: &App) -> Option<SharedString> {
+        if self.session.read(cx).pending_trim.is_some() {
+            return Some(tr("Wait for the trim to finish", "Дождитесь окончания обрезки").into());
+        }
         if let Some((_, name)) = &self.lost {
             let lost = tr("A file is missing:", "Пропал файл:");
             let next = tr("Restore or remove it", "Верните или уберите его");
@@ -1211,12 +1223,16 @@ impl ExportDialog {
                     cx,
                 );
             }
+            let files = self.platform_files(cx);
+            let has_stories = files
+                .iter()
+                .any(|(name, _)| name.as_ref() == Platform::Stories.name());
             let held = self
                 .stories
                 .as_ref()
-                .filter(|_| self.waits_for_sound(cx))
+                .filter(|_| has_stories && self.waits_for_sound(cx))
                 .map(|parts| (stories_seconds(cx), parts.unheard.clone()));
-            (ExportFiles::Platforms(self.platform_files(cx)), held)
+            (ExportFiles::Platforms(files), held)
         };
         self.session.update(cx, |session, cx| {
             let project = session.project().clone();

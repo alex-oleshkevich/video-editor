@@ -37,6 +37,7 @@ const NOT_CONFIRMED: &str = "Nothing was queued: the person did not confirm the 
     card. Do not call export again unless they ask";
 const CHANGED_MEANWHILE: &str = "Nothing was queued: the video changed while the person was \
     asked. Call export again";
+const TRIMMING: &str = "Nothing was queued. Wait for the trim to finish before exporting";
 
 impl Assistant {
     pub(super) fn get_transcript(
@@ -187,6 +188,10 @@ impl Assistant {
             let _ = reply.send(ToolReply::Refused(ADVICE_ONLY.into()));
             return;
         }
+        if self.session.read(cx).pending_trim.is_some() {
+            let _ = reply.send(ToolReply::Refused(TRIMMING.into()));
+            return;
+        }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
             let why = "The video is empty: add_clip first";
             let _ = reply.send(ToolReply::Refused(why.into()));
@@ -294,11 +299,12 @@ impl Assistant {
                 None => None,
             };
             let _ = assistant.update(cx, |assistant, cx| {
-                let current = assistant.session.read(cx).project();
-                let is_changed = current.video(video_id) != project.video(video_id);
+                let session = assistant.session.read(cx);
+                let is_changed = session.project().video(video_id) != project.video(video_id);
                 let advice_only = settings::advice().refuses(None).then_some(ADVICE_ONLY);
                 let refusal = advice_only
                     .or_else(|| assistant.barred(turn, Some(video_id), cx))
+                    .or(session.pending_trim.is_some().then_some(TRIMMING))
                     .or(is_changed.then_some(CHANGED_MEANWHILE));
                 if let Some(refusal) = refusal {
                     if let Some(path) = written {
