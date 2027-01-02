@@ -8,6 +8,8 @@ export CMAKE="$ANDROID_HOME/cmake/$(version cmake)/bin/cmake"
 export LIBCLANG_PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/lib"
 # .cargo/config.toml turns on x86 extensions that Android devices do not guarantee.
 export GGML_NATIVE=OFF GGML_AVX=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_F16C=OFF GGML_BMI2=OFF
+# Without these instructions a phone needs several times longer to recognise speech.
+export GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
 
 # For CMake, which cargo-ndk tells neither where the NDK is nor which API level to use.
 export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"

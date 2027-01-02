@@ -1535,7 +1535,10 @@ dependencies = [
  "editor-engine",
  "editor-media",
  "editor-render",
+ "editor-sound",
+ "editor-speech",
  "jni",
+ "realfft",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -1604,14 +1607,14 @@ dependencies = [
  "anyhow",
  "ebur128",
  "editor-core",
+ "editor-sound",
+ "editor-speech",
  "ffmpeg-next",
  "realfft",
  "reqwest",
  "serde",
  "serde_json",
  "tracing",
- "ulid",
- "whisper-rs",
 ]
 
 [[package]]
@@ -1628,6 +1631,25 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "wgpu",
+]
+
+[[package]]
+name = "editor-sound"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor-core",
+]
+
+[[package]]
+name = "editor-speech"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor-core",
+ "serde",
+ "serde_json",
+ "whisper-rs",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/media", "crates/render", "crates/engine", "crates/agent", "crates/library", "crates/android", "apps/desktop"]
+members = ["crates/core", "crates/media", "crates/render", "crates/sound", "crates/speech", "crates/engine", "crates/agent", "crates/library", "crates/android", "apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,8 @@ editor-engine = { path = "crates/engine" }
 editor-library = { path = "crates/library" }
 editor-media = { path = "crates/media" }
 editor-render = { path = "crates/render" }
+editor-sound = { path = "crates/sound" }
+editor-speech = { path = "crates/speech" }
 
 agent-client-protocol = { version = "5.10.0", features = ["process"] }
 anyhow = "1.0.105"

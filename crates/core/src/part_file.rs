@@ -37,7 +37,7 @@ impl PartFile {
 
     /// What FFmpeg opens: the file that was just made, not a name somebody can swap for a link.
     #[cfg(target_os = "linux")]
-    pub(crate) fn url(&self) -> Option<String> {
+    pub fn url(&self) -> Option<String> {
         use std::os::fd::AsRawFd;
 
         Some(format!("file:/proc/self/fd/{}", self.file.as_raw_fd()))
@@ -46,7 +46,7 @@ impl PartFile {
     // shortcut: these systems cannot reopen an open file by a path, so the name is checked and
     // then opened; give FFmpeg our own reader and writer if that gap ever matters.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn url(&self) -> Option<String> {
+    pub fn url(&self) -> Option<String> {
         let is_plain = fs::symlink_metadata(&self.part).is_ok_and(|found| found.is_file());
 
         self.part

@@ -1,32 +1,28 @@
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow};
-use editor_core::TimeBase;
+use editor_core::{MediaId, TimeBase};
+pub use editor_sound::{PEAKS_PER_SECOND, SAMPLE_RATE};
+use editor_sound::{SoundBuffer, SoundFile};
+use editor_speech::level_db;
 use ffmpeg::format::context::Input;
 use ffmpeg::{codec, decoder, frame};
 use ffmpeg_next as ffmpeg;
 
-use crate::analysis::level_db;
+use crate::analysis::Analysis;
+use crate::denoise::Denoiser;
 use crate::probe;
 use crate::raw::{Resampler, read_packet};
 
-/// Stereo f32, interleaved.
-pub const SAMPLE_RATE: u32 = 48_000;
-pub const PEAKS_PER_SECOND: u32 = 50;
 const LEVELS_PER_SECOND: u32 = 100;
 
-// A break in the timestamps longer than this is not filled with silence.
-const MAX_GAP: i64 = 60 * SAMPLE_RATE as i64;
-// Smaller differences are rounding in the timestamps.
-const MIN_GAP: i64 = SAMPLE_RATE as i64 / 50;
 // A day of sound; a file with broken timestamps cannot ask for more.
-const MAX_PEAKS: usize = 24 * 3600 * PEAKS_PER_SECOND as usize;
 const MAX_LEVELS: usize = 24 * 3600 * LEVELS_PER_SECOND as usize;
 // Decoding starts this far before a seek target, so the first samples are whole.
 const PREROLL_MICROS: i64 = 100_000;
 
-// A position counts sample pairs from the first picture (or first sound).
-pub(crate) struct AudioReader {
+pub struct AudioReader {
     name: String,
     input: Input,
     stream_index: usize,
@@ -34,19 +30,14 @@ pub(crate) struct AudioReader {
     time_base: TimeBase,
     origin_micros: i64,
     resampler: Option<Resampler>,
-    /// Samples from `position` on.
-    buffer: Vec<f32>,
-    position: i64,
-    /// Sample pairs still to drop from what is decoded next.
-    skip: i64,
-    /// Whether the timestamps have placed the buffer since the last seek.
-    is_placed: bool,
+    buffer: SoundBuffer,
     is_ended: bool,
 }
 
-impl AudioReader {
-    /// `None` when the file has no sound.
-    pub(crate) fn open(path: &Path) -> Result<Option<Self>> {
+impl SoundFile for AudioReader {
+    type Denoiser = Denoiser;
+
+    fn open(path: &Path) -> Result<Option<Self>> {
         let name = probe::file_name(path);
         let input = probe::open_input(path)?;
         let Some(stream) = probe::audio_stream(&input) else {
@@ -74,15 +65,12 @@ impl AudioReader {
             name,
             input,
             resampler: None,
-            buffer: Vec::new(),
-            position: 0,
-            skip: 0,
-            is_placed: false,
+            buffer: SoundBuffer::default(),
             is_ended: false,
         }))
     }
 
-    pub(crate) fn seek(&mut self, position: i64) -> Result<()> {
+    fn seek(&mut self, position: i64) -> Result<()> {
         let source_micros = (i128::from(position) * 1_000_000 / i128::from(SAMPLE_RATE)) as i64;
         let micros = self
             .origin_micros
@@ -97,30 +85,34 @@ impl AudioReader {
         }
         self.codec.flush();
         self.resampler = None;
-        self.buffer.clear();
-        self.position = position;
-        self.skip = 0;
-        self.is_placed = false;
+        self.buffer = SoundBuffer::at(position);
         self.is_ended = false;
 
         Ok(())
     }
 
-    /// Fills `samples` from the current position and returns how many sample pairs the file had.
-    pub(crate) fn read(&mut self, samples: &mut [f32]) -> Result<usize> {
-        while self.buffer.len() < samples.len() && !self.is_ended {
+    fn read(&mut self, samples: &mut [f32]) -> Result<usize> {
+        while self.buffer.ready() < samples.len() && !self.is_ended {
             self.decode()?;
         }
 
-        let count = samples.len().min(self.buffer.len());
-        samples[..count].copy_from_slice(&self.buffer[..count]);
-        samples[count..].fill(0.0);
-        self.buffer.drain(..count);
-        self.position += count as i64 / 2;
-
-        Ok(count / 2)
+        Ok(self.buffer.take(samples))
     }
 
+    fn words(project_dir: &Path, media_id: MediaId, source: &Path) -> Option<Vec<Range<i64>>> {
+        let analysis = Analysis::load_for_source(project_dir, media_id, source)?;
+        let micros = |tick| analysis.time_base.ticks_to_micros(tick);
+        let words = analysis.transcript.as_ref()?.words.iter();
+
+        Some(
+            words
+                .map(|word| micros(word.start)..micros(word.end))
+                .collect(),
+        )
+    }
+}
+
+impl AudioReader {
     fn decode(&mut self) -> Result<()> {
         let mut decoded = frame::Audio::empty();
 
@@ -128,7 +120,8 @@ impl AudioReader {
             Ok(()) => self.append(&decoded),
             Err(ffmpeg::Error::Eof) => {
                 if let Some(resampler) = &mut self.resampler {
-                    resampler.convert(None, &mut self.buffer)?;
+                    self.buffer
+                        .add(None, |buffer| Ok(resampler.convert(None, buffer)?))?;
                 }
                 self.is_ended = true;
                 Ok(())
@@ -164,41 +157,19 @@ impl AudioReader {
     }
 
     fn append(&mut self, decoded: &frame::Audio) -> Result<()> {
-        let expected = self.position + self.buffer.len() as i64 / 2 - self.skip;
-        if let Some(pts) = decoded.timestamp().or_else(|| decoded.pts()) {
-            let micros = self
-                .time_base
-                .ticks_to_micros(pts)
-                .saturating_sub(self.origin_micros);
-            let start = (i128::from(micros) * i128::from(SAMPLE_RATE) / 1_000_000) as i64;
-            let gap = start.saturating_sub(expected);
-
-            if !self.is_placed {
-                // The first sound after a seek is placed exactly; a late start is silence.
-                let target = self.position;
-                let silence = start.saturating_sub(target).clamp(0, MAX_GAP);
-                self.buffer.resize(silence as usize * 2, 0.0);
-                self.skip = target.saturating_sub(start).max(0);
-                self.is_placed = true;
-            } else if gap > MIN_GAP && gap <= MAX_GAP {
-                self.buffer
-                    .resize(self.buffer.len() + gap as usize * 2, 0.0);
-            }
-        }
-
+        let micros = decoded
+            .timestamp()
+            .or_else(|| decoded.pts())
+            .map(|pts| self.time_base.ticks_to_micros(pts))
+            .map(|micros| micros.saturating_sub(self.origin_micros));
         let resampler = match &mut self.resampler {
             Some(resampler) if resampler.accepts(decoded) => resampler,
             slot => slot.insert(Resampler::new(decoded, SAMPLE_RATE)?),
         };
 
-        let start = self.buffer.len();
-        resampler.convert(Some(decoded), &mut self.buffer)?;
-
-        let skipped = (self.skip as usize).min((self.buffer.len() - start) / 2);
-        self.buffer.drain(start..start + skipped * 2);
-        self.skip -= skipped as i64;
-
-        Ok(())
+        self.buffer.add(micros, |buffer| {
+            Ok(resampler.convert(Some(decoded), buffer)?)
+        })
     }
 }
 
@@ -224,23 +195,5 @@ pub fn levels(path: &Path) -> Result<Vec<f32>> {
 
 /// The loudest sample in each fiftieth of a second, 0 to 255. Empty for a file without sound.
 pub fn waveform(path: &Path) -> Result<Vec<u8>> {
-    let Some(mut reader) = AudioReader::open(path)? else {
-        return Ok(Vec::new());
-    };
-
-    let mut bucket = vec![0.0; (SAMPLE_RATE / PEAKS_PER_SECOND) as usize * 2];
-    let mut peaks = Vec::new();
-    while peaks.len() < MAX_PEAKS {
-        let count = reader.read(&mut bucket)?;
-        if count == 0 {
-            break;
-        }
-
-        let peak = bucket[..count * 2]
-            .iter()
-            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-        peaks.push((peak.min(1.0) * f32::from(u8::MAX)).round() as u8);
-    }
-
-    Ok(peaks)
+    editor_sound::waveform::<AudioReader>(path)
 }

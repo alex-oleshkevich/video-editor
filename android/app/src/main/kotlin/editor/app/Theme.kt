@@ -17,6 +17,8 @@ import androidx.compose.ui.unit.sp
 object Palette {
     val background = Color(0xFF161617)
     val sheet = Color(0xFF1E1E20)
+    val raised = Color(0xFF262628)
+    val rule = Color.White.copy(alpha = 0.07f)
     val track = Color(0xFF3A3A3C)
     val handle = Color(0xFF6E6E73)
     val text = Color(0xFFF4F4F5)
@@ -31,6 +33,13 @@ object Type {
             Font(R.font.golos_text, it, variationSettings = FontVariation.Settings(FontVariation.weight(it.weight)))
         },
     )
+
+    @OptIn(ExperimentalTextApi::class)
+    private fun semiBold(font: Int) = FontFamily(
+        Font(font, FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.SemiBold.weight))),
+    )
+    val typewriter = semiBold(R.font.jetbrains_mono)
+    val handwriting = semiBold(R.font.caveat)
 
     val title = TextStyle(Palette.text, 24.sp, FontWeight.SemiBold, fontFamily = golos, lineHeight = 32.sp)
     val heading = TextStyle(Palette.text, 16.sp, FontWeight.SemiBold, fontFamily = golos, lineHeight = 24.sp)

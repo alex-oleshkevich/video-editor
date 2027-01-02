@@ -159,6 +159,7 @@ schema/          схема файла проекта, общая
 | Чтение и запись видео | MediaCodec, MediaExtractor, MediaMuxer |
 | Минимальная версия | Android 10 (API 29) |
 | Долгий экспорт | foreground service |
+| Проект в папке телефона | «Доступ ко всем файлам», на Android 10 разрешение на хранилище |
 | Ключ OpenRouter | Android Keystore |
 
 | Библиотека | Версия | Для чего | Лицензия |

@@ -1143,21 +1143,24 @@ fn a_hostile_look_is_clamped_on_loading() {
     fs::remove_dir_all(folder).unwrap();
 }
 
-// A project file cannot bring in word times outside the limits.
-// GIVEN a caption with a word that starts at frame -1, and a video with 0 words per line
+// A project file cannot bring in words or their times outside the limits.
+// GIVEN a caption with a word that starts at frame -1, one with a text of 501 letters, and a video
+// with 0 words per line
 // WHEN each project is loaded
 // THEN it is refused as damaged
 #[test]
-fn hostile_word_times_are_refused() {
+fn hostile_words_are_refused() {
     let folder = temporary_folder("hostile-words");
     let json = serde_json::to_value(project_with_text()).unwrap();
     let mut word = json.clone();
     word["videos"][0]["captions"][0]["words"] =
         serde_json::json!([{"start": -1, "duration": 3, "text": "Мелем"}]);
+    let mut text = json.clone();
+    text["videos"][0]["captions"][0]["text"] = "а".repeat(501).into();
     let mut per_line = json;
     per_line["videos"][0]["words_per_line"] = 0.into();
 
-    for damaged in [word, per_line] {
+    for damaged in [word, text, per_line] {
         fs::write(folder.join("project.json"), damaged.to_string()).unwrap();
 
         assert!(matches!(

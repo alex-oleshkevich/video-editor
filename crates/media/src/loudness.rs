@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context as _, Result, bail};
 use ebur128::{EbuR128, Mode};
 use editor_core::{Clip, ClipId, Operation, Project, Property, Tracks, VideoId};
+use editor_sound::Role;
 
 use crate::audio::SAMPLE_RATE;
-use crate::mixer::{AudioMixer, Role};
+use crate::mixer::AudioMixer;
 
 const TARGET_LUFS: f64 = -14.0;
 const MAX_VOLUME_PERCENT: u32 = 200;

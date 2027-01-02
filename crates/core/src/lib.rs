@@ -11,6 +11,7 @@ mod history;
 mod landing;
 mod look;
 mod operation;
+mod part_file;
 mod placement;
 mod platform;
 mod project;
@@ -33,7 +34,8 @@ pub const DEFAULT_PICTURE_MICROS: i64 = 3_000_000;
 
 pub use animation::{Camera, CameraKind, CameraTiming, Keyframe, Pose, Property, value_at};
 pub use caption::{
-    SpokenWord, captions_from_speech, captions_off_voice, find_key_words, sound_of_caption,
+    SpokenWord, add_caption, captions_from_speech, captions_off_voice, find_key_words,
+    sound_of_caption,
 };
 pub use changes::{ChangeKind, ItemChange};
 pub use chat::{ChatMessage, ChatPlan, ChatPlanState, ChatTurn, read_chat, write_chat};
@@ -53,6 +55,7 @@ pub use operation::{
     Edge, MAX_HASHTAGS, MAX_POST_CHARS, Operation, OperationError, can_replace_source, check_post,
     trimmed_clip,
 };
+pub use part_file::PartFile;
 pub use placement::{Border, ClipBackground, Crop, GreenScreen, Placement, SoundItem, Target};
 pub use platform::{
     FRAME_RATES, FreePlace, PORTRAIT_FRAME, Platform, PlatformChanges, PlatformRules,

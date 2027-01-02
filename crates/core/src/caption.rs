@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use crate::operation::checked_text;
+use crate::operation::{Operation, checked_text};
 use crate::project::{
     Caption, CaptionId, CaptionWord, MediaId, MediaKind, MusicClip, MusicId, Project, Video,
 };
@@ -14,6 +14,7 @@ const MAX_CAPTION_CHARS: usize = 40;
 const MAX_LINES: usize = 2;
 const LONG_WORD_LETTERS: usize = 7;
 const SHORT_PHRASE_WORDS: usize = 4;
+const CAPTION_SECONDS: i64 = 3;
 /// How far from its sound a word of a caption may show and still count as on it.
 const SYNC_TOLERANCE_MICROS: i64 = 300_000;
 
@@ -576,6 +577,41 @@ fn heard_words<'a>(
     }
 
     words
+}
+
+/// A phrase written by hand from `start` on, at most `CAPTION_SECONDS` long and up to the next one.
+/// `None` when there is no room.
+pub fn add_caption(
+    project: &Project,
+    video: &Video,
+    start: i64,
+    text: &str,
+) -> Option<(CaptionId, Operation)> {
+    let longest = video
+        .frame_rate
+        .micros_to_frames(CAPTION_SECONDS * 1_000_000);
+    let next = video
+        .captions
+        .iter()
+        .map(|caption| caption.start)
+        .find(|next| *next > start)
+        .unwrap_or(video.duration());
+    let mut caption = Caption {
+        caption_id: CaptionId::new(),
+        start,
+        duration: longest.min(next - start),
+        text: text.to_owned(),
+        look: None,
+        style: None,
+        words: Vec::new(),
+        anchor_music_id: None,
+    };
+    if caption.duration < 1 {
+        return None;
+    }
+
+    caption.anchor_music_id = sound_of_caption(project, video, &caption);
+    Some((caption.caption_id, video.add_caption(caption)))
 }
 
 fn grouped(video: &Video, words: &[Heard]) -> Vec<Caption> {

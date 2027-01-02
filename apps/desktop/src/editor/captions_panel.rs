@@ -9,7 +9,7 @@ use std::time::Duration;
 use editor_agent::SpeechLanguage;
 use editor_core::{
     Caption, CaptionId, CaptionStyle, Operation, SubtitleError, SubtitleFormat, TextLook, VideoId,
-    captions_from_speech, read_subtitles, sound_of_caption, write_subtitles,
+    add_caption, captions_from_speech, read_subtitles, sound_of_caption, write_subtitles,
 };
 use editor_media::{LOCAL_MODELS, Model, speech_runs_here};
 use gpui::{
@@ -35,7 +35,6 @@ use crate::parts::{
 use crate::session::{CaptionSelection, Session};
 use crate::theme;
 
-const CAPTION_SECONDS: i64 = 3;
 const POLL_MILLIS: u64 = 100;
 const OVERDRAW: f32 = 200.0;
 const STYLE_TAB: usize = 0;
@@ -291,34 +290,14 @@ impl CaptionsPanel {
             return;
         }
 
-        let longest = video
-            .frame_rate
-            .micros_to_frames(CAPTION_SECONDS * 1_000_000);
-        let next = video
-            .captions
-            .iter()
-            .map(|caption| caption.start)
-            .find(|next| *next > start)
-            .unwrap_or(video.duration());
-        let mut caption = Caption {
-            caption_id: CaptionId::new(),
-            start,
-            duration: longest.min(next - start),
-            text: tr("New phrase", "Новая фраза").into(),
-            look: None,
-            style: None,
-            words: Vec::new(),
-            anchor_music_id: None,
-        };
-        if caption.duration < 1 {
+        let text = tr("New phrase", "Новая фраза");
+        let Some((caption_id, operation)) = add_caption(session.project(), video, start, text)
+        else {
             return;
-        }
-
-        caption.anchor_music_id = sound_of_caption(session.project(), video, &caption);
-        let operation = video.add_caption(caption.clone());
+        };
         self.session
             .update(cx, |session, cx| session.apply(operation, window, cx));
-        self.edit(caption.caption_id, window, cx);
+        self.edit(caption_id, window, cx);
     }
 
     fn delete(&mut self, caption_id: CaptionId, window: &mut Window, cx: &mut Context<Self>) {

@@ -4,9 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use editor_core::MediaKind;
+use editor_speech::{Span, check_cancel};
 
+use super::Scene;
 use super::measure::{PictureSums, Sample};
-use super::{Scene, Span, check_cancel};
 use crate::decoder::Decoder;
 use crate::probe::ProbedMedia;
 

@@ -4,15 +4,39 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use editor_core::{
-    Clip, ClipBackground, FrameRate, Media, MediaId, MediaKind, PlacedClip, Project, Video,
-    VideoFrame, load_project, media_path,
+    Caption, CaptionId, CaptionStyle, Clip, ClipBackground, ClipId, Edge, Editor, FrameRate, Media,
+    MediaId, MediaKind, Operation, OperationError, PlacedClip, Platform, PlatformTable, Project,
+    ProjectHold, Rgb, SaveQueue, SpokenWord, Video, VideoFrame, VideoId, add_caption,
+    captions_from_speech, find_key_words, media_path, parts,
 };
 use editor_render::{
     ClipFrame, ClipSurround, Compositor, Output, OverlayFrame, RenderedFrame, SceneFrames,
     ScreenColor, clip_ticks, frame_scene, needs_surround, overlay_ticks, screen_color, shown_clip,
     shown_overlays, sticker_frame,
 };
+use editor_sound::{AudioMixer, SoundFile};
 use serde::{Deserialize, Serialize};
+
+use crate::create::{Source, insert_sources};
+use crate::speech::HeardPart;
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const YOUTUBE: &str = "YouTube";
+const WHITE: Rgb = 0xFF_FFFF;
+/// In the order of the panel. The outline is offered only while the video has it.
+const CAPTION_STYLES: [CaptionStyle; 9] = [
+    CaptionStyle::Marker,
+    CaptionStyle::Accent,
+    CaptionStyle::CurrentWord,
+    CaptionStyle::OneWord,
+    CaptionStyle::Plate,
+    CaptionStyle::Typewriter,
+    CaptionStyle::Handwriting,
+    CaptionStyle::Plain,
+    CaptionStyle::Outline,
+];
+
+static SAVES: SaveQueue = SaveQueue::new();
 
 /// One picture of a source file: the last one that is not after `ticks`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,12 +65,86 @@ pub struct ProjectInfo {
     pub height: u32,
     pub frame_count: i64,
     pub frame_rate: FrameRate,
+    pub video_id: VideoId,
+    pub clips: Vec<ShownClip>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub platforms: Vec<ShownPlatform>,
+    pub captions: Vec<ShownCaption>,
+    pub caption_style: CaptionStyle,
+    pub caption_styles: Vec<ShownStyle>,
 }
 
-/// An open project that draws its frames from pictures it is given.
+/// A style that the captions can have.
+#[derive(Debug, Serialize)]
+pub struct ShownStyle {
+    pub style: CaptionStyle,
+    pub key_color: Rgb,
+    /// The color is behind the key words, not in their letters.
+    pub is_key_marked: bool,
+}
+
+/// A phrase of the captions. Its place is in frames.
+#[derive(Debug, Serialize)]
+pub struct ShownCaption {
+    pub caption_id: CaptionId,
+    pub start: i64,
+    pub duration: i64,
+    pub text: String,
+    pub words: Vec<ShownWord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShownWord {
+    pub text: String,
+    pub is_key: bool,
+}
+
+/// A place to publish the video.
+#[derive(Debug, Serialize)]
+pub struct ShownPlatform {
+    pub name: &'static str,
+    /// The project was made for it.
+    pub is_own: bool,
+    /// The longest video it takes, when this one is longer.
+    pub exceeded_seconds: Option<u32>,
+    pub parts: Vec<ShownPart>,
+}
+
+/// The frames of one file.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ShownPart {
+    pub start: i64,
+    pub end: i64,
+}
+
+/// A clip on the timeline of the app.
+#[derive(Debug, Serialize)]
+pub struct ShownClip {
+    pub clip_id: ClipId,
+    pub path: PathBuf,
+    pub is_image: bool,
+    pub start: i64,
+    pub duration: i64,
+    /// The part of the source it shows.
+    pub from_micros: i64,
+    pub to_micros: i64,
+    pub speed_percent: u32,
+    pub has_sound: bool,
+    pub volume_percent: u32,
+    /// In frames.
+    pub fade_in: i64,
+    pub fade_out: i64,
+    pub is_denoised: bool,
+    pub is_muted: bool,
+}
+
+/// An open project that draws its frames from pictures it is given, and that can be edited.
 pub struct Session {
     folder: PathBuf,
-    project: Project,
+    editor: Editor,
+    /// Nobody else writes the project while it is open.
+    hold: Arc<ProjectHold>,
     compositor: Compositor,
     pictures: HashMap<Moment, Arc<VideoFrame>>,
     screens: HashMap<Moment, ScreenColor>,
@@ -54,31 +152,285 @@ pub struct Session {
 
 impl Session {
     pub fn open(folder: &Path) -> Result<Self> {
+        let opened = SAVES.open(folder)?;
+
         Ok(Self {
             folder: folder.to_owned(),
-            project: load_project(folder)?,
+            editor: opened.editor,
+            hold: opened.hold,
             compositor: Compositor::new_for_preview()?,
             pictures: HashMap::new(),
             screens: HashMap::new(),
         })
     }
 
+    /// The sound of the video as it is now, from a frame on.
+    pub fn sound<F: SoundFile>(&self, from_frame: i64) -> Result<AudioMixer<F>> {
+        let project = self.editor.project();
+        let video_id = first_video(project)?.video_id;
+        let mut mixer = AudioMixer::new(&self.folder, project.clone(), video_id)?;
+        mixer.seek(from_frame)?;
+
+        Ok(mixer)
+    }
+
     pub fn info(&self) -> Result<ProjectInfo> {
-        let video = first_video(&self.project)?;
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let clips = video.placed_clips().map(|placed| {
+            let clip = placed.clip;
+            let media = media(project, clip.media_id)?;
+            let micros = |frames| {
+                let ticks = clip.source_ticks_at(frames, video.frame_rate, media.time_base);
+                media.time_base.ticks_to_micros(ticks)
+            };
+
+            Ok(ShownClip {
+                clip_id: clip.clip_id,
+                path: self.path(media)?,
+                is_image: media.kind == MediaKind::Image,
+                start: placed.start,
+                duration: clip.duration,
+                from_micros: micros(0),
+                to_micros: micros(clip.duration),
+                speed_percent: clip.speed_percent,
+                has_sound: media.has_audio,
+                volume_percent: clip.volume_percent,
+                fade_in: clip.fade_in,
+                fade_out: clip.fade_out,
+                is_denoised: clip.is_denoised,
+                is_muted: clip.is_muted,
+            })
+        });
 
         Ok(ProjectInfo {
-            name: self.project.name.clone(),
+            name: project.name.clone(),
             width: video.width,
             height: video.height,
             frame_count: video.duration(),
             frame_rate: video.frame_rate,
+            video_id: video.video_id,
+            clips: clips.collect::<Result<_>>()?,
+            can_undo: self.editor.can_undo(video.video_id),
+            can_redo: self.editor.can_redo(video.video_id),
+            platforms: platforms(video),
+            captions: video.captions.iter().map(shown_caption).collect(),
+            caption_style: video.caption_style,
+            caption_styles: caption_styles(video),
         })
+    }
+
+    /// The video as it is now, for an export. Later edits do not change it.
+    pub fn snapshot(&self) -> Result<Self> {
+        Ok(Self {
+            folder: self.folder.clone(),
+            editor: self.editor.clone(),
+            hold: self.hold.clone(),
+            compositor: Compositor::new()?,
+            pictures: HashMap::new(),
+            screens: HashMap::new(),
+        })
+    }
+
+    /// All steps of a drag after the first come with `is_same_drag` and become one step of the
+    /// history.
+    pub fn apply(&mut self, operation: Operation, is_same_drag: bool) -> Result<()> {
+        if is_same_drag {
+            self.editor.replace_last(operation)?;
+        } else {
+            self.editor.apply(operation)?;
+        }
+        self.keep();
+        Ok(())
+    }
+
+    /// Moves an edge by so many frames from where the drag found it. The edge stops where the
+    /// source ends, also when the finger jumped over that point.
+    pub fn trim(&mut self, clip_id: ClipId, edge: Edge, by: i64, is_same_drag: bool) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        let trimmed = |by| {
+            let mut editor = self.editor.clone();
+            let operation = Operation::TrimClip {
+                video_id,
+                clip_id,
+                edge,
+                by,
+            };
+            if is_same_drag {
+                editor.replace_last(operation)?;
+            } else {
+                editor.apply(operation)?;
+            }
+            Ok(editor)
+        };
+
+        let mut nearest = trimmed(by);
+        if matches!(nearest, Err(OperationError::OutOfRange(_))) {
+            let (mut fits, mut too_far) = (0, by);
+            while (too_far - fits).abs() > 1 {
+                let middle = fits + (too_far - fits) / 2;
+                if trimmed(middle).is_ok() {
+                    fits = middle;
+                } else {
+                    too_far = middle;
+                }
+            }
+            nearest = trimmed(fits);
+        }
+        self.editor = nearest?;
+        self.keep();
+        Ok(())
+    }
+
+    /// Adds files already copied into the project, from the clip `index` on.
+    pub fn insert(&mut self, index: usize, sources: Vec<Source>) -> Result<()> {
+        insert_sources(&mut self.editor, index, sources)?;
+        self.keep();
+        Ok(())
+    }
+
+    /// What to listen to for the captions: each source once, from the first moment that is heard
+    /// in the video to the last one.
+    pub fn heard_parts(&self) -> Result<Vec<HeardPart>> {
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let mut parts: Vec<HeardPart> = Vec::new();
+        for clip in video
+            .clips
+            .iter()
+            .filter(|clip| video.is_clip_audible(clip))
+        {
+            let media = media(project, clip.media_id)?;
+            if !media.has_audio {
+                continue;
+            }
+            let micros = |frames| {
+                let ticks = clip.source_ticks_at(frames, video.frame_rate, media.time_base);
+                media.time_base.ticks_to_micros(ticks)
+            };
+            let (from_micros, to_micros) = (micros(0), micros(clip.duration));
+            let known = parts.iter_mut().find(|part| part.media_id == clip.media_id);
+            if let Some(part) = known {
+                part.from_micros = part.from_micros.min(from_micros);
+                part.to_micros = part.to_micros.max(to_micros);
+            } else {
+                parts.push(HeardPart {
+                    media_id: clip.media_id,
+                    path: self.path(media)?,
+                    from_micros,
+                    to_micros,
+                });
+            }
+        }
+
+        Ok(parts)
+    }
+
+    /// Puts captions made from the words of each source in place of the old ones. Returns `false`
+    /// and changes nothing when there are no words.
+    pub fn put_captions(&mut self, heard: &HashMap<MediaId, Vec<SpokenWord>>) -> Result<bool> {
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let captions = captions_from_speech(project, video, heard);
+        if captions.is_empty() {
+            return Ok(false);
+        }
+
+        let operation = video.replace_captions(captions);
+        self.apply(operation, false)?;
+        Ok(true)
+    }
+
+    /// Adds a phrase written by hand. `None` when there is no room for it.
+    pub fn add_caption(&mut self, frame: i64, text: &str) -> Result<Option<CaptionId>> {
+        let project = self.editor.project();
+        let video = first_video(project)?;
+        let Some((caption_id, operation)) = add_caption(project, video, frame, text) else {
+            return Ok(None);
+        };
+
+        self.apply(operation, false)?;
+        Ok(Some(caption_id))
+    }
+
+    /// The words that stay keep their times.
+    pub fn type_caption(
+        &mut self,
+        caption_id: CaptionId,
+        text: &str,
+        is_same_drag: bool,
+    ) -> Result<()> {
+        let caption = self.caption(caption_id)?.with_text(text);
+        self.update_captions(vec![caption], is_same_drag)
+    }
+
+    /// Makes a word a key word, or a plain one again.
+    pub fn mark_word(&mut self, caption_id: CaptionId, index: usize) -> Result<()> {
+        let caption = self.caption(caption_id)?;
+        let mut keys = caption.key_words();
+        match keys.iter().position(|&key| key == index) {
+            Some(at) => {
+                keys.remove(at);
+            }
+            None => keys.push(index),
+        }
+        self.update_captions(vec![caption.with_key_words(&keys)], false)
+    }
+
+    /// Returns `false` when there are no new key words.
+    pub fn find_key_words(&mut self) -> Result<bool> {
+        let changed = find_key_words(&first_video(self.editor.project())?.captions);
+        if changed.is_empty() {
+            return Ok(false);
+        }
+
+        self.update_captions(changed, false)?;
+        Ok(true)
+    }
+
+    fn update_captions(&mut self, captions: Vec<Caption>, is_same_drag: bool) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        let operations = captions
+            .into_iter()
+            .map(|caption| Operation::UpdateCaption { video_id, caption })
+            .collect();
+        self.apply(Operation::Batch { operations }, is_same_drag)
+    }
+
+    fn caption(&self, caption_id: CaptionId) -> Result<&Caption> {
+        let mut captions = first_video(self.editor.project())?.captions.iter();
+        captions
+            .find(|caption| caption.caption_id == caption_id)
+            .context("the caption is not in the video")
+    }
+
+    pub fn undo(&mut self) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        self.editor.undo(video_id);
+        self.keep();
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<()> {
+        let video_id = first_video(self.editor.project())?.video_id;
+        self.editor.redo(video_id);
+        self.keep();
+        Ok(())
+    }
+
+    /// The change waits for `save`, which is slow and needs no open session.
+    fn keep(&self) {
+        SAVES.put_editor(self.folder.clone(), self.editor.clone());
+    }
+
+    fn path(&self, media: &Media) -> Result<PathBuf> {
+        media_path(&self.folder, &media.file).context("the media path leaves the project")
     }
 
     /// The pictures that a frame needs and that were not given yet. Those it does not need are
     /// forgotten.
     pub fn wanted(&mut self, frame: i64) -> Result<Vec<Wanted>> {
-        let needed = needed(&self.project, frame)?;
+        let needed = needed(self.editor.project(), frame)?;
         self.pictures.retain(|moment, _| {
             needed.pictures.contains(moment) || needed.screens.contains(moment)
         });
@@ -97,11 +449,10 @@ impl Session {
         missing
             .into_iter()
             .map(|moment| {
-                let media = media(&self.project, moment.media_id)?;
+                let media = media(self.editor.project(), moment.media_id)?;
                 Ok(Wanted {
                     moment,
-                    path: media_path(&self.folder, &media.file)
-                        .context("the media path leaves the project")?,
+                    path: self.path(media)?,
                     is_image: media.kind == MediaKind::Image,
                     micros: media.time_base.ticks_to_micros(moment.ticks),
                 })
@@ -122,7 +473,9 @@ impl Session {
         height: u32,
         output: Output,
     ) -> Result<RenderedFrame> {
-        for moment in needed(&self.project, frame)?.screens {
+        // The project is shared, so this copies no data.
+        let project = self.editor.project().clone();
+        for moment in needed(&project, frame)?.screens {
             if let Some(picture) = self.pictures.get(&moment) {
                 self.screens
                     .entry(moment)
@@ -130,7 +483,7 @@ impl Session {
             }
         }
 
-        let video = first_video(&self.project)?;
+        let video = first_video(&project)?;
         let (shown, transition) = shown_clip(video, frame);
         let frames = SceneFrames {
             clip: shown
@@ -153,7 +506,7 @@ impl Session {
                             mask: None,
                         });
                     }
-                    let media = self.project.media(overlay.media_id)?;
+                    let media = project.media(overlay.media_id)?;
                     let ticks = overlay_ticks(video, media, overlay, frame - overlay.start);
                     let picture = self.pictures.get(&of_overlay(media, ticks))?;
                     let screen = self.screens.get(&of_overlay(media, 0));
@@ -178,7 +531,7 @@ impl Session {
         frame: i64,
     ) -> Result<ClipFrame<'a>> {
         let clip = placed.clip;
-        let media = media(&self.project, clip.media_id)?;
+        let media = media(self.editor.project(), clip.media_id)?;
         let ticks = clip_ticks(video, media, clip, frame - placed.start);
 
         Ok(ClipFrame {
@@ -212,6 +565,109 @@ impl Session {
             .cloned()
             .context("a picture of the frame was not given")
     }
+}
+
+/// Writes the edits of all projects that still wait for it.
+pub fn save() -> Result<()> {
+    match SAVES.write().into_iter().next() {
+        Some((_, error)) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
+fn caption_styles(video: &Video) -> Vec<ShownStyle> {
+    CAPTION_STYLES
+        .into_iter()
+        .filter(|&style| style != CaptionStyle::Outline || style == video.caption_style)
+        .map(|style| {
+            let key = if style == video.caption_style {
+                video.shown_key_look()
+            } else {
+                style.key_look()
+            };
+            let background = key.background.map(|background| background.color);
+
+            ShownStyle {
+                style,
+                key_color: background.or(key.color).unwrap_or(WHITE),
+                is_key_marked: background.is_some(),
+            }
+        })
+        .collect()
+}
+
+fn shown_caption(caption: &Caption) -> ShownCaption {
+    let keys = caption.key_words();
+    let words = caption.text.split_whitespace().enumerate();
+
+    ShownCaption {
+        caption_id: caption.caption_id,
+        start: caption.start,
+        duration: caption.duration,
+        text: caption.text.clone(),
+        words: words
+            .map(|(index, text)| ShownWord {
+                text: text.to_owned(),
+                is_key: keys.contains(&index),
+            })
+            .collect(),
+    }
+}
+
+/// A wide video is for YouTube only, as on the desktop.
+fn platforms(video: &Video) -> Vec<ShownPlatform> {
+    let whole = vec![ShownPart {
+        start: 0,
+        end: video.duration(),
+    }];
+    let youtube = ShownPlatform {
+        name: YOUTUBE,
+        is_own: video.is_wide(),
+        exceeded_seconds: None,
+        parts: whole.clone(),
+    };
+    if video.is_wide() {
+        return vec![youtube];
+    }
+
+    let table = PlatformTable::default();
+    let mut platforms: Vec<_> = Platform::ALL
+        .into_iter()
+        .map(|platform| ShownPlatform {
+            name: platform.name(),
+            is_own: video.active_platform() == Some(platform),
+            exceeded_seconds: table.exceeded_export_limit(platform, video),
+            parts: match platform {
+                Platform::Stories => story_parts(video, table.rules(platform).max_seconds),
+                _ => whole.clone(),
+            },
+        })
+        .collect();
+    platforms.push(youtube);
+
+    platforms
+}
+
+/// Stories take a long video in parts.
+fn story_parts(video: &Video, max_seconds: u32) -> Vec<ShownPart> {
+    let longest = i64::from(max_seconds) * MICROS_PER_SECOND;
+    let boundaries: Vec<i64> = video.placed_clips().map(|placed| placed.start).collect();
+    let parts = parts(
+        video.duration(),
+        video.frame_rate.micros_to_frames(longest),
+        &[],
+        &[],
+        &[],
+        &boundaries,
+    );
+
+    parts
+        .into_iter()
+        .map(|part| ShownPart {
+            start: part.start,
+            end: part.end,
+        })
+        .collect()
 }
 
 struct Needed {
@@ -293,6 +749,6 @@ fn media(project: &Project, media_id: MediaId) -> Result<&Media> {
         .context("a media of the frame is not in the project")
 }
 
-fn first_video(project: &Project) -> Result<&Video> {
+pub(crate) fn first_video(project: &Project) -> Result<&Video> {
     project.videos.first().context("the project has no video")
 }

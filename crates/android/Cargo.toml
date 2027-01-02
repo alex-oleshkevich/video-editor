@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 anyhow.workspace = true
 editor-core.workspace = true
 editor-render.workspace = true
+editor-sound.workspace = true
+editor-speech.workspace = true
+realfft.workspace = true
 serde.workspace = true
 
 # On a computer the crate has no Java side, so `just verify` needs no NDK.
