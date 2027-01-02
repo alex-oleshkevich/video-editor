@@ -64,9 +64,9 @@ use gpui::{
 
 use crate::app::Workspace;
 use crate::language::tr;
-use crate::parts::window_room;
 use crate::parts::{BUTTON_SIZE, fade_in, icon, icon_button, quiet_button, veil};
-use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session};
+use crate::parts::{opener, window_room};
+use crate::session::{AddTo, ExportSummary, FileDropped, LeftArea, Panel, Session, VideoSwitched};
 use crate::settings::Settings;
 use crate::theme;
 use gpui_component::window_paddings;
@@ -85,7 +85,7 @@ use export_result::ExportResult;
 use media_panel::MediaPanel;
 use palette::{Chosen, Palette};
 use platform_view::FormatBar;
-use preview::PreviewView;
+use preview::{AgentOutline, PreviewView};
 use project_files::ProjectFiles;
 use properties_panel::PropertiesPanel;
 use rail::RailView;
@@ -95,6 +95,7 @@ use status_bar::StatusBar;
 use text_panel::TextPanel;
 use timeline::{TimelineView, Toward};
 use title_bar::TitleBarView;
+pub use transitions_panel::TRANSITIONS;
 use transitions_panel::TransitionsPanel;
 
 pub const TITLE_HEIGHT: Pixels = px(40.0);
@@ -278,9 +279,13 @@ pub struct EditorView {
     chat_focus: FocusHandle,
     /// What the last mouse press left the focus on.
     clicked_focus: Option<FocusHandle>,
+    /// What the open overlay came from, and whether a mouse press had put the focus there.
+    opener: Option<FocusHandle>,
+    files_opener: Option<FocusHandle>,
     title_bar: Entity<TitleBarView>,
     rail: Entity<RailView>,
     preview: Entity<PreviewView>,
+    agent_outline: Entity<AgentOutline>,
     format_bar: Entity<FormatBar>,
     timeline: Entity<TimelineView>,
     chat: Entity<ChatView>,
@@ -308,6 +313,8 @@ pub struct EditorView {
     full_screen: Option<FullScreen>,
     measured: Option<(FrameDurationSnapshot, InputLatencySnapshot, usize)>,
     _session_changed: Subscription,
+    _video_switched: Subscription,
+    _turn_changed: [Subscription; 2],
     _focus_lost: Subscription,
     _focus_moved: Subscription,
     _window_back: Subscription,
@@ -395,11 +402,7 @@ enum Overlay {
     Queue(Entity<ExportQueue>),
     Result(Entity<ExportResult>),
     Videos(FocusHandle),
-    Palette {
-        palette: Entity<Palette>,
-        /// Where the keyboard was, to give it back.
-        back: Option<FocusHandle>,
-    },
+    Palette(Entity<Palette>),
     Shortcuts(FocusHandle),
 }
 
@@ -430,15 +433,21 @@ impl EditorView {
         let speech_tab = cx.new(|cx| SpeechTab::new(session.clone(), cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), workspace.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), chat.clone(), cx));
+        let assistant = chat.read(cx).assistant().clone();
+        let preview = cx.new(|cx| PreviewView::new(session.clone(), cx));
+        let layer = session.read(cx).agent_layer.clone();
 
         Self {
             workspace: workspace.clone(),
             focus,
             chat_focus: cx.focus_handle(),
             clicked_focus: None,
+            opener: None,
+            files_opener: None,
             title_bar: cx.new(|cx| TitleBarView::new(session.clone(), editor.clone(), cx)),
             rail: cx.new(|cx| RailView::new(session.clone(), cx)),
-            preview: cx.new(|cx| PreviewView::new(session.clone(), cx)),
+            agent_outline: cx.new(|cx| AgentOutline::new(layer, preview.clone(), cx)),
+            preview,
             format_bar: cx.new(|cx| FormatBar::new(session.clone(), window, cx)),
             timeline: cx.new(|cx| TimelineView::new(session.clone(), cx)),
             chat,
@@ -462,6 +471,21 @@ impl EditorView {
             full_screen: None,
             measured: None,
             _session_changed: cx.observe(&session, |_, _, cx| cx.notify()),
+            _video_switched: cx.subscribe_in(
+                &session,
+                window,
+                |editor, _, _: &VideoSwitched, window, cx| {
+                    if matches!(editor.overlay, Some(Overlay::Export(_))) {
+                        editor.dismiss_overlay(window, cx);
+                    }
+                },
+            ),
+            _turn_changed: [
+                cx.observe(&assistant, |editor, _, cx| editor.tell_turn(cx)),
+                cx.observe(&crate::creation::jobs(cx), |editor, _, cx| {
+                    editor.tell_turn(cx)
+                }),
+            ],
             // The person may have put a missing file back while the window was away.
             _window_back: cx.observe_window_activation(window, |editor, window, cx| {
                 if window.is_window_active() {
@@ -504,7 +528,12 @@ impl EditorView {
     }
 
     pub fn came_back_from_settings(&self, cx: &mut App) {
-        self.chat.update(cx, |_, cx| ChatView::read_catalog(cx));
+        self.chat.update(cx, |chat, cx| chat.read_catalog(cx));
+    }
+
+    pub fn cancel_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline
+            .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
     }
 
     /// The microphone must not stay on while its button is out of sight.
@@ -522,6 +551,7 @@ impl EditorView {
             return;
         }
 
+        self.remember_opener(window, cx);
         let session = self.session.clone();
         let editor = cx.weak_entity();
         self.overlay = Some(Overlay::Export(
@@ -550,6 +580,7 @@ impl EditorView {
             } else {
                 None
             };
+        self.remember_opener(window, cx);
         let session = self.session.clone();
         self.overlay = if let Some((video_id, project, edit)) = ready {
             let editor = cx.weak_entity();
@@ -584,16 +615,40 @@ impl EditorView {
         self.dismiss_overlay(window, cx);
     }
 
+    fn owns_keys(&self, focused: &FocusHandle, window: &Window) -> bool {
+        self.clicked_focus.as_ref() != Some(focused)
+            || window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("Input"))
+    }
+
+    /// Call before an overlay takes the focus. One that replaces another keeps the first opener,
+    /// but the queue takes no focus and so has none.
+    fn remember_opener(&mut self, window: &Window, cx: &App) {
+        if matches!(self.overlay, None | Some(Overlay::Queue(_))) {
+            // A button the mouse has pressed keeps the focus, but the keys are not its own.
+            self.opener = opener(window, cx).filter(|focused| self.owns_keys(focused, window));
+        }
+    }
+
     fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let back = match self.overlay.take() {
-            Some(Overlay::Palette { back, .. }) => back,
-            _ => None,
-        };
-        window.focus(back.as_ref().unwrap_or(&self.focus), cx);
+        let opener = self.opener.take();
+        // Under the queue the keyboard moves on, and stays where it got to.
+        let has_own_keys = matches!(self.overlay.take(), Some(Overlay::Queue(_)))
+            && window
+                .focused(cx)
+                .is_some_and(|focused| self.owns_keys(&focused, window));
+        if !has_own_keys {
+            window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
+        }
         cx.notify();
     }
 
     pub fn show_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_opener(window, cx);
+        self.files_opener = self.opener.take();
+        self.cancel_trim(window, cx);
         self.overlay = None;
         let playback = self.session.read(cx).playback.clone();
         playback.update(cx, |playback, cx| {
@@ -610,7 +665,8 @@ impl EditorView {
 
     pub fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.files = None;
-        window.focus(&self.focus, cx);
+        let opener = self.files_opener.take();
+        window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
         cx.notify();
     }
 
@@ -635,6 +691,7 @@ impl EditorView {
                 }
             }
             None => {
+                self.cancel_trim(window, cx);
                 let has_taken_the_window = !window.is_fullscreen();
                 if has_taken_the_window {
                     window.toggle_fullscreen();
@@ -676,6 +733,7 @@ impl EditorView {
     }
 
     pub fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_opener(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.overlay = Some(Overlay::Shortcuts(focus));
@@ -686,7 +744,7 @@ impl EditorView {
         // A dialog with work in it is not replaced.
         let is_busy = matches!(
             self.overlay,
-            Some(Overlay::Export(_) | Overlay::Result(_) | Overlay::Palette { .. })
+            Some(Overlay::Export(_) | Overlay::Result(_) | Overlay::Palette(_))
         );
         if is_busy || self.full_screen.is_some() || self.files.is_some() {
             return;
@@ -708,7 +766,7 @@ impl EditorView {
         commands.sort_by_key(|(command, _)| command.rank(&self.recent_commands));
         // An open list is drawn over the palette.
         self.format_bar.update(cx, |bar, cx| bar.close(window, cx));
-        let back = window.focused(cx);
+        self.remember_opener(window, cx);
         let palette = cx.new(|cx| Palette::new(commands, window, cx));
         cx.subscribe_in(
             &palette,
@@ -725,7 +783,7 @@ impl EditorView {
         )
         .detach();
         window.focus(&palette.focus_handle(cx), cx);
-        self.overlay = Some(Overlay::Palette { palette, back });
+        self.overlay = Some(Overlay::Palette(palette));
         cx.notify();
     }
 
@@ -855,7 +913,7 @@ impl EditorView {
                 .into_any_element(),
             ),
             Overlay::Videos(focus) => Some(self.video_list(focus, cx)),
-            Overlay::Palette { palette, .. } => Some(
+            Overlay::Palette(palette) => Some(
                 crate::parts::dialog_shade(
                     "palette-in",
                     cx.listener(|editor, _, window, cx| editor.close_overlay(window, cx)),
@@ -897,6 +955,18 @@ impl EditorView {
                 .into_any_element(),
             ),
         }
+    }
+
+    /// The marks of the agent over the editor follow its turn.
+    fn tell_turn(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let assistant = self.chat.read(cx).assistant().read(cx);
+        let turn = status_bar::turn(assistant, session.folder(), cx);
+        let (project, video_id) = (session.project().clone(), session.video_id());
+        session
+            .agent_layer
+            .clone()
+            .update(cx, |layer, cx| layer.set_turn(turn, &project, video_id, cx));
     }
 
     fn toggle_left(&mut self, toggle: fn(LeftArea) -> LeftArea, cx: &mut Context<Self>) {
@@ -1092,8 +1162,7 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A timeline that is not drawn never hears the button come up.
         if self.files.is_some() || self.full_screen.is_some() || !is_timeline_shown(cx) {
-            self.timeline
-                .update(cx, |timeline, cx| timeline.cancel_trim(window, cx));
+            self.cancel_trim(window, cx);
         }
 
         if let Some(files) = &self.files {
@@ -1209,6 +1278,7 @@ impl Render for EditorView {
         let overlay = self.overlay(cx);
         let message = self.message(areas_bottom + playback_height, cx);
         let moving_parts = self.timeline.read(cx).moving_parts();
+        let agent_parts = self.timeline.read(cx).agent_parts();
 
         div()
             .id("editor")
@@ -1227,7 +1297,7 @@ impl Render for EditorView {
                 let is_on_a_control = window.focused(cx).is_some_and(|focused| {
                     focused != editor.focus
                         && focused != editor.chat_focus
-                        && editor.clicked_focus.as_ref() != Some(&focused)
+                        && editor.owns_keys(&focused, window)
                 });
                 if is_on_a_control {
                     cx.propagate();
@@ -1289,6 +1359,7 @@ impl Render for EditorView {
                 let was_shown = is_timeline_shown(cx);
                 // What opened it would open it again.
                 if was_shown {
+                    editor.cancel_trim(window, cx);
                     cx.stop_active_drag(window);
                 }
                 editor.set_opened_for_drag(OpenedForDrag::No, cx);
@@ -1576,7 +1647,15 @@ impl Render for EditorView {
                                 .left_0()
                                 .right_0()
                                 .bottom(playback_height)
-                                .child(self.preview.clone().cached(fill.clone())),
+                                .child(self.preview.clone().cached(fill.clone()))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .child(self.agent_outline.clone().cached(fill.clone())),
+                                ),
                         )
                         .child(
                             div()
@@ -1636,6 +1715,8 @@ impl Render for EditorView {
                         .border_t_1()
                         .border_color(theme::line())
                         .child(self.timeline.clone().cached(fill.clone()))
+                        // Under the playhead, which stays readable over a change.
+                        .child(agent_parts)
                         .child(moving_parts)
                         .children(timeline_veil)
                 }))

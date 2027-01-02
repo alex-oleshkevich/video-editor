@@ -4,6 +4,7 @@ mod client;
 mod create;
 mod cut;
 mod describe;
+mod earlier;
 mod edit;
 mod insert;
 mod key;
@@ -17,6 +18,7 @@ mod plan;
 mod requests;
 mod review;
 mod see;
+mod sign_in;
 mod skills;
 mod tools;
 mod transcript;
@@ -28,7 +30,7 @@ use editor_core::{ClipId, MediaId, MusicId, Platform, VideoId};
 
 pub use builtin::{BuiltinAgent, BuiltinSettings, Halt};
 pub use catalog::{CatalogKind, describe_catalog};
-pub use client::Agent;
+pub use client::{Agent, MUSE_FOLDER};
 pub use create::{CreateRequest, Creation};
 pub use cut::{
     AlreadyOnBeat, CUT_MARGIN_MICROS, CutRequest, CutSilence, CutToBeat, CutWords, Heard, beat_cut,
@@ -77,6 +79,7 @@ pub use see::{
     MAX_WATCHED_SCENES, SceneNote, Searchable, correct_note, load_notes, notes_from_reply,
     save_notes, search, watch_messages,
 };
+pub use sign_in::{Account, SignIn, SignInEvent, SignInState};
 pub use skills::OpenSkill;
 pub use tools::CREATION_TIMEOUT;
 pub use tools::{ReturnToStep, Shot, SpeechLanguage, Suggestion};
@@ -95,6 +98,9 @@ pub enum AgentCommand {
     Codex {
         program: String,
     },
+    Muse {
+        program: String,
+    },
     Outside {
         program: String,
         arguments: Vec<String>,
@@ -105,7 +111,10 @@ pub enum AgentCommand {
 
 impl AgentCommand {
     pub fn needs_start_warning(&self) -> bool {
-        matches!(self, Self::Codex { .. } | Self::Outside { .. })
+        matches!(
+            self,
+            Self::Codex { .. } | Self::Muse { .. } | Self::Outside { .. }
+        )
     }
 }
 

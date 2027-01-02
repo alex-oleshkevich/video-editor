@@ -1,5 +1,6 @@
 mod animation;
 mod caption;
+mod changes;
 mod chat;
 mod crop;
 mod cut;
@@ -36,6 +37,7 @@ pub use caption::{
     SpokenWord, add_caption, captions_from_speech, captions_off_voice, find_key_words,
     sound_of_caption,
 };
+pub use changes::{ChangeKind, ItemChange};
 pub use chat::{ChatMessage, ChatPlan, ChatPlanState, ChatTurn, read_chat, write_chat};
 pub use crop::{Handle, drag_crop, moved_crop, shaped_crop};
 pub use frame::{
@@ -43,7 +45,7 @@ pub use frame::{
 };
 pub use framing::{Framing, framed};
 pub use group::{Copied, Item};
-pub use history::{Author, Editor, HistoryEntry, ReplySteps};
+pub use history::{Author, Editor, HistoryEntry, PreparedEdit, ReplySteps};
 pub use landing::{Dropped, LAYER_MICROS, Landing, LandsOn, Over, Pointed, Refused};
 pub use look::{
     Alignment, Background, FONT_FAMILIES, FontFamily, Outline, Percent, Rgb, Shade, Tenths,

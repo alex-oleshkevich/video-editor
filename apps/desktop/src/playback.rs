@@ -33,6 +33,7 @@ pub struct Playback {
     pub dubbing: Option<Dubbing>,
     /// The frame shown in place of the playhead's, of a project that only a drag holds.
     held_frame: Option<i64>,
+    pub(crate) seek_revision: u64,
 }
 
 impl Playback {
@@ -55,6 +56,7 @@ impl Playback {
             missing_overlay: None,
             dubbing: None,
             held_frame: None,
+            seek_revision: 0,
         })
     }
 
@@ -133,6 +135,7 @@ impl Playback {
 
     /// Goes to a frame and stops there.
     pub fn seek(&mut self, frame: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.seek_revision += 1;
         let frame = frame.clamp(0, (self.duration - 1).max(0));
 
         self.move_to(frame);
@@ -192,6 +195,7 @@ impl Playback {
     }
 
     fn play_from(&mut self, from_frame: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.seek_revision += 1;
         self.micros = self.frame_rate.frames_to_micros(from_frame);
         self.is_playing = true;
         self.held_frame = None;

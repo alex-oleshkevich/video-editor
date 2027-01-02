@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use crate::app::Workspace;
 use crate::editor::ExportChoice;
 use crate::language::{Language, tr};
 use crate::mac_menu;
+use crate::model_menu::OpenProviders;
 use crate::parts::{button, icon_button, plain_button, window_bar, window_bar_group};
 use crate::session::LeftArea;
 use crate::theme;
@@ -31,9 +32,11 @@ mod agents;
 mod budget;
 mod key;
 mod models;
+pub mod sign_in;
 
-pub use agents::{AgentStarts, LastStart, find_installed_agent};
-pub use models::chat_model_name;
+pub use agents::{
+    AgentStarts, LastStart, find_installed_agent, last_start, own_model_label, record_start,
+};
 
 use agents::Found;
 use budget::BudgetPage;
@@ -115,13 +118,18 @@ fn cap_last_videos(last_videos: &mut BTreeMap<ProjectId, VideoId>) {
 pub struct AgentChoice {
     /// None until the person picks one.
     #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
-    chosen: Option<AgentKind>,
+    pub chosen: Option<AgentKind>,
     /// The one to use until then, by what is on this computer.
     #[serde(skip)]
     installed: AgentKind,
+    /// The agents that were found on this computer.
+    #[serde(skip)]
+    pub found: Vec<AgentKind>,
     /// The command line of the person's own agent, kept while Claude Code is chosen.
     pub command: String,
     pub models: BTreeMap<AgentKind, AgentModels>,
+    /// The agents that last said they need a sign in. Only their names: nothing of an account.
+    pub signed_out: BTreeSet<AgentKind>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -131,6 +139,15 @@ pub struct AgentModels {
     pub offered: Vec<AgentModel>,
     /// None leaves the model to the agent.
     pub chosen: Option<String>,
+}
+
+impl AgentModels {
+    /// None while the chosen model is not offered: then the agent picks.
+    pub fn chosen_model(&self) -> Option<&AgentModel> {
+        let chosen = self.chosen.as_ref()?;
+
+        self.offered.iter().find(|model| &model.model_id == chosen)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -146,6 +163,7 @@ pub enum AgentKind {
     Cursor,
     Antigravity,
     Grok,
+    Muse,
     Other,
 }
 
@@ -161,7 +179,17 @@ impl AgentKind {
             Self::Cursor => "Cursor",
             Self::Antigravity => "Antigravity",
             Self::Grok => "Grok",
+            Self::Muse => "Muse",
             Self::Other => tr("Own agent", "Свой агент"),
+        }
+    }
+
+    /// The name of its group of models: the built-in agent is paid through OpenRouter.
+    pub fn provider_name(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "OpenRouter",
+            Self::Other => tr("Own command", "Своя команда"),
+            _ => self.name(),
         }
     }
 }
@@ -171,9 +199,22 @@ impl AgentChoice {
         self.chosen.unwrap_or(self.installed)
     }
 
-    /// The program is started directly: no shell ever reads the command line.
+    /// The outside agents the person can pick: the found ones, the chosen one and their own
+    /// command once it is written.
+    pub fn listed(&self) -> impl Iterator<Item = AgentKind> {
+        agents::KINDS.into_iter().filter(|&kind| match kind {
+            AgentKind::BuiltIn => false,
+            AgentKind::Other => !self.command.trim().is_empty(),
+            _ => kind == self.kind() || self.found.contains(&kind),
+        })
+    }
+
     pub fn command(&self) -> Option<AgentCommand> {
-        let kind = self.kind();
+        self.command_of(self.kind())
+    }
+
+    /// The program is started directly: no shell ever reads the command line.
+    pub fn command_of(&self, kind: AgentKind) -> Option<AgentCommand> {
         match kind {
             AgentKind::BuiltIn => None,
             AgentKind::Codex => Some(AgentCommand::Codex {
@@ -195,6 +236,9 @@ impl AgentChoice {
                     arguments: vec!["-y".into(), CLAUDE_PACKAGE.into()],
                 })
             }
+            AgentKind::Muse => Some(AgentCommand::Muse {
+                program: kind.setup()?.program_file(),
+            }),
             AgentKind::Gemini
             | AgentKind::OpenCode
             | AgentKind::Goose
@@ -270,6 +314,10 @@ impl Settings {
         let Some(folder) = settings_folder() else {
             return Ok(None);
         };
+        Self::read_from(&folder)
+    }
+
+    fn read_from(folder: &Path) -> Result<Option<Self>> {
         match fs::read(folder.join(SETTINGS_FILE)) {
             Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -278,9 +326,7 @@ impl Settings {
     }
 
     // A new file takes the place of the old one at once, so it is never read half written.
-    fn save(settings: &Value) -> Result<()> {
-        let folder = settings_folder().context("no folder for settings")?;
-        fs::create_dir_all(&folder)?;
+    fn save(folder: &Path, settings: &Value) -> Result<()> {
         let new = folder.join(format!("{SETTINGS_FILE}.{}", std::process::id()));
         let mut file = fs::File::create(&new)?;
         file.write_all(&serde_json::to_vec_pretty(settings)?)?;
@@ -331,6 +377,22 @@ impl Settings {
         if let (Ok(before), Ok(after)) = (before, serde_json::to_value(&*settings)) {
             let _ = writer().send(Write::Change { before, after });
         }
+    }
+
+    fn set_signed_out(kind: AgentKind, is_signed_out: bool, cx: &mut App) {
+        update_signed_out(&mut cx.global_mut::<Self>().agent, kind, is_signed_out);
+        let _ = writer().send(Write::SignIn {
+            kind,
+            is_signed_out,
+        });
+    }
+}
+
+fn update_signed_out(agent: &mut AgentChoice, kind: AgentKind, is_signed_out: bool) {
+    if is_signed_out {
+        agent.signed_out.insert(kind);
+    } else {
+        agent.signed_out.remove(&kind);
     }
 }
 
@@ -406,8 +468,47 @@ fn apply_changes(saved: &mut Value, before: &Value, after: &Value) {
 }
 
 enum Write {
-    Change { before: Value, after: Value },
+    Change {
+        before: Value,
+        after: Value,
+    },
+    SignIn {
+        kind: AgentKind,
+        is_signed_out: bool,
+    },
     Flush(Sender<()>),
+}
+
+fn write_settings(folder: &Path, write: Write) -> Result<()> {
+    fs::create_dir_all(folder)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(folder.join("settings.lock"))?;
+    lock.lock()?;
+    let saved = Settings::read_from(folder);
+    let settings = match write {
+        Write::Change { before, after } => match saved.ok().flatten() {
+            Some(saved) => {
+                let mut saved = serde_json::to_value(saved)?;
+                apply_changes(&mut saved, &before, &after);
+                saved
+            }
+            None => after,
+        },
+        Write::SignIn {
+            kind,
+            is_signed_out,
+        } => {
+            let mut saved = saved?.unwrap_or_default();
+            update_signed_out(&mut saved.agent, kind, is_signed_out);
+            serde_json::to_value(saved)?
+        }
+        Write::Flush(_) => unreachable!(),
+    };
+    Settings::save(folder, &settings)
 }
 
 /// One thread writes the file, so a newer change never lands before an older one.
@@ -418,24 +519,13 @@ fn writer() -> &'static Sender<Write> {
         let (sender, writes) = channel::<Write>();
         std::thread::spawn(move || {
             for write in writes {
-                let (before, after) = match write {
-                    Write::Change { before, after } => (before, after),
-                    Write::Flush(written) => {
-                        let _ = written.send(());
-                        continue;
-                    }
-                };
-                // A file that is missing or damaged is written whole.
-                let settings = match Settings::read().ok().flatten() {
-                    Some(saved) => serde_json::to_value(saved).map(|mut saved| {
-                        apply_changes(&mut saved, &before, &after);
-                        saved
-                    }),
-                    None => Ok(after),
-                };
-                let saved = settings
-                    .map_err(Into::into)
-                    .and_then(|settings| Settings::save(&settings));
+                if let Write::Flush(written) = write {
+                    let _ = written.send(());
+                    continue;
+                }
+                let saved = settings_folder()
+                    .context("no folder for settings")
+                    .and_then(|folder| write_settings(&folder, write));
                 if let Err(error) = saved {
                     tracing::warn!(error = format!("{error:#}"), "cannot save the settings");
                 }
@@ -482,7 +572,7 @@ pub struct SettingsView {
     /// The agent the person last asked to check again.
     checked: Option<AgentKind>,
     is_copied: bool,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl SettingsView {
@@ -516,6 +606,7 @@ impl SettingsView {
         let key = cx.new(|cx| KeyField::new(window, cx));
         let key_changed = cx.observe(&key, |_, _, cx| cx.notify());
         let started = cx.observe_global::<AgentStarts>(|_, cx| cx.notify());
+        let signed_in = sign_in::observe(cx);
         agents::look_for_programs(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -532,7 +623,7 @@ impl SettingsView {
             open_setup: None,
             checked: None,
             is_copied: false,
-            _subscriptions: [command_changed, key_changed, started],
+            _subscriptions: [command_changed, key_changed, started, signed_in],
         };
         // A page opened from outside has its parts only this way.
         view.show_page(page, window, cx);
@@ -588,7 +679,15 @@ impl SettingsView {
     /// The models and the budget are read anew each time their page opens.
     fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut ViewContext<Self>) {
         self.page = page;
-        self.models = (page == Page::Models).then(|| cx.new(|cx| ModelsPage::new(window, cx)));
+        self.models = (page == Page::Models).then(|| {
+            let models = cx.new(|cx| ModelsPage::new(window, cx));
+            cx.subscribe_in(&models, window, |view, _, _: &OpenProviders, window, cx| {
+                view.show_page(Page::Agent, window, cx);
+            })
+            .detach();
+
+            models
+        });
         self.budget = (page == Page::Budget).then(|| cx.new(|cx| BudgetPage::new(window, cx)));
         cx.notify();
     }
@@ -727,9 +826,11 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::json;
 
-    use super::apply_changes;
+    use super::{AgentKind, Settings, Write, apply_changes, write_settings};
 
     // A second copy of the app keeps what the first one turned on.
     // GIVEN a file where another copy turned "advice only" and plans on since this one read it
@@ -746,5 +847,39 @@ mod tests {
 
         let kept = json!({"advises_only": true, "plans_first": false, "timeline_height": 300.0});
         assert_eq!(saved, kept);
+    }
+
+    // Two copies can record or clear different provider states independently.
+    // GIVEN a settings file written by an earlier release
+    // WHEN a copy records that Muse needs sign-in, and another clears Codex
+    // THEN the file keeps Muse, clears Codex, and preserves the other settings
+    #[test]
+    fn a_sign_in_write_updates_only_its_provider() {
+        let folder = std::env::temp_dir().join(format!("vid-sign-in-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        Settings::save(
+            &folder,
+            &json!({"agent": {"signed_out": ["codex", "grok"]}, "advises_only": true}),
+        )
+        .unwrap();
+
+        for (kind, is_signed_out) in [(AgentKind::Muse, true), (AgentKind::Codex, false)] {
+            write_settings(
+                &folder,
+                Write::SignIn {
+                    kind,
+                    is_signed_out,
+                },
+            )
+            .unwrap();
+        }
+
+        let saved = Settings::read_from(&folder).unwrap().unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(
+            saved.agent.signed_out,
+            [AgentKind::Grok, AgentKind::Muse].into()
+        );
+        assert!(saved.advises_only);
     }
 }

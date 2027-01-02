@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,16 +21,23 @@ use agent_client_protocol::v1::schema::{
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
     StopReason, TextContent,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
+use agent_client_protocol::{
+    AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, DynConnectTo, Error,
+};
 use anyhow::Result;
+use editor_core::ChatMessage;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
+use tokio::process::Child;
 use tokio::sync::{Notify, mpsc as commands, oneshot, watch};
+use ulid::Ulid;
 
+use crate::earlier::earlier_chat_text;
 use crate::login_path::login_path;
 use crate::models::micro_from_text;
 use crate::permission::{Announced, Naming};
+use crate::sign_in::{process_lines, spawn};
 use crate::tools::{
     ADDRESS_VARIABLE, CREATION_TIMEOUT, OpenTools, SERVER_NAME, TOKEN_VARIABLE, TOOLS_ARGUMENT,
     ToolServer, Waiting, base64,
@@ -38,7 +47,7 @@ use crate::{
     Shortfall, TurnEnd,
 };
 
-const SAVED_SIGN_IN: &str = "cached_token";
+pub(crate) const SAVED_SIGN_IN: &str = "cached_token";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(60);
 // Long enough for a first start that downloads the adapter of the agent.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -48,10 +57,14 @@ const QUIET_TIMEOUT: Duration = Duration::from_secs(600);
 const WENT_QUIET: &str = "the agent went quiet";
 const MAX_MODELS: usize = 100;
 const MAX_MODEL_TEXT: usize = 100;
-// The modes in which Claude Code and Gemini CLI ("default") and Goose ("approve") ask the person.
-const ASKING_MODES: [&str; 2] = ["default", "approve"];
+// The modes in which Claude Code and Gemini CLI ("default"), Goose ("approve") and Muse ask.
+const ASKING_MODES: [&str; 3] = ["default", "approve", "promptUnmatched"];
+// "empty" leaves no tool of Muse's own, and only a trusted folder starts the editor's tools.
+const MUSE_ARGUMENTS: [&str; 4] = ["acp", "--trust-workspace", "--preset", "empty"];
 // Codex's other modes let it write, or have a second model answer in the person's place.
 const CODEX_ASKING_MODE: &str = "read-only";
+/// The parent of Muse's private chat folders.
+pub const MUSE_FOLDER: &str = "muse-agent";
 
 enum Command {
     Prompt(Message),
@@ -74,6 +87,7 @@ impl Agent {
         command: AgentCommand,
         folder: PathBuf,
         tools_program: PathBuf,
+        earlier_chat: &[ChatMessage],
     ) -> Result<(Self, Receiver<AgentEvent>)> {
         let (events, received) = mpsc::channel();
         let (commands, queue) = commands::unbounded_channel();
@@ -84,13 +98,29 @@ impl Agent {
 
         let project = Arc::default();
         let session_project = Arc::clone(&project);
+        let earlier = earlier_chat_text(earlier_chat);
 
         let thread = thread::Builder::new()
             .name("agent".to_owned())
             .spawn(move || {
+                let is_muse = matches!(command, AgentCommand::Muse { .. });
+                let folder = if is_muse {
+                    let mut directory = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    directory.mode(0o700);
+                    let private = folder.join(Ulid::generate().to_string());
+                    if std::fs::create_dir_all(&folder).and_then(|()| directory.create(&private)).is_err() {
+                        let _ = events.send(AgentEvent::Stopped(AgentFailure::Crashed));
+                        return;
+                    }
+                    private
+                } else {
+                    folder
+                };
                 runtime.block_on(async {
+                    let mut working = (folder, None);
                     tokio::select! {
-                        result = session(command, folder, tools_program, session_project, queue, events.clone()) => {
+                        result = session(command, &mut working, tools_program, earlier, session_project, queue, events.clone()) => {
                             if let Err(error) = result {
                                 let failure = failure(&error);
                                 // The error text can hold the output of the agent: never log it.
@@ -99,6 +129,20 @@ impl Agent {
                             }
                         }
                         _ = stopped => {}
+                    }
+                    if let Some(mut child) = working.1 {
+                        #[cfg(unix)]
+                        if let Some(group) = child.id() {
+                            let _ = tokio::process::Command::new("kill")
+                                .args(["-KILL", "--", &format!("-{group}")])
+                                .stderr(Stdio::null())
+                                .status()
+                                .await;
+                        }
+                        let _ = child.kill().await;
+                    }
+                    if is_muse {
+                        let _ = tokio::fs::remove_dir_all(working.0).await;
                     }
                 });
                 // A blocking task may still wait for a reply of the app.
@@ -205,29 +249,37 @@ struct CodexServer {
     name: String,
 }
 
-async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgentConfig, Error> {
+pub(crate) async fn launch(program: String) -> AcpAgentConfig {
     // The first look asks a shell, and a stopped agent must not wait for it.
     let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
-    // The program is looked for in this PATH, and it finds its own programs there.
-    let launch_of = |program: String| {
-        let launch = AcpAgentConfig::new(program);
-        match path {
-            Some(path) => launch.env("PATH", path),
-            None => launch,
-        }
-    };
+    let launch = AcpAgentConfig::new(program);
+    match path {
+        Some(path) => launch.env("PATH", path),
+        None => launch,
+    }
+}
+
+async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgentConfig, Error> {
     let program = match command {
         AgentCommand::Codex { program } => program,
+        AgentCommand::Muse { program } => {
+            return Ok(launch(program)
+                .await
+                .args(MUSE_ARGUMENTS)
+                .env("MUSE_EXPERIMENTAL_ACP", "on")
+                // Else a second model answers what Muse asks, in the person's place.
+                .env("MUSE_DISABLE_APPROVAL_JUDGE", "1"));
+        }
         AgentCommand::ClaudeCode { program, arguments }
         | AgentCommand::Outside {
             program, arguments, ..
         } => {
-            return Ok(launch_of(program).args(arguments));
+            return Ok(launch(program).await.args(arguments));
         }
     };
 
     let failed = || Error::internal_error().data(CODEX_CONFIG_FAILURE);
-    let launch = launch_of(program).env("INITIAL_AGENT_MODE", "read-only");
+    let launch = launch(program).await.env("INITIAL_AGENT_MODE", "read-only");
     let launch_folder = std::env::current_dir().map_err(|_| failed())?;
     let mut servers = Map::new();
     let session_folder = (folder != launch_folder).then_some(folder);
@@ -307,8 +359,9 @@ async fn program_config(command: AgentCommand, folder: &Path) -> Result<AcpAgent
 /// Returns only with an error: when the process ends or cannot start.
 async fn session(
     command: AgentCommand,
-    folder: PathBuf,
+    working: &mut (PathBuf, Option<Child>),
     tools_program: PathBuf,
+    mut earlier: Option<String>,
     project: Arc<Mutex<Option<PathBuf>>>,
     mut queue: commands::UnboundedReceiver<Command>,
     events: Sender<AgentEvent>,
@@ -319,7 +372,21 @@ async fn session(
         AgentCommand::Outside { naming, .. } => *naming,
         _ => None,
     };
-    let process = AcpAgent::new(program_config(command, &folder).await?);
+    let folder = working.0.clone();
+    let process = if matches!(command, AgentCommand::Muse { .. }) {
+        let launch = program_config(command, &folder).await?;
+        let child = working
+            .1
+            .insert(spawn(&launch, &folder).map_err(Error::into_internal_error)?);
+        let input = child.stdin.take().ok_or_else(Error::internal_error)?;
+        let output = child.stdout.take().ok_or_else(Error::internal_error)?;
+        DynConnectTo::new(process_lines(input, output))
+    } else {
+        tokio::fs::create_dir_all(&folder)
+            .await
+            .map_err(Error::into_internal_error)?;
+        DynConnectTo::new(AcpAgent::new(program_config(command, &folder).await?))
+    };
     let server = ToolServer::start(events.clone())
         .await
         .map_err(|error| Error::internal_error().data(error.to_string()))?;
@@ -569,7 +636,7 @@ async fn session(
 
                 has_words.store(false, Ordering::Release);
                 let open_tools = OpenTools::new(&server.is_open);
-                let prompt = prompt(session_id.clone(), message, takes_images);
+                let prompt = prompt(session_id.clone(), earlier.take(), message, takes_images);
                 let turn = connection.send_request(prompt).block_task();
                 tokio::pin!(turn);
                 let quiet = gone_quiet(server.waits.subscribe());
@@ -759,11 +826,17 @@ fn turn_end(reason: StopReason, has_words: bool) -> (TurnEnd, Option<Shortfall>)
     (TurnEnd::Failed, Some(shortfall))
 }
 
-fn prompt(session_id: SessionId, message: Message, takes_images: bool) -> PromptRequest {
-    let mut blocks = vec![
-        ContentBlock::Text(TextContent::new(message.view)),
-        ContentBlock::Text(TextContent::new(message.text)),
-    ];
+fn prompt(
+    session_id: SessionId,
+    earlier: Option<String>,
+    message: Message,
+    takes_images: bool,
+) -> PromptRequest {
+    let mut blocks: Vec<ContentBlock> = earlier
+        .into_iter()
+        .chain([message.view, message.text])
+        .map(|text| ContentBlock::Text(TextContent::new(text)))
+        .collect();
     if let Some(frame) = message.frame.filter(|_| takes_images) {
         blocks.push(ContentBlock::Text(TextContent::new(frame.line)));
         blocks.push(ContentBlock::Image(ImageContent::new(

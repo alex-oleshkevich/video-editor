@@ -1,3 +1,4 @@
+mod agent_marks;
 mod beats;
 mod blocks;
 mod clip_waves;
@@ -11,19 +12,21 @@ mod trim;
 mod volume;
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use editor_core::{
-    ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
+    Clip, ClipId, DEFAULT_MUSIC_VOLUME, Edge, FrameRate, Item, LandsOn, Media, MediaKind, MusicId,
     Operation, Overlay, Target, TimeBase, TrackKind, Video, VideoId,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Div, DragMoveEvent,
-    Entity, ExternalPaths, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
-    RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px, size,
+    Entity, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels,
+    Point, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Subscription, TouchPhase, Window, canvas, div, point, prelude::*, px,
+    relative, size,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -42,12 +45,16 @@ use super::{
     NextCut, PLAY_BUTTON_EDGE, PreviousCut, ToggleFullScreen, TogglePlayback, chat_width,
     toggle_playback,
 };
+use crate::agent_layer::{Reveal, changed_part};
 use crate::language::tr;
-use crate::parts::{Slider, button, clock_text, icon, icon_button, plain_button, window_room};
+use crate::parts::{
+    Slider, button, clock_text, icon, icon_button, opener, plain_button, window_room,
+};
 use crate::playback::Playback;
-use crate::session::{Filmstrip, Panel, Session, loudest};
+use crate::session::{Filmstrip, Panel, Session, VideoSwitched, loudest};
 use crate::settings::Settings;
 use crate::theme;
+use agent_marks::{ABOVE_ROWS, AgentMarks, Ground};
 use beats::BeatMarks;
 pub(super) use beats::CutBy;
 use clip_waves::{ClipWaves, Picture as WavePicture, Sampling};
@@ -62,6 +69,9 @@ pub use rows::{Row, Toward};
 use trim::{Trim, as_drawn};
 
 const GUTTER: f32 = 24.0;
+/// The mark of the agent's changes over the seek line, from the top of that line.
+const CHANGED_PART_TOP: f32 = 2.0;
+const CHANGED_PART_HEIGHT: f32 = 3.0;
 /// One frame is not shown as no length at all.
 const MIN_SHOWN_MILLIS: i64 = 100;
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -98,6 +108,8 @@ const THUMBNAIL_WIDTH: f32 = 40.5;
 const NAME_FROM: f32 = 72.0;
 const SILENT_WORD_FROM: f32 = 96.0;
 const LABEL_HEIGHT: f32 = 16.0;
+const LABEL_TEXT_SIZE: f32 = 11.0;
+const LABEL_PADDING: f32 = 4.0;
 const LABEL_INSET: f32 = 4.0;
 const PICKED_INSET: f32 = 18.0;
 const HANDLE_WIDTH: f32 = 10.0;
@@ -241,6 +253,8 @@ struct Renaming {
     kind: TrackKind,
     track: u32,
     input: Entity<InputState>,
+    /// What had the focus when the name field opened.
+    opener: Option<FocusHandle>,
     _typed: Subscription,
 }
 
@@ -254,6 +268,7 @@ pub(super) fn track_list(video: &Video) -> Vec<(TrackKind, u32)> {
 pub struct TimelineView {
     session: Entity<Session>,
     playhead: Entity<PlayheadView>,
+    agent_marks: Entity<AgentMarks>,
     play_controls: Entity<PlayControls>,
     zoom: f32,
     pinch: Option<Pinch>,
@@ -267,12 +282,16 @@ pub struct TimelineView {
     rows_shown: usize,
     /// Where a drag has got to since the last frame.
     pointer: Option<Point<Pixels>>,
+    /// Where the pointer was when it first moved in a drag.
+    drag_from: Option<Point<Pixels>>,
     width: f32,
     height: f32,
     /// The track whose name is being typed.
     renaming: Option<Renaming>,
     origin: Point<Pixels>,
     drag: Option<Drag>,
+    /// A trim that was let go before core answered how far it goes.
+    released: Option<Trim>,
     selected_keyframe: Option<(Target, i64)>,
     /// A press on one of several selected, with where it was.
     pressed: Option<(Item, f32)>,
@@ -294,7 +313,10 @@ pub struct TimelineView {
     /// Whether the split button was drawn as ready.
     offers_split: bool,
     _session_changed: Subscription,
+    _trim_changed: Subscription,
+    _video_switched: Subscription,
     _playhead_moved: Subscription,
+    _asked_to_see: Subscription,
 }
 
 impl TimelineView {
@@ -308,8 +330,16 @@ impl TimelineView {
             }
         });
 
+        let layer = session.read(cx).agent_layer.clone();
+        let asked_to_see = cx.subscribe(&layer, |timeline, _, &Reveal(item, start), cx| {
+            let video = timeline.session.read(cx).video();
+            let row = timeline.rows(cx).of_item(video, item);
+            timeline.reveal(row, start, timeline.middle(), cx);
+        });
+
         let mut view = Self {
             playhead: cx.new(|cx| PlayheadView::new(playback.clone(), &timeline, cx)),
+            agent_marks: cx.new(|cx| AgentMarks::new(session.clone(), &timeline, cx)),
             play_controls: cx.new(|cx| PlayControls::new(session.clone(), playback, cx)),
             _session_changed: cx.observe(&session.read(cx).echo.clone(), |timeline, echo, cx| {
                 if echo.read(cx).is_look_only {
@@ -319,9 +349,29 @@ impl TimelineView {
                 timeline.read_beats(cx);
                 cx.notify();
             }),
+            _trim_changed: cx.observe(&session, |timeline, session, cx| {
+                if timeline.released.as_ref().is_some_and(|trim| {
+                    !session
+                        .read(cx)
+                        .pending_trim
+                        .as_ref()
+                        .is_some_and(|request| trim.owns(request))
+                }) {
+                    timeline.released = None;
+                    cx.notify();
+                }
+            }),
+            _video_switched: cx.subscribe(&session, |timeline, _, _: &VideoSwitched, cx| {
+                if matches!(timeline.drag, Some(Drag::Trim(_))) {
+                    timeline.drag = None;
+                }
+                timeline.released = None;
+                cx.notify();
+            }),
             drag_blocks: None,
             offers_split: false,
             _playhead_moved: playhead_moved,
+            _asked_to_see: asked_to_see,
             session,
             zoom: FIT_ZOOM,
             pinch: None,
@@ -331,11 +381,13 @@ impl TimelineView {
             rows_scroll: RowsScroll::default(),
             rows_shown: 0,
             pointer: None,
+            drag_from: None,
             width: 0.0,
             height: 0.0,
             renaming: None,
             origin: Point::default(),
             drag: None,
+            released: None,
             selected_keyframe: None,
             pressed: None,
             dropping: None,
@@ -366,20 +418,28 @@ impl TimelineView {
                 timeline.end_rename(window, cx);
             }
         });
+        let opener = opener(window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         self.renaming = Some(Renaming {
             kind,
             track,
             input,
+            opener,
             _typed: typed,
         });
         cx.notify();
     }
 
-    fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(renaming) = self.renaming.take() else {
             return;
         };
+        // After a click elsewhere the keys stay where the person put them.
+        if renaming.input.focus_handle(cx).is_focused(window)
+            && let Some(opener) = &renaming.opener
+        {
+            window.focus(opener, cx);
+        }
         let written = renaming.input.read(cx).value();
         self.session.update(cx, |session, cx| {
             let video = session.video();
@@ -461,21 +521,31 @@ impl TimelineView {
             return;
         };
 
-        let scale = self.scale(video);
         if let Some((start, _)) = video.span(item) {
-            let x = scale.x(start);
-            if !(START..self.width - GUTTER).contains(&x) {
-                self.scroll = (self.scroll + x - START).clamp(0.0, self.max_scroll(video));
-            }
+            self.reveal(self.rows(cx).of_item(video, item), start, START, cx);
         }
-        if let Some(row) = rows.of_item(video, item) {
+        self.session
+            .update(cx, |session, cx| session.select_item(item, cx));
+        cx.notify();
+    }
+
+    /// The middle of the room for clips.
+    fn middle(&self) -> f32 {
+        (START + self.width) / 2.0
+    }
+
+    /// Scrolls so that this row and frame are in view: a frame that was not comes to `place`.
+    fn reveal(&mut self, row: Option<Row>, start: i64, place: f32, cx: &mut Context<Self>) {
+        let video = self.session.read(cx).video();
+        let x = self.scale(video).x(start);
+        if !(START..self.width - GUTTER).contains(&x) {
+            self.scroll = (self.scroll + x - place).clamp(0.0, self.max_scroll(video));
+        }
+        if let Some(row) = row {
             let lowest = row.top + row.height - (self.height - ROWS_TOP);
             let offset = self.rows_scroll.offset.get();
             self.rows_scroll.offset.set(offset.min(row.top).max(lowest));
         }
-
-        self.session
-            .update(cx, |session, cx| session.select_item(item, cx));
         cx.notify();
     }
 
@@ -651,7 +721,7 @@ impl TimelineView {
             playback.update(cx, |playback, cx| playback.toggle(window, cx));
         }
         match item {
-            Item::Clip(clip_id) => self.press_clip(clip_id, x, cx),
+            Item::Clip(clip_id) => self.press_clip(clip_id, x, window, cx),
             Item::Overlay(_) => {
                 self.grab_overlay(x, cx);
             }
@@ -691,7 +761,7 @@ impl TimelineView {
             .update(cx, |session, cx| session.select_item(item, cx));
     }
 
-    fn press_clip(&mut self, clip_id: ClipId, x: f32, cx: &mut Context<Self>) {
+    fn press_clip(&mut self, clip_id: ClipId, x: f32, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let video = session.video();
         let scale = self.scale(video);
@@ -710,6 +780,7 @@ impl TimelineView {
             };
             Some((placed.clip.clip_id, edge))
         }) {
+            self.cancel_trim(window, cx);
             self.start_trim(clip_id, edge, x, cx);
             return;
         }
@@ -860,6 +931,14 @@ impl TimelineView {
             return;
         };
         let (new_x, new_y) = self.place(position);
+        if !matches!(self.drag, None | Some(Drag::Playhead)) {
+            let from = *self.drag_from.get_or_insert(position);
+            // A hand that shakes in a click is no drag.
+            if (position - from).magnitude() >= f64::from(DRAG_START) {
+                let layer = self.session.read(cx).agent_layer.clone();
+                layer.update(cx, |layer, cx| layer.hide(cx));
+            }
+        }
         match &mut self.drag {
             None | Some(Drag::Keyframe { .. }) => {}
             Some(Drag::Frame { .. }) => self.draw_frame((new_x, new_y), cx),
@@ -879,6 +958,7 @@ impl TimelineView {
 
     fn mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_pointer(window, cx);
+        self.drag_from = None;
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -1462,15 +1542,23 @@ impl TimelineView {
         let mut clips: Vec<_> = video
             .placed_clips()
             .take(if film_visible { video.clips.len() } else { 0 })
-            .filter_map(|placed| {
-                let placed = as_drawn(placed, trimmed.as_ref());
+            .filter_map(|lying| {
+                let placed = as_drawn(lying, trimmed.as_ref());
                 let clip = placed.clip;
                 let trimmed_duration = trimmed
                     .as_ref()
                     .filter(|(_, trimmed)| trimmed.clip_id == clip.clip_id)
                     .map(|(_, trimmed)| {
                         let micros = video.frame_rate.frames_to_micros(trimmed.duration);
-                        SharedString::from(seconds_text((micros / 1_000).max(MIN_SHOWN_MILLIS)))
+                        let text = seconds_text((micros / 1_000).max(MIN_SHOWN_MILLIS)).into();
+                        // Between the neighbors, which stay where they are.
+                        let from = scale.x(lying.start) - HALF_GAP;
+                        let to = if lying.index < last {
+                            scale.x(lying.end()) + HALF_GAP
+                        } else {
+                            self.width
+                        };
+                        (text, (from, to))
                     });
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
@@ -1490,14 +1578,8 @@ impl TimelineView {
                     .max(0.0) as usize;
                 let visible_right = right.min(self.width - offset);
                 let slots = ((visible_right - left) / THUMBNAIL_WIDTH).ceil().max(0.0) as usize;
-                let pictures = (first_slot..slots)
-                    .map(|slot| {
-                        let middle = (slot as f32 + 0.5) * THUMBNAIL_WIDTH;
-                        let frames = scale.frames_in(middle.min(right - left));
-                        let ticks = clip.source_ticks_at(frames, video.frame_rate, media.time_base);
-                        (slot, strip.and_then(|strip| strip.at(ticks)).cloned())
-                    })
-                    .collect();
+                let pictures =
+                    slot_pictures(session, clip, media, scale, first_slot..slots, right - left);
 
                 let has_sound = media.has_audio && !clip.is_frozen;
                 let is_audible = has_sound && video.is_clip_audible(clip);
@@ -1565,7 +1647,12 @@ impl TimelineView {
                 let left = scale.x(placed.start) + if placed.index > 0 { HALF_GAP } else { 0.0 };
                 let right =
                     scale.x(placed.end()) - if placed.index < last { HALF_GAP } else { 0.0 };
-                (left, right)
+                // A held edge stays in sight: it does not go under the track heads.
+                if trimmed.is_some() {
+                    (left.max(START), right.max(START))
+                } else {
+                    (left, right)
+                }
             });
 
         let (sounds, bars, beats) = self.waves(session, scale, rows);
@@ -1812,8 +1899,8 @@ struct ClipPicture {
     shift: Option<f32>,
     has_sound: bool,
     wave: Vec<WavePicture>,
-    /// The new length of a clip whose handle is held.
-    trimmed_duration: Option<SharedString>,
+    /// The new length of a clip whose handle is held, with the room its words may take beside it.
+    trimmed_duration: Option<(SharedString, (f32, f32))>,
 }
 
 impl Picture {
@@ -1913,6 +2000,7 @@ impl ClipPicture {
         film_top: f32,
         view_width: f32,
         trimmed: Option<(f32, f32)>,
+        window: &Window,
     ) -> impl Iterator<Item = Div> {
         let shift = self.shift.unwrap_or(0.0);
         let left = (self.left + shift).max(HEADS_WIDTH);
@@ -1930,13 +2018,13 @@ impl ClipPicture {
                 .left(px(left + inset))
                 .top(px(top))
                 .h(px(LABEL_HEIGHT))
-                .px(px(4.0))
+                .px(px(LABEL_PADDING))
                 .flex()
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
                 .rounded(px(4.0))
-                .text_size(px(11.0))
+                .text_size(px(LABEL_TEXT_SIZE))
                 .line_height(px(LABEL_HEIGHT))
         };
 
@@ -1946,8 +2034,25 @@ impl ClipPicture {
                 .text_color(theme::white())
         };
         let name = match &self.trimmed_duration {
-            // Also on a clip too narrow for its name, over its neighbor if need be.
-            Some(duration) => Some(top_tag().whitespace_nowrap().child(duration.clone())),
+            // Also on a clip too narrow for its name: then in the room beside it, if there is any.
+            Some((duration, (from, to))) => {
+                let from = from.min(self.left).max(HEADS_WIDTH);
+                let to = to.max(self.right).min(view_width);
+                let run = window.text_style().to_run(duration.len());
+                let line = window.text_system().shape_line(
+                    duration.clone(),
+                    px(LABEL_TEXT_SIZE),
+                    &[run],
+                    None,
+                );
+                let tag_width = f32::from(line.width).ceil() + 2.0 * LABEL_PADDING;
+                let last = to - tag_width;
+                (last >= from).then(|| {
+                    let x = (left + inset).clamp(from, last);
+                    let tag = top_tag().left(px(x)).w(px(tag_width));
+                    tag.whitespace_nowrap().child(duration.clone())
+                })
+            }
             None => self
                 .name
                 .clone()
@@ -2058,6 +2163,27 @@ impl ClipPicture {
             }
         }
     }
+}
+
+/// The thumbnails in the slots of a clip that is `width` wide.
+fn slot_pictures(
+    session: &Session,
+    clip: &Clip,
+    media: &Media,
+    scale: &Scale,
+    slots: Range<usize>,
+    width: f32,
+) -> Vec<(usize, Option<Arc<RenderImage>>)> {
+    let strip = session.filmstrip(clip.media_id);
+
+    slots
+        .map(|slot| {
+            let middle = (slot as f32 + 0.5) * THUMBNAIL_WIDTH;
+            let frames = scale.frames_in(middle.min(width));
+            let ticks = clip.source_ticks_at(frames, scale.frame_rate, media.time_base);
+            (slot, strip.and_then(|strip| strip.at(ticks)).cloned())
+        })
+        .collect()
 }
 
 /// Where the words of a clip must stop: a clip that is being trimmed lies over its neighbors.
@@ -2299,12 +2425,12 @@ impl Render for TimelineView {
         let labels_of_clips: Vec<_> = picture
             .clips
             .iter()
-            .flat_map(|clip| clip.labels(film_top, self.width, trimmed))
+            .flat_map(|clip| clip.labels(film_top, self.width, trimmed, window))
             .chain(
                 picture
                     .trimmed
                     .iter()
-                    .flat_map(|clip| clip.labels(film_top, self.width, None)),
+                    .flat_map(|clip| clip.labels(film_top, self.width, None, window)),
             )
             .collect();
         let height = self.height - ROWS_TOP;
@@ -2364,6 +2490,15 @@ impl Render for TimelineView {
         self.playhead.update(cx, |playhead, cx| {
             playhead.set_ruler(scale, labels, marks_of_range, cx)
         });
+        let ground = Ground {
+            scale,
+            rows: rows.clone(),
+            scroll_y,
+            width: self.width,
+            height: self.height,
+        };
+        self.agent_marks
+            .update(cx, |marks, cx| marks.set_ground(ground, cx));
 
         let marks: Vec<_> = cuts
             .into_iter()
@@ -2549,6 +2684,35 @@ impl Render for TimelineView {
 }
 
 impl TimelineView {
+    /// What the agent changes, over the rows right of the track names.
+    pub fn agent_parts(&self) -> Div {
+        let top = ROWS_TOP - ABOVE_ROWS;
+
+        div().absolute().top_0().left_0().size_full().child(
+            div()
+                .absolute()
+                .top(px(top))
+                .bottom_0()
+                .left(px(HEADS_WIDTH))
+                .right_0()
+                .overflow_hidden()
+                // Inside, a point is where it is on the timeline.
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-top))
+                        .bottom_0()
+                        .left(px(-HEADS_WIDTH))
+                        .right_0()
+                        .child(
+                            self.agent_marks
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                ),
+        )
+    }
+
     /// What playback moves. It is drawn beside the timeline, not in it: GPUI draws every ancestor
     /// of a view that changed again, and the timeline is costly.
     pub fn moving_parts(&self) -> Div {
@@ -2787,13 +2951,16 @@ fn paint_playhead(bounds: Bounds<Pixels>, x: f32, head_top: f32, window: &mut Wi
 struct PlayControls {
     session: Entity<Session>,
     playback: Entity<Playback>,
-    _changed: [Subscription; 2],
+    _changed: [Subscription; 3],
 }
 
 impl PlayControls {
     fn new(session: Entity<Session>, playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
+        let layer = session.read(cx).agent_layer.clone();
+
         Self {
             _changed: [
+                cx.observe(&layer, |_, _, cx| cx.notify()),
                 cx.observe(&playback, |_, _, cx| cx.notify()),
                 // The seek line comes and goes with the timeline.
                 cx.observe_global::<Settings>(|_, cx| cx.notify()),
@@ -2823,6 +2990,33 @@ impl PlayControls {
             },
         )
         .seek_line(cuts, second / last)
+    }
+
+    /// Where the agent changed something, as parts of the seek line.
+    fn changed_parts(&self, cx: &App) -> Vec<Div> {
+        let session = self.session.read(cx);
+        let last = session.video().duration().max(1) as f32;
+        let layer = session.agent_layer.read(cx);
+        let show = layer.show.as_ref().filter(|show| !show.is_over());
+
+        show.map(|show| show.changes.iter())
+            .into_iter()
+            .flatten()
+            .map(|change| {
+                let (start, end) = changed_part(change);
+                // What was cut off the end began where the video is over.
+                let (start, end) = ((start as f32).min(last - 1.0), (end as f32).min(last));
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(start / last))
+                    .w(relative((end - start) / last))
+                    .min_w(px(CHANGED_PART_HEIGHT))
+                    .rounded(px(2.0))
+                    .bg(theme::agent())
+            })
+            .collect()
     }
 }
 
@@ -2921,7 +3115,21 @@ impl Render for PlayControls {
             .flex_col()
             .text_size(px(11.0))
             .when(!has_timeline, |lines| {
-                lines.child(div().flex_none().px(px(16.0)).child(self.seek_line(cx)))
+                let changed = div()
+                    .absolute()
+                    .top(px(CHANGED_PART_TOP))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .h(px(CHANGED_PART_HEIGHT))
+                    .children(self.changed_parts(cx));
+                lines.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .px(px(16.0))
+                        .child(self.seek_line(cx))
+                        .child(changed),
+                )
             })
             .child(controls)
     }

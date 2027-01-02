@@ -44,7 +44,7 @@ struct CloseQuestion {
 
 #[derive(Clone)]
 enum CloseReason {
-    /// An export, a copy of files or a voice recording is under way. The flag: going back, not closing the window.
+    /// Work is under way. The flag says whether the person is going back to Projects.
     Busy(Option<Entity<Session>>, bool),
     NotSaved(Option<Entity<Session>>),
 }
@@ -59,7 +59,10 @@ fn is_busy(session: Option<&Entity<Session>>, is_returning: bool, cx: &App) -> b
     is_duplicating
         || session.is_some_and(|session| {
             let session = session.read(cx);
-            session.is_exporting() || session.is_importing() || session.is_recording()
+            session.is_exporting()
+                || session.is_importing()
+                || session.is_recording()
+                || session.pending_trim.is_some()
         })
 }
 
@@ -72,14 +75,31 @@ fn busy_question(
     let is_exporting = session.is_some_and(Session::is_exporting);
     let is_importing = session.is_some_and(Session::is_importing);
     let is_recording = session.is_some_and(Session::is_recording);
+    let is_trimming = session.is_some_and(|session| session.pending_trim.is_some());
+    let trim_loss = tr(
+        "If you leave, the pending trim is discarded",
+        "Если выйти, ожидающая подрезка будет отменена",
+    );
+    if is_trimming && !is_exporting && !is_importing && !is_duplicating && !is_recording {
+        return (
+            tr("A trim is still being prepared", "Подрезка ещё готовится"),
+            trim_loss.to_owned(),
+            tr("Leave without the trim", "Выйти без подрезки"),
+            tr("Wait for the trim", "Дождаться подрезки"),
+        );
+    }
     if is_recording && !is_exporting && !is_importing && !is_duplicating {
+        let recording_loss = tr(
+            "If you leave, the recording is lost",
+            "Если выйти, запись не сохранится",
+        );
         return (
             tr("A voice is being recorded", "Идёт запись голоса"),
-            tr(
-                "If you leave, the recording is lost",
-                "Если выйти, запись не сохранится",
-            )
-            .to_owned(),
+            if is_trimming {
+                format!("{recording_loss}. {trim_loss}")
+            } else {
+                recording_loss.to_owned()
+            },
             tr("Leave without it", "Выйти без записи"),
             tr("Keep recording", "Продолжить запись"),
         );
@@ -161,7 +181,7 @@ fn busy_question(
         ),
     };
     // The recording is named too, whatever else runs.
-    let message = if is_recording {
+    let mut message = if is_recording {
         let lost = tr(
             "The voice recording is lost too",
             "Запись голоса тоже не сохранится",
@@ -170,6 +190,10 @@ fn busy_question(
     } else {
         message.to_owned()
     };
+    if is_trimming {
+        message.push_str(". ");
+        message.push_str(trim_loss);
+    }
 
     (title, message, lose, keep)
 }
@@ -311,7 +335,13 @@ impl Workspace {
 
     /// The person's choice to close although something is lost by it.
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.close_question.take().map(|question| question.reason) {
+        let reason = self.close_question.take().map(|question| question.reason);
+        if matches!(reason, Some(CloseReason::Busy(..)))
+            && let Screen::Editor(editor) | Screen::Settings(_, Some(editor)) = &self.screen
+        {
+            editor.update(cx, |editor, cx| editor.cancel_trim(window, cx));
+        }
+        match reason {
             Some(CloseReason::Busy(Some(session), true)) => {
                 if let Screen::Editor(editor) = &self.screen
                     && let Some(text) =
@@ -455,10 +485,14 @@ impl Workspace {
         let workspace = cx.weak_entity();
         let editor = match &self.screen {
             Screen::Editor(editor) => Some(editor.clone()),
+            Screen::Settings(_, editor) => editor.clone(),
             _ => None,
         };
         if let Some(editor) = &editor {
-            editor.update(cx, |editor, cx| editor.drop_dictation(window, cx));
+            editor.update(cx, |editor, cx| {
+                editor.cancel_trim(window, cx);
+                editor.drop_dictation(window, cx);
+            });
         }
         let view = cx.new(|cx| SettingsView::new(workspace, page, window, cx));
         self.screen = Screen::Settings(view, editor);

@@ -11,7 +11,8 @@ use gpui_component::tooltip::Tooltip;
 use super::chat::{ChatView, stop_button};
 use super::commands::{AGENT_KEYS, MATERIALS_KEYS, PROPERTIES_KEYS, TIMELINE_KEYS, shown_keys};
 use super::{ToggleAgent, ToggleMaterials, ToggleProperties, ToggleTimeline, is_timeline_shown};
-use crate::assistant::{Assistant, Problem, Watching};
+use crate::agent_layer::Turn;
+use crate::assistant::{Assistant, Problem, TurnState, Watching};
 use crate::creation::{self, Job};
 use crate::language::{spent_dollars, tr};
 use crate::parts::{clock_text, icon, plain_button, spinner};
@@ -62,33 +63,51 @@ pub(super) fn activity(assistant: &Assistant, folder: &Path, cx: &App) -> Option
     }
 }
 
-/// What the last task or the project cost so far, and the limit of the task.
-fn spent_text(assistant: &Assistant, agent_kind: AgentKind) -> Option<String> {
+/// How far the newest turn is, for what is drawn of the agent over the editor.
+pub(super) fn turn(assistant: &Assistant, folder: &Path, cx: &App) -> Turn {
+    let Some(exchange) = assistant.exchanges.last() else {
+        return Turn::Idle;
+    };
+    let message_id = exchange.message_id();
+
+    match activity(assistant, folder, cx) {
+        Some(Activity::Working) => Turn::Working(message_id),
+        None if exchange.state == TurnState::Done => Turn::Done(message_id),
+        Some(Activity::Waiting) | None => Turn::Halted(message_id),
+    }
+}
+
+/// What the last task and the whole project cost so far, each with its limit.
+fn spent_text(assistant: &Assistant) -> Option<String> {
     let task = assistant
         .exchanges
         .last()
         .filter(|task| !task.is_restored)
-        .filter(|task| agent_kind == AgentKind::BuiltIn && task.agent == AgentKind::BuiltIn);
-    let spent = tr("Spent", "Потрачено");
-
-    if let Some(exchange) = task.filter(|task| task.spent_micro_dollars > 0) {
-        let spent = format!("{spent} {}", spent_dollars(exchange.spent_micro_dollars));
-        let limit = assistant.task_limit.map(|limit| {
+        .filter(|task| task.agent == AgentKind::BuiltIn);
+    let of_limit = |sum: i64, limit: Option<i64>| {
+        let limit = limit.map(|limit| {
             let limit = dollars(limit);
             format!(" {} {}", tr("of", "из"), limit.trim_end_matches(".00"))
         });
-
-        Some(spent + &limit.unwrap_or_default())
-    } else if task.is_none() && assistant.spent_micro_dollars() > 0 {
-        Some(format!(
-            "{spent} {}",
-            spent_dollars(assistant.spent_micro_dollars())
-        ))
-    } else {
-        assistant
-            .is_on_subscription()
-            .then(|| tr("On your subscription", "По подписке").to_owned())
+        spent_dollars(sum) + &limit.unwrap_or_default()
+    };
+    // Each sum is named: the last request alone reads as all that was spent.
+    let request = task
+        .filter(|task| task.spent_micro_dollars > 0)
+        .map(|task| {
+            let sum = of_limit(task.spent_micro_dollars, assistant.task_limit);
+            format!("{} {sum}", tr("request", "запрос"))
+        });
+    if request.is_none() && assistant.is_on_subscription() {
+        return Some(tr("On your subscription", "По подписке").to_owned());
     }
+    let project = assistant
+        .project_spending
+        .filter(|&(sum, _)| sum > 0)
+        .map(|(sum, limit)| format!("{} {}", tr("project", "проект"), of_limit(sum, limit)));
+    let sums: Vec<String> = [request, project].into_iter().flatten().collect();
+
+    (!sums.is_empty()).then(|| format!("{} {}", tr("Spent:", "Потрачено:"), sums.join(" · ")))
 }
 
 impl StatusBar {
@@ -209,7 +228,7 @@ impl Render for StatusBar {
                 )
         });
 
-        let money = spent_text(self.assistant.read(cx), settings.agent.kind());
+        let money = spent_text(self.assistant.read(cx));
 
         div()
             .size_full()

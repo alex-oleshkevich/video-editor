@@ -11,8 +11,8 @@ use editor_core::{
     Author, Caption, CaptionId, ChatMessage, Clip, ClipId, Copied, DEFAULT_PICTURE_MICROS, Dropped,
     Editor, EffectId, EffectLayer, FrameRate, Item, Keyframe, Landing, MAX_TRACKS, Media, MediaId,
     MediaKind, MessageId, MusicClip, MusicId, OpenedProject, Operation, OperationError, Over,
-    Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, Project, ProjectHold, Refused,
-    SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
+    Overlay, OverlayId, PlacedClip, PlatformTable, Pointed, PreparedEdit, Project, ProjectHold,
+    Refused, SaveQueue, StorageError, Target, TimeBase, Title, TitleId, TrackKind, Video, VideoId,
     captions_off_voice, load_project, media_path,
 };
 use editor_engine::{
@@ -26,6 +26,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::agent_layer::AgentLayer;
 use crate::creation::{Aside, Change, Place, arrival};
 use crate::echo::{Echo, differ_only_in_looks};
 use crate::editor::speech_job::{installed_model, prefetch, stored_voice_words};
@@ -306,6 +307,7 @@ pub struct Session {
     /// The step of a drag changed nothing the timeline shows.
     pub is_look_only: bool,
     pub echo: Entity<Echo>,
+    pub agent_layer: Entity<AgentLayer>,
     pub playback: Entity<Playback>,
     filmstrips: HashMap<MediaId, Filmstrip>,
     peaks: HashMap<MediaId, Arc<Vec<u8>>>,
@@ -332,6 +334,7 @@ pub struct Session {
     source_picture_job: Option<Task<()>>,
     /// No video's history holds a removal: undo takes it from here until the project changes.
     removed_media: Option<(MediaId, Arc<Project>)>,
+    pub(crate) pending_trim: Option<Arc<()>>,
     pub exports: Vec<Export>,
     pub message: Option<String>,
     /// The wav of a voice take that is not on the timeline yet.
@@ -402,6 +405,7 @@ impl Session {
                     let session = cx.entity();
                     cx.new(|cx| Echo::new(&session, &playback, cx))
                 },
+                agent_layer: cx.new(|_| AgentLayer::default()),
                 playback,
                 filmstrips: HashMap::new(),
                 peaks: HashMap::new(),
@@ -421,6 +425,7 @@ impl Session {
                 screen_pick: None,
                 source_picture_job: None,
                 removed_media: None,
+                pending_trim: None,
                 exports: Vec::new(),
                 message: None,
                 voice_take: None,
@@ -803,9 +808,6 @@ impl Session {
     }
 
     pub fn apply(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen_pick = None;
-        self.source_picture = None;
-        self.source_picture_job = None;
         let removed = match operation {
             Operation::SetMediaRemoved {
                 media_id,
@@ -816,13 +818,33 @@ impl Session {
         let before = self.project().clone();
         let result = self.editor.apply(operation);
         let removed = removed.filter(|_| result.is_ok());
+        self.finish_person_edit(before, result, window, cx);
+        if let Some(media_id) = removed {
+            self.removed_media = Some((media_id, self.project().clone()));
+        }
+    }
+
+    pub fn commit_trim(&mut self, edit: PreparedEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.project().clone();
+        if let Some(result) = self.editor.commit_prepared(edit) {
+            self.finish_person_edit(before, result, window, cx);
+        }
+    }
+
+    fn finish_person_edit(
+        &mut self,
+        before: Arc<Project>,
+        result: Result<(), OperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.screen_pick = None;
+        self.source_picture = None;
+        self.source_picture_job = None;
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
         if !self.is_joining {
             self.warn_captions_off_voice(before, self.video_id, cx);
-        }
-        if let Some(media_id) = removed {
-            self.removed_media = Some((media_id, self.project().clone()));
         }
     }
 
@@ -867,6 +889,7 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return;
         }
+        self.agent_layer.update(cx, |layer, cx| layer.hide(cx));
         // A video that was not there before is not a changed one: the agent adds videos too.
         for video in &before.videos {
             if after.video(video.video_id) != Some(video) {
@@ -1101,25 +1124,32 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let before = self.project().clone();
         let result = self.editor.apply_as(Author::Agent(message_id), operation);
-        self.finish_agent_edit(result, window, cx)
+        self.finish_agent_edit(message_id, before, result, window, cx)
     }
 
     fn finish_agent_edit(
         &mut self,
+        message_id: MessageId,
+        before: Arc<Project>,
         result: Result<(), OperationError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        result.map_err(|error| match error {
-            OperationError::LockedTrack(kind, index) => {
-                anyhow::Error::msg(self.locked_message(kind, index))
-            }
-            error => error.into(),
-        })?;
+        result?;
         self.finish_edit(Ok(()), window, cx);
+        self.show_agent_edit(message_id, before, cx);
 
         Ok(())
+    }
+
+    fn show_agent_edit(&self, message_id: MessageId, before: Arc<Project>, cx: &mut Context<Self>) {
+        let after = self.project();
+        let video_id = self.video_id;
+        self.agent_layer.update(cx, |layer, cx| {
+            layer.edited(message_id, before, after, video_id, cx)
+        });
     }
 
     pub fn applied_steps(&self) -> usize {
@@ -1127,10 +1157,21 @@ impl Session {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.removed_media.is_some() || self.editor.can_undo(self.video_id)
+        self.pending_trim.is_some()
+            || self.removed_media.is_some()
+            || self.editor.can_undo(self.video_id)
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_trim.take().is_some() {
+            let project = self.project().clone();
+            let video_id = self.video_id;
+            self.playback.update(cx, |playback, cx| {
+                playback.set_project(project, video_id, window, cx);
+            });
+            cx.notify();
+            return;
+        }
         let Some((media_id, _)) = self.removed_media.take() else {
             let before = self.project().clone();
             self.editor.undo(self.video_id);
@@ -1151,8 +1192,9 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let before = self.project().clone();
         let result = self.editor.undo_as(Author::Agent(message_id), video_id);
-        self.finish_agent_edit(result, window, cx)
+        self.finish_agent_edit(message_id, before, result, window, cx)
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1176,8 +1218,8 @@ impl Session {
             self.removed_media = None;
         }
 
-        if author != Author::Person {
-            return self.finish_agent_edit(result, window, cx);
+        if let Author::Agent(message_id) = author {
+            return self.finish_agent_edit(message_id, before, result, window, cx);
         }
         self.finish_operation(result, window, cx);
         self.tell_person_edit(&before, cx);
@@ -1281,7 +1323,9 @@ impl Session {
     pub fn open_video(&mut self, video_id: VideoId, window: &mut Window, cx: &mut Context<Self>) {
         // Before and after belongs to the video it was started on.
         if self.video_id != video_id {
+            self.pending_trim = None;
             self.compare = None;
+            self.agent_layer.update(cx, |layer, cx| layer.hide(cx));
             cx.emit(VideoSwitched);
         }
         self.video_id = video_id;
@@ -1491,6 +1535,7 @@ impl Session {
         }
 
         self.done_message = None;
+        self.pending_trim = None;
         if let Some((_, project)) = &self.removed_media
             && project != self.project()
         {
@@ -1928,6 +1973,7 @@ impl Session {
         // The person has left that video: the sound stays in the media.
         let place = place.filter(|place| place.video_id == self.video_id);
         let (operation, mut aside) = arrival(self.editor.project(), change, place, media.clone());
+        let before = self.project().clone();
         // A paid file is never dropped: a lock that refuses its place still lets it into the media.
         let result = match self.editor.apply_arrival(author, operation) {
             Err(error) => {
@@ -1948,6 +1994,9 @@ impl Session {
             result => result,
         };
         self.finish_edit(result.map_err(|error| error.to_string()), window, cx);
+        if let Some(message_id) = asked_by {
+            self.show_agent_edit(message_id, before, cx);
+        }
 
         aside
     }
@@ -2533,13 +2582,17 @@ impl Session {
         self.run_exports(cx);
     }
 
-    /// Holds the last queued export of this name until the pauses it is to be cut at are known.
+    /// Each call to start_exports gives its files a shared, fresh project snapshot.
     pub fn wait_for_sound(&mut self, name: &str, max_seconds: u32, unheard: Vec<MediaId>) {
+        let Some(batch) = self.exports.last().map(|export| export.project.clone()) else {
+            return;
+        };
         let export = self
             .exports
             .iter_mut()
             .rev()
-            .find(|export| export.name == name);
+            .take_while(|export| Arc::ptr_eq(&export.project, &batch))
+            .find(|export| export.name == name && matches!(export.state, ExportState::Queued));
         if let Some(export) = export {
             export.state = ExportState::WaitingForSound {
                 max_seconds,
@@ -2622,6 +2675,7 @@ impl Session {
                         let rendered = job.path.clone();
                         export.render_path = Some(rendered.clone());
                         self.prepare_delivery(index, rendered, cx);
+                        cx.notify();
                     }
                     ExportStatus::Failed(cause) => {
                         self.fail_exports(index, None, Some(cause), cx);
@@ -2853,6 +2907,22 @@ impl Session {
         self.exports
             .iter()
             .any(|export| export.message_id == Some(message_id))
+    }
+
+    pub fn agent_export_progress(&self) -> Option<(&str, u32)> {
+        let video_id = self.video_id();
+        self.exports.iter().find_map(|export| {
+            if export.video_id == video_id
+                && export.message_id.is_some()
+                && let ExportState::Running(job) = &export.state
+                && let ExportStatus::Running { percent } = job.status()
+                && percent > 0
+            {
+                Some((export.name.as_str(), percent))
+            } else {
+                None
+            }
+        })
     }
 
     pub fn cancel_video_exports(&mut self, video_id: VideoId, cx: &mut Context<Self>) -> usize {

@@ -16,7 +16,10 @@ use editor_engine::{VideoParts, video_parts};
 use editor_media::Analysis;
 use gpui::{AppContext, AsyncApp, Context, WeakEntity, Window};
 
-use super::{ADVICE_ONLY, Assistant, CREATION_POLL, REPORT_MARGIN, STOPPED, StepKind, TurnId};
+use super::{
+    ADVICE_ONLY, Assistant, CREATION_POLL, MAX_LISTED_VIDEOS, MAX_VIDEO_NAME_CHARS, REPORT_MARGIN,
+    STOPPED, StepKind, TurnId, TurnState,
+};
 use crate::cut;
 use crate::editor::speech_job::{audible, installed_model, recognise, recognise_with};
 use crate::editor::{ExportChoice, YOUTUBE, platform_files};
@@ -34,6 +37,7 @@ const NOT_CONFIRMED: &str = "Nothing was queued: the person did not confirm the 
     card. Do not call export again unless they ask";
 const CHANGED_MEANWHILE: &str = "Nothing was queued: the video changed while the person was \
     asked. Call export again";
+const TRIMMING: &str = "Nothing was queued. Wait for the trim to finish before exporting";
 
 impl Assistant {
     pub(super) fn get_transcript(
@@ -51,7 +55,7 @@ impl Assistant {
             .filter(|media| media.has_audio)
         else {
             let _ = reply.send(ToolReply::Refused(
-                "Pass the media_id of an imported file with sound".into(),
+                "No file with sound has this media_id: pass one from get_project".into(),
             ));
             return;
         };
@@ -73,9 +77,12 @@ impl Assistant {
                         return Ok((Some(text), None));
                     }
                     let model = installed_model()
-                        .ok_or("Download a local speech model in Captions, then try again")?;
+                        .ok_or(
+                            "There is no speech model: ask the person to download one in Captions, \
+                             then try again",
+                        )?;
                     let path = media_path(&folder, &file)
-                        .ok_or("The media file is outside the project")?;
+                        .ok_or("The media file is outside the project: tell the person")?;
                     let job = recognise_with(
                         folder,
                         vec![(media_id, path)],
@@ -106,12 +113,14 @@ impl Assistant {
                     }
                     if let Some(result) = job.result() {
                         break result
-                            .map_err(|_| "The speech of this file could not be recognised")
+                            .map_err(|_| "The speech of this file could not be recognised: \
+                                 tell the person")
                             .and_then(|mut heard| {
                                 heard
                                     .remove(&media_id)
                                     .flatten()
-                                    .ok_or("No speech was heard in this file")
+                                    .ok_or("No speech was heard in this file: go on without \
+                                     its words")
                             });
                     }
                     if !replied && Instant::now() >= deadline {
@@ -134,7 +143,8 @@ impl Assistant {
                     }
                     cx.background_executor().timer(SPEECH_POLL).await;
                 },
-                Ok((None, None)) => Err("No speech was heard in this file"),
+                Ok((None, None)) => Err("No speech was heard in this file: go on without \
+                                     its words"),
                 Err(reason) => Err(reason),
             };
             let _ = assistant.update(cx, |assistant, cx| {
@@ -178,8 +188,13 @@ impl Assistant {
             let _ = reply.send(ToolReply::Refused(ADVICE_ONLY.into()));
             return;
         }
+        if self.session.read(cx).pending_trim.is_some() {
+            let _ = reply.send(ToolReply::Refused(TRIMMING.into()));
+            return;
+        }
         let Some(video) = project.video(video_id).filter(|video| video.duration() > 0) else {
-            let _ = reply.send(ToolReply::Refused("The video is empty".into()));
+            let why = "The video is empty: add_clip first";
+            let _ = reply.send(ToolReply::Refused(why.into()));
             return;
         };
         if is_youtube && !video.is_wide() {
@@ -189,11 +204,13 @@ impl Assistant {
         }
         let limits = &cx.global::<Settings>().platforms;
         if let Some(reason) = export_refusal(video, &platforms, limits) {
-            let _ = reply.send(ToolReply::Refused(reason));
+            let why = format!("{reason}: shorten it or leave out that platform");
+            let _ = reply.send(ToolReply::Refused(why));
             return;
         }
         if options.subtitles.is_some() && video.captions.is_empty() {
-            let why = "The video has no captions for a subtitle file; nothing was queued";
+            let why = "The video has no captions for a subtitle file; nothing was queued: \
+                       make_captions first or leave out subtitles";
             let _ = reply.send(ToolReply::Refused(why.into()));
             return;
         }
@@ -249,7 +266,8 @@ impl Assistant {
                 .background_spawn(async move { files::renders_folder(&checked) })
                 .await
             {
-                let _ = reply.send(ToolReply::Refused(error.to_string()));
+                let why = format!("Nothing was queued: {error}. Tell the person");
+                let _ = reply.send(ToolReply::Refused(why));
                 return;
             }
             let mut parts = VideoParts::default();
@@ -271,7 +289,8 @@ impl Assistant {
                         })
                         .await;
                     let Ok(path) = written else {
-                        let why = "The subtitle file could not be written; nothing was queued";
+                        let why = "The subtitle file could not be written; nothing was queued: \
+                                   tell the person or leave out subtitles";
                         let _ = reply.send(ToolReply::Refused(why.into()));
                         return;
                     };
@@ -280,11 +299,12 @@ impl Assistant {
                 None => None,
             };
             let _ = assistant.update(cx, |assistant, cx| {
-                let current = assistant.session.read(cx).project();
-                let is_changed = current.video(video_id) != project.video(video_id);
+                let session = assistant.session.read(cx);
+                let is_changed = session.project().video(video_id) != project.video(video_id);
                 let advice_only = settings::advice().refuses(None).then_some(ADVICE_ONLY);
                 let refusal = advice_only
                     .or_else(|| assistant.barred(turn, Some(video_id), cx))
+                    .or(session.pending_trim.is_some().then_some(TRIMMING))
                     .or(is_changed.then_some(CHANGED_MEANWHILE));
                 if let Some(refusal) = refusal {
                     if let Some(path) = written {
@@ -326,9 +346,25 @@ impl Assistant {
                 } else {
                     ""
                 };
+                let others: Vec<String> = project
+                    .videos
+                    .iter()
+                    .filter(|other| other.video_id != video_id && other.duration() > 0)
+                    .take(MAX_LISTED_VIDEOS)
+                    .map(|other| {
+                        let name = other.name.chars().take(MAX_VIDEO_NAME_CHARS);
+                        format!("{:?}", name.collect::<String>())
+                    })
+                    .collect();
+                let left_out = if others.is_empty() {
+                    String::new()
+                } else {
+                    let others = others.join(", ");
+                    format!(" Only the open video is in this export, not {others}: say so.")
+                };
                 let _ = reply.send(ToolReply::Done {
                     text: format!(
-                        "Queued {names}. The chat will show the result.{held}{subtitled}"
+                        "Queued {names}. The chat will show the result.{held}{subtitled}{left_out}"
                     ),
                     frames_png: Vec::new(),
                 });
@@ -383,7 +419,7 @@ impl Assistant {
                         .into_iter()
                         .map(|(media_id, file)| Some((media_id, media_path(&folder, &file)?)))
                         .collect::<Option<Vec<_>>>()
-                        .ok_or("A media file is outside the project")?;
+                        .ok_or("A media file is outside the project: tell the person")?;
                     let language = language.map(SpeechLanguage::code);
                     Ok::<_, &'static str>(recognise(folder, sources, model, language))
                 })
@@ -431,14 +467,19 @@ impl Assistant {
                     }
                     let prepared = result
                         // The error names a file with its path.
-                        .map_err(|_| anyhow!("The speech of a file could not be recognised"))
+                        .map_err(|_| {
+                            anyhow!("The speech of a file could not be recognised: tell the person")
+                        })
                         .and_then(|heard| {
                             let project = assistant.session.read(cx).project();
                             let video = project
                                 .video(video_id)
                                 .ok_or_else(|| anyhow!("The video is not in the project"))?;
                             let captions = captions_from_speech(project, video, &heard);
-                            ensure!(!captions.is_empty(), "No speech was heard in these files");
+                            ensure!(
+                                !captions.is_empty(),
+                                "No speech was heard in these files: do not caption them"
+                            );
                             let note = format!(
                                 "{} captions are on the video; they replaced {}. Mark their key words with set_caption key_word_indices",
                                 captions.len(),
@@ -469,6 +510,47 @@ impl Assistant {
                     return;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Checks the video again when it changed after the agent's last check, so that the card
+    /// under a finished reply never lists what the reply already fixed.
+    pub(super) fn refresh_review(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(exchange) = self.exchanges.last() else {
+            return;
+        };
+        let Some((checked, _)) = &exchange.review else {
+            return;
+        };
+        let (turn, video_id) = (exchange.turn(), exchange.video_id);
+        if exchange.state != TurnState::Done
+            || session.video_id() != video_id
+            || Arc::ptr_eq(checked, session.project())
+        {
+            return;
+        }
+        let (folder, project) = (session.folder().to_owned(), session.project().clone());
+        let platforms = cx.global::<Settings>().platforms.clone();
+        cx.spawn(async move |assistant, cx| {
+            let checked = project.clone();
+            let found = cx
+                .background_spawn(
+                    async move { review::check(&folder, &checked, video_id, &platforms) },
+                )
+                .await;
+            // A failed check leaves the old list, which says to run it again.
+            let Ok(findings) = found else {
+                return;
+            };
+            let _ = assistant.update(cx, |assistant, cx| {
+                let last = assistant.exchanges.last_mut();
+                if let Some(exchange) = last.filter(|exchange| exchange.turn() == turn) {
+                    exchange.review = Some((project, findings));
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -506,7 +588,8 @@ impl Assistant {
                     }
                     _ => {
                         let _ = reply.send(ToolReply::Refused(
-                            "The video could not be checked. It is empty, or a file is missing"
+                            "The video could not be checked. It is empty, or a file is missing: add \
+                             clips or tell the person"
                                 .into(),
                         ));
                     }

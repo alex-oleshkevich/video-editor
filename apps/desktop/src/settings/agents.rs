@@ -6,17 +6,16 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, FontWeight, Global, IntoElement,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::ActiveTheme;
 use gpui_component::input::Input;
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::{ActiveTheme, Sizable, Size};
 
-use super::{AgentKind, Settings, SettingsView, page_title, radio_row};
+use super::sign_in::{self, signs_in};
+use super::{AgentKind, Settings, SettingsView, page_title};
 use crate::language::{Language, tr};
-use crate::parts::{field_ring, plain_button, primary_button, switch};
+use crate::parts::{field_ring, icon, plain_button, primary_button, switch};
 use crate::theme;
 
-const KINDS: [AgentKind; 10] = [
+pub const KINDS: [AgentKind; 11] = [
     AgentKind::BuiltIn,
     AgentKind::ClaudeCode,
     AgentKind::Codex,
@@ -26,11 +25,11 @@ const KINDS: [AgentKind; 10] = [
     AgentKind::Cursor,
     AgentKind::Antigravity,
     AgentKind::Grok,
+    AgentKind::Muse,
     AgentKind::Other,
 ];
-/// Where the text of a row starts: past its ring.
-const INDENT: f32 = 44.0;
-const MODEL_MENU_HEIGHT: f32 = 320.0;
+/// The padding of an agent card.
+const INDENT: f32 = 16.0;
 const NODE_DOWNLOAD: &str = "https://nodejs.org/en/download";
 
 /// How to get an outside agent and sign in to it, from the documentation of its maker.
@@ -41,7 +40,8 @@ pub struct Setup {
     pub arguments: &'static str,
     unix_install: &'static str,
     windows_install: &'static str,
-    sign_in: &'static str,
+    /// None where the app signs in by itself.
+    sign_in: Option<&'static str>,
 }
 
 impl Setup {
@@ -80,28 +80,28 @@ impl AgentKind {
                     "curl -fsSL https://claude.ai/install.sh | bash",
                     "irm https://claude.ai/install.ps1 | iex",
                 ],
-                "claude auth login",
+                None,
             ),
             Self::Codex => setup(
                 "codex-acp",
                 ".cmd",
                 "",
                 ["npm install -g @agentclientprotocol/codex-acp"; 2],
-                "npx -y @openai/codex login",
+                None,
             ),
             Self::Gemini => setup(
                 "gemini",
                 ".cmd",
                 "--acp",
                 ["npm install -g @google/gemini-cli"; 2],
-                "gemini",
+                Some("gemini"),
             ),
             Self::OpenCode => setup(
                 "opencode",
                 ".cmd",
                 "acp",
                 ["npm install -g @opencode/cli"; 2],
-                "opencode auth login",
+                Some("opencode auth login"),
             ),
             Self::Goose => setup(
                 "goose",
@@ -111,7 +111,7 @@ impl AgentKind {
                     "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
                     "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
                 ],
-                "goose configure",
+                Some("goose configure"),
             ),
             Self::Cursor => setup(
                 "cursor-agent",
@@ -121,7 +121,7 @@ impl AgentKind {
                     "curl https://cursor.com/install -fsS | bash",
                     "irm 'https://cursor.com/install?win32=true' | iex",
                 ],
-                "cursor-agent login",
+                Some("cursor-agent login"),
             ),
             Self::Antigravity => setup(
                 "agy",
@@ -131,7 +131,7 @@ impl AgentKind {
                     "curl -fsSL https://antigravity.google/cli/install.sh | bash",
                     "irm https://antigravity.google/cli/install.ps1 | iex",
                 ],
-                "agy login",
+                None,
             ),
             Self::Grok => setup(
                 "grok",
@@ -141,7 +141,17 @@ impl AgentKind {
                     "curl -fsSL https://x.ai/cli/install.sh | bash",
                     "irm https://x.ai/cli/install.ps1 | iex",
                 ],
-                "grok login",
+                None,
+            ),
+            Self::Muse => setup(
+                "muse",
+                ".exe",
+                "",
+                [
+                    "curl -fsSL https://dev.meta.ai/install.sh | bash",
+                    "irm https://dev.meta.ai/install.ps1 | iex",
+                ],
+                None,
             ),
         }
     }
@@ -159,6 +169,48 @@ pub enum LastStart {
 pub struct AgentStarts(pub HashMap<AgentCommand, LastStart>);
 
 impl Global for AgentStarts {}
+
+pub fn last_start(kind: AgentKind, cx: &App) -> Option<LastStart> {
+    let agent = &cx.global::<Settings>().agent;
+    let command = agent.command_of(kind)?;
+    let seen = cx
+        .try_global::<AgentStarts>()
+        .and_then(|starts| starts.0.get(&command).copied());
+
+    seen.or_else(|| {
+        agent
+            .signed_out
+            .contains(&kind)
+            .then_some(LastStart::SignInNeeded)
+    })
+}
+
+/// Takes what a start said, or None to forget it. That an agent needs a sign in is also kept over
+/// a restart: the app does not start an agent just to learn it again.
+pub fn record_start(command: &AgentCommand, start: Option<LastStart>, cx: &mut App) {
+    let starts = &mut cx.default_global::<AgentStarts>().0;
+    match start {
+        Some(start) => starts.insert(command.clone(), start),
+        None => starts.remove(command),
+    };
+    // A program that is not there says nothing about the sign in.
+    if start == Some(LastStart::NotFound) {
+        return;
+    }
+
+    let agent = &cx.global::<Settings>().agent;
+    // An own command can be rewritten, so what the old one said does not stay with it.
+    let kinds: Vec<AgentKind> = KINDS
+        .into_iter()
+        .filter(|&kind| {
+            kind != AgentKind::Other && agent.command_of(kind).as_ref() == Some(command)
+        })
+        .collect();
+    let is_signed_out = start == Some(LastStart::SignInNeeded);
+    for kind in kinds {
+        Settings::set_signed_out(kind, is_signed_out, cx);
+    }
+}
 
 /// What a look through the PATH found.
 pub struct Found {
@@ -187,6 +239,12 @@ impl Found {
         }
     }
 
+    fn remember(&self, cx: &mut App) {
+        let agent = &mut cx.global_mut::<Settings>().agent;
+        agent.installed = self.default_agent();
+        agent.found.clone_from(&self.agents);
+    }
+
     /// For a person who has not picked an agent.
     fn default_agent(&self) -> AgentKind {
         [AgentKind::ClaudeCode, AgentKind::Codex]
@@ -199,7 +257,7 @@ impl Found {
 pub fn find_installed_agent(cx: &mut App) {
     cx.spawn(async move |cx| {
         let found = cx.background_spawn(async { Found::look() }).await;
-        cx.update(|cx| cx.global_mut::<Settings>().agent.installed = found.default_agent());
+        cx.update(|cx| found.remember(cx));
     })
     .detach();
 }
@@ -208,7 +266,10 @@ pub fn look_for_programs(cx: &mut Context<SettingsView>) {
     cx.spawn(async move |view, cx| {
         let found = cx.background_spawn(async { Found::look() }).await;
         let _ = view.update(cx, |view, cx| {
-            cx.global_mut::<Settings>().agent.installed = found.default_agent();
+            found.remember(cx);
+            for &kind in &found.agents {
+                sign_in::check(kind, cx);
+            }
             view.found = Some(found);
             cx.notify();
         });
@@ -216,58 +277,14 @@ pub fn look_for_programs(cx: &mut Context<SettingsView>) {
     .detach();
 }
 
-/// Only for an agent that offered a choice of models over ACP.
-pub fn model_picker(kind: AgentKind, size: Size, cx: &App) -> Option<impl IntoElement> {
-    let models = cx.global::<Settings>().agent.models.get(&kind)?.clone();
-    if models.offered.is_empty() {
-        return None;
-    }
+/// The choice that leaves the model to the agent.
+pub fn own_model_label(kind: AgentKind) -> String {
     // A product's name fits "as in"; a person's own command has no such name.
-    let own = match (kind, Language::current()) {
+    match (kind, Language::current()) {
         (AgentKind::Other, _) => tr("The agent's own", "Как у агента").to_owned(),
         (_, Language::English) => format!("As in {}", kind.name()),
         (_, Language::Russian) => format!("Как в {}", kind.name()),
-    };
-    let chosen = models
-        .offered
-        .iter()
-        .find(|model| Some(&model.model_id) == models.chosen.as_ref());
-    let value = chosen.map_or_else(|| own.clone(), |model| model.name.clone());
-    let chosen_id = chosen.map(|model| model.model_id.clone());
-
-    Some(
-        Button::new("agent-model")
-            .ghost()
-            .with_size(size)
-            .label(value)
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                let automatic = (None, own.clone());
-                let offered = models
-                    .offered
-                    .iter()
-                    .map(|model| (Some(model.model_id.clone()), model.name.clone()));
-                let menu = menu.scrollable(true).max_h(px(MODEL_MENU_HEIGHT));
-
-                std::iter::once(automatic)
-                    .chain(offered)
-                    .fold(menu, |menu, (model_id, name)| {
-                        let item = PopupMenuItem::new(name).checked(model_id == chosen_id);
-
-                        menu.item(item.on_click(move |_, window, cx| {
-                            choose_model(kind, model_id.clone(), cx);
-                            window.refresh();
-                        }))
-                    })
-            }),
-    )
-}
-
-fn choose_model(kind: AgentKind, model_id: Option<String>, cx: &mut App) {
-    Settings::change(
-        |settings| settings.agent.models.entry(kind).or_default().chosen = model_id,
-        cx,
-    );
+    }
 }
 
 fn find_program(program: &str) -> bool {
@@ -340,9 +357,10 @@ impl SettingsView {
                 || is_found(kind)
         };
         let (listed, missing): (Vec<_>, Vec<_>) = KINDS.into_iter().partition(is_listed);
+        let limits = self.limits_note(&listed);
         let rows: Vec<AnyElement> = listed
             .into_iter()
-            .map(|kind| self.agent_row(kind, kind == current, cx))
+            .map(|kind| self.agent_row(kind, cx))
             .collect();
         let missing = self
             .found
@@ -365,7 +383,7 @@ impl SettingsView {
         });
 
         div()
-            .child(page_title(tr("Who edits", "Кто монтирует")).mb(px(6.0)))
+            .child(page_title(tr("Providers", "Провайдеры")).mb(px(6.0)))
             .child(
                 div()
                     .mx(px(-16.0))
@@ -374,6 +392,7 @@ impl SettingsView {
                     .gap(px(4.0))
                     .children(rows),
             )
+            .children(limits)
             // Creating needs this key whatever agent edits.
             .child(div().mt(px(16.0)).pr(px(12.0)).child(self.key.clone()))
             .children(can_add)
@@ -404,16 +423,60 @@ impl SettingsView {
             )
     }
 
-    fn agent_row(&self, kind: AgentKind, is_current: bool, cx: &mut Context<Self>) -> AnyElement {
-        let name = match kind {
-            AgentKind::Other => tr("Own command", "Своя команда"),
-            _ => kind.name(),
+    /// Said once for all the listed agents whose tools the editor cannot limit.
+    fn limits_note(&self, listed: &[AgentKind]) -> Option<Div> {
+        let unlimited: Vec<&str> = listed
+            .iter()
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    AgentKind::Gemini
+                        | AgentKind::OpenCode
+                        | AgentKind::Goose
+                        | AgentKind::Cursor
+                        | AgentKind::Antigravity
+                        | AgentKind::Grok
+                        | AgentKind::Muse
+                )
+            })
+            .map(|kind| kind.name())
+            .collect();
+        if unlimited.is_empty() {
+            return None;
+        }
+        let names = unlimited.join(", ");
+        let note = match Language::current() {
+            Language::English => format!(
+                "The editor cannot limit the tools of {names}: such an agent may read files and run commands from its own settings. Use it only if you trust it."
+            ),
+            Language::Russian => format!(
+                "Редактор не может ограничить инструменты агентов {names}: такой агент может читать файлы и запускать команды из своих настроек. Используйте его, только если доверяете ему."
+            ),
         };
+
+        Some(
+            div()
+                .mt(px(8.0))
+                .flex()
+                .gap(px(8.0))
+                .line_height(px(18.0))
+                .text_color(theme::muted())
+                .child(icon("warning", px(16.0), theme::text()))
+                .child(div().flex_1().min_w_0().child(note)),
+        )
+    }
+
+    fn agent_row(&self, kind: AgentKind, cx: &mut Context<Self>) -> AnyElement {
+        let name = kind.provider_name();
         let note = self.note(kind, cx);
-        let action = self.setup_of(kind, cx).map(|_| {
+        let is_found = self
+            .found
+            .as_ref()
+            .is_some_and(|found| found.agents.contains(&kind));
+        let setup = self.setup_of(kind, cx).map(|_| {
             let label = if self.open_setup == Some(kind) {
                 tr("Hide", "Свернуть")
-            } else if self.last_start(kind, cx) == Some(LastStart::SignInNeeded) {
+            } else if last_start(kind, cx) == Some(LastStart::SignInNeeded) {
                 tr("How to sign in", "Как войти")
             } else {
                 tr("How to install", "Как установить")
@@ -421,101 +484,59 @@ impl SettingsView {
 
             gray_button(("agent-setup", kind as usize), label)
                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_setup(kind, cx)))
+                .into_any_element()
         });
-        let radio = radio_row(name, format!("{name}. {note}"), is_current)
+        let (note, action, page) = if is_found && signs_in(kind) {
+            let shown = self.sign_in_shown(kind, note, cx);
+            (shown.note, shown.action, shown.page)
+        } else {
+            (note.into_any_element(), setup, None)
+        };
+        let text = div()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .on_click(cx.listener(move |_, _, _, cx| {
-                Settings::change(|settings| settings.agent.chosen = Some(kind), cx);
-                cx.notify();
-            }))
+            .child(div().text_size(px(12.0)).line_height(px(20.0)).child(name))
             .child(
                 div()
-                    .min_w_0()
-                    .child(div().text_size(px(12.0)).line_height(px(20.0)).child(name))
-                    .child(
-                        div()
-                            .mt(px(2.0))
-                            .line_height(px(18.0))
-                            .text_color(theme::muted())
-                            .child(note),
-                    ),
+                    .mt(px(2.0))
+                    .line_height(px(18.0))
+                    .text_color(theme::muted())
+                    .child(note),
             );
 
         div()
-            .rounded(px(12.0))
-            .when(is_current, |card| card.bg(theme::raised()))
             .child(
                 div()
                     .h(px(64.0))
-                    .pl(px(16.0))
+                    .pl(px(INDENT))
                     .pr(px(12.0))
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .child(radio)
+                    .child(text)
                     .children(action),
             )
+            .children(page.map(|page| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(page)))
             .children(
                 self.setup_panel(kind, cx)
                     .map(|panel| div().pl(px(INDENT)).pr(px(12.0)).pb(px(16.0)).child(panel)),
             )
-            .children(is_current.then(|| self.chosen_part(kind, cx)).flatten())
+            .children((kind == AgentKind::Other).then(|| self.command_field()))
             .into_any_element()
     }
 
-    fn chosen_part(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
-        match kind {
-            AgentKind::BuiltIn => None,
-            AgentKind::Other => {
-                let label = tr("Agent command", "Команда агента");
-                let command = Input::new(&self.command)
-                    .appearance(false)
-                    .px_0()
-                    .aria_label(label);
+    fn command_field(&self) -> Div {
+        let label = tr("Agent command", "Команда агента");
+        let command = Input::new(&self.command)
+            .appearance(false)
+            .px_0()
+            .aria_label(label);
 
-                let field = under_row().py(px(12.0)).flex().child(
-                    inset()
-                        .child(command)
-                        .relative()
-                        .child(field_ring(&self.command, 8.0)),
-                );
-
-                Some(div().child(field).children(self.model_row(kind, cx)))
-            }
-            AgentKind::ClaudeCode | AgentKind::Codex => self.model_row(kind, cx),
-            AgentKind::Gemini
-            | AgentKind::OpenCode
-            | AgentKind::Goose
-            | AgentKind::Cursor
-            | AgentKind::Antigravity
-            | AgentKind::Grok => {
-                let limits = tr(
-                    "The editor cannot limit the tools of this agent: it may read files and run commands from its own settings. Use it only if you trust it.",
-                    "Редактор не может ограничить инструменты этого агента: он может читать файлы и запускать команды из своих настроек. Используйте его, только если доверяете ему.",
-                );
-                let note = under_row()
-                    .py(px(12.0))
-                    .text_color(theme::muted())
-                    .child(limits);
-
-                Some(div().child(note).children(self.model_row(kind, cx)))
-            }
-        }
-    }
-
-    fn model_row(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
-        let trigger = model_picker(kind, Size::default(), cx)?;
-
-        Some(
-            under_row()
-                .h(px(48.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(tr("Model", "Модель"))
-                .child(trigger),
+        under_row().py(px(12.0)).flex().child(
+            inset()
+                .child(command)
+                .relative()
+                .child(field_ring(&self.command, 8.0)),
         )
     }
 
@@ -555,19 +576,11 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn last_start(&self, kind: AgentKind, cx: &Context<Self>) -> Option<LastStart> {
-        let mut agent = cx.global::<Settings>().agent.clone();
-        agent.chosen = Some(kind);
-        let command = agent.command()?;
-
-        cx.try_global::<AgentStarts>()?.0.get(&command).copied()
-    }
-
     fn note(&self, kind: AgentKind, cx: &Context<Self>) -> SharedString {
         if kind == AgentKind::BuiltIn {
             return self.key.read(cx).summary().into();
         }
-        let last = self.last_start(kind, cx);
+        let last = last_start(kind, cx);
         if kind != AgentKind::Other {
             let Some(found) = &self.found else {
                 return tr("Looking for it…", "Ищу…").into();
@@ -641,8 +654,9 @@ impl SettingsView {
             return Some((note, install));
         }
 
-        (self.last_start(kind, cx) == Some(LastStart::SignInNeeded))
-            .then_some((run_then_check, setup.sign_in))
+        let command = setup.sign_in?;
+
+        (last_start(kind, cx) == Some(LastStart::SignInNeeded)).then_some((run_then_check, command))
     }
 
     fn setup_panel(&self, kind: AgentKind, cx: &mut Context<Self>) -> Option<Div> {
@@ -700,10 +714,9 @@ impl SettingsView {
 
     /// Forgets how the last start ended and looks for the programs once more.
     fn check_again(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
-        let mut agent = cx.global::<Settings>().agent.clone();
-        agent.chosen = Some(kind);
-        if let Some(command) = agent.command() {
-            cx.default_global::<AgentStarts>().0.remove(&command);
+        let command = cx.global::<Settings>().agent.command_of(kind);
+        if let Some(command) = command {
+            record_start(&command, None, cx);
         }
         self.checked = Some(kind);
         look_for_programs(cx);

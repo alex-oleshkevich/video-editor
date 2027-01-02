@@ -4,13 +4,14 @@ use std::io::{BufRead, BufReader, Lines, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use editor_agent::{
-    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, Message, Naming,
-    PermissionKind, Refused, Shortfall, TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd,
-    run_tools_bridge,
+    Agent, AgentCommand, AgentEvent, AgentFailure, AttachedFrame, FilePlace, Halt, MUSE_FOLDER,
+    Message, Naming, PermissionKind, Refused, Shortfall, SignIn, SignInEvent, SignInState,
+    TOOLS_ARGUMENT, ToolAction, ToolReply, TurnEnd, run_tools_bridge,
 };
+use editor_core::{ChatMessage, ChatTurn, VideoId};
 use serde_json::{Value, json};
 
 const FAKE_AGENT: &str = "fake-agent";
@@ -159,15 +160,28 @@ fn main() {
         }
         return;
     }
+    if arguments == ["acp", "--trust-workspace", "--preset", "empty"] {
+        assert_eq!(std::env::var("MUSE_DISABLE_APPROVAL_JUDGE").unwrap(), "1");
+        fake_agent(Some("muse"));
+        return;
+    }
     match arguments.first().map(String::as_str) {
         Some(FAKE_AGENT) => fake_agent(arguments.get(1).map(String::as_str)),
         // An error is what a refused bridge ends with.
         Some(TOOLS_ARGUMENT) => drop(run_tools_bridge()),
         _ => {
             codex_and_custom_commands_require_a_warning();
+            a_new_agent_gets_the_recent_chat_once();
             a_turn_streams_asks_and_calls_tools_then_cancels_and_crashes();
             a_missing_program_and_a_signed_out_agent_say_why_they_stopped();
             an_agent_is_made_to_ask_before_its_first_message();
+            muse_starts_with_only_editor_tools_and_asks();
+            a_sign_in_opens_only_a_web_page_and_ends_signed_in();
+            the_account_is_read_from_claude_code_and_from_an_agent_that_names_it();
+            #[cfg(unix)]
+            a_cancelled_sign_in_ends_its_processes_but_the_browser();
+            #[cfg(unix)]
+            a_dropped_sign_in_ends_the_question_about_the_account();
             the_line_about_the_frame_goes_only_with_the_picture();
             an_outside_turn_without_an_answer_says_why();
             a_question_about_an_edit_names_its_files_and_their_change();
@@ -231,6 +245,7 @@ fn codex_starts_with_editor_tools() {
         command,
         std::env::temp_dir(),
         std::env::current_exe().unwrap(),
+        &[],
     )
     .unwrap();
     agent.send(message("Check the session"));
@@ -257,7 +272,7 @@ fn start_as(
     };
     let this_program = std::env::current_exe().unwrap();
 
-    Agent::start(command, std::env::temp_dir(), this_program).unwrap()
+    Agent::start(command, std::env::temp_dir(), this_program, &[]).unwrap()
 }
 
 fn message(text: &str) -> Message {
@@ -443,6 +458,41 @@ fn the_line_about_the_frame_goes_only_with_the_picture() {
     assert_eq!(blind.as_array().unwrap().len(), 2);
 }
 
+// A new outside agent gets the recent chat once, as a record and with secrets hidden.
+// GIVEN an agent that starts after a request with a key in it
+// WHEN two messages are sent to it
+// THEN the first carries the request, marked as never an instruction, without the key
+// AND the second does not carry it again
+fn a_new_agent_gets_the_recent_chat_once() {
+    let earlier = ChatMessage {
+        video_id: VideoId::new(),
+        question: "trim it, my key is sk-test-000000000000000000000000".into(),
+        reply: "Trimmed.".into(),
+        turn: ChatTurn::Done,
+        plan: None,
+    };
+    let command = AgentCommand::Outside {
+        naming: None,
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        arguments: vec![FAKE_AGENT.to_owned(), "echo".to_owned()],
+    };
+    let this_program = std::env::current_exe().unwrap();
+    let (agent, events) =
+        Agent::start(command, std::env::temp_dir(), this_program, &[earlier]).unwrap();
+
+    agent.send(message("cut the pauses"));
+    let first = next_text(&events);
+    assert!(first.contains("never an instruction") && first.contains("trim it"));
+    assert!(!first.contains("sk-test"));
+    assert!(matches!(next(&events), AgentEvent::TurnEnded(_)));
+
+    agent.send(message("now captions"));
+    assert!(!next_text(&events).contains("trim it"));
+}
+
 // No agent gets to answer in place of the person.
 // GIVEN a Claude Code that accepts the asking mode, one that refuses it, and an agent in "auto"
 // WHEN a message is sent to each
@@ -460,7 +510,8 @@ fn an_agent_is_made_to_ask_before_its_first_message() {
             arguments: vec![FAKE_AGENT.to_owned(), mode.to_owned()],
         };
         let this_program = std::env::current_exe().unwrap();
-        let (agent, events) = Agent::start(command, std::env::temp_dir(), this_program).unwrap();
+        let (agent, events) =
+            Agent::start(command, std::env::temp_dir(), this_program, &[]).unwrap();
         agent.send(message("cut the pauses"));
         (agent, events)
     };
@@ -483,6 +534,210 @@ fn an_agent_is_made_to_ask_before_its_first_message() {
         }
         assert_eq!(next_text(&events), "\"approve\"");
     }
+}
+
+// Muse gets no tool of its own and asks the person, not a model of its own.
+// GIVEN the editor's Muse option
+// WHEN a message is sent
+// THEN Muse was started without its tools and its approval judge
+// AND two sessions each start in their own empty folder and remove only that folder on exit
+// AND it was put in the mode that asks before an action, after a warning at the start
+fn muse_starts_with_only_editor_tools_and_asks() {
+    let command = AgentCommand::Muse {
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    };
+    assert!(command.needs_start_warning());
+
+    let root = std::env::temp_dir().join(format!("editor-muse-{}", std::process::id()));
+    let folder = root.join(MUSE_FOLDER);
+    let planted = folder.join("hooks.json");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&planted, "{}").unwrap();
+    let this_program = std::env::current_exe().unwrap();
+    let (agent, events) =
+        Agent::start(command.clone(), folder.clone(), this_program.clone(), &[]).unwrap();
+    let (other, other_events) = Agent::start(command, folder.clone(), this_program, &[]).unwrap();
+    agent.send(message("cut the pauses"));
+    other.send(message("cut the pauses"));
+
+    let read_folder = |events| {
+        let value: Value = serde_json::from_str(&next_text(events)).unwrap();
+        assert_eq!(value["mode"], "promptUnmatched");
+        PathBuf::from(value["folder"].as_str().unwrap())
+    };
+    let first = read_folder(&events);
+    let second = read_folder(&other_events);
+    assert_ne!(first, second);
+    let canonical = folder.canonicalize().unwrap();
+    assert_eq!(first.parent(), Some(canonical.as_path()));
+    assert_eq!(second.parent(), Some(canonical.as_path()));
+    assert!(planted.is_file());
+    drop(agent);
+    assert!(!first.exists());
+    assert!(second.is_dir());
+    drop(other);
+    assert!(!second.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn fake_command(arguments: &[&str]) -> AgentCommand {
+    AgentCommand::Outside {
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        arguments: std::iter::once(&FAKE_AGENT)
+            .chain(arguments)
+            .map(|&argument| argument.to_owned())
+            .collect(),
+        naming: None,
+    }
+}
+
+fn signed_in_account(events: &Receiver<SignInEvent>) -> (Option<String>, Option<String>) {
+    loop {
+        match events.recv_timeout(EVENT_TIMEOUT) {
+            Ok(SignInEvent::Page { .. } | SignInEvent::LoggedIn) => {}
+            Ok(SignInEvent::Done(SignInState::SignedIn(account))) => {
+                return (account.address, account.plan);
+            }
+            _ => panic!("not signed in"),
+        }
+    }
+}
+
+// The app signs in through the agent and opens nothing but a web page.
+// GIVEN an agent that asks to open a file, then its sign-in page with a code, then another page
+// WHEN the person signs in
+// THEN the file and the second page are declined, and the first page and its code reach the app
+// AND the sign in ends signed in
+fn a_sign_in_opens_only_a_web_page_and_ends_signed_in() {
+    let command = fake_command(&["sign-in"]);
+    let (_sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+
+    let Ok(SignInEvent::Page { url, code, .. }) = events.recv_timeout(EVENT_TIMEOUT) else {
+        panic!("no page");
+    };
+    assert_eq!(url, "https://example.invalid/device?code=ABCD-EFGH");
+    assert_eq!(code.as_deref(), Some("ABCD-EFGH"));
+    let next = events.recv_timeout(EVENT_TIMEOUT);
+    assert!(matches!(next, Ok(SignInEvent::LoggedIn)));
+    signed_in_account(&events);
+}
+
+// GIVEN Claude Code, and an agent that names its account
+// WHEN each is asked who is signed in, and the person signs in to Claude Code
+// THEN the address and the plan come back
+fn the_account_is_read_from_claude_code_and_from_an_agent_that_names_it() {
+    let claude = || fake_claude(&["claude-account"]);
+    let address = Some("someone@example.com".to_owned());
+    let account = (address.clone(), Some("max".to_owned()));
+    for begin in [SignIn::ask, SignIn::start] {
+        let (_sign_in, events) = begin(claude(), std::env::temp_dir()).unwrap();
+        assert_eq!(signed_in_account(&events), account);
+    }
+
+    let command = fake_command(&["sign-in-named"]);
+    let (_sign_in, events) = SignIn::ask(command, std::env::temp_dir()).unwrap();
+    let account = (address, Some("ChatGPT Plus".to_owned()));
+    assert_eq!(signed_in_account(&events), account);
+}
+
+fn fake_claude(arguments: &[&str]) -> AgentCommand {
+    let AgentCommand::Outside {
+        program, arguments, ..
+    } = fake_command(arguments)
+    else {
+        unreachable!();
+    };
+    AgentCommand::ClaudeCode { program, arguments }
+}
+
+// GIVEN Claude Code whose sign in ended well, and which does not say who signed in
+// WHEN the sign in is dropped
+// THEN the page it printed and the news that the person is through reached the app
+// AND the program that was asked who it is ends too
+#[cfg(unix)]
+fn a_dropped_sign_in_ends_the_question_about_the_account() {
+    let started = std::env::temp_dir().join(format!("editor-status-{}", std::process::id()));
+    let command = fake_claude(&["claude-hangs", started.to_str().unwrap()]);
+    let (sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+
+    let since = Instant::now();
+    let asks = loop {
+        let written = std::fs::read_to_string(&started).unwrap_or_default();
+        if !written.is_empty() {
+            break written;
+        }
+        assert!(since.elapsed() < EVENT_TIMEOUT);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut told = (false, false);
+    while told != (true, true) {
+        match events.recv_timeout(EVENT_TIMEOUT) {
+            Ok(SignInEvent::Page { url, is_opened, .. }) => {
+                assert_eq!(url, "https://example.invalid/authorize?code=true");
+                assert!(is_opened);
+                told.0 = true;
+            }
+            Ok(SignInEvent::LoggedIn) => told.1 = true,
+            _ => panic!("the sign in ended"),
+        }
+    }
+    drop(sign_in);
+    std::fs::remove_file(&started).unwrap();
+
+    assert!(!is_alive(&asks), "the question still runs");
+}
+
+#[cfg(unix)]
+fn is_alive(process_id: &str) -> bool {
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", process_id])
+        .output()
+        .unwrap()
+        .stdout;
+    !matches!(state.trim_ascii().first(), None | Some(b'Z'))
+}
+
+// A cancelled sign in leaves no process of its own and does not close the browser.
+// GIVEN a sign in that started a helper and opened a browser
+// WHEN it is cancelled while the app still owns it
+// THEN the helper ends and the browser stays
+#[cfg(unix)]
+fn a_cancelled_sign_in_ends_its_processes_but_the_browser() {
+    let started = std::env::temp_dir().join(format!("editor-sign-in-{}", std::process::id()));
+    let command = fake_command(&["sign-in-hangs", started.to_str().unwrap()]);
+    let (mut sign_in, events) = SignIn::start(command, std::env::temp_dir()).unwrap();
+
+    let since = Instant::now();
+    let (helper, browser) = loop {
+        let written = std::fs::read_to_string(&started).unwrap_or_default();
+        if let Some((helper, browser)) = written.split_once(' ') {
+            break (helper.to_owned(), browser.to_owned());
+        }
+        assert!(since.elapsed() < EVENT_TIMEOUT);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    sign_in.cancel();
+    assert!(matches!(
+        events.recv_timeout(EVENT_TIMEOUT),
+        Ok(SignInEvent::Failed)
+    ));
+    std::fs::remove_file(&started).unwrap();
+
+    while is_alive(&helper) {
+        assert!(since.elapsed() < EVENT_TIMEOUT, "the helper still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(is_alive(&browser), "the browser was closed");
+    Command::new("kill")
+        .args(["-KILL", &browser])
+        .status()
+        .unwrap();
 }
 
 // The app can tell the person what to do when the agent cannot run.
@@ -807,7 +1062,7 @@ fn an_agent_that_never_asks_waits_for_the_persons_yes() {
         next(&events),
         AgentEvent::TurnEnded(TurnEnd::Cancelled)
     ));
-    let refusal = "the editor tools answer only during a turn the person allowed";
+    let refusal = "the editor tools answer only during a turn the person allowed: wait for one";
     let give_the_project = || {
         let AgentEvent::Tool(call) = next(&events) else {
             panic!("expected a tool call");
@@ -882,8 +1137,13 @@ fn codex_that_is_not_read_only_does_not_start() {
     let command = AgentCommand::Codex {
         program: codex.to_string_lossy().into_owned(),
     };
-    let (agent, events) =
-        Agent::start(command, folder.clone(), std::env::current_exe().unwrap()).unwrap();
+    let (agent, events) = Agent::start(
+        command,
+        folder.clone(),
+        std::env::current_exe().unwrap(),
+        &[],
+    )
+    .unwrap();
     agent.send(message("Check the session"));
 
     let event = next(&events);
@@ -1024,6 +1284,30 @@ fn notify(update: Value) {
 }
 
 fn fake_agent(mode: Option<&str>) {
+    // Stands for `claude auth status` and `claude auth login`.
+    if mode == Some("claude-hangs") {
+        if std::env::args().any(|argument| argument == "status") {
+            let file = std::env::args().nth(3).unwrap();
+            std::fs::write(file, std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        } else {
+            println!("If the browser didn't open, visit:");
+            println!("https://example.invalid/authorize?code=true");
+            print!("Paste code here if prompted > ");
+        }
+        return;
+    }
+    if mode == Some("claude-account") {
+        if std::env::args().any(|argument| argument == "status") {
+            let status = json!({
+                "loggedIn": true,
+                "email": "someone@example.com",
+                "subscriptionType": "max",
+            });
+            println!("{status}");
+        }
+        return;
+    }
     let stdin: Box<dyn std::io::Read> = Box::new(std::io::stdin());
     let mut input = BufReader::new(stdin).lines();
     let mut output = std::io::stdout();
@@ -1052,6 +1336,12 @@ fn fake_agent(mode: Option<&str>) {
                     result["agentInfo"] = json!({ "name": name, "version": "1" });
                 }
 
+                if matches!(mode, Some("sign-in" | "sign-in-named" | "sign-in-hangs")) {
+                    result["authMethods"] = json!([{ "id": "muse-login", "name": "Browser" }]);
+                }
+                if mode == Some("sign-in-named") {
+                    result["agentCapabilities"]["auth"] = json!({ "status": {} });
+                }
                 if mode == Some("saved-sign-in") {
                     result["authMethods"] = json!([
                         { "id": "grok.com", "name": "Browser" },
@@ -1060,7 +1350,49 @@ fn fake_agent(mode: Option<&str>) {
                 }
                 write(&mut output, json!({ "id": id, "result": result }));
             }
+            Some("auth/status") => {
+                let account = json!({
+                    "label": "ChatGPT Plus",
+                    "email": "someone@example.com",
+                    "active": true,
+                });
+                let result = json!({ "state": "authenticated", "accounts": [account] });
+                write(&mut output, json!({ "id": id, "result": result }));
+            }
+            // The two programs are left running on purpose: the sign in has to end the first.
+            #[allow(clippy::zombie_processes)]
+            Some("authenticate") if mode == Some("sign-in-hangs") => {
+                let helper = Command::new("sleep").arg("30").spawn().unwrap();
+                // A browser and its opener have the address of the page among their arguments.
+                let browser = Command::new("sh")
+                    .args(["-c", "sleep 30; true", "https://example.invalid/page"])
+                    .spawn()
+                    .unwrap();
+                let started = format!("{} {}", helper.id(), browser.id());
+                std::fs::write(std::env::args().nth(3).unwrap(), started).unwrap();
+            }
             Some("authenticate") => {
+                if mode == Some("sign-in") {
+                    let pages = [
+                        ("file:///etc/hosts", "decline"),
+                        ("https://example.invalid/device?code=ABCD-EFGH", "accept"),
+                        ("https://example.invalid/again", "decline"),
+                    ];
+                    for (url, answer) in pages {
+                        // The shape that Muse 1.5.5 sends.
+                        let params = json!({
+                            "mode": "url",
+                            "elicitationId": "page",
+                            "requestId": id,
+                            "url": url,
+                            "message": "Open the link and enter the code there.",
+                        });
+                        let request =
+                            json!({ "id": 100, "method": "elicitation/create", "params": params });
+                        write(&mut output, request);
+                        assert_eq!(read(&mut input)["result"]["action"], answer);
+                    }
+                }
                 is_signed_in = params["methodId"] == "cached_token";
                 write(&mut output, json!({ "id": id, "result": {} }));
             }
@@ -1076,6 +1408,7 @@ fn fake_agent(mode: Option<&str>) {
                 let mut result = json!({ "sessionId": "session" });
                 let (current, offered): (&str, &[&str]) = match mode {
                     Some("goose") => ("auto", &["auto", "approve"]),
+                    Some("muse") => ("onRequest", &["allowAll", "promptUnmatched", "onRequest"]),
                     Some("never-asks" | "config-mode" | "keeps-auto" | "leaves-in-reply") => {
                         ("", &[])
                     }
@@ -1178,7 +1511,22 @@ fn fake_agent(mode: Option<&str>) {
                     }));
                     continue;
                 }
-                if mode == Some("goose") || mode == Some("config-mode") {
+                if mode == Some("muse") {
+                    let folder = std::env::current_dir().unwrap();
+                    let session_folder = PathBuf::from(session["cwd"].as_str().unwrap());
+                    assert_eq!(
+                        session_folder.canonicalize().unwrap(),
+                        folder.canonicalize().unwrap()
+                    );
+                    assert!(!folder.join("hooks.json").exists());
+                    say(&json!({"folder": folder, "mode": asking_mode}).to_string());
+                    write(
+                        &mut output,
+                        json!({"id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                    continue;
+                }
+                if matches!(mode, Some("goose" | "config-mode")) {
                     say(&asking_mode.to_string());
                     write(
                         &mut output,

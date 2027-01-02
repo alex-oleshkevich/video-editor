@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context as _, Result};
 use editor_agent::{
@@ -411,7 +411,9 @@ pub fn view(
     media_id: MediaId,
     at_ms: &[i64],
 ) -> Result<Look> {
-    let media = project.media(media_id).context("there is no such media")?;
+    let media = project
+        .media(media_id)
+        .context("there is no such media: get_project lists the media")?;
     let analysis = analysis(folder, media)?;
     let notes = load_notes(folder, media_id);
     let mut report = json!({
@@ -439,7 +441,9 @@ pub fn view(
 
 /// The answer to `get_scenes`: what `view` says of the scenes, without pictures.
 pub fn scenes(folder: &Path, project: &Project, media_id: MediaId) -> Result<Look> {
-    let media = project.media(media_id).context("there is no such media")?;
+    let media = project
+        .media(media_id)
+        .context("there is no such media: get_project lists the media")?;
     let analysis = analysis(folder, media)?;
     let notes = load_notes(folder, media_id);
     let report = json!({
@@ -527,7 +531,8 @@ fn words(folder: &Path, media_id: MediaId) -> Vec<(i64, i64, String)> {
 }
 
 fn file(folder: &Path, media: &Media) -> Result<std::path::PathBuf> {
-    media_path(folder, &media.file).context("the media file is outside the project")
+    media_path(folder, &media.file)
+        .context("the media file is outside the project: tell the person")
 }
 
 /// The stored analysis, else a new one without speech. It is free and stays on this computer.
@@ -804,7 +809,7 @@ pub struct WatchConsent {
 }
 
 /// `is_confirmed` only for a click of the person on the offered price. Without it `Problem::Ask`
-/// says to ask them. Returns what was paid, also when the run stopped halfway.
+/// says to ask them.
 pub async fn watch(
     offer: Arc<Offer>,
     folder: std::path::PathBuf,
@@ -812,9 +817,7 @@ pub async fn watch(
     task_id: String,
     submission: Submission,
     consent: WatchConsent,
-) -> (i64, Result<(), Problem>) {
-    let paid = Arc::new(AtomicI64::new(0));
-    let total = paid.clone();
+) -> Result<(), Problem> {
     let watched = in_background(async move {
         let (client, ledger) = off_runtime(|| {
             let key = read_key()
@@ -892,7 +895,6 @@ pub async fn watch(
                 reserved.release();
                 return Err(ask(left));
             }
-            let estimate = reserved.estimate_micro_dollars();
             let yes = consent.yes;
             let checked = reserved
                 .checked(submission.clone(), offer.catalog_fetched_at)
@@ -904,9 +906,6 @@ pub async fn watch(
                     ApiError::Barred => ask(left),
                     error => asked_of_all(problem(error.into())),
                 })?;
-            let cost = reply.cost_micro_dollars.unwrap_or(estimate);
-            total.fetch_add(cost, Ordering::Relaxed);
-
             let notes: Vec<SceneNote> =
                 notes_from_reply(&reply.text, &to_watch.spans).ok_or(Problem::Model)?;
             if let Err(error) = off_runtime(|| save_notes(&folder, to_watch.media_id, &notes)) {
@@ -917,9 +916,8 @@ pub async fn watch(
 
         Ok(())
     });
-    let watched = watched.await.unwrap_or(Err(Problem::Model));
 
-    (paid.load(Ordering::Relaxed), watched)
+    watched.await.unwrap_or(Err(Problem::Model))
 }
 
 #[cfg(test)]

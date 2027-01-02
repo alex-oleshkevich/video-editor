@@ -28,6 +28,31 @@ pub enum Author {
     Agent(MessageId),
 }
 
+/// An operation checked against one immutable project snapshot.
+pub struct PreparedEdit {
+    before: Arc<Project>,
+    operation: Operation,
+    result: Result<Arc<Project>, OperationError>,
+}
+
+impl PreparedEdit {
+    pub fn new(before: Arc<Project>, operation: Operation) -> Self {
+        let mut after = Project::clone(&before);
+        let result = operation
+            .apply_checked(&mut after)
+            .map(|()| Arc::new(after));
+        Self {
+            before,
+            operation,
+            result,
+        }
+    }
+
+    pub fn result(&self) -> Result<&Arc<Project>, &OperationError> {
+        self.result.as_ref()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub step_id: u64,
@@ -590,6 +615,18 @@ impl Editor {
         self.apply_as(Author::Person, operation)
     }
 
+    pub fn commit_prepared(&mut self, edit: PreparedEdit) -> Option<Result<(), OperationError>> {
+        if !Arc::ptr_eq(&self.project, &edit.before) {
+            return None;
+        }
+        Some(self.record_edit(
+            Author::Person,
+            edit.operation,
+            EditKind::Regular,
+            edit.result,
+        ))
+    }
+
     pub fn restore_video(&mut self, video: Video) -> Result<(), OperationError> {
         let video_id = video.video_id;
         let operation = Operation::RestoreVideo {
@@ -645,16 +682,33 @@ impl Editor {
             }
             _ => operation.apply_checked(&mut project),
         };
-        if let Err(error) = result {
-            // A drag whose first step is refused must not replace the step before it.
-            let history = operation
-                .video_id()?
-                .and_then(|video_id| Arc::make_mut(&mut self.histories).get_mut(&video_id));
-            if let Some(history) = history {
-                history.has_open_step = false;
+        self.record_edit(author, operation, kind, result.map(|()| Arc::new(project)))
+    }
+
+    fn record_edit(
+        &mut self,
+        author: Author,
+        operation: Operation,
+        kind: EditKind,
+        result: Result<Arc<Project>, OperationError>,
+    ) -> Result<(), OperationError> {
+        let project = match result {
+            Ok(project) => project,
+            Err(error) => {
+                // A drag whose first step is refused must not replace the step before it.
+                let history = operation
+                    .video_id()?
+                    .and_then(|video_id| Arc::make_mut(&mut self.histories).get_mut(&video_id));
+                if let Some(history) = history {
+                    history.has_open_step = false;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
+        let returned_to = match kind {
+            EditKind::Return(step_id) => Some(step_id),
+            _ => None,
+        };
 
         if let Operation::DeleteVideo { video_id } = &operation
             && let Some(history) = Arc::make_mut(&mut self.histories).get_mut(video_id)
@@ -725,14 +779,14 @@ impl Editor {
                     }
                     entry.after = after.clone();
                     entry.add_brief(brief);
-                    self.project = Arc::new(project);
+                    self.project = project;
                     return Ok(());
                 }
 
                 history.push(author, operation, before, after, returned_to, brief);
             }
         }
-        self.project = Arc::new(project);
+        self.project = project;
 
         Ok(())
     }
@@ -783,6 +837,9 @@ impl Editor {
         operation.apply_checked(&mut project)?;
 
         entry.after = found(&project, entry.before.video_id)?.clone();
+        if let Some(brief) = &mut entry.brief {
+            brief.after.clone_from(&project.brief);
+        }
         entry.operation = operation;
         entry.at = entry.at.max(SystemTime::now());
         self.project = Arc::new(project);
